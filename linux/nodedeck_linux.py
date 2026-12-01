@@ -4071,6 +4071,17 @@ print(f"OK:{{detected_port}}")
                     f"Streaming {host_alias or addr} ({w_str}x{h_str} · {fps_str}Hz · {bitrate_kbps // 1000} Mbps)…",
                 ),
             )
+            remote_os = str(saved.get("platform") or "").strip().lower()
+            if not remote_os:
+                acct = getattr(self, "account_session", None) or {}
+                for dev in (acct.get("devices") or []):
+                    if (
+                        str(dev.get("virtual_ip") or "").strip() == addr
+                        or (host_alias and str(dev.get("device_name") or "").strip().lower() == host_alias.lower())
+                    ):
+                        remote_os = str(dev.get("platform") or "").strip().lower()
+                        break
+
             proc = subprocess.Popen(
                 [
                     stream_bin, "--host", addr, "--alias", host_alias or addr,
@@ -4080,6 +4091,7 @@ print(f"OK:{{detected_port}}")
                     "--bitrate", str(bitrate_kbps),
                     "--codec-support", codec_support,
                     "--hwaccel", self.stream_hwaccel,
+                    "--remote-os", remote_os,
                     "--route", route_badge,
                 ],
                 stdout=log_fh,

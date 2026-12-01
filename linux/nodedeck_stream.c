@@ -5,9 +5,13 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <imm.h>
 #endif
 
 #include <SDL2/SDL.h>
+#ifdef _WIN32
+#include <SDL2/SDL_syswm.h>
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
@@ -78,6 +82,10 @@ static int g_pressed_count = 0;
 static bool g_relative_mouse = false;
 static bool g_fullscreen = false;
 static bool g_show_stats_title = true;
+static bool g_remote_is_macos = false;
+static bool g_caps_to_ime = false;
+static Uint32 g_caps_last_down_tick = 0;
+static bool g_caps_handled_down = false;
 
 /* Live floating HUD + Control Orb state (1:1 with macOS & Android) */
 typedef enum {
@@ -113,6 +121,7 @@ static SDL_Rect g_btn_close_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_hud_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_fs_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_mouse_rect = {0, 0, 0, 0};
+static SDL_Rect g_btn_caps_ime_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_cad_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_super_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_disc_rect = {0, 0, 0, 0};
@@ -336,7 +345,7 @@ static void render_hud_overlay(int out_w, int out_h) {
     }
 
     int pw = 300 * dpi_scale;
-    int ph = 356 * dpi_scale;
+    int ph = 392 * dpi_scale;
     int px = out_w - pw - 14 * dpi_scale;
     int py = orb_y + orb_d + 8 * dpi_scale;
     if (px < 10 * dpi_scale) px = 10 * dpi_scale;
@@ -385,8 +394,9 @@ static void render_hud_overlay(int out_w, int out_h) {
     struct { SDL_Rect *out; const char *label; bool active; bool danger; } btns[] = {
         { &g_btn_hud_rect,   g_hud_expanded ? "[x] Pin Full Top HUD" : "[ ] Pin Full Top HUD", g_hud_expanded, false },
         { &g_btn_fs_rect,    g_fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)", g_fullscreen, false },
-        { &g_btn_mouse_rect, g_relative_mouse ? "Mouse: Relative -> Abs" : "Mouse: Abs -> Relative", g_relative_mouse, false },
-        { &g_btn_cad_rect,   "Send Ctrl+Alt+Del", false, false },
+        { &g_btn_mouse_rect,    g_relative_mouse ? "Mouse: Relative -> Abs" : "Mouse: Abs -> Relative", g_relative_mouse, false },
+        { &g_btn_caps_ime_rect, g_caps_to_ime ? "[x] CapsLock -> macOS IME" : "[ ] CapsLock -> macOS IME", g_caps_to_ime, false },
+        { &g_btn_cad_rect,      "Send Ctrl+Alt+Del", false, false },
         { &g_btn_super_rect, "Send Super / Win Key", false, false },
         { &g_btn_disc_rect,  "Disconnect Stream", false, true },
     };
@@ -442,6 +452,53 @@ static void send_super_key(void) {
     send_moonlight_key(0x5B, false, 0, true);
 }
 
+static void send_macos_ime_switch(void) {
+    /* macOS WindowServer ignores synthetic CGEvent kVK_CapsLock for input source switching,
+       but responds instantaneously to Ctrl+Space (SymbolicHotKey 60). */
+    send_moonlight_key(0xA2, true, MODIFIER_CTRL, false);
+    SDL_Delay(10);
+    send_moonlight_key(0x20, true, MODIFIER_CTRL, false);
+    SDL_Delay(20);
+    send_moonlight_key(0x20, false, MODIFIER_CTRL, false);
+    SDL_Delay(10);
+    send_moonlight_key(0xA2, false, 0, false);
+}
+
+static void disable_local_ime(SDL_Window *win, bool raise_focus) {
+    SDL_StopTextInput();
+#ifdef _WIN32
+    if (!win) return;
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
+        HWND hwnd = wm.info.win.window;
+        ImmAssociateContext(hwnd, NULL);
+        ImmAssociateContextEx(hwnd, NULL, 0);
+        if (raise_focus) {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+        }
+    }
+#else
+    (void)win;
+    (void)raise_focus;
+#endif
+}
+
+static bool ascii_strcasestr(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
 static bool handle_hud_mouse_down(int wx, int wy, Uint8 button) {
     if (g_relative_mouse) return false;
     int px = 0, py = 0;
@@ -475,6 +532,8 @@ static bool handle_hud_mouse_down(int wx, int wy, Uint8 button) {
             } else if (hud_pt_in_rect(px, py, g_btn_mouse_rect)) {
                 g_menu_open = false;
                 set_relative_mouse(!g_relative_mouse);
+            } else if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) {
+                g_caps_to_ime = !g_caps_to_ime;
             } else if (hud_pt_in_rect(px, py, g_btn_cad_rect)) {
                 g_menu_open = false;
                 send_ctrl_alt_del();
@@ -914,6 +973,57 @@ static uint16_t sdl_scancode_to_vk(SDL_Scancode sc, bool *is_extended) {
     }
 }
 
+static uint16_t sdl_keycode_to_vk(SDL_Keycode sym, bool *is_extended) {
+    *is_extended = false;
+    if (sym >= SDLK_a && sym <= SDLK_z) {
+        return (uint16_t)(0x41 + (sym - SDLK_a));
+    }
+    if (sym >= SDLK_0 && sym <= SDLK_9) {
+        return (uint16_t)(0x30 + (sym - SDLK_0));
+    }
+    if (sym >= SDLK_F1 && sym <= SDLK_F12) {
+        return (uint16_t)(0x70 + (sym - SDLK_F1));
+    }
+    switch (sym) {
+        case SDLK_RETURN:       return 0x0D;
+        case SDLK_ESCAPE:       return 0x1B;
+        case SDLK_BACKSPACE:    return 0x08;
+        case SDLK_TAB:          return 0x09;
+        case SDLK_SPACE:        return 0x20;
+        case SDLK_MINUS:        return 0xBD;
+        case SDLK_EQUALS:       return 0xBB;
+        case SDLK_LEFTBRACKET:  return 0xDB;
+        case SDLK_RIGHTBRACKET: return 0xDD;
+        case SDLK_BACKSLASH:    return 0xDC;
+        case SDLK_SEMICOLON:    return 0xBA;
+        case SDLK_QUOTE:        return 0xDE;
+        case SDLK_BACKQUOTE:    return 0xC0;
+        case SDLK_COMMA:        return 0xBC;
+        case SDLK_PERIOD:       return 0xBE;
+        case SDLK_SLASH:        return 0xBF;
+        case SDLK_CAPSLOCK:     return 0x14;
+        case SDLK_INSERT:       *is_extended = true; return 0x2D;
+        case SDLK_HOME:         *is_extended = true; return 0x24;
+        case SDLK_PAGEUP:       *is_extended = true; return 0x21;
+        case SDLK_DELETE:       *is_extended = true; return 0x2E;
+        case SDLK_END:          *is_extended = true; return 0x23;
+        case SDLK_PAGEDOWN:     *is_extended = true; return 0x22;
+        case SDLK_RIGHT:        *is_extended = true; return 0x27;
+        case SDLK_LEFT:         *is_extended = true; return 0x25;
+        case SDLK_DOWN:         *is_extended = true; return 0x28;
+        case SDLK_UP:           *is_extended = true; return 0x26;
+        case SDLK_LSHIFT:       return 0xA0;
+        case SDLK_RSHIFT:       return 0xA1;
+        case SDLK_LCTRL:        return 0xA2;
+        case SDLK_RCTRL:        *is_extended = true; return 0xA3;
+        case SDLK_LALT:         return 0xA4;
+        case SDLK_RALT:         *is_extended = true; return 0xA5;
+        case SDLK_LGUI:         *is_extended = true; return 0x5B;
+        case SDLK_RGUI:         *is_extended = true; return 0x5C;
+        default: return 0;
+    }
+}
+
 static char sdl_mods_to_moonlight(SDL_Keymod mod) {
     char m = 0;
     if (mod & KMOD_SHIFT) m |= MODIFIER_SHIFT;
@@ -1058,13 +1168,14 @@ int main(int argc, char **argv) {
     const char *route_label = NULL;
     const char *alias_arg = NULL;
     const char *codec_pref = "auto";
+    const char *remote_os = "";
     uint32_t rikeyid = 1;
     int width = 1920, height = 1080, fps = 60, bitrate = 20000, codec_support = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("NodeDeck Native Hardware Streamer (SDL2 + FFmpeg + Moonlight)\n");
-            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --route LABEL --route-file PATH]\n");
+            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH]\n");
             return 0;
         }
         if (i + 1 >= argc) break;
@@ -1082,6 +1193,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--codec-support") == 0) { codec_support = atoi(argv[++i]); }
         else if (strcmp(argv[i], "--codec") == 0) { codec_pref = argv[++i]; }
         else if (strcmp(argv[i], "--hwaccel") == 0) { snprintf(g_hwaccel_pref, sizeof(g_hwaccel_pref), "%s", argv[++i]); }
+        else if (strcmp(argv[i], "--remote-os") == 0) { remote_os = argv[++i]; }
         else if (strcmp(argv[i], "--route") == 0) { route_label = argv[++i]; }
         else if (strcmp(argv[i], "--route-file") == 0) { snprintf(g_route_file, sizeof(g_route_file), "%s", argv[++i]); }
     }
@@ -1091,16 +1203,31 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (ascii_strcasestr(remote_os, "mac") || ascii_strcasestr(remote_os, "darwin")) {
+        g_remote_is_macos = true;
+    } else if (!remote_os[0] && alias_arg && ascii_strcasestr(alias_arg, "mac")) {
+        g_remote_is_macos = true;
+    }
+    g_caps_to_ime = g_remote_is_macos;
+
+    /* Prevent local Windows/Linux IME from swallowing physical WM_KEYDOWN/KeyPress events */
+    SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
+    SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "1");
 #ifdef _WIN32
     WSADATA wsa_data;
     WSAStartup(MAKEWORD(2, 2), &wsa_data);
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
+    SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
 #endif
 
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
 
+#ifdef _WIN32
+    SDL_SetMainReady();
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 2;
@@ -1128,6 +1255,8 @@ int main(int argc, char **argv) {
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
     );
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_RaiseWindow(g_window);
+    disable_local_ime(g_window, true);
 
     SERVER_INFORMATION serverInfo;
     LiInitializeServerInformation(&serverInfo);
@@ -1207,7 +1336,17 @@ int main(int argc, char **argv) {
                     if (g_relative_mouse) {
                         set_relative_mouse(false);
                     }
+                } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                           ev.window.event == SDL_WINDOWEVENT_SHOWN) {
+                    disable_local_ime(g_window, false);
                 }
+            } else if (ev.type == SDL_TEXTINPUT) {
+                /* Safety fallback: if a third-party IME bypasses IMM32 and commits non-ASCII UTF-8,
+                   forward it cleanly and re-disable local IME so physical keys aren't hijacked. */
+                if (ev.text.text[0] != '\0' && ((unsigned char)ev.text.text[0] >= 0x80)) {
+                    LiSendUtf8TextEvent(ev.text.text, (unsigned int)strlen(ev.text.text));
+                }
+                disable_local_ime(g_window, false);
             } else if (ev.type == SDL_MOUSEMOTION) {
                 if (g_relative_mouse) {
                     LiSendMouseMoveEvent((short)ev.motion.xrel, (short)ev.motion.yrel);
@@ -1298,6 +1437,27 @@ int main(int argc, char **argv) {
 
                 bool is_extended = false;
                 uint16_t vk = sdl_scancode_to_vk(ev.key.keysym.scancode, &is_extended);
+                if (vk == 0) {
+                    vk = sdl_keycode_to_vk(ev.key.keysym.sym, &is_extended);
+                }
+                if (vk == 0x14 && g_caps_to_ime && !(kmod & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI))) {
+                    /* macOS host: map CapsLock press -> Ctrl+Space so input method switches reliably.
+                       Hold Shift+CapsLock to send normal VK_CAPITAL when real ALL-CAPS is needed. */
+                    Uint32 now_ms = SDL_GetTicks();
+                    if (ev.type == SDL_KEYDOWN) {
+                        g_caps_last_down_tick = now_ms;
+                        g_caps_handled_down = true;
+                        send_macos_ime_switch();
+                    } else {
+                        /* Support locking-toggle CapsLock keyboards (e.g. macOS/Parallels) where
+                           the second tap emits only KEYUP long after the initial KEYDOWN. */
+                        if (!g_caps_handled_down || (now_ms - g_caps_last_down_tick) >= 500) {
+                            send_macos_ime_switch();
+                        }
+                        g_caps_handled_down = false;
+                    }
+                    continue;
+                }
                 if (vk != 0) {
                     char mods = sdl_mods_to_moonlight(kmod);
                     bool down = (ev.type == SDL_KEYDOWN);

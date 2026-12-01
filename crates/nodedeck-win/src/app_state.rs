@@ -983,6 +983,7 @@ impl AppState {
             "--codec-support", &launched.server_codec_mode_support.to_string(),
             "--codec", &host.codec,
             "--hwaccel", &host.hwaccel,
+            "--remote-os", &host.platform,
             "--route", &route_badge,
             "--route-file", &route_file.to_string_lossy(),
         ]);
