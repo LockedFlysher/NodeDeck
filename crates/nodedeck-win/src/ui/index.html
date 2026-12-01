@@ -270,21 +270,28 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   font-size: 12.5px; font-weight: 500;
   background: rgba(255,255,255,0.08); color: var(--text);
   border: 1px solid rgba(255,255,255,0.11);
-  transition: background .12s, border-color .12s, filter .12s;
+  transition: transform .08s ease, background .12s, border-color .12s, filter .12s, opacity .12s;
   white-space: nowrap;
 }
-.btn:hover { background: rgba(255,255,255,0.13); }
+.btn:hover:not(:disabled) { background: rgba(255,255,255,0.14); }
+.btn:active:not(:disabled) { transform: scale(0.965); filter: brightness(0.88); }
+.btn:disabled { opacity: 0.52; cursor: default; }
 .btn.prominent {
   background: var(--accent); color: #fff; border-color: rgba(255,255,255,0.14);
   font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.22);
 }
-.btn.prominent:hover { background: var(--accent-hover); }
+.btn.prominent:hover:not(:disabled) { background: var(--accent-hover); }
 .btn.danger { background: rgba(199,59,64,0.18); color: #f28b8f; border-color: rgba(199,59,64,0.32); }
-.btn.danger:hover { background: rgba(199,59,64,0.26); }
+.btn.danger:hover:not(:disabled) { background: rgba(199,59,64,0.28); }
 .btn.icon-only { width: 28px; padding: 0; color: var(--secondary); }
-.btn.icon-only:hover { color: var(--text); }
+.btn.icon-only:hover:not(:disabled) { color: var(--text); }
 .btn.icon-only.pinned { color: var(--accent); border-color: var(--accent-border); }
 .btn.sm { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 5px; }
+.sb-icon-btn:active, .sb-footer-btn:active, .sb-lang-pill:active, .tab-pill:active, .seg-picker button:active {
+  transform: scale(0.95);
+}
+@keyframes ndSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.spinning svg { animation: ndSpin 0.85s linear infinite; }
 
 /* 3-Tab Segmented Pill Bar (1:1 HostDetailView.swift line 86) */
 .tab-bar {
@@ -903,10 +910,10 @@ function renderMain() {
 
       <div class="action-bar">
         <button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
-        <button class="btn" onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${t('remoteDesktop')}</button>
-        ${host.device_id ? `<button class="btn" onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${t('wake')}</button>` : ''}
+        <button class="btn" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+        ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}
         <button class="btn icon-only ${host.pinned ? 'pinned' : ''}" onclick="togglePinHost('${esc(host.id)}')" title="Pin">${ICO.pin}</button>
-        <button class="btn icon-only" onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>
+        <button class="btn icon-only ${busyActions['probe'] ? 'spinning' : ''}" ${busyActions['probe']?'disabled':''} onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>
         <button class="btn icon-only" onclick="openHostEditor('${esc(host.id)}')" title="Edit">${ICO.edit}</button>
       </div>
     </div>
@@ -1337,14 +1344,34 @@ function switchTab(tab) {
     loadSftp(selectedHostId, '~');
   }
 }
+let isProbingAll = false;
+let busyActions = {};
+
+function setBtnBusy(key, busy) {
+  busyActions[key] = busy;
+  const probeBtn = document.getElementById('btnProbeAll');
+  if (probeBtn) probeBtn.classList.toggle('spinning', isProbingAll);
+}
+
 async function probeSelected() {
-  if (!selectedHostId) return;
-  try { await api('/api/probe', { host_id: selectedHostId }); renderSidebar(); renderMain(); }
+  if (!selectedHostId || busyActions['probe']) return;
+  setBtnBusy('probe', true);
+  renderMain();
+  try { await api('/api/probe', { host_id: selectedHostId }); }
   catch (e) { showBanner(e.message, 'err'); }
+  finally { setBtnBusy('probe', false); renderSidebar(); renderMain(); }
 }
 async function probeAll() {
-  try { await api('/api/probe_all', {}); renderSidebar(); renderMain(); }
+  if (isProbingAll) return;
+  isProbingAll = true;
+  document.getElementById('btnProbeAll')?.classList.add('spinning');
+  try { await api('/api/probe_all', {}); }
   catch (e) { showBanner(e.message, 'err'); }
+  finally {
+    isProbingAll = false;
+    document.getElementById('btnProbeAll')?.classList.remove('spinning');
+    renderSidebar(); renderMain();
+  }
 }
 async function updateHostPref(hostId, patch) {
   try { await api('/api/hosts/prefs', { host_id: hostId, ...patch }); renderMain(); }
@@ -1355,17 +1382,25 @@ async function togglePinHost(hostId) {
   renderSidebar(); renderMain();
 }
 async function launchStreamNow(hostId, appTitle = null) {
+  if (busyActions['stream']) return;
+  setBtnBusy('stream', true);
+  showBanner(lang() === 'zh' ? '正在启动原生硬件加速远程桌面…' : 'Launching native hardware-accelerated stream…', 'info');
   try {
     const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle });
     showBanner(res.message || 'Started stream', 'ok');
   } catch (e) { showBanner(e.message, 'err'); }
+  finally { setBtnBusy('stream', false); renderMain(); }
 }
 async function wakeHostNow(hostId) {
+  if (busyActions['wake']) return;
+  setBtnBusy('wake', true);
+  showBanner(lang() === 'zh' ? '正在发送远端唤醒信号…' : 'Sending remote wake signal…', 'info');
   try {
     const res = await api('/api/host/wake', { host_id: hostId });
-    showBanner(res.message || 'Wake sent', 'info');
+    showBanner(res.message || 'Wake sent', 'ok');
     setTimeout(probeSelected, 1500);
   } catch (e) { showBanner(e.message, 'err'); }
+  finally { setBtnBusy('wake', false); renderMain(); }
 }
 async function openTerminalNow(hostId) {
   try { await api('/api/ops/terminal', { host_id: hostId }); }

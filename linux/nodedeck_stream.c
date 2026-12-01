@@ -113,9 +113,36 @@ static bool g_hud_dirty = true;
 static int g_mouse_px = -1, g_mouse_py = -1;
 static bool g_suppress_mouse_up = false;
 
+/* Edge-docked draggable floating orb + desktop button press state */
+typedef enum {
+    HUD_BTN_NONE = 0,
+    HUD_BTN_PILL,
+    HUD_BTN_ORB,
+    HUD_BTN_CLOSE,
+    HUD_BTN_PIN_HUD,
+    HUD_BTN_FS,
+    HUD_BTN_MOUSE,
+    HUD_BTN_CAPS_IME,
+    HUD_BTN_CAD,
+    HUD_BTN_SUPER,
+    HUD_BTN_DISC
+} HudBtnId;
+
+static bool g_orb_docked_right = true;
+static float g_orb_y_ratio = 0.24f;
+static bool g_orb_hover = false;
+static bool g_orb_dragging = false;
+static bool g_orb_drag_moved = false;
+static int g_orb_drag_start_x = 0, g_orb_drag_start_y = 0;
+static int g_orb_drag_dx = 0, g_orb_drag_dy = 0;
+static HudBtnId g_pressed_btn = HUD_BTN_NONE;
+static char g_hud_toast[64] = "";
+static Uint32 g_hud_toast_until = 0;
+
 /* Last rendered hitboxes in renderer pixel coordinates */
 static SDL_Rect g_pill_rect = {0, 0, 0, 0};
 static SDL_Rect g_orb_rect = {0, 0, 0, 0};
+static SDL_Rect g_orb_hit_rect = {0, 0, 0, 0};
 static SDL_Rect g_panel_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_close_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_hud_rect = {0, 0, 0, 0};
@@ -250,12 +277,79 @@ static SDL_Color route_accent_color(RouteKind kind) {
     }
 }
 
+static float get_hud_scale(int out_w, int win_w) {
+    if (win_w > 0 && out_w > win_w) {
+        float r = (float)out_w / (float)win_w;
+        return r < 1.0f ? 1.0f : (r > 3.0f ? 3.0f : r);
+    }
+#ifdef _WIN32
+    if (g_window) {
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        if (SDL_GetWindowWMInfo(g_window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
+            UINT dpi = GetDpiForWindow(wm.info.win.window);
+            if (dpi >= 96) {
+                float s = (float)dpi / 96.0f;
+                return s < 1.0f ? 1.0f : (s > 2.5f ? 2.5f : s);
+            }
+        }
+    }
+#endif
+    return 1.0f;
+}
+
+static void show_hud_toast(const char *msg) {
+    snprintf(g_hud_toast, sizeof(g_hud_toast), "%s", msg ? msg : "");
+    g_hud_toast_until = SDL_GetTicks() + 1800;
+    g_hud_dirty = true;
+}
+
+static void draw_macos_toggle(int x, int y, int w, int h, bool on, bool hovered, bool pressed) {
+    SDL_Color track = on
+        ? (pressed ? (SDL_Color){ 16, 108, 95, 255 } : (hovered ? (SDL_Color){ 24, 152, 134, 255 } : (SDL_Color){ 20, 133, 117, 255 }))
+        : (pressed ? (SDL_Color){ 58, 62, 70, 235 } : (hovered ? (SDL_Color){ 82, 86, 96, 235 } : (SDL_Color){ 68, 72, 82, 220 }));
+    hud_fill_rounded_rect(g_renderer, (SDL_Rect){ x, y, w, h }, h / 2, track);
+    int r = (h - 4) / 2;
+    if (r < 3) r = 3;
+    int cx = on ? (x + w - r - 2) : (x + r + 2);
+    int cy = y + h / 2;
+    hud_fill_circle(g_renderer, cx, cy, r, (SDL_Color){ 250, 252, 255, 255 });
+}
+
+static void draw_panel_btn(SDL_Rect br, const char *label, int ts, int text_h, bool active, bool danger, HudBtnId id, int sc_px) {
+    bool hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, br);
+    bool prs = (g_pressed_btn == id) && hov;
+    SDL_Color white = { 245, 248, 252, 255 };
+    SDL_Color bbg;
+    if (danger) {
+        bbg = prs ? (SDL_Color){ 160, 36, 38, 245 }
+            : (hov ? (SDL_Color){ 224, 62, 64, 240 } : (SDL_Color){ 198, 48, 50, 225 });
+    } else if (active) {
+        bbg = prs ? (SDL_Color){ 15, 105, 92, 245 }
+            : (hov ? (SDL_Color){ 24, 154, 136, 242 } : (SDL_Color){ 20, 133, 117, 230 });
+    } else {
+        bbg = prs ? (SDL_Color){ 28, 32, 40, 245 }
+            : (hov ? (SDL_Color){ 66, 70, 80, 230 } : (SDL_Color){ 48, 52, 60, 215 });
+    }
+    int rad = 6 * sc_px;
+    hud_fill_rounded_rect(g_renderer, br, rad, bbg);
+    hud_draw_rounded_border(g_renderer, br, rad, (SDL_Color){ 255, 255, 255, prs ? 120 : (hov ? 75 : 32) });
+    int tw = hud_measure_text(label, ts);
+    int y_off = prs ? sc_px : 0;
+    hud_draw_text(g_renderer, br.x + (br.w - tw) / 2, br.y + (br.h - text_h) / 2 + y_off, label, ts, white);
+}
+
 static void render_hud_overlay(int out_w, int out_h) {
     int win_w = 1, win_h = 1;
     SDL_GetWindowSize(g_window, &win_w, &win_h);
-    int dpi_scale = (win_w > 0 && out_w >= win_w * 3 / 2) ? 2 : 1;
-    int ts = 2 * dpi_scale; /* crisp 10x14 logical px font */
+    float sc = get_hud_scale(out_w, win_w);
+    int sc_i = (int)(sc + 0.5f);
+    if (sc_i < 1) sc_i = 1;
+    /* Crisp compact bitmap font scale (10x14 at 1x-1.6x, 15x21 at 1.75x-2.5x) */
+    int ts = (sc >= 1.75f) ? 3 : 2;
+    int ts_sm = (sc >= 1.6f) ? 2 : 1;
     int text_h = 7 * ts;
+    int text_h_sm = 7 * ts_sm;
 
     char route_buf[64];
     RouteKind rkind;
@@ -265,22 +359,26 @@ static void render_hud_overlay(int out_w, int out_h) {
     SDL_UnlockMutex(g_route_mutex);
 
     SDL_Color accent = route_accent_color(rkind);
-    SDL_Color white = { 245, 249, 255, 255 };
-    SDL_Color muted = { 182, 198, 214, 255 };
-    SDL_Color bg_pill = { 12, 17, 24, 198 };
-    SDL_Color border_pill = { accent.r, accent.g, accent.b, (rkind == ROUTE_TCP_RELAY || rkind == ROUTE_UDP_RELAY) ? 210 : 120 };
+    SDL_Color white = { 244, 247, 252, 255 };
+    SDL_Color muted = { 172, 180, 192, 255 };
+    SDL_Color dim = { 132, 140, 154, 255 };
+    SDL_Color bg_pill = { 16, 18, 22, 188 };
+    bool relay_warn = (rkind == ROUTE_TCP_RELAY || rkind == ROUTE_UDP_RELAY);
+    SDL_Color border_pill = { accent.r, accent.g, accent.b, relay_warn ? 185 : 105 };
 
     SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
 
-    /* 1. Top-Center Floating Transport & Telemetry Pill (ALWAYS visible, 1:1 with macOS & Android) */
+    /* 1. Top-Center Compact Transport Pill (1:1 macOS compactTransportTopBadge / performanceHUDPill) */
+    bool toast_active = g_hud_toast[0] != '\0' && SDL_GetTicks() < g_hud_toast_until;
     char rest[192];
-    if (g_hud_expanded) {
+    if (toast_active && !g_menu_open) {
+        snprintf(rest, sizeof(rest), " | %s", g_hud_toast);
+    } else if (g_hud_expanded) {
         snprintf(
             rest, sizeof(rest),
-            " | %d/%d FPS | %.1f Mbps | %dx%d | %s | RTT %ums | %s",
+            " | %d/%d fps | %.1f Mbps | %dx%d | %s | %ums",
             g_measured_fps, g_target_fps, g_measured_mbps,
-            g_video_w, g_video_h, g_decoder_backend, g_measured_rtt,
-            g_relative_mouse ? "RelMouse" : "AbsMouse"
+            g_video_w, g_video_h, g_decoder_backend, g_measured_rtt
         );
     } else if (g_measured_rtt > 0) {
         snprintf(rest, sizeof(rest), " | %ums | %.1f Mbps", g_measured_rtt, g_measured_mbps);
@@ -295,128 +393,227 @@ static void render_hud_overlay(int out_w, int out_h) {
         snprintf(prefix, sizeof(prefix), "%s", route_buf);
     }
 
-    int pad_x = 12 * dpi_scale;
-    int pad_y = 6 * dpi_scale;
-    int dot_r = 4 * dpi_scale;
-    int dot_gap = 8 * dpi_scale;
+    int pad_x = (int)(11 * sc);
+    int pad_y = (int)(5 * sc);
+    int dot_r = (int)(3.5f * sc);
+    if (dot_r < 3) dot_r = 3;
+    int dot_gap = (int)(6 * sc);
     int w_pref = hud_measure_text(prefix, ts);
     int w_rest = hud_measure_text(rest, ts);
     int pill_w = pad_x * 2 + (dot_r * 2 + dot_gap) + w_pref + w_rest;
     int pill_h = text_h + pad_y * 2;
     int pill_x = (out_w - pill_w) / 2;
-    int pill_y = 10 * dpi_scale;
+    int pill_y = (int)(10 * sc);
     g_pill_rect = (SDL_Rect){ pill_x, pill_y, pill_w, pill_h };
 
-    hud_fill_rounded_rect(g_renderer, g_pill_rect, pill_h / 2, bg_pill);
+    bool pill_prs = (g_pressed_btn == HUD_BTN_PILL) && hud_pt_in_rect(g_mouse_px, g_mouse_py, g_pill_rect);
+    hud_fill_rounded_rect(g_renderer, g_pill_rect, pill_h / 2, pill_prs ? (SDL_Color){ 30, 34, 42, 220 } : bg_pill);
     hud_draw_rounded_border(g_renderer, g_pill_rect, pill_h / 2, border_pill);
     hud_fill_circle(g_renderer, pill_x + pad_x + dot_r, pill_y + pill_h / 2, dot_r, accent);
     int tx = pill_x + pad_x + dot_r * 2 + dot_gap;
     int ty = pill_y + (pill_h - text_h) / 2;
-    hud_draw_text(g_renderer, tx, ty, prefix, ts, accent);
-    hud_draw_text(g_renderer, tx + w_pref, ty, rest, ts, white);
+    hud_draw_text(g_renderer, tx, ty, prefix, ts, relay_warn ? accent : white);
+    hud_draw_text(g_renderer, tx + w_pref, ty, rest, ts, muted);
 
-    /* 2. Top-Right Floating Control Orb (1:1 with macOS & Android) */
-    int orb_d = 38 * dpi_scale;
-    int orb_x = out_w - orb_d - 14 * dpi_scale;
-    int orb_y = 10 * dpi_scale;
-    g_orb_rect = (SDL_Rect){ orb_x, orb_y, orb_d, orb_d };
-    bool orb_hover = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_orb_rect);
-    SDL_Color orb_bg = g_menu_open
-        ? (SDL_Color){ 36, 98, 128, 225 }
-        : (orb_hover ? (SDL_Color){ 28, 38, 52, 225 } : (SDL_Color){ 14, 20, 28, 195 });
-    hud_fill_rounded_rect(g_renderer, g_orb_rect, orb_d / 2, orb_bg);
-    hud_draw_rounded_border(g_renderer, g_orb_rect, orb_d / 2, (SDL_Color){ 255, 255, 255, orb_hover || g_menu_open ? 130 : 65 });
-    /* Three crisp menu bars inside orb */
-    SDL_SetRenderDrawColor(g_renderer, 240, 248, 255, 240);
-    int bw = 16 * dpi_scale, bh = 2 * dpi_scale;
-    int bx = orb_x + (orb_d - bw) / 2;
-    int by = orb_y + orb_d / 2;
-    SDL_Rect bar1 = { bx, by - 6 * dpi_scale, bw, bh };
-    SDL_Rect bar2 = { bx, by - 1 * dpi_scale, bw, bh };
-    SDL_Rect bar3 = { bx, by + 4 * dpi_scale, bw, bh };
-    SDL_RenderFillRect(g_renderer, &bar1);
-    SDL_RenderFillRect(g_renderer, &bar2);
-    SDL_RenderFillRect(g_renderer, &bar3);
+    /* 2. Edge-Docked Half-Hidden Draggable 44pt Floating Orb */
+    int orb_d = (int)(44 * sc);
+    int orb_r = orb_d / 2;
+    int min_cy = (int)(44 * sc);
+    int max_cy = out_h - (int)(44 * sc);
+    if (max_cy < min_cy) max_cy = min_cy;
+    int cy = (int)(out_h * g_orb_y_ratio) + (g_orb_dragging ? g_orb_drag_dy : 0);
+    if (cy < min_cy) cy = min_cy;
+    if (cy > max_cy) cy = max_cy;
 
-    /* 3. Expandable Floating Control Panel (when orb clicked) */
+    bool expanded = g_orb_hover || g_menu_open || g_orb_dragging;
+    int base_cx = g_orb_docked_right
+        ? (expanded ? (out_w - (orb_r + (int)(10 * sc))) : (out_w - (int)(6 * sc)))
+        : (expanded ? (orb_r + (int)(10 * sc)) : (int)(6 * sc));
+    int cx = base_cx + (g_orb_dragging ? g_orb_drag_dx : 0);
+    if (cx < orb_r / 2) cx = orb_r / 2;
+    if (cx > out_w - orb_r / 2) cx = out_w - orb_r / 2;
+
+    g_orb_rect = (SDL_Rect){ cx - orb_r, cy - orb_r, orb_d, orb_d };
+    /* Generous edge hit strip so hovering the half-hidden orb slides it out effortlessly */
+    int hit_x = g_orb_docked_right ? (expanded ? g_orb_rect.x : out_w - (int)(26 * sc)) : (expanded ? g_orb_rect.x : 0);
+    int hit_w = expanded ? orb_d : (int)(26 * sc);
+    g_orb_hit_rect = (SDL_Rect){ hit_x, g_orb_rect.y - (int)(4 * sc), hit_w, orb_d + (int)(8 * sc) };
+
+    bool orb_prs = (g_pressed_btn == HUD_BTN_ORB);
+    /* Soft drop shadow */
+    hud_fill_circle(g_renderer, cx, cy + (int)(2 * sc), orb_r + (int)(2 * sc), (SDL_Color){ 0, 0, 0, 80 });
+    SDL_Color orb_bg = orb_prs
+        ? (SDL_Color){ 20, 133, 117, 235 }
+        : (g_menu_open ? (SDL_Color){ 36, 40, 48, 236 } : (expanded ? (SDL_Color){ 32, 35, 42, 228 } : (SDL_Color){ 24, 26, 32, 198 }));
+    hud_fill_circle(g_renderer, cx, cy, orb_r, orb_bg);
+    hud_draw_rounded_border(g_renderer, g_orb_rect, orb_r, (SDL_Color){ 255, 255, 255, expanded ? 96 : 52 });
+
+    /* Inside orb: slider.horizontal.3 (or X when menu open) + 5.5pt status dot underneath */
+    int icon_cy = cy - (int)(4 * sc);
+    if (g_menu_open) {
+        SDL_SetRenderDrawColor(g_renderer, 245, 248, 252, 245);
+        int arm = (int)(6 * sc);
+        for (int t = -sc_i; t <= sc_i; t++) {
+            SDL_RenderDrawLine(g_renderer, cx - arm, icon_cy - arm + t, cx + arm, icon_cy + arm + t);
+            SDL_RenderDrawLine(g_renderer, cx + arm, icon_cy - arm + t, cx - arm, icon_cy + arm + t);
+        }
+    } else {
+        SDL_SetRenderDrawColor(g_renderer, 245, 248, 252, 242);
+        int lw = (int)(16 * sc);
+        int lh = (int)(1.8f * sc);
+        if (lh < 1) lh = 1;
+        int lx = cx - lw / 2;
+        int sp = (int)(4.5f * sc);
+        SDL_Rect r1 = { lx, icon_cy - sp, lw, lh };
+        SDL_Rect r2 = { lx, icon_cy,      lw, lh };
+        SDL_Rect r3 = { lx, icon_cy + sp, lw, lh };
+        SDL_RenderFillRect(g_renderer, &r1);
+        SDL_RenderFillRect(g_renderer, &r2);
+        SDL_RenderFillRect(g_renderer, &r3);
+        int kr = (int)(2.2f * sc);
+        if (kr < 2) kr = 2;
+        hud_fill_circle(g_renderer, lx + (int)(4 * sc),  icon_cy - sp + lh / 2, kr, white);
+        hud_fill_circle(g_renderer, lx + (int)(12 * sc), icon_cy + lh / 2,      kr, white);
+        hud_fill_circle(g_renderer, lx + (int)(6 * sc),  icon_cy + sp + lh / 2, kr, white);
+    }
+    int sdot_r = (int)(3 * sc);
+    if (sdot_r < 2) sdot_r = 2;
+    hud_fill_circle(g_renderer, cx, cy + (int)(11 * sc), sdot_r, accent);
+
+    /* 3. 1:1 macOS floatingControlPanel Popover beside the Orb */
     g_panel_rect = (SDL_Rect){0, 0, 0, 0};
     if (!g_menu_open) {
         return;
     }
 
-    int pw = 300 * dpi_scale;
-    int ph = 392 * dpi_scale;
-    int px = out_w - pw - 14 * dpi_scale;
-    int py = orb_y + orb_d + 8 * dpi_scale;
-    if (px < 10 * dpi_scale) px = 10 * dpi_scale;
+    int pad = (int)(14 * sc);
+    int pw = (int)(296 * sc);
+    int card_h = (int)(112 * sc);
+    int btn_h = (int)(28 * sc);
+    int row_h = (int)(28 * sc);
+    int gap = (int)(10 * sc);
+    int toast_h = toast_active ? (int)(20 * sc) : 0;
+    int ph = pad + (int)(22 * sc) + gap + card_h + gap + btn_h + gap + row_h + gap + (int)(1 * sc) + gap + btn_h + toast_h + pad;
+
+    int px = g_orb_docked_right
+        ? (g_orb_rect.x - pw - (int)(10 * sc))
+        : (g_orb_rect.x + orb_d + (int)(10 * sc));
+    if (px < (int)(10 * sc)) px = (int)(10 * sc);
+    if (px + pw > out_w - (int)(10 * sc)) px = out_w - pw - (int)(10 * sc);
+    int py = cy - ph / 4;
+    if (py < (int)(12 * sc)) py = (int)(12 * sc);
+    if (py + ph > out_h - (int)(12 * sc)) py = out_h - ph - (int)(12 * sc);
     g_panel_rect = (SDL_Rect){ px, py, pw, ph };
 
-    hud_fill_rounded_rect(g_renderer, g_panel_rect, 12 * dpi_scale, (SDL_Color){ 15, 21, 30, 232 });
-    hud_draw_rounded_border(g_renderer, g_panel_rect, 12 * dpi_scale, (SDL_Color){ 255, 255, 255, 58 });
+    /* Popover drop shadow + frosted dark charcoal body */
+    hud_fill_rounded_rect(g_renderer, (SDL_Rect){ px, py + (int)(4 * sc), pw, ph }, (int)(14 * sc), (SDL_Color){ 0, 0, 0, 110 });
+    hud_fill_rounded_rect(g_renderer, g_panel_rect, (int)(14 * sc), (SDL_Color){ 28, 30, 36, 240 });
+    hud_draw_rounded_border(g_renderer, g_panel_rect, (int)(14 * sc), (SDL_Color){ 255, 255, 255, 48 });
 
-    int inner_x = px + 14 * dpi_scale;
-    int inner_w = pw - 28 * dpi_scale;
-    int cur_y = py + 12 * dpi_scale;
+    int ix = px + pad;
+    int iw = pw - pad * 2;
+    int cur_y = py + pad;
 
-    /* Header row */
+    /* Header: status dot + stream title + circular close X */
+    hud_fill_circle(g_renderer, ix + (int)(4 * sc), cur_y + (int)(11 * sc), (int)(4 * sc), accent);
     char hdr_txt[64];
-    snprintf(hdr_txt, sizeof(hdr_txt), "NodeDeck: %.16s", g_target_alias[0] ? g_target_alias : g_target_host);
-    hud_draw_text(g_renderer, inner_x, cur_y + 3 * dpi_scale, hdr_txt, ts, white);
-    int cb_s = 22 * dpi_scale;
-    g_btn_close_rect = (SDL_Rect){ px + pw - cb_s - 10 * dpi_scale, cur_y, cb_s, cb_s };
-    hud_fill_rounded_rect(g_renderer, g_btn_close_rect, 6 * dpi_scale,
-        hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_close_rect) ? (SDL_Color){ 80, 95, 112, 220 } : (SDL_Color){ 40, 50, 64, 180 });
-    hud_draw_text(g_renderer, g_btn_close_rect.x + 6 * dpi_scale, g_btn_close_rect.y + 4 * dpi_scale, "X", ts, white);
-    cur_y += 28 * dpi_scale;
+    snprintf(hdr_txt, sizeof(hdr_txt), "%.20s", g_target_alias[0] ? g_target_alias : g_target_host);
+    hud_draw_text(g_renderer, ix + (int)(14 * sc), cur_y + ((int)(22 * sc) - text_h) / 2, hdr_txt, ts, white);
 
-    /* Telemetry card */
-    int card_h = 104 * dpi_scale;
-    SDL_Rect card_rc = { inner_x, cur_y, inner_w, card_h };
-    hud_fill_rounded_rect(g_renderer, card_rc, 8 * dpi_scale, (SDL_Color){ 8, 12, 18, 175 });
-    hud_draw_rounded_border(g_renderer, card_rc, 8 * dpi_scale, (SDL_Color){ accent.r, accent.g, accent.b, 85 });
+    int cb = (int)(22 * sc);
+    g_btn_close_rect = (SDL_Rect){ px + pw - pad - cb, cur_y, cb, cb };
+    bool cb_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_close_rect);
+    bool cb_prs = (g_pressed_btn == HUD_BTN_CLOSE) && cb_hov;
+    hud_fill_circle(g_renderer, g_btn_close_rect.x + cb / 2, g_btn_close_rect.y + cb / 2, cb / 2,
+        cb_prs ? (SDL_Color){ 100, 106, 118, 240 } : (cb_hov ? (SDL_Color){ 72, 78, 88, 225 } : (SDL_Color){ 52, 56, 66, 180 }));
+    hud_draw_text(g_renderer, g_btn_close_rect.x + (cb - hud_measure_text("x", ts)) / 2, g_btn_close_rect.y + (cb - text_h) / 2, "x", ts, white);
+    cur_y += (int)(22 * sc) + gap;
 
-    int cy = cur_y + 10 * dpi_scale;
-    int line_step = 22 * dpi_scale;
-    char l1[96], l2[96], l3[96], l4[96];
-    snprintf(l1, sizeof(l1), "Route: %s", route_buf);
-    snprintf(l2, sizeof(l2), "FPS: %d/%d  |  %.1f Mbps", g_measured_fps, g_target_fps, g_measured_mbps);
-    snprintf(l3, sizeof(l3), "Video: %dx%d (%s)", g_video_w, g_video_h, g_decoder_backend);
-    snprintf(l4, sizeof(l4), "RTT: %u ms  |  %s", g_measured_rtt, g_relative_mouse ? "RelMouse" : "AbsMouse");
-    hud_draw_text(g_renderer, inner_x + 10 * dpi_scale, cy, l1, ts, accent);
-    hud_draw_text(g_renderer, inner_x + 10 * dpi_scale, cy + line_step, l2, ts, white);
-    hud_draw_text(g_renderer, inner_x + 10 * dpi_scale, cy + line_step * 2, l3, ts, muted);
-    hud_draw_text(g_renderer, inner_x + 10 * dpi_scale, cy + line_step * 3, l4, ts, muted);
-    cur_y += card_h + 10 * dpi_scale;
+    /* Telemetry inset card with Pin HUD switch + 2-column stats grid */
+    SDL_Rect card_rc = { ix, cur_y, iw, card_h };
+    hud_fill_rounded_rect(g_renderer, card_rc, (int)(9 * sc), (SDL_Color){ 10, 12, 16, 130 });
+    hud_draw_rounded_border(g_renderer, card_rc, (int)(9 * sc), (SDL_Color){ 255, 255, 255, 22 });
 
-    /* Helper lambda-style button drawer */
-    int btn_h = 30 * dpi_scale;
-    int btn_gap = 6 * dpi_scale;
-    struct { SDL_Rect *out; const char *label; bool active; bool danger; } btns[] = {
-        { &g_btn_hud_rect,   g_hud_expanded ? "[x] Pin Full Top HUD" : "[ ] Pin Full Top HUD", g_hud_expanded, false },
-        { &g_btn_fs_rect,    g_fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)", g_fullscreen, false },
-        { &g_btn_mouse_rect,    g_relative_mouse ? "Mouse: Relative -> Abs" : "Mouse: Abs -> Relative", g_relative_mouse, false },
-        { &g_btn_caps_ime_rect, g_caps_to_ime ? "[x] CapsLock -> macOS IME" : "[ ] CapsLock -> macOS IME", g_caps_to_ime, false },
-        { &g_btn_cad_rect,      "Send Ctrl+Alt+Del", false, false },
-        { &g_btn_super_rect, "Send Super / Win Key", false, false },
-        { &g_btn_disc_rect,  "Disconnect Stream", false, true },
-    };
-    for (size_t i = 0; i < sizeof(btns) / sizeof(btns[0]); i++) {
-        SDL_Rect br = { inner_x, cur_y, inner_w, btn_h };
-        *(btns[i].out) = br;
-        bool hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, br);
-        SDL_Color bbg;
-        if (btns[i].danger) {
-            bbg = hov ? (SDL_Color){ 195, 56, 56, 235 } : (SDL_Color){ 155, 42, 42, 210 };
-        } else if (btns[i].active) {
-            bbg = hov ? (SDL_Color){ 48, 128, 165, 235 } : (SDL_Color){ 36, 102, 134, 215 };
-        } else {
-            bbg = hov ? (SDL_Color){ 52, 66, 84, 230 } : (SDL_Color){ 32, 42, 56, 200 };
-        }
-        hud_fill_rounded_rect(g_renderer, br, 7 * dpi_scale, bbg);
-        hud_draw_rounded_border(g_renderer, br, 7 * dpi_scale, (SDL_Color){ 255, 255, 255, hov ? 90 : 35 });
-        int tw = hud_measure_text(btns[i].label, ts);
-        hud_draw_text(g_renderer, br.x + (br.w - tw) / 2, br.y + (br.h - text_h) / 2, btns[i].label, ts, white);
-        cur_y += btn_h + btn_gap;
+    int cx1 = ix + (int)(10 * sc);
+    int cx2 = ix + iw / 2 + (int)(4 * sc);
+    int cy_in = cur_y + (int)(8 * sc);
+    hud_draw_text(g_renderer, cx1, cy_in + ((int)(18 * sc) - text_h) / 2, "Telemetry", ts, white);
+
+    int sw_w = (int)(32 * sc), sw_h = (int)(18 * sc);
+    int pin_lbl_w = hud_measure_text("Pin HUD", ts_sm);
+    g_btn_hud_rect = (SDL_Rect){ ix + iw - (int)(10 * sc) - sw_w - pin_lbl_w - (int)(6 * sc), cy_in, sw_w + pin_lbl_w + (int)(6 * sc), sw_h };
+    bool hud_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_hud_rect);
+    bool hud_prs = (g_pressed_btn == HUD_BTN_PIN_HUD) && hud_hov;
+    hud_draw_text(g_renderer, g_btn_hud_rect.x, cy_in + (sw_h - text_h_sm) / 2, "Pin HUD", ts_sm, muted);
+    draw_macos_toggle(ix + iw - (int)(10 * sc) - sw_w, cy_in, sw_w, sw_h, g_hud_expanded, hud_hov, hud_prs);
+
+    int row1_y = cy_in + (int)(24 * sc);
+    int row2_y = row1_y + (int)(26 * sc);
+    int row3_y = row2_y + (int)(26 * sc);
+    char v_fps[32], v_mbps[32], v_res[32], v_dec[32], v_rtt[32];
+    snprintf(v_fps, sizeof(v_fps), "%d/%d fps", g_measured_fps, g_target_fps);
+    snprintf(v_mbps, sizeof(v_mbps), "%.1f Mbps", g_measured_mbps);
+    snprintf(v_res, sizeof(v_res), "%dx%d", g_video_w, g_video_h);
+    snprintf(v_dec, sizeof(v_dec), "%s", g_decoder_backend);
+    snprintf(v_rtt, sizeof(v_rtt), g_measured_rtt > 0 ? "%u ms" : "--", g_measured_rtt);
+
+    hud_draw_text(g_renderer, cx1, row1_y, "FPS", ts_sm, dim);
+    hud_draw_text(g_renderer, cx1, row1_y + text_h_sm + (int)(2 * sc), v_fps, ts_sm, white);
+    hud_draw_text(g_renderer, cx2, row1_y, "BITRATE", ts_sm, dim);
+    hud_draw_text(g_renderer, cx2, row1_y + text_h_sm + (int)(2 * sc), v_mbps, ts_sm, white);
+
+    hud_draw_text(g_renderer, cx1, row2_y, "VIDEO", ts_sm, dim);
+    hud_draw_text(g_renderer, cx1, row2_y + text_h_sm + (int)(2 * sc), v_res, ts_sm, white);
+    hud_draw_text(g_renderer, cx2, row2_y, "DECODE", ts_sm, dim);
+    hud_draw_text(g_renderer, cx2, row2_y + text_h_sm + (int)(2 * sc), v_dec, ts_sm, white);
+
+    hud_draw_text(g_renderer, cx1, row3_y, "RTT", ts_sm, dim);
+    hud_draw_text(g_renderer, cx1, row3_y + text_h_sm + (int)(2 * sc), v_rtt, ts_sm, white);
+    hud_draw_text(g_renderer, cx2, row3_y, "ROUTE", ts_sm, dim);
+    hud_draw_text(g_renderer, cx2, row3_y + text_h_sm + (int)(2 * sc), route_buf, ts_sm, accent);
+    cur_y += card_h + gap;
+
+    /* Side-by-side 2-button Quick Switches (1:1 macOS Fullscreen + Rel Mouse) */
+    int half_w = (iw - (int)(8 * sc)) / 2;
+    g_btn_fs_rect = (SDL_Rect){ ix, cur_y, half_w, btn_h };
+    g_btn_mouse_rect = (SDL_Rect){ ix + half_w + (int)(8 * sc), cur_y, iw - half_w - (int)(8 * sc), btn_h };
+    draw_panel_btn(g_btn_fs_rect, g_fullscreen ? "Exit FS" : "Fullscreen", ts, text_h, g_fullscreen, false, HUD_BTN_FS, sc_i);
+    draw_panel_btn(g_btn_mouse_rect, g_relative_mouse ? "Rel Mouse" : "Abs Mouse", ts, text_h, g_relative_mouse, false, HUD_BTN_MOUSE, sc_i);
+    cur_y += btn_h + gap;
+
+    /* CapsLock -> macOS IME macOS Switch Row */
+    g_btn_caps_ime_rect = (SDL_Rect){ ix, cur_y, iw, row_h };
+    bool cap_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_caps_ime_rect);
+    bool cap_prs = (g_pressed_btn == HUD_BTN_CAPS_IME) && cap_hov;
+    if (cap_hov) {
+        hud_fill_rounded_rect(g_renderer, g_btn_caps_ime_rect, (int)(6 * sc), (SDL_Color){ 255, 255, 255, 16 });
+    }
+    hud_draw_text(g_renderer, ix + (int)(4 * sc), cur_y + (row_h - text_h) / 2, "Caps -> macOS IME", ts, white);
+    draw_macos_toggle(ix + iw - sw_w - (int)(2 * sc), cur_y + (row_h - sw_h) / 2, sw_w, sw_h, g_caps_to_ime, cap_hov, cap_prs);
+    cur_y += row_h + gap;
+
+    /* Divider */
+    SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 36);
+    SDL_RenderDrawLine(g_renderer, ix, cur_y, ix + iw, cur_y);
+    cur_y += (int)(1 * sc) + gap;
+
+    /* Bottom System Actions Row: Ctrl+Alt+Del | Super | Disconnect (red) */
+    int b_gap = (int)(6 * sc);
+    int w_cad = (int)(92 * sc);
+    int w_sup = (int)(68 * sc);
+    int w_dis = iw - w_cad - w_sup - b_gap * 2;
+    g_btn_cad_rect = (SDL_Rect){ ix, cur_y, w_cad, btn_h };
+    g_btn_super_rect = (SDL_Rect){ ix + w_cad + b_gap, cur_y, w_sup, btn_h };
+    g_btn_disc_rect = (SDL_Rect){ ix + w_cad + w_sup + b_gap * 2, cur_y, w_dis, btn_h };
+    draw_panel_btn(g_btn_cad_rect, "C+A+Del", ts, text_h, false, false, HUD_BTN_CAD, sc_i);
+    draw_panel_btn(g_btn_super_rect, "Super", ts, text_h, false, false, HUD_BTN_SUPER, sc_i);
+    draw_panel_btn(g_btn_disc_rect, "Disconnect", ts, text_h, false, true, HUD_BTN_DISC, sc_i);
+    cur_y += btn_h;
+
+    if (toast_active) {
+        cur_y += (int)(6 * sc);
+        int tw = hud_measure_text(g_hud_toast, ts_sm);
+        hud_draw_text(g_renderer, px + (pw - tw) / 2, cur_y, g_hud_toast, ts_sm, accent);
     }
 }
 
@@ -504,6 +701,49 @@ static bool ascii_strcasestr(const char *hay, const char *needle) {
     return false;
 }
 
+static HudBtnId hit_test_hud(int px, int py) {
+    if (hud_pt_in_rect(px, py, g_pill_rect)) return HUD_BTN_PILL;
+    if (hud_pt_in_rect(px, py, g_orb_rect) || hud_pt_in_rect(px, py, g_orb_hit_rect)) return HUD_BTN_ORB;
+    if (g_menu_open && hud_pt_in_rect(px, py, g_panel_rect)) {
+        if (hud_pt_in_rect(px, py, g_btn_close_rect))    return HUD_BTN_CLOSE;
+        if (hud_pt_in_rect(px, py, g_btn_hud_rect))      return HUD_BTN_PIN_HUD;
+        if (hud_pt_in_rect(px, py, g_btn_fs_rect))       return HUD_BTN_FS;
+        if (hud_pt_in_rect(px, py, g_btn_mouse_rect))    return HUD_BTN_MOUSE;
+        if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) return HUD_BTN_CAPS_IME;
+        if (hud_pt_in_rect(px, py, g_btn_cad_rect))      return HUD_BTN_CAD;
+        if (hud_pt_in_rect(px, py, g_btn_super_rect))    return HUD_BTN_SUPER;
+        if (hud_pt_in_rect(px, py, g_btn_disc_rect))     return HUD_BTN_DISC;
+    }
+    return HUD_BTN_NONE;
+}
+
+static bool handle_hud_mouse_move(int wx, int wy) {
+    int px = 0, py = 0;
+    map_win_to_out_px(wx, wy, &px, &py);
+    g_mouse_px = px;
+    g_mouse_py = py;
+
+    if (g_orb_dragging) {
+        g_orb_drag_dx = px - g_orb_drag_start_x;
+        g_orb_drag_dy = py - g_orb_drag_start_y;
+        if (abs(g_orb_drag_dx) >= 8 || abs(g_orb_drag_dy) >= 8) {
+            g_orb_drag_moved = true;
+        }
+        g_hud_dirty = true;
+        return true;
+    }
+
+    bool now_hover = hud_pt_in_rect(px, py, g_orb_rect) || hud_pt_in_rect(px, py, g_orb_hit_rect);
+    if (now_hover != g_orb_hover) {
+        g_orb_hover = now_hover;
+        g_hud_dirty = true;
+    }
+    if (g_menu_open || g_pressed_btn != HUD_BTN_NONE || hud_pt_in_rect(px, py, g_pill_rect)) {
+        g_hud_dirty = true;
+    }
+    return (g_menu_open && hud_pt_in_rect(px, py, g_panel_rect)) || now_hover;
+}
+
 static bool handle_hud_mouse_down(int wx, int wy, Uint8 button) {
     if (g_relative_mouse) return false;
     int px = 0, py = 0;
@@ -511,53 +751,113 @@ static bool handle_hud_mouse_down(int wx, int wy, Uint8 button) {
     g_mouse_px = px;
     g_mouse_py = py;
 
-    if (hud_pt_in_rect(px, py, g_pill_rect)) {
+    HudBtnId hit = hit_test_hud(px, py);
+    if (hit == HUD_BTN_ORB) {
         if (button == SDL_BUTTON_LEFT) {
-            g_hud_expanded = !g_hud_expanded;
+            g_pressed_btn = HUD_BTN_ORB;
+            g_orb_dragging = true;
+            g_orb_drag_moved = false;
+            g_orb_drag_start_x = px;
+            g_orb_drag_start_y = py;
+            g_orb_drag_dx = 0;
+            g_orb_drag_dy = 0;
             g_hud_dirty = true;
         }
         return true;
     }
-    if (hud_pt_in_rect(px, py, g_orb_rect)) {
+    if (hit != HUD_BTN_NONE) {
         if (button == SDL_BUTTON_LEFT) {
-            g_menu_open = !g_menu_open;
+            g_pressed_btn = hit;
             g_hud_dirty = true;
         }
         return true;
     }
     if (g_menu_open && hud_pt_in_rect(px, py, g_panel_rect)) {
-        if (button == SDL_BUTTON_LEFT) {
-            if (hud_pt_in_rect(px, py, g_btn_close_rect)) {
-                g_menu_open = false;
-            } else if (hud_pt_in_rect(px, py, g_btn_hud_rect)) {
-                g_hud_expanded = !g_hud_expanded;
-            } else if (hud_pt_in_rect(px, py, g_btn_fs_rect)) {
-                g_menu_open = false;
-                toggle_fullscreen();
-            } else if (hud_pt_in_rect(px, py, g_btn_mouse_rect)) {
-                g_menu_open = false;
-                set_relative_mouse(!g_relative_mouse);
-            } else if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) {
-                g_caps_to_ime = !g_caps_to_ime;
-            } else if (hud_pt_in_rect(px, py, g_btn_cad_rect)) {
-                g_menu_open = false;
-                send_ctrl_alt_del();
-            } else if (hud_pt_in_rect(px, py, g_btn_super_rect)) {
-                g_menu_open = false;
-                send_super_key();
-            } else if (hud_pt_in_rect(px, py, g_btn_disc_rect)) {
-                raise_all_keys();
-                g_running = false;
-            }
-            g_hud_dirty = true;
-        }
         return true;
     }
     if (g_menu_open && button == SDL_BUTTON_LEFT) {
         g_menu_open = false;
+        g_pressed_btn = HUD_BTN_NONE;
         g_hud_dirty = true;
     }
     return false;
+}
+
+static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
+    if (button != SDL_BUTTON_LEFT) return;
+    int px = 0, py = 0;
+    map_win_to_out_px(wx, wy, &px, &py);
+    g_mouse_px = px;
+    g_mouse_py = py;
+
+    HudBtnId active = g_pressed_btn;
+    g_pressed_btn = HUD_BTN_NONE;
+
+    if (g_orb_dragging) {
+        int out_w = 1, out_h = 1;
+        SDL_GetRendererOutputSize(g_renderer, &out_w, &out_h);
+        if (g_orb_drag_moved) {
+            int final_cx = g_orb_rect.x + g_orb_rect.w / 2;
+            int final_cy = g_orb_rect.y + g_orb_rect.h / 2;
+            g_orb_docked_right = (final_cx >= out_w / 2);
+            float r = (float)final_cy / (float)(out_h > 0 ? out_h : 1);
+            if (r < 0.08f) r = 0.08f;
+            if (r > 0.92f) r = 0.92f;
+            g_orb_y_ratio = r;
+        } else {
+            g_menu_open = !g_menu_open;
+        }
+        g_orb_dragging = false;
+        g_orb_drag_moved = false;
+        g_orb_drag_dx = 0;
+        g_orb_drag_dy = 0;
+        g_hud_dirty = true;
+        return;
+    }
+
+    if (active == HUD_BTN_NONE) return;
+    HudBtnId released = hit_test_hud(px, py);
+    g_hud_dirty = true;
+    if (released != active) return;
+
+    switch (active) {
+        case HUD_BTN_PILL:
+            g_hud_expanded = !g_hud_expanded;
+            break;
+        case HUD_BTN_CLOSE:
+            g_menu_open = false;
+            break;
+        case HUD_BTN_PIN_HUD:
+            g_hud_expanded = !g_hud_expanded;
+            show_hud_toast(g_hud_expanded ? "HUD Pinned" : "HUD Compact");
+            break;
+        case HUD_BTN_FS:
+            g_menu_open = false;
+            toggle_fullscreen();
+            break;
+        case HUD_BTN_MOUSE:
+            g_menu_open = false;
+            set_relative_mouse(!g_relative_mouse);
+            break;
+        case HUD_BTN_CAPS_IME:
+            g_caps_to_ime = !g_caps_to_ime;
+            show_hud_toast(g_caps_to_ime ? "Caps -> IME: ON" : "Caps -> IME: OFF");
+            break;
+        case HUD_BTN_CAD:
+            send_ctrl_alt_del();
+            show_hud_toast("Sent Ctrl+Alt+Del");
+            break;
+        case HUD_BTN_SUPER:
+            send_super_key();
+            show_hud_toast("Sent Super Key");
+            break;
+        case HUD_BTN_DISC:
+            raise_all_keys();
+            g_running = false;
+            break;
+        default:
+            break;
+    }
 }
 
 static void handle_sigint(int sig) {
@@ -1341,6 +1641,11 @@ int main(int argc, char **argv) {
                     if (g_relative_mouse) {
                         set_relative_mouse(false);
                     }
+                } else if (ev.window.event == SDL_WINDOWEVENT_LEAVE) {
+                    if (g_orb_hover && !g_orb_dragging) {
+                        g_orb_hover = false;
+                        g_hud_dirty = true;
+                    }
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
                            ev.window.event == SDL_WINDOWEVENT_SHOWN) {
                     disable_local_ime(g_window, false);
@@ -1356,11 +1661,7 @@ int main(int argc, char **argv) {
                 if (g_relative_mouse) {
                     LiSendMouseMoveEvent((short)ev.motion.xrel, (short)ev.motion.yrel);
                 } else {
-                    map_win_to_out_px(ev.motion.x, ev.motion.y, &g_mouse_px, &g_mouse_py);
-                    if (g_menu_open || hud_pt_in_rect(g_mouse_px, g_mouse_py, g_orb_rect) || hud_pt_in_rect(g_mouse_px, g_mouse_py, g_pill_rect)) {
-                        g_hud_dirty = true;
-                    }
-                    if (!g_menu_open || !hud_pt_in_rect(g_mouse_px, g_mouse_py, g_panel_rect)) {
+                    if (!handle_hud_mouse_move(ev.motion.x, ev.motion.y)) {
                         send_absolute_mouse(ev.motion.x, ev.motion.y);
                     }
                 }
@@ -1372,6 +1673,7 @@ int main(int argc, char **argv) {
                     }
                 } else if (g_suppress_mouse_up) {
                     g_suppress_mouse_up = false;
+                    handle_hud_mouse_up(ev.button.x, ev.button.y, ev.button.button);
                     continue;
                 }
                 if (!g_relative_mouse) {
