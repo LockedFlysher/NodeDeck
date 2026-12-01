@@ -38,6 +38,7 @@
 		6EAB3D89DF7A1A3CC35B4530 /* HostDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA43952C83AD6447A377DB82 /* HostDetailView.swift */; };
 		774C771F4F49E4B9F15806BE /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2E3ED28D06F9C483654360FD /* SystemConfiguration.framework */; };
 		77EB875C07D183CDFBE7D918 /* MeshManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C8335ECB02FBDE17E82E6BB /* MeshManager.swift */; };
+		7B5B4D7CDB80D8A3D306602A /* win32.c in Sources */ = {isa = PBXBuildFile; fileRef = B977B39E6E63A676AD429452 /* win32.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		7C0D7ECB4647F05C9FC320A2 /* SSHBridge.c in Sources */ = {isa = PBXBuildFile; fileRef = 21065F5F4325FFC9FCC9E1D3 /* SSHBridge.c */; };
 		7DEF089076E66C9950FF57D9 /* SSHKeysAndImportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC819070EC47E4F2355D7C80 /* SSHKeysAndImportSheet.swift */; };
 		7E0D14BA776D752794D632DA /* LinkedBlockingQueue.c in Sources */ = {isa = PBXBuildFile; fileRef = DAD86DE1B816C050995DE415 /* LinkedBlockingQueue.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
@@ -157,6 +158,7 @@
 		B46862CD78CC21C7342D7366 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
 		B48F86A552B9DF7040FFBEB1 /* RecorderCallbacks.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = RecorderCallbacks.c; sourceTree = "<group>"; };
 		B8D15645702063F7C4D6853C /* RtspParser.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = RtspParser.c; sourceTree = "<group>"; };
+		B977B39E6E63A676AD429452 /* win32.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = win32.c; sourceTree = "<group>"; };
 		B9E5771F73705FF358023BDB /* host.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = host.c; sourceTree = "<group>"; };
 		BA1779D294DDD46F2DF1A662 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
 		BA7DCB11329FB8A83B9232CC /* TerminalSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalSheet.swift; sourceTree = "<group>"; };
@@ -389,6 +391,7 @@
 				08D58207CEBA3FC6FC60EE47 /* peer.c */,
 				5D3D9762A9C70FDCE055A1B6 /* protocol.c */,
 				2D256A0F50547C0AA668F86D /* unix.c */,
+				B977B39E6E63A676AD429452 /* win32.c */,
 				E3D4414BBC41EA849AE2586C /* include */,
 			);
 			path = enet;
@@ -609,6 +612,7 @@
 				3A3BC4C6B88498BFFAB89B6A /* protocol.c in Sources */,
 				1BB75E44821B1CC53BDC545E /* rs.c in Sources */,
 				EDCBE7C7165D02E967E26450 /* unix.c in Sources */,
+				7B5B4D7CDB80D8A3D306602A /* win32.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -652,7 +656,7 @@
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 220;
+				CURRENT_PROJECT_VERSION = 234;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_BITCODE = NO;
@@ -667,7 +671,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 2.2.0;
+				MARKETING_VERSION = 2.3.4;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = NodeDeck;
@@ -804,7 +808,7 @@
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 220;
+				CURRENT_PROJECT_VERSION = 234;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_BITCODE = NO;
@@ -825,7 +829,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 2.2.0;
+				MARKETING_VERSION = 2.3.4;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

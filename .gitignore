@@ -3,6 +3,7 @@ dist/
 .DS_Store
 .swiftpm/
 artifacts/*.zip
+artifacts/*.msi
 artifacts/*.deb
 artifacts/*.apk
 artifacts/*.ipa
