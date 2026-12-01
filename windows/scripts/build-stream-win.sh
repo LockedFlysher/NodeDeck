@@ -24,6 +24,7 @@ CFLAGS=(
     -I"$ROOT/Sources/CMoonlightCommon/nanors"
     -I"$ROOT/Sources/CMoonlightCommon/nanors/deps/obl"
     -I"$ROOT/linux"
+    -I"$ROOT/windows"
     -I"$SDL_DIR/include"
     -I"$FF_DIR/include"
     -I"$PREFIX/include"
@@ -50,17 +51,27 @@ SRCS+=(
 
 echo "==> Compiling ${#SRCS[@]} C translation units for nodedeck-stream.exe (x86_64-w64-mingw32)..."
 OBJS=()
+PIDS=()
 for src in "${SRCS[@]}"; do
     rel="${src#$ROOT/}"
     obj="$OBJ_DIR/${rel//\//_}.o"
     OBJS+=("$obj")
     if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
         "$CC" "${CFLAGS[@]}" -c "$src" -o "$obj" &
-        # throttle parallelism
+        PIDS+=($!)
         while [[ "$(jobs -r | wc -l)" -ge "$NCPU" ]]; do sleep 0.05; done
     fi
 done
-wait
+for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+    wait "$pid"
+done
+
+echo "==> Compiling native GDI+ anti-aliased HUD (win_hud.cpp)..."
+WIN_HUD_OBJ="$OBJ_DIR/windows_win_hud.cpp.o"
+x86_64-w64-mingw32-g++ -O2 -std=c++17 -fno-exceptions -fno-rtti -Wall -Wno-deprecated-declarations \
+    -DWIN32 -D_WIN32 -D_WIN32_WINNT=0x0A00 \
+    -I"$ROOT/windows" -I"$SDL_DIR/include" \
+    -c "$ROOT/windows/win_hud.cpp" -o "$WIN_HUD_OBJ"
 
 echo "==> Compiling Windows icon resource for nodedeck-stream.exe..."
 RES_OBJ="$OBJ_DIR/nodedeck_res.o"
@@ -77,12 +88,12 @@ AVUTIL_DLL="$(ls "$FF_DIR"/bin/avutil-*.dll | head -n 1)"
 SWSCALE_DLL="$(ls "$FF_DIR"/bin/swscale-*.dll | head -n 1)"
 
 "$CC" -O2 -mwindows -o "$OUT_DIR/nodedeck-stream.exe" \
-    "${OBJS[@]}" "$RES_OBJ" \
+    "${OBJS[@]}" "$WIN_HUD_OBJ" "$RES_OBJ" \
     "$SDL_DIR/lib/libSDL2.dll.a" \
     "$AVCODEC_DLL" "$AVUTIL_DLL" "$SWSCALE_DLL" \
     "$PREFIX/lib/libopus.a" \
     "$PREFIX/lib/libcrypto.a" \
-    -lws2_32 -liphlpapi -lwinmm -lcrypt32 -lbcrypt -lole32 -luuid -lsetupapi -lversion -limm32 -lgdi32 -luser32 -lshell32 -ladvapi32 \
-    -static-libgcc -lpthread -lm
+    -lgdiplus -lws2_32 -liphlpapi -lwinmm -lcrypt32 -lbcrypt -lole32 -luuid -lsetupapi -lversion -limm32 -lgdi32 -luser32 -lshell32 -ladvapi32 \
+    -static-libgcc -lm
 
 ls -lh "$OUT_DIR/nodedeck-stream.exe"

@@ -967,6 +967,7 @@ impl AppState {
             let _ = ssh_ops::set_privacy_screen(&ssh_target, true).await;
         }
 
+        let ui_lang = self.settings.lock().unwrap().language.clone();
         let mut cmd = std::process::Command::new(&stream_bin);
         cmd.args([
             "--host", &launched.address,
@@ -984,6 +985,7 @@ impl AppState {
             "--codec", &host.codec,
             "--hwaccel", &host.hwaccel,
             "--remote-os", &host.platform,
+            "--lang", &ui_lang,
             "--route", &route_badge,
             "--route-file", &route_file.to_string_lossy(),
         ]);

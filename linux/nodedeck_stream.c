@@ -30,6 +30,9 @@
 
 #include "Limelight.h"
 #include "nodedeck_hud_font.h"
+#ifdef _WIN32
+#include "win_hud.h"
+#endif
 
 /* ---- Runtime state ---- */
 static volatile bool g_running = true;
@@ -84,6 +87,7 @@ static bool g_fullscreen = false;
 static bool g_show_stats_title = true;
 static bool g_remote_is_macos = false;
 static bool g_caps_to_ime = false;
+static bool g_lang_zh = true;
 static Uint32 g_caps_last_down_tick = 0;
 static bool g_caps_handled_down = false;
 
@@ -339,10 +343,69 @@ static void draw_panel_btn(SDL_Rect br, const char *label, int ts, int text_h, b
     hud_draw_text(g_renderer, br.x + (br.w - tw) / 2, br.y + (br.h - text_h) / 2 + y_off, label, ts, white);
 }
 
-static void render_hud_overlay(int out_w, int out_h) {
+static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     int win_w = 1, win_h = 1;
     SDL_GetWindowSize(g_window, &win_w, &win_h);
     float sc = get_hud_scale(out_w, win_w);
+
+#ifdef _WIN32
+    char route_buf[64];
+    RouteKind rkind;
+    SDL_LockMutex(g_route_mutex);
+    snprintf(route_buf, sizeof(route_buf), "%s", g_route_label);
+    rkind = g_route_kind;
+    SDL_UnlockMutex(g_route_mutex);
+
+    NdWinHudState st;
+    memset(&st, 0, sizeof(st));
+    st.route_kind = (int)rkind;
+    st.route_label = route_buf;
+    st.stream_title = g_target_alias[0] ? g_target_alias : g_target_host;
+    st.decoder_backend = g_decoder_backend;
+    st.toast_text = g_hud_toast;
+    st.toast_active = (g_hud_toast[0] != '\0' && SDL_GetTicks() < g_hud_toast_until);
+    st.measured_fps = g_measured_fps;
+    st.target_fps = g_target_fps;
+    st.measured_mbps = g_measured_mbps;
+    st.video_w = g_video_w;
+    st.video_h = g_video_h;
+    st.measured_rtt = g_measured_rtt;
+    st.hud_expanded = g_hud_expanded;
+    st.menu_open = g_menu_open;
+    st.orb_docked_right = g_orb_docked_right;
+    st.orb_y_ratio = g_orb_y_ratio;
+    st.orb_hover = g_orb_hover;
+    st.orb_dragging = g_orb_dragging;
+    st.orb_drag_dx = g_orb_drag_dx;
+    st.orb_drag_dy = g_orb_drag_dy;
+    st.fullscreen = g_fullscreen;
+    st.relative_mouse = g_relative_mouse;
+    st.caps_to_ime = g_caps_to_ime;
+    st.is_zh = g_lang_zh;
+    st.mouse_px = g_mouse_px;
+    st.mouse_py = g_mouse_py;
+    st.pressed_btn = (int)g_pressed_btn;
+
+    NdWinHudLayout lay;
+    memset(&lay, 0, sizeof(lay));
+    nd_win_hud_render(g_renderer, out_w, out_h, sc, hud_dirty, &st, &lay);
+    if (hud_dirty) {
+        g_pill_rect = lay.pill_rect;
+        g_orb_rect = lay.orb_rect;
+        g_orb_hit_rect = lay.orb_hit_rect;
+        g_panel_rect = lay.panel_rect;
+        g_btn_close_rect = lay.btn_close_rect;
+        g_btn_hud_rect = lay.btn_hud_rect;
+        g_btn_fs_rect = lay.btn_fs_rect;
+        g_btn_mouse_rect = lay.btn_mouse_rect;
+        g_btn_caps_ime_rect = lay.btn_caps_ime_rect;
+        g_btn_cad_rect = lay.btn_cad_rect;
+        g_btn_super_rect = lay.btn_super_rect;
+        g_btn_disc_rect = lay.btn_disc_rect;
+    }
+    return;
+#else
+    (void)hud_dirty;
     int sc_i = (int)(sc + 0.5f);
     if (sc_i < 1) sc_i = 1;
     /* Crisp compact bitmap font scale (10x14 at 1x-1.6x, 15x21 at 1.75x-2.5x) */
@@ -615,6 +678,7 @@ static void render_hud_overlay(int out_w, int out_h) {
         int tw = hud_measure_text(g_hud_toast, ts_sm);
         hud_draw_text(g_renderer, px + (pw - tw) / 2, cur_y, g_hud_toast, ts_sm, accent);
     }
+#endif
 }
 
 static bool map_win_to_out_px(int wx, int wy, int *ox, int *oy) {
@@ -829,7 +893,13 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
             break;
         case HUD_BTN_PIN_HUD:
             g_hud_expanded = !g_hud_expanded;
+#ifdef _WIN32
+            show_hud_toast(g_lang_zh
+                ? (g_hud_expanded ? "已展开性能监测浮窗" : "已收起性能监测浮窗")
+                : (g_hud_expanded ? "HUD Pinned" : "HUD Compact"));
+#else
             show_hud_toast(g_hud_expanded ? "HUD Pinned" : "HUD Compact");
+#endif
             break;
         case HUD_BTN_FS:
             g_menu_open = false;
@@ -841,15 +911,29 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
             break;
         case HUD_BTN_CAPS_IME:
             g_caps_to_ime = !g_caps_to_ime;
+#ifdef _WIN32
+            show_hud_toast(g_lang_zh
+                ? (g_caps_to_ime ? "CapsLock 切换输入法 · 开" : "CapsLock 切换输入法 · 关")
+                : (g_caps_to_ime ? "Caps -> IME: ON" : "Caps -> IME: OFF"));
+#else
             show_hud_toast(g_caps_to_ime ? "Caps -> IME: ON" : "Caps -> IME: OFF");
+#endif
             break;
         case HUD_BTN_CAD:
             send_ctrl_alt_del();
+#ifdef _WIN32
+            show_hud_toast(g_lang_zh ? "已发送 Ctrl+Alt+Del" : "Sent Ctrl+Alt+Del");
+#else
             show_hud_toast("Sent Ctrl+Alt+Del");
+#endif
             break;
         case HUD_BTN_SUPER:
             send_super_key();
+#ifdef _WIN32
+            show_hud_toast(g_lang_zh ? "已发送 Win 键" : "Sent Super Key");
+#else
             show_hud_toast("Sent Super Key");
+#endif
             break;
         case HUD_BTN_DISC:
             raise_all_keys();
@@ -1499,6 +1583,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--codec") == 0) { codec_pref = argv[++i]; }
         else if (strcmp(argv[i], "--hwaccel") == 0) { snprintf(g_hwaccel_pref, sizeof(g_hwaccel_pref), "%s", argv[++i]); }
         else if (strcmp(argv[i], "--remote-os") == 0) { remote_os = argv[++i]; }
+        else if (strcmp(argv[i], "--lang") == 0) { g_lang_zh = (strcmp(argv[++i], "en") != 0); }
         else if (strcmp(argv[i], "--route") == 0) { route_label = argv[++i]; }
         else if (strcmp(argv[i], "--route-file") == 0) { snprintf(g_route_file, sizeof(g_route_file), "%s", argv[++i]); }
     }
@@ -1641,6 +1726,9 @@ int main(int argc, char **argv) {
                     if (g_relative_mouse) {
                         set_relative_mouse(false);
                     }
+                } else if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                           ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                    g_hud_dirty = true;
                 } else if (ev.window.event == SDL_WINDOWEVENT_LEAVE) {
                     if (g_orb_hover && !g_orb_dragging) {
                         g_orb_hover = false;
@@ -1792,6 +1880,7 @@ int main(int argc, char **argv) {
         SDL_UnlockMutex(g_frame_mutex);
 
         if (need_present || g_hud_dirty) {
+            bool dirty_now = g_hud_dirty;
             g_hud_dirty = false;
             int out_w = 1, out_h = 1;
             SDL_GetRendererOutputSize(g_renderer, &out_w, &out_h);
@@ -1802,7 +1891,7 @@ int main(int argc, char **argv) {
             if (g_texture) {
                 SDL_RenderCopy(g_renderer, g_texture, NULL, &dst);
             }
-            render_hud_overlay(out_w, out_h);
+            render_hud_overlay(out_w, out_h, dirty_now);
             SDL_RenderPresent(g_renderer);
         } else {
             SDL_Delay(2);
@@ -1849,6 +1938,9 @@ int main(int argc, char **argv) {
     }
     raise_all_keys();
     LiStopConnection();
+#ifdef _WIN32
+    nd_win_hud_shutdown();
+#endif
     if (g_texture) SDL_DestroyTexture(g_texture);
     if (g_renderer) SDL_DestroyRenderer(g_renderer);
     if (g_window) SDL_DestroyWindow(g_window);
