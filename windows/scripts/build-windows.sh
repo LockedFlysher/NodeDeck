@@ -7,7 +7,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEPS="$ROOT/.build/win-deps"
 OUT_DIR="$ROOT/dist/NodeDeck-windows-x86_64"
-ZIP_PATH="$ROOT/artifacts/NodeDeck-windows-x86_64.zip"
+VERSION="${NODEDECK_VERSION:-$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo '2.3.4')}"
+MSI_PATH="$ROOT/artifacts/NodeDeck-windows-x86_64-v${VERSION}.msi"
+MSI_LATEST="$ROOT/artifacts/NodeDeck-windows-x86_64.msi"
 
 RUSTC_BIN="$ROOT/.build/rust-toolchain-ios-1.100.1/bin/rustc"
 if [[ ! -x "$RUSTC_BIN" ]]; then
@@ -89,21 +91,21 @@ NodeDeck for Windows (x86_64 All-in-One)
 ========================================
 
 Quick Start / 快速开始:
-1. Unzip this entire folder to any local path (e.g. C:\NodeDeck).
-   将整个文件夹解压到本地任意目录（例如 C:\NodeDeck）。
-2. Normal launch (LAN / Direct / Existing VPN): double-click NodeDeck.exe.
-   常规启动（局域网 / 直连）：直接双击 NodeDeck.exe。
-3. Built-in EasyTier Mesh (Wintun Virtual NIC): double-click NodeDeck-Admin.bat
-   (or right-click NodeDeck.exe -> Run as administrator) so EasyTier can create
-   the virtual mesh adapter automatically.
-   使用内置 EasyTier 组网（自动创建 Wintun 虚拟网卡）：请双击 NodeDeck-Admin.bat
-   或右键 NodeDeck.exe 选择「以管理员身份运行」。
+1. Double-click NodeDeck-windows-x86_64-v*.msi to install or upgrade in-place
+   into C:\Program Files\NodeDeck (re-running a newer or same-version MSI
+   automatically stops running processes and overwrites cleanly).
+   双击 NodeDeck-windows-x86_64-v*.msi 即可安装或覆盖升级到 C:\Program Files\NodeDeck。
+2. Launch NodeDeck from Desktop or Start Menu shortcut.
+   从桌面或开始菜单快捷方式启动 NodeDeck。
+3. Built-in EasyTier Mesh (Wintun Virtual NIC): NodeDeck automatically elevates
+   its mesh daemon via UAC when you sign in, or launch via NodeDeck-Admin.bat.
+   使用内置 EasyTier 组网时，登录后会自动通过 UAC 提权启动组网服务。
 
 Included Components / 内置组件:
 - NodeDeck.exe                Desktop control panel (Edge WebView2 + Rust Core)
 - nodedeck-stream.exe         Native hardware-accelerated streamer (D3D11 + D3D11VA/DXVA2/CUDA + Opus)
 - nodedeck-mesh-daemon.exe    Control-plane sync & mesh daemon
-- easytier-core.exe / cli     Embedded P2P/UDP-Relay Mesh engine + wintun.dll
+- easytier-core.exe / cli     Embedded P2P/UDP-Relay Mesh engine + wintun.dll + Packet.dll
 - host\sunshine.exe           Built-in headless Windows host (NVENC/AMF/QuickSync)
 EOF
 
@@ -113,13 +115,10 @@ for exe in NodeDeck.exe nodedeck-stream.exe nodedeck-mesh-daemon.exe; do
   x86_64-w64-mingw32-objdump -p "$OUT_DIR/$exe" | awk '/DLL Name:/ {print "     " $3}' | sort -u
 done
 
-echo "=== [6/6] Packaging $ZIP_PATH ==="
-rm -f "$ZIP_PATH"
-(
-  cd "$ROOT/dist"
-  zip -qry "$ZIP_PATH" "NodeDeck-windows-x86_64"
-)
+echo "=== [6/6] Packaging Windows MSI installer ($MSI_PATH) ==="
+bash "$SCRIPT_DIR/build-msi-win.sh" "$OUT_DIR" "$VERSION" "$MSI_PATH"
+cp -f "$MSI_PATH" "$MSI_LATEST"
 
-ls -lh "$ZIP_PATH"
+ls -lh "$MSI_PATH"
 du -sh "$OUT_DIR"
-echo "=== DONE: Windows x86_64 All-in-One ready ==="
+echo "=== DONE: Windows x86_64 MSI installer ready ==="
