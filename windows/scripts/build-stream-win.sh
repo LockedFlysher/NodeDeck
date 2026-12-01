@@ -62,6 +62,14 @@ for src in "${SRCS[@]}"; do
 done
 wait
 
+echo "==> Compiling Windows icon resource for nodedeck-stream.exe..."
+RES_OBJ="$OBJ_DIR/nodedeck_res.o"
+x86_64-w64-mingw32-windres \
+    -I"$ROOT/windows/assets" \
+    -i "$ROOT/windows/assets/nodedeck.rc" \
+    -O coff \
+    -o "$RES_OBJ"
+
 echo "==> Linking nodedeck-stream.exe..."
 # MinGW links directly against FFmpeg DLLs in $FF_DIR/bin (avcodec-*.dll, avutil-*.dll, swscale-*.dll)
 AVCODEC_DLL="$(ls "$FF_DIR"/bin/avcodec-*.dll | head -n 1)"
@@ -69,7 +77,7 @@ AVUTIL_DLL="$(ls "$FF_DIR"/bin/avutil-*.dll | head -n 1)"
 SWSCALE_DLL="$(ls "$FF_DIR"/bin/swscale-*.dll | head -n 1)"
 
 "$CC" -O2 -mwindows -o "$OUT_DIR/nodedeck-stream.exe" \
-    "${OBJS[@]}" \
+    "${OBJS[@]}" "$RES_OBJ" \
     "$SDL_DIR/lib/libSDL2.dll.a" \
     "$AVCODEC_DLL" "$AVUTIL_DLL" "$SWSCALE_DLL" \
     "$PREFIX/lib/libopus.a" \

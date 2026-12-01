@@ -5,326 +5,694 @@
 <meta name="viewport" content="width=device-width,initial-scale=1.0" />
 <title>NodeDeck</title>
 <style>
+/* 1:1 macOS Flagship Theme Tokens (mirrors Sources/NodeDeck/Theme.swift) */
 :root {
-  --bg: #0e131a;
-  --sidebar: #131a24;
-  --card: #18212e;
-  --card-hover: #1e2938;
-  --border: rgba(255,255,255,0.08);
-  --text: #eef3f9;
-  --muted: #8fa1b6;
-  --accent: #22b8a6;
-  --accent-bg: rgba(34,184,166,0.16);
-  --green: #38d399;
-  --amber: #f5b041;
-  --red: #f16363;
-  --blue: #58a6ff;
-  --radius: 12px;
-  --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-  --sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --win-bg: #1e1e1e;
+  --sidebar-bg: #252527;
+  --card-bg: #29292c;
+  --card-hover: #303034;
+  --input-bg: rgba(20, 20, 22, 0.72);
+  --seg-bg: rgba(20, 20, 22, 0.55);
+  --divider: rgba(255, 255, 255, 0.085);
+  --border: rgba(255, 255, 255, 0.11);
+  --text: #f2f2f4;
+  --secondary: rgba(235, 235, 245, 0.62);
+  --tertiary: rgba(235, 235, 245, 0.36);
+
+  /* AppTheme exact RGBs */
+  --accent: #148575;
+  --accent-hover: #179886;
+  --accent-soft: rgba(20, 133, 117, 0.16);
+  --accent-border: rgba(20, 133, 117, 0.30);
+
+  --cpu: #1a8a7a;
+  --memory: #c77326;
+  --disk: #2e6bb3;
+  --load: #ab4a4f;
+  --amd-gpu: #c7473d;
+
+  --online: #299e5e;
+  --offline: #c74045;
+  --checking: #d18a21;
+  --warning: #d6851f;
+  --critical: #c73b40;
+
+  --route-tunnel: #1f8c7d;
+  --route-lan: #2e7abf;
+  --route-remote: #856bad;
+
+  --radius-card: 8px;
+  --radius-ctl: 7px;
+  --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: "Cascadia Code", "SF Mono", "JetBrains Mono", Consolas, monospace;
 }
+
 * { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0; height: 100%; overflow: hidden;
-  background: var(--bg); color: var(--text); font-family: var(--sans);
-  font-size: 13.5px; -webkit-font-smoothing: antialiased; user-select: none;
+  background: var(--win-bg); color: var(--text);
+  font-family: var(--sans); font-size: 13px; line-height: 1.4;
+  -webkit-font-smoothing: antialiased; user-select: none;
 }
 button, input, select { font-family: inherit; color: inherit; }
-button { cursor: pointer; border: none; background: transparent; }
-.app { display: flex; height: 100vh; width: 100vw; }
+button { cursor: pointer; border: none; background: transparent; padding: 0; }
+svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
 
-/* Sidebar */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
+
+.app { display: flex; height: 100vh; width: 100vw; background: var(--win-bg); }
+
+/* ---- Sidebar (1:1 SidebarView.swift) ---- */
 .sidebar {
-  width: 288px; min-width: 260px; background: var(--sidebar);
-  border-right: 1px solid var(--border);
-  display: flex; flex-direction: column; padding: 12px; gap: 10px;
+  width: 286px; min-width: 248px; max-width: 340px;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--divider);
+  display: flex; flex-direction: column;
 }
-.brand-row { display: flex; align-items: center; justify-content: space-between; }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; letter-spacing: -0.2px; }
-.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-.icon-row { display: flex; gap: 4px; }
-.icon-btn {
-  width: 30px; height: 30px; border-radius: 8px;
+.sb-header {
+  display: flex; align-items: center; gap: 10px;
+  padding: 16px 14px 12px;
+}
+.sb-app-badge {
+  width: 34px; height: 34px; border-radius: 8px;
+  background: var(--accent); color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0; box-shadow: 0 2px 8px rgba(20,133,117,0.32);
+}
+.sb-app-badge svg { width: 18px; height: 18px; }
+.sb-brand-meta { min-width: 0; flex: 1; }
+.sb-brand-name { font-size: 15.5px; font-weight: 600; letter-spacing: -0.2px; color: var(--text); }
+.sb-brand-sub {
+  display: flex; align-items: center; gap: 5px;
+  font-size: 11px; color: var(--secondary); margin-top: 1px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sb-hdr-actions { display: flex; align-items: center; gap: 2px; }
+.sb-icon-btn {
+  width: 26px; height: 26px; border-radius: 6px;
   display: inline-flex; align-items: center; justify-content: center;
-  background: rgba(255,255,255,0.05); color: var(--muted); font-size: 13px;
-  transition: all .15s;
+  color: var(--secondary); transition: background .12s, color .12s;
 }
-.icon-btn:hover { background: rgba(255,255,255,0.12); color: var(--text); }
+.sb-icon-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+.sb-icon-btn.signed-in { color: var(--accent); }
+.sb-icon-btn svg { width: 15px; height: 15px; }
 
-.mesh-card {
-  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 10px 12px; display: flex; align-items: center; justify-content: space-between;
-  cursor: pointer; transition: border-color .15s, background .15s;
+/* Compact Mesh Status Strip under header when logged in or clickable */
+.sb-mesh-strip {
+  margin: 0 14px 8px; padding: 6px 9px; border-radius: 7px;
+  background: rgba(255,255,255,0.035); border: 1px solid var(--divider);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  cursor: pointer; transition: background .12s, border-color .12s;
 }
-.mesh-card:hover { background: var(--card-hover); border-color: rgba(34,184,166,0.4); }
-.mesh-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px; }
-.mesh-sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+.sb-mesh-strip:hover { background: rgba(255,255,255,0.06); border-color: var(--accent-border); }
+.sb-mesh-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sb-mesh-text { font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-mesh-ip { font-size: 10.5px; font-family: var(--mono); color: var(--secondary); }
 
-.search-box {
-  width: 100%; background: rgba(255,255,255,0.05); border: 1px solid var(--border);
-  border-radius: 9px; padding: 7px 10px; font-size: 12.5px; outline: none;
+.sb-search-wrap { padding: 0 14px 8px; }
+.sb-search {
+  display: flex; align-items: center; gap: 7px;
+  height: 30px; padding: 0 9px; border-radius: 7px;
+  background: var(--input-bg); border: 1px solid var(--divider);
+  transition: border-color .14s;
 }
-.search-box:focus { border-color: var(--accent); }
+.sb-search:focus-within { border-color: var(--accent); }
+.sb-search svg { width: 13px; height: 13px; color: var(--secondary); }
+.sb-search input {
+  flex: 1; background: transparent; border: none; outline: none;
+  font-size: 12px; color: var(--text); min-width: 0;
+}
+.sb-search input::placeholder { color: var(--tertiary); }
+.sb-search-clear { color: var(--tertiary); display: none; }
+.sb-search-clear.show { display: inline-flex; }
 
-.seg {
-  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
-  background: rgba(255,255,255,0.04); padding: 3px; border-radius: 9px;
+.sb-filter-wrap { padding: 0 14px 10px; }
+.sb-filter {
+  display: flex; gap: 3px; padding: 2px; border-radius: 7px;
+  background: var(--seg-bg); border: 1px solid var(--divider);
 }
-.seg button {
-  padding: 5px 6px; border-radius: 7px; font-size: 12px; color: var(--muted); font-weight: 500;
+.sb-filter button {
+  flex: 1; padding: 4px 4px; border-radius: 5px;
+  font-size: 10.5px; font-weight: 400; color: var(--secondary);
+  transition: all .12s; white-space: nowrap;
 }
-.seg button.active { background: var(--card-hover); color: var(--text); font-weight: 600; }
-
-.host-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
-.host-item {
-  padding: 10px 11px; border-radius: 10px; border: 1px solid transparent;
-  background: rgba(255,255,255,0.02); cursor: pointer; transition: all .14s;
-}
-.host-item:hover { background: var(--card); }
-.host-item.active { background: var(--accent-bg); border-color: rgba(34,184,166,0.45); }
-.host-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.host-name { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
-.dot.off { background: #5a6778; }
-.host-meta { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
-.badge {
-  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 600; font-family: var(--mono);
-  background: rgba(255,255,255,0.07); color: var(--muted);
-}
-.badge.green { background: rgba(56,211,153,0.16); color: var(--green); }
-.badge.amber { background: rgba(245,176,65,0.16); color: var(--amber); }
-.badge.red { background: rgba(241,99,99,0.16); color: var(--red); }
-.badge.blue { background: rgba(88,166,255,0.16); color: var(--blue); }
-.badge.accent { background: var(--accent-bg); color: var(--accent); }
-
-.sidebar-footer {
-  border-top: 1px solid var(--border); padding-top: 10px;
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+.sb-filter button:hover { color: var(--text); }
+.sb-filter button.active {
+  background: var(--accent-soft); color: var(--text); font-weight: 600;
 }
 
-/* Main Content */
-.main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-.hero {
-  padding: 16px 22px 12px; border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(34,184,166,0.07), transparent);
+.divider { height: 1px; background: var(--divider); flex-shrink: 0; }
+
+.host-list {
+  flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 3px;
 }
-.hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.hero-title { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 700; }
-.hero-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* HostAvatar (1:1 Theme.swift) */
+.host-avatar {
+  border-radius: 8px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent;
+}
+.host-avatar.sm { width: 34px; height: 34px; }
+.host-avatar.sm svg { width: 15px; height: 15px; }
+.host-avatar.lg { width: 52px; height: 52px; border-radius: 10px; }
+.host-avatar.lg svg { width: 22px; height: 22px; }
+
+/* HostRow (1:1 SidebarView.swift) */
+.host-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 9px; border-radius: 7px;
+  border: 1px solid transparent; cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.host-row:hover { background: rgba(255,255,255,0.045); }
+.host-row.active {
+  background: rgba(20, 133, 117, 0.16);
+  border-color: rgba(20, 133, 117, 0.28);
+}
+.host-row-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.host-row-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.host-row-alias { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host-row-bot { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.host-row-ip { font-size: 11px; font-family: var(--mono); color: var(--secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host-row-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0; }
+.host-row-lat { font-size: 10.5px; font-family: var(--mono); color: var(--secondary); }
+.host-row-lat.off { color: var(--offline); }
+.host-row-util { font-size: 9.5px; font-weight: 500; font-family: var(--mono); color: var(--tertiary); }
+.host-row-util.gpu { color: var(--cpu); }
+
+.dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+.dot.md { width: 7px; height: 7px; }
+.dot.lg { width: 8px; height: 8px; }
+.dot.on { background: var(--online); }
+.dot.off { background: var(--offline); }
+.dot.idle { background: var(--tertiary); }
+.dot.warn { background: var(--checking); }
+
+/* Badges & Capsules (1:1 Theme.swift) */
+.capsule {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2.5px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 500; white-space: nowrap;
+  background: rgba(255,255,255,0.07); color: var(--secondary);
+}
+.capsule.compact { padding: 1px 5.5px; font-size: 9.5px; }
+.capsule.mono { font-family: var(--mono); font-weight: 600; }
+.capsule.online { background: rgba(41,158,94,0.14); color: #3dc97c; }
+.capsule.offline { background: rgba(199,64,69,0.15); color: #e56b70; }
+.capsule.p2p { background: rgba(41,158,94,0.15); color: #3dc97c; border: 1px solid rgba(41,158,94,0.32); }
+.capsule.relay { background: rgba(214,133,31,0.15); color: #f0a442; border: 1px solid rgba(214,133,31,0.32); }
+.capsule.tcp-relay { background: rgba(199,59,64,0.16); color: #ed6a6f; border: 1px solid rgba(199,59,64,0.34); }
+.capsule.lan { background: rgba(46,122,191,0.15); color: #64a8e8; }
+.capsule.accent { background: rgba(20,133,117,0.18); color: #2cc4ae; }
+
+/* Local Host Quick Bar (1:1 SidebarView.swift line 295) */
+.sb-local-host {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; width: 100%; text-align: left;
+  transition: background .12s;
+}
+.sb-local-host:hover { background: rgba(255,255,255,0.05); }
+.sb-local-label { flex: 1; font-size: 12px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Sidebar Footer (1:1 SidebarView.swift line 331) */
+.sb-footer {
+  height: 38px; padding: 0 12px;
+  display: flex; align-items: center; gap: 8px;
+}
+.sb-footer-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; color: var(--secondary); padding: 3px 6px; border-radius: 5px;
+  transition: background .12s, color .12s;
+}
+.sb-footer-btn:hover { background: rgba(255,255,255,0.07); color: var(--text); }
+.sb-lang-pill {
+  font-size: 10px; font-weight: 600; color: var(--secondary);
+  padding: 2px 6px; border-radius: 4px;
+  background: var(--card-bg); border: 1px solid var(--border);
+}
+.sb-lang-pill:hover { color: var(--text); border-color: var(--accent-border); }
+
+/* ---- Right Detail Pane (1:1 HostDetailView.swift) ---- */
+.main {
+  flex: 1; min-width: 0; overflow-y: auto;
+  background: var(--win-bg);
+}
+.detail-wrap {
+  padding: 24px 26px 34px; display: flex; flex-direction: column; gap: 18px;
+  max-width: 1160px;
+}
+
+/* Host Header */
+.host-header {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap;
+}
+.host-id-block { display: flex; align-items: flex-start; gap: 14px; min-width: 0; }
+.host-id-meta { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.host-alias-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.host-alias-h1 { font-size: 23px; font-weight: 600; letter-spacing: -0.3px; margin: 0; }
+.host-target-row {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; font-family: var(--mono); color: var(--secondary); user-select: text;
+}
+.host-pills-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 1px; }
+.rtt-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--secondary); }
+
+/* Buttons (1:1 macOS borderedProminent & bordered) */
+.action-bar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .btn {
-  padding: 7px 13px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
-  background: rgba(255,255,255,0.07); color: var(--text); border: 1px solid var(--border);
-  display: inline-flex; align-items: center; gap: 6px; transition: all .14s;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; padding: 0 11px; border-radius: 6px;
+  font-size: 12.5px; font-weight: 500;
+  background: rgba(255,255,255,0.08); color: var(--text);
+  border: 1px solid rgba(255,255,255,0.11);
+  transition: background .12s, border-color .12s, filter .12s;
+  white-space: nowrap;
 }
 .btn:hover { background: rgba(255,255,255,0.13); }
-.btn.primary { background: var(--accent); color: #06211e; border-color: transparent; }
-.btn.primary:hover { filter: brightness(1.08); }
-.btn.danger { background: rgba(241,99,99,0.18); color: #ff9494; border-color: rgba(241,99,99,0.3); }
-.btn.sm { padding: 5px 10px; font-size: 12px; }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.tabs { display: flex; gap: 8px; margin-top: 12px; }
-.tab-btn {
-  padding: 6px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
-  color: var(--muted); background: rgba(255,255,255,0.04); display: inline-flex; align-items: center; gap: 6px;
+.btn.prominent {
+  background: var(--accent); color: #fff; border-color: rgba(255,255,255,0.14);
+  font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.22);
 }
-.tab-btn.active { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(34,184,166,0.4); }
+.btn.prominent:hover { background: var(--accent-hover); }
+.btn.danger { background: rgba(199,59,64,0.18); color: #f28b8f; border-color: rgba(199,59,64,0.32); }
+.btn.danger:hover { background: rgba(199,59,64,0.26); }
+.btn.icon-only { width: 28px; padding: 0; color: var(--secondary); }
+.btn.icon-only:hover { color: var(--text); }
+.btn.icon-only.pinned { color: var(--accent); border-color: var(--accent-border); }
+.btn.sm { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 5px; }
 
+/* 3-Tab Segmented Pill Bar (1:1 HostDetailView.swift line 86) */
+.tab-bar {
+  display: flex; align-items: center; gap: 5px;
+  padding: 4px; border-radius: 9px;
+  background: rgba(41, 41, 44, 0.78); border: 1px solid var(--divider);
+}
+.tab-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: 6.5px;
+  font-size: 12.5px; font-weight: 400; color: var(--secondary);
+  transition: all .14s;
+}
+.tab-pill:hover { color: var(--text); }
+.tab-pill.active {
+  background: var(--win-bg); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.32);
+}
+.tab-badge {
+  font-size: 10px; font-weight: 600; font-family: var(--mono);
+  padding: 1px 5.5px; border-radius: 999px;
+  background: rgba(255,255,255,0.10); color: var(--secondary);
+}
+.tab-pill.active .tab-badge { background: rgba(20,133,117,0.25); color: #3dd6be; }
+
+/* Feedback / Offline Banners */
 .banner {
-  margin: 10px 22px 0; padding: 9px 12px; border-radius: 10px; font-size: 12.5px;
-  display: flex; align-items: center; justify-content: space-between;
-  background: rgba(34,184,166,0.14); border: 1px solid rgba(34,184,166,0.35); color: #b9f5ec;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 500;
+  background: rgba(41,158,94,0.11); border: 1px solid rgba(41,158,94,0.26); color: #7be3aa;
 }
-.banner.err { background: rgba(241,99,99,0.15); border-color: rgba(241,99,99,0.38); color: #ffc2c2; }
+.banner.err { background: rgba(199,59,64,0.11); border-color: rgba(199,59,64,0.26); color: #f5979b; }
+.banner.info { background: rgba(46,107,179,0.12); border-color: rgba(46,107,179,0.28); color: #8ec1f7; }
 
-.scroll-body { flex: 1; overflow-y: auto; padding: 16px 22px 28px; display: flex; flex-direction: column; gap: 14px; }
+/* SectionTitle (1:1 Theme.swift line 292) */
+.section-block { display: flex; flex-direction: column; gap: 10px; }
+.section-hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.section-title-group { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.section-title { font-size: 15px; font-weight: 600; color: var(--text); }
+.section-detail { font-size: 11.5px; color: var(--secondary); }
 
-.grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; }
-.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; }
+/* CardBackground (1:1 Theme.swift line 364) */
 .card {
-  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 14px 16px;
+  background: var(--card-bg);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-card);
 }
-.card-title { font-size: 13px; font-weight: 700; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
-.metric-val { font-size: 22px; font-weight: 700; font-family: var(--mono); }
-.metric-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
-.bar-bg { height: 6px; background: rgba(255,255,255,0.08); border-radius: 99px; overflow: hidden; margin-top: 8px; }
-.bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .25s; }
-.bar-fill.warn { background: var(--amber); }
-.bar-fill.hot { background: var(--red); }
+.card-pad { padding: 14px 16px; }
+
+/* 4-Column MetricTile Grid (1:1 HostDetailView.swift line 457) */
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; }
+.metric-tile {
+  background: var(--card-bg); border: 1px solid var(--divider); border-radius: 8px;
+  padding: 13px 14px; display: flex; flex-direction: column; gap: 7px;
+}
+.metric-tile-top { display: flex; align-items: center; justify-content: space-between; color: var(--secondary); font-size: 11.5px; font-weight: 500; }
+.metric-tile-val { font-size: 22px; font-weight: 600; font-family: var(--mono); letter-spacing: -0.4px; }
+.metric-tile-sub { font-size: 11px; color: var(--secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* MeterBar (1:1 Theme.swift line 269) */
+.meter-track { height: 5px; border-radius: 99px; overflow: hidden; width: 100%; }
+.meter-fill { height: 100%; border-radius: 99px; transition: width .25s ease; }
+
+/* GPU Stacked Rows (1:1 HostDetailView.swift line 511) */
+.gpu-row { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; }
+.gpu-row + .gpu-row { border-top: 1px solid var(--divider); }
+.gpu-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.gpu-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.gpu-stats { font-size: 11.5px; font-family: var(--mono); color: var(--secondary); display: flex; align-items: center; gap: 10px; }
+
+/* Table styling (Slurm, Processes, SFTP) */
+.nd-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.nd-table th {
+  text-align: left; padding: 8px 14px; font-size: 11px; font-weight: 500;
+  color: var(--secondary); border-bottom: 1px solid var(--divider);
+}
+.nd-table td { padding: 8px 14px; border-bottom: 1px solid rgba(255,255,255,0.045); }
+.nd-table tr:last-child td { border-bottom: none; }
+.nd-table .num { text-align: right; font-family: var(--mono); }
+.cmd-cell {
+  max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 11.5px; user-select: text;
+}
+
+/* InfoPanel 2-column grid (1:1 HostDetailView.swift line 723) */
+.info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.info-panel-title { font-size: 12px; font-weight: 600; color: var(--secondary); padding: 10px 14px 8px; border-bottom: 1px solid var(--divider); }
+.info-kv {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 7px 14px; font-size: 12px; border-bottom: 1px solid rgba(255,255,255,0.04);
+}
+.info-kv:last-child { border-bottom: none; }
+.info-k { color: var(--secondary); flex-shrink: 0; }
+.info-v { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+
+/* RemoteDesktopSectionView (1:1 RemoteDesktopSectionView.swift) */
+.rd-top { display: flex; align-items: center; gap: 14px; padding: 14px 16px; flex-wrap: wrap; }
+.rd-sun-badge {
+  width: 38px; height: 38px; border-radius: 9px; flex-shrink: 0;
+  background: rgba(20,133,117,0.16); color: var(--accent);
+  display: flex; align-items: center; justify-content: center;
+}
+.rd-sun-badge svg { width: 18px; height: 18px; }
+.rd-controls {
+  padding: 10px 16px 12px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+}
+.rd-seg-group { display: flex; align-items: center; gap: 7px; }
+.rd-seg-label { font-size: 11.5px; color: var(--secondary); }
+.seg-picker {
+  display: inline-flex; padding: 2px; border-radius: 6px;
+  background: var(--seg-bg); border: 1px solid var(--divider); gap: 2px;
+}
+.seg-picker button {
+  padding: 3px 8px; border-radius: 4.5px; font-size: 11px; color: var(--secondary);
+  transition: all .12s;
+}
+.seg-picker button:hover { color: var(--text); }
+.seg-picker button.active { background: var(--card-hover); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.25); }
+
+.rd-extra {
+  padding: 10px 16px 14px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  border-top: 1px solid var(--divider); font-size: 12px;
+}
 
 .row-item {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.03);
-  border: 1px solid rgba(255,255,255,0.04); margin-top: 6px;
+  padding: 9px 14px; border-bottom: 1px solid rgba(255,255,255,0.045);
 }
-.mono { font-family: var(--mono); }
-.muted { color: var(--muted); }
-.form-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
-.form-row:last-child { border-bottom: none; }
+.row-item:last-child { border-bottom: none; }
+
 .input, select {
-  background: rgba(255,255,255,0.06); border: 1px solid var(--border);
-  border-radius: 8px; padding: 6px 10px; font-size: 12.5px; outline: none;
+  background: var(--input-bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 9px; font-size: 12px; outline: none; color: var(--text);
 }
-select option { background: #18212e; color: var(--text); }
 .input:focus, select:focus { border-color: var(--accent); }
+select option { background: #252527; color: var(--text); }
+.mono { font-family: var(--mono); }
+.muted { color: var(--secondary); }
 
 .empty-state {
-  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 10px; color: var(--muted); text-align: center; padding: 40px;
+  height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; color: var(--secondary); text-align: center; padding: 40px;
 }
 
-/* Modal */
+/* macOS Sheet Modal */
 .modal-backdrop {
-  position: fixed; inset: 0; background: rgba(5,8,12,0.72); backdrop-filter: blur(6px);
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(5px);
   display: none; align-items: center; justify-content: center; z-index: 100;
 }
 .modal-backdrop.open { display: flex; }
 .modal {
-  width: 520px; max-width: 92vw; max-height: 86vh; overflow-y: auto;
-  background: #161f2c; border: 1px solid rgba(255,255,255,0.12); border-radius: 16px;
-  padding: 18px 20px; box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+  width: 500px; max-width: 92vw; max-height: 86vh; overflow-y: auto;
+  background: #27272a; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px;
+  padding: 18px 20px; box-shadow: 0 24px 64px rgba(0,0,0,0.58);
 }
-.modal-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; font-size: 16px; font-weight: 700; }
-.field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 11px; }
-.field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.modal-hdr {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 14px; font-size: 15px; font-weight: 600;
+}
+.field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+.field label { font-size: 11.5px; color: var(--secondary); font-weight: 500; }
 .field input, .field select { width: 100%; }
+.form-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12.5px;
+}
+.form-row:last-child { border-bottom: none; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.06); }
-th { color: var(--muted); font-weight: 600; }
-.cmd-cell { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); color: #b7c8da; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 </style>
 </head>
 <body>
 <div class="app">
-  <!-- Left Sidebar -->
+  <!-- Left Sidebar (1:1 macOS SidebarView) -->
   <aside class="sidebar">
-    <div class="brand-row">
-      <div class="brand"><span class="brand-dot"></span>NodeDeck</div>
-      <div class="icon-row">
-        <button class="icon-btn" id="btnLang" title="中/EN">中</button>
-        <button class="icon-btn" id="btnArch" title="Architecture">🛡</button>
-        <button class="icon-btn" id="btnLocalHost" title="Local Host">🖥</button>
-        <button class="icon-btn" id="btnAddHost" title="Add Host">＋</button>
+    <div class="sb-header">
+      <div class="sb-app-badge" id="brandBadge"></div>
+      <div class="sb-brand-meta">
+        <div class="sb-brand-name">NodeDeck</div>
+        <div class="sb-brand-sub">
+          <span class="dot idle" id="sbOnlineDot"></span>
+          <span id="onlineSummary">0/0 在线</span>
+        </div>
+      </div>
+      <div class="sb-hdr-actions">
+        <button class="sb-icon-btn" id="btnAccount" title="账号与内置组网"></button>
+        <button class="sb-icon-btn" id="btnAddHost" title="添加设备"></button>
+        <button class="sb-icon-btn" id="btnProbeAll" title="刷新全部主机"></button>
       </div>
     </div>
 
-    <div class="mesh-card" id="meshCard">
-      <div>
-        <div class="mesh-title" id="meshTitle">未登录账号</div>
-        <div class="mesh-sub" id="meshSub">点击登录并加入自动组网</div>
+    <div class="sb-mesh-strip" id="meshCard">
+      <div class="sb-mesh-left">
+        <span class="dot idle" id="meshDot"></span>
+        <span class="sb-mesh-text" id="meshTitle">未登录账号</span>
+        <span class="sb-mesh-ip" id="meshSub"></span>
       </div>
-      <span class="badge" id="meshBadge">Offline</span>
+      <span class="capsule compact" id="meshBadge">Local</span>
     </div>
 
-    <input class="search-box" id="searchInput" placeholder="搜索主机名或 IP..." />
-
-    <div class="seg" id="filterSeg">
-      <button data-filter="all" class="active">全部</button>
-      <button data-filter="online">在线</button>
-      <button data-filter="gpu">GPU</button>
+    <div class="sb-search-wrap">
+      <div class="sb-search">
+        <span id="icoSearch"></span>
+        <input id="searchInput" placeholder="搜索主机名或 IP" />
+        <button class="sb-search-clear" id="btnSearchClear" title="Clear">×</button>
+      </div>
     </div>
 
+    <div class="sb-filter-wrap">
+      <div class="sb-filter" id="filterSeg">
+        <button data-filter="all" class="active">全部 0</button>
+        <button data-filter="online">在线 0</button>
+        <button data-filter="gpu">GPU 0</button>
+      </div>
+    </div>
+
+    <div class="divider"></div>
     <div class="host-list" id="hostList"></div>
 
-    <div class="sidebar-footer">
-      <span class="muted" id="onlineSummary" style="font-size:11.5px;">0 / 0 在线</span>
-      <button class="btn sm" id="btnProbeAll">↻ 刷新全部</button>
+    <div class="divider"></div>
+    <button class="sb-local-host" id="btnLocalHost">
+      <span class="dot idle lg" id="lhQuickDot"></span>
+      <span id="icoLocalHost" style="color:var(--secondary);display:inline-flex;"></span>
+      <span class="sb-local-label" id="lhQuickLabel">打开本机被控</span>
+      <span id="icoChevron" style="color:var(--tertiary);display:inline-flex;"></span>
+    </button>
+
+    <div class="divider"></div>
+    <div class="sb-footer">
+      <button class="sb-footer-btn" id="btnRefreshInterval" title="自动刷新间隔">
+        <span id="icoClock"></span>
+        <span id="refreshIntervalLabel">30秒</span>
+      </button>
+      <div style="flex:1"></div>
+      <button class="sb-footer-btn" id="btnArch" title="技术原理与安全透明" style="color:var(--accent);"></button>
+      <button class="sb-lang-pill" id="btnLang" title="中/EN">EN</button>
     </div>
   </aside>
 
-  <!-- Right Main Area -->
+  <!-- Right Detail Pane (1:1 macOS HostDetailView) -->
   <main class="main" id="mainPane"></main>
 </div>
 
-<!-- Universal Modal Host -->
+<!-- Universal Sheet Modal -->
 <div class="modal-backdrop" id="modalBackdrop">
   <div class="modal" id="modalBox"></div>
 </div>
 
 <script>
+// ---- Crisp SF-Symbol-equivalent inline SVG icons ----
+const ICO = {
+  terminal: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  user: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.8 18.2a6 6 0 0 1 10.4 0"/></svg>',
+  plus: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+  refresh: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+  search: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+  desktop: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+  playDisplay: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"/><polygon points="10 7.5 15.5 10 10 12.5" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+  cpu: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>',
+  server: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>',
+  phone: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="11" y1="18" x2="13" y2="18"/></svg>',
+  cloud: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A7 7 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>',
+  cluster: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>',
+  pin: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
+  edit: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z"/></svg>',
+  shield: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>',
+  clock: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>',
+  chevronR: '<svg class="ico" style="width:11px;height:11px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+  network: '<svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
+  bolt: '<svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  gauge: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>',
+  folder: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  file: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  sun: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></svg>',
+  key: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3"/></svg>',
+  sliders: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+  memory: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 7V4M12 7V4M17 7V4M7 20v-3M12 20v-3M17 20v-3"/></svg>',
+  drive: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="13" x2="22" y2="13"/><circle cx="7" cy="16" r="1" fill="currentColor"/></svg>',
+  wave: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 12 6 12 9 4 15 20 18 12 22 12"/></svg>',
+};
+
+// Mount static sidebar icons
+document.getElementById('brandBadge').innerHTML = ICO.terminal;
+document.getElementById('btnAccount').innerHTML = ICO.user;
+document.getElementById('btnAddHost').innerHTML = ICO.plus;
+document.getElementById('btnProbeAll').innerHTML = ICO.refresh;
+document.getElementById('icoSearch').innerHTML = ICO.search;
+document.getElementById('icoLocalHost').innerHTML = ICO.desktop;
+document.getElementById('icoChevron').innerHTML = ICO.chevronR;
+document.getElementById('icoClock').innerHTML = ICO.clock;
+document.getElementById('btnArch').innerHTML = ICO.shield;
+
 let S = null;
 let selectedHostId = null;
 let activeTab = 'overview'; // overview | remote | ops
 let hostFilter = 'all';
 let searchText = '';
-let slurmFilter = 'all';
+let slurmFilter = 'idle';
 let bannerState = null;
 let sftpState = { hostId: null, cwd: '~', entries: [], loading: false };
 
 const I18N = {
   zh: {
-    notSignedIn: '未登录账号',
-    clickSignIn: '点击登录并加入自动组网',
-    searchPlaceholder: '搜索主机名或 IP...',
+    notSignedIn: '登录账号与自动组网',
+    searchPlaceholder: '搜索主机名或 IP',
     all: '全部', online: '在线', gpu: 'GPU',
-    refreshAll: '刷新全部', onlineCount: (a,b) => `${a} / ${b} 在线`,
-    tabOverview: '概览', tabRemote: '远程与网络', tabOps: '工作区与运维',
-    remoteDesktop: '远程桌面', terminal: '终端', encoder: '编码器', pair: '配对',
-    wake: '唤醒', refresh: '刷新', edit: '编辑', pin: '置顶', unpin: '取消置顶',
-    noHostTitle: '选择或添加一台主机',
+    onlineCount: (a, b) => `${a}/${b} 在线`,
+    localHostOn: '本机被控 · 运行中', localHostOff: '打开本机被控',
+    tabOverview: '概览', tabRemote: '远程与网络', tabOps: '工作区',
+    openTerminal: '打开终端', remoteDesktop: '远程桌面', streamDesktop: '连接桌面',
+    hostSettings: '主机配置', pair: '配对', wake: '唤醒',
+    noHostTitle: '尚未配置设备',
     noHostSub: '自动兼容本机 ~/.ssh/config，也可登录账号自动同步名下所有组网节点。',
-    addHost: '添加主机', signInAccount: '登录账号',
-    cpu: '处理器', memory: '内存', disk: '根磁盘', uptime: '运行时间',
-    gpuSection: '显卡与算力', slurmSection: 'Slurm 集群节点', procSection: '高负载进程 Top 5',
-    noMetrics: '尚未获取到 SSH 实时监控数据，点击右上角「刷新」或先配置 SSH 用户名/密钥。',
-    streamQuality: '串流画质与解码', resolution: '分辨率', refreshRate: '刷新率',
-    codec: '视频编码', hwaccel: '硬件解码', bitrate: '码率', auto: '自动',
-    clipboardSync: '自动双向剪贴板同步', privacyScreen: '启动时开启隐私屏',
-    launchDesktop: '启动远程桌面', remoteApps: '远端应用列表',
-    pairAndEncoder: '配对与远端编码器', paired: '已配对', unpaired: '未配对',
-    sunshineOnline: '被控端在线', sunshineOffline: '被控端未响应',
-    sshPairBtn: 'SSH 免 PIN 配对 / PIN 码', encoderBtn: '远端编码器与采集配置',
-    networkInfo: '网络与链路信息',
+    addHost: '添加设备', signInAccount: '登录账号',
+    resUsage: '资源占用', gpuSection: 'GPU 加速卡', slurmSection: 'Slurm 集群',
+    procSection: '高负载进程', sortedByCpu: '按 CPU 排序',
+    noMetrics: '尚未获取到 SSH 实时监控数据，点击右上角刷新或先配置 SSH 用户名/密钥。',
+    readyConnect: '已就绪，点击即可直连', notPairedYet: '尚未配对', readyPill: '已就绪',
+    resolution: '分辨率', refreshRate: '帧率', codec: '视频编码', hwaccel: '硬解',
+    bitrate: '码率', auto: '自动', clipboardSync: '自动剪贴板同步', privacyScreen: '隐私屏模式',
+    remoteApps: '远端应用', paired: '已配对', unpaired: '未配对',
+    sunshineOffline: '被控端未响应', sshPairBtn: 'SSH 免 PIN / PIN 配对',
     vscodeTitle: 'VS Code Remote-SSH', openVscode: '打开 VS Code',
-    portForwardsTitle: 'SSH 端口转发 (-L / -R / -D)', addForward: '新增转发',
-    sftpTitle: 'SFTP 文件浏览器', upload: '上传文件', mkdir: '新建文件夹', upDir: '上级',
+    portForwardsTitle: '端口转发', addForward: '新增转发',
+    sftpTitle: 'SFTP 文件浏览', upload: '上传', mkdir: '新建文件夹', upDir: '上级',
     localHostTitle: '本机 Windows 被控端', startHost: '启动被控端', stopHost: '停止被控端',
     saveAndApply: '保存并生效', close: '关闭', cancel: '取消', save: '保存',
     running: '运行中', stopped: '已停止',
     routingMode: '组网路由策略', latencyFirst: '延迟优先', qualityFirst: '清晰度优先',
+    connInfo: '连接信息', sysInfo: '系统信息',
   },
   en: {
-    notSignedIn: 'Not Signed In',
-    clickSignIn: 'Click to sign in & join auto-mesh',
-    searchPlaceholder: 'Search hostname or IP...',
+    notSignedIn: 'Sign In & Built-in Mesh',
+    searchPlaceholder: 'Search hosts or IPs',
     all: 'All', online: 'Online', gpu: 'GPU',
-    refreshAll: 'Refresh All', onlineCount: (a,b) => `${a} / ${b} online`,
-    tabOverview: 'Overview', tabRemote: 'Remote & Network', tabOps: 'Workspace & Ops',
-    remoteDesktop: 'Remote Desktop', terminal: 'Terminal', encoder: 'Encoder', pair: 'Pair',
-    wake: 'Wake', refresh: 'Refresh', edit: 'Edit', pin: 'Pin', unpin: 'Unpin',
-    noHostTitle: 'Select or Add a Host',
+    onlineCount: (a, b) => `${a}/${b} online`,
+    localHostOn: 'Local Host · On', localHostOff: 'Enable Local Host',
+    tabOverview: 'Overview', tabRemote: 'Desktop & Network', tabOps: 'Workspace',
+    openTerminal: 'Terminal', remoteDesktop: 'Remote Desktop', streamDesktop: 'Stream Desktop',
+    hostSettings: 'Host Settings', pair: 'Pair', wake: 'Wake',
+    noHostTitle: 'No Devices Configured',
     noHostSub: 'Reads ~/.ssh/config automatically, or sign in to sync all mesh nodes.',
-    addHost: 'Add Host', signInAccount: 'Sign In',
-    cpu: 'CPU', memory: 'Memory', disk: 'Root Disk', uptime: 'Uptime',
-    gpuSection: 'GPUs', slurmSection: 'Slurm Cluster Nodes', procSection: 'Top 5 Processes',
+    addHost: 'Add Device', signInAccount: 'Sign In',
+    resUsage: 'Resource Usage', gpuSection: 'GPU Accelerators', slurmSection: 'Slurm Cluster',
+    procSection: 'Top Processes', sortedByCpu: 'Sorted by CPU',
     noMetrics: 'No SSH metrics yet. Click Refresh or configure SSH username/key.',
-    streamQuality: 'Stream Quality & Decoder', resolution: 'Resolution', refreshRate: 'Refresh Rate',
-    codec: 'Video Codec', hwaccel: 'Hardware Decode', bitrate: 'Bitrate', auto: 'Auto',
-    clipboardSync: 'Auto Bidirectional Clipboard Sync', privacyScreen: 'Privacy Screen on Launch',
-    launchDesktop: 'Launch Remote Desktop', remoteApps: 'Remote Applications',
-    pairAndEncoder: 'Pairing & Remote Encoder', paired: 'Paired', unpaired: 'Not Paired',
-    sunshineOnline: 'Host Online', sunshineOffline: 'Host Unreachable',
-    sshPairBtn: 'SSH Pair / PIN', encoderBtn: 'Remote Encoder & Capture',
-    networkInfo: 'Network & Route',
+    readyConnect: 'Ready to connect', notPairedYet: 'Not paired yet', readyPill: 'Ready',
+    resolution: 'Res', refreshRate: 'FPS', codec: 'Codec', hwaccel: 'Decode',
+    bitrate: 'Bitrate', auto: 'Auto', clipboardSync: 'Clipboard Sync', privacyScreen: 'Privacy Screen',
+    remoteApps: 'Remote Apps', paired: 'Paired', unpaired: 'Not Paired',
+    sunshineOffline: 'Host Unreachable', sshPairBtn: 'SSH Pair / PIN',
     vscodeTitle: 'VS Code Remote-SSH', openVscode: 'Open VS Code',
-    portForwardsTitle: 'SSH Port Forwards (-L / -R / -D)', addForward: 'Add Forward',
-    sftpTitle: 'SFTP File Browser', upload: 'Upload', mkdir: 'New Folder', upDir: 'Up',
+    portForwardsTitle: 'Port Forwards', addForward: 'Add Forward',
+    sftpTitle: 'SFTP Browser', upload: 'Upload', mkdir: 'New Folder', upDir: 'Up',
     localHostTitle: 'Local Windows Host', startHost: 'Start Host', stopHost: 'Stop Host',
     saveAndApply: 'Save & Apply', close: 'Close', cancel: 'Cancel', save: 'Save',
     running: 'Running', stopped: 'Stopped',
     routingMode: 'Mesh Routing', latencyFirst: 'Latency First', qualityFirst: 'Quality First',
+    connInfo: 'Connection', sysInfo: 'System',
   }
 };
 
 function lang() { return (S && S.settings && S.settings.language === 'en') ? 'en' : 'zh'; }
 function t(key) { return I18N[lang()][key] ?? key; }
-
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// 1:1 macOS AppTheme.avatarColor + HostAvatar symbolName
+const AVATAR_PALETTE = [
+  [31, 120, 115], // Teal
+  [51, 97, 158],  // Cobalt
+  [145, 97, 48],  // Ochre
+  [112, 87, 140], // Plum
+];
+function hostAvatarHtml(host, sizeClass = 'sm') {
+  const s = (host.alias || '') + ' ' + (host.platform || '');
+  let sum = 0;
+  for (let i = 0; i < (host.alias || '').length; i++) sum += host.alias.charCodeAt(i);
+  const [r, g, b] = AVATAR_PALETTE[sum % AVATAR_PALETTE.length];
+  const low = s.toLowerCase();
+  let ico = ICO.server;
+  if (/phone|ipad|iphone|android|termux/.test(low)) ico = ICO.phone;
+  else if (/cluster|slurm|hpc/.test(low)) ico = ICO.cluster;
+  else if (/gpu|rtx|a100|h100|4090|5090/.test(low)) ico = ICO.cpu;
+  else if (/workstation|desktop|laptop|studio|mac|win/.test(low)) ico = ICO.desktop;
+  else if (/cloud|vps|vm/.test(low)) ico = ICO.cloud;
+  return `<div class="host-avatar ${sizeClass}" style="background:rgba(${r},${g},${b},0.18);border-color:rgba(${r},${g},${b},0.32);color:rgb(${Math.min(255,r+58)},${Math.min(255,g+58)},${Math.min(255,b+58)})">${ico}</div>`;
+}
+
+function severityColor(frac, baseHex) {
+  if (frac >= 0.92) return '#c73b40';
+  if (frac >= 0.80) return '#d6851f';
+  return baseHex;
+}
+
+function meterBarHtml(frac, baseHex) {
+  const f = Math.max(0, Math.min(1, frac || 0));
+  const c = severityColor(f, baseHex);
+  const w = f > 0 ? Math.max(2, f * 100) : 0;
+  return `<div class="meter-track" style="background:${c}24"><div class="meter-fill" style="width:${w.toFixed(1)}%;background:${c}"></div></div>`;
+}
+
+function recommendedMbps(res, fps) {
+  const dims = { '720p':[1280,720], '1080p':[1920,1080], '1440p':[2560,1440], '4k':[3840,2160], 'native':[2560,1440] }[res] || [1920,1080];
+  const px = dims[0] * dims[1];
+  const scale = (px / (1920 * 1080)) * (fps / 60);
+  return Math.max(8, Math.min(100, Math.round(20 * Math.pow(scale, 0.72))));
 }
 
 async function api(path, payload = null) {
@@ -338,8 +706,8 @@ async function api(path, payload = null) {
   return data;
 }
 
-function showBanner(msg, isErr = false) {
-  bannerState = { msg, isErr };
+function showBanner(msg, kind = 'ok') {
+  bannerState = { msg, kind };
   renderMain();
   setTimeout(() => {
     if (bannerState && bannerState.msg === msg) { bannerState = null; renderMain(); }
@@ -367,74 +735,112 @@ function sortedFilteredHosts() {
   });
 }
 
-function routeBadgeClass(badge) {
+function routeCapsuleClass(badge) {
   const l = (badge || '').toLowerCase();
-  if (l.includes('lan') || l.includes('p2p')) return 'green';
-  if (l.includes('tcp') && l.includes('relay')) return 'red';
-  if (l.includes('relay')) return 'amber';
-  return 'blue';
+  if (l.includes('p2p')) return 'p2p';
+  if (l.includes('tcp') && l.includes('relay')) return 'tcp-relay';
+  if (l.includes('relay')) return 'relay';
+  return 'lan';
 }
 
 function renderSidebar() {
   if (!S) return;
   document.getElementById('btnLang').textContent = lang() === 'zh' ? 'EN' : '中';
   document.getElementById('searchInput').placeholder = t('searchPlaceholder');
+  document.getElementById('btnSearchClear').classList.toggle('show', !!searchText);
+
+  // Online & GPU counts
+  let onCnt = 0, gpuCnt = 0;
+  S.hosts.forEach(h => {
+    const p = S.probes[h.id];
+    if (p?.online) onCnt++;
+    if (p?.metrics?.gpus?.length > 0) gpuCnt++;
+  });
+  document.getElementById('onlineSummary').textContent = t('onlineCount')(onCnt, S.hosts.length);
+  document.getElementById('sbOnlineDot').className = `dot ${onCnt > 0 ? 'on' : 'idle'}`;
+
+  // Filter counts (1:1 SidebarView.swift filterBar)
+  const counts = { all: S.hosts.length, online: onCnt, gpu: gpuCnt };
   document.querySelectorAll('#filterSeg button').forEach(b => {
     const f = b.dataset.filter;
-    b.textContent = t(f);
+    b.textContent = `${t(f)} ${counts[f]}`;
     b.classList.toggle('active', hostFilter === f);
   });
-  document.getElementById('btnProbeAll').textContent = `↻ ${t('refreshAll')}`;
 
-  // Mesh Card
+  // Account icon & compact mesh strip
   const m = S.mesh;
+  document.getElementById('btnAccount').classList.toggle('signed-in', !!m.logged_in);
+  const md = document.getElementById('meshDot');
   const mt = document.getElementById('meshTitle');
   const ms = document.getElementById('meshSub');
   const mb = document.getElementById('meshBadge');
   if (m.logged_in) {
-    mt.innerHTML = `<span class="dot ${m.daemon_running ? 'on' : 'off'}"></span>${esc(m.username)}`;
-    ms.textContent = `${m.virtual_ip || 'Mesh'} · ${m.peers.length} peers`;
-    mb.className = `badge ${m.daemon_running ? 'green' : 'amber'}`;
+    md.className = `dot ${m.daemon_running ? 'on' : 'warn'}`;
+    mt.textContent = m.username;
+    ms.textContent = m.virtual_ip || '';
+    mb.className = `capsule compact ${m.daemon_running ? 'online' : 'relay'}`;
     mb.textContent = m.routing_mode === 'quality' ? t('qualityFirst') : t('latencyFirst');
   } else {
+    md.className = 'dot idle';
     mt.textContent = t('notSignedIn');
-    ms.textContent = t('clickSignIn');
-    mb.className = 'badge';
+    ms.textContent = '';
+    mb.className = 'capsule compact';
     mb.textContent = 'Local';
   }
 
-  // Host list
+  // Local Host Quick Bar (1:1 SidebarView.swift)
+  const lhRun = !!(S.local_host && S.local_host.running);
+  document.getElementById('lhQuickDot').className = `dot lg ${lhRun ? 'on' : 'idle'}`;
+  document.getElementById('icoLocalHost').style.color = lhRun ? 'var(--accent)' : 'var(--secondary)';
+  document.getElementById('lhQuickLabel').textContent = lhRun ? t('localHostOn') : t('localHostOff');
+
+  // Refresh interval footer label
+  const sec = Number(S.settings?.refresh_interval_secs ?? 30);
+  document.getElementById('refreshIntervalLabel').textContent = sec === 0
+    ? (lang() === 'zh' ? '手动' : 'Manual')
+    : (sec >= 60 ? `${Math.round(sec/60)}${lang()==='zh'?'分钟':'m'}` : `${sec}${lang()==='zh'?'秒':'s'}`);
+
+  // Host list (1:1 HostRow)
   const listEl = document.getElementById('hostList');
   const items = sortedFilteredHosts();
   if (!selectedHostId && items.length > 0) selectedHostId = items[0].id;
-  let onCnt = 0;
-  S.hosts.forEach(h => { if (S.probes[h.id]?.online) onCnt++; });
-  document.getElementById('onlineSummary').textContent = t('onlineCount')(onCnt, S.hosts.length);
 
   listEl.innerHTML = items.map(h => {
     const p = S.probes[h.id];
     const online = !!(p && p.online);
     const addr = p?.active_address || h.virtual_ip || h.hostname || h.lan_ip || '';
-    const gpus = p?.metrics?.gpus?.length || 0;
-    const rb = p?.route_badge || '';
-    const lat = p?.latency_ms ? `${Math.round(p.latency_ms)}ms` : '';
-    return `<div class="host-item ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
-      <div class="host-top">
-        <div class="host-name">
-          <span class="dot ${online ? 'on' : 'off'}"></span>
-          ${h.pinned ? '<span style="color:var(--amber)">★</span>' : ''}
-          <span>${esc(h.alias)}</span>
+    const rb = p?.route_badge || (h.virtual_ip ? 'Mesh' : 'Direct');
+    const lat = p?.latency_ms != null && online ? `${Math.round(p.latency_ms)} ms` : (p && !online ? 'Offline' : '--');
+    let utilHtml = '';
+    if (p?.metrics) {
+      if (p.metrics.gpus && p.metrics.gpus.length > 0) {
+        const maxG = Math.round(Math.max(...p.metrics.gpus.map(g => g.utilization_pct || 0)));
+        utilHtml = `<div class="host-row-util gpu">GPU ${maxG}%</div>`;
+      } else {
+        utilHtml = `<div class="host-row-util">CPU ${Math.round(p.metrics.cpu_pct || 0)}%</div>`;
+      }
+    }
+    return `<div class="host-row ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
+      ${hostAvatarHtml(h, 'sm')}
+      <div class="host-row-mid">
+        <div class="host-row-top">
+          ${h.pinned ? `<span style="color:var(--accent);display:inline-flex">${ICO.pin}</span>` : ''}
+          <span class="host-row-alias">${esc(h.alias)}</span>
+          <span class="dot ${online ? 'on' : (p ? 'off' : 'idle')}"></span>
         </div>
-        ${gpus > 0 ? `<span class="badge accent">${gpus} GPU</span>` : ''}
+        <div class="host-row-bot">
+          <span class="capsule compact ${routeCapsuleClass(rb)}">${esc(rb)}</span>
+          <span class="host-row-ip">${esc(addr)}</span>
+        </div>
       </div>
-      <div class="host-meta">
-        <span>${esc(addr)}</span>
-        <span>${rb ? `<span class="badge ${routeBadgeClass(rb)}">${esc(rb)}${lat ? ' ' + lat : ''}</span>` : ''}</span>
+      <div class="host-row-right">
+        <div class="host-row-lat ${p && !online ? 'off' : ''}">${esc(lat)}</div>
+        ${utilHtml}
       </div>
     </div>`;
   }).join('');
 
-  listEl.querySelectorAll('.host-item').forEach(el => {
+  listEl.querySelectorAll('.host-row').forEach(el => {
     el.onclick = () => {
       selectedHostId = el.dataset.id;
       sftpState = { hostId: selectedHostId, cwd: '~', entries: [], loading: false };
@@ -451,12 +857,12 @@ function renderMain() {
   const host = S.hosts.find(h => h.id === selectedHostId);
   if (!host) {
     pane.innerHTML = `<div class="empty-state">
-      <div style="font-size:38px;">🖥</div>
-      <div style="font-size:18px;font-weight:700;color:var(--text)">${t('noHostTitle')}</div>
-      <div style="max-width:420px;line-height:1.5">${t('noHostSub')}</div>
-      <div style="display:flex;gap:10px;margin-top:8px;">
-        <button class="btn primary" onclick="openHostEditor(null)">＋ ${t('addHost')}</button>
-        <button class="btn" onclick="openAccountModal()">${t('signInAccount')}</button>
+      <div style="color:var(--tertiary);transform:scale(2.2);margin-bottom:8px;">${ICO.terminal}</div>
+      <div style="font-size:17px;font-weight:600;color:var(--text)">${t('noHostTitle')}</div>
+      <div style="max-width:400px;font-size:12.5px;line-height:1.55">${t('noHostSub')}</div>
+      <div style="display:flex;gap:8px;margin-top:6px;">
+        <button class="btn prominent" onclick="openHostEditor(null)">${ICO.plus} ${t('addHost')}</button>
+        <button class="btn" onclick="openAccountModal()">${ICO.user} ${t('signInAccount')}</button>
       </div>
     </div>`;
     return;
@@ -466,123 +872,170 @@ function renderMain() {
   const m = p.metrics;
   const fwds = S.port_forwards.filter(f => f.host_id === host.id);
   const activeFwdCnt = fwds.filter(f => S.active_forward_ids.includes(f.id)).length;
-  const rb = p.route_badge || 'Direct';
+  const netBadge = activeFwdCnt + (p.sunshine_paired ? 1 : 0);
+  const rb = p.route_badge || (host.virtual_ip ? 'Mesh' : 'Direct');
+  const activeAddr = p.active_address || host.virtual_ip || host.hostname || host.lan_ip || '';
+  const loginTarget = `${host.ssh_user ? host.ssh_user + '@' : ''}${activeAddr}${host.ssh_port && host.ssh_port !== 22 ? ':' + host.ssh_port : ''}`;
 
-  let html = `
-    <div class="hero">
-      <div class="hero-top">
-        <div class="hero-title">
-          <span class="dot ${p.online ? 'on' : 'off'}" style="width:11px;height:11px;"></span>
-          <span>${esc(host.alias)}</span>
-          <span class="badge ${routeBadgeClass(rb)}">${esc(rb)}${p.latency_ms ? ' · ' + Math.round(p.latency_ms) + 'ms' : ''}</span>
-          ${p.sunshine_reachable
-            ? `<span class="badge ${p.sunshine_paired ? 'green' : 'amber'}">${p.sunshine_paired ? t('paired') : t('unpaired')}</span>`
-            : `<span class="badge">${t('sunshineOffline')}</span>`}
-        </div>
-        <div class="hero-actions">
-          <button class="btn primary" onclick="launchStreamNow('${esc(host.id)}')">▶ ${t('remoteDesktop')}</button>
-          <button class="btn" onclick="openTerminalNow('${esc(host.id)}')">⌘ ${t('terminal')}</button>
-          <button class="btn" onclick="openEncoderModal('${esc(host.id)}')">⚙ ${t('encoder')}</button>
-          <button class="btn" onclick="openPairModal('${esc(host.id)}')">🔑 ${t('pair')}</button>
-          ${host.device_id ? `<button class="btn" onclick="wakeHostNow('${esc(host.id)}')">⚡ ${t('wake')}</button>` : ''}
-          <button class="btn sm" onclick="togglePinHost('${esc(host.id)}')">${host.pinned ? '★' : '☆'}</button>
-          <button class="btn sm" onclick="openHostEditor('${esc(host.id)}')">✎</button>
-          <button class="btn sm" onclick="probeSelected()">↻</button>
+  let html = `<div class="detail-wrap">
+    <!-- Hero Header (1:1 HostDetailView.swift) -->
+    <div class="host-header">
+      <div class="host-id-block">
+        ${hostAvatarHtml(host, 'lg')}
+        <div class="host-id-meta">
+          <div class="host-alias-row">
+            <h1 class="host-alias-h1">${esc(host.alias)}</h1>
+          </div>
+          <div class="host-target-row">${ICO.network} <span>${esc(loginTarget)}</span></div>
+          <div class="host-pills-row">
+            <span class="capsule ${p.online ? 'online' : 'offline'}">
+              <span class="dot md ${p.online ? 'on' : 'off'}"></span>
+              ${p.online ? 'Online' : 'Offline'}
+            </span>
+            <span class="capsule mono ${routeCapsuleClass(rb)}">${esc(rb)}</span>
+            ${p.latency_ms != null && p.online ? `<span class="rtt-chip">${ICO.bolt} ${Math.round(p.latency_ms)} ms</span>` : ''}
+            ${p.sunshine_reachable
+              ? `<span class="capsule ${p.sunshine_paired ? 'online' : 'relay'}">${p.sunshine_paired ? t('paired') : t('unpaired')}</span>`
+              : ''}
+          </div>
         </div>
       </div>
-      <div class="tabs">
-        <button class="tab-btn ${activeTab === 'overview' ? 'active' : ''}" onclick="switchTab('overview')">
-          ${t('tabOverview')}${m?.gpus?.length ? ` <span class="badge accent">${m.gpus.length} GPU</span>` : ''}
-        </button>
-        <button class="tab-btn ${activeTab === 'remote' ? 'active' : ''}" onclick="switchTab('remote')">
-          ${t('tabRemote')}
-        </button>
-        <button class="tab-btn ${activeTab === 'ops' ? 'active' : ''}" onclick="switchTab('ops')">
-          ${t('tabOps')}${activeFwdCnt > 0 ? ` <span class="badge green">${activeFwdCnt}</span>` : ''}
-        </button>
+
+      <div class="action-bar">
+        <button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
+        <button class="btn" onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${t('remoteDesktop')}</button>
+        ${host.device_id ? `<button class="btn" onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${t('wake')}</button>` : ''}
+        <button class="btn icon-only ${host.pinned ? 'pinned' : ''}" onclick="togglePinHost('${esc(host.id)}')" title="Pin">${ICO.pin}</button>
+        <button class="btn icon-only" onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>
+        <button class="btn icon-only" onclick="openHostEditor('${esc(host.id)}')" title="Edit">${ICO.edit}</button>
       </div>
     </div>
-  `;
+
+    <!-- Framed 3-Tab Segmented Pill Bar (1:1 HostDetailView.swift) -->
+    <div class="tab-bar">
+      <button class="tab-pill ${activeTab === 'overview' ? 'active' : ''}" onclick="switchTab('overview')">
+        ${ICO.gauge} ${t('tabOverview')}
+      </button>
+      <button class="tab-pill ${activeTab === 'remote' ? 'active' : ''}" onclick="switchTab('remote')">
+        ${ICO.playDisplay} ${t('tabRemote')}
+        ${netBadge > 0 ? `<span class="tab-badge">${netBadge}</span>` : ''}
+      </button>
+      <button class="tab-pill ${activeTab === 'ops' ? 'active' : ''}" onclick="switchTab('ops')">
+        ${ICO.folder} ${t('tabOps')}
+      </button>
+    </div>`;
 
   if (bannerState) {
-    html += `<div class="banner ${bannerState.isErr ? 'err' : ''}">
+    const cls = bannerState.kind === 'err' ? 'err' : (bannerState.kind === 'info' ? 'info' : '');
+    html += `<div class="banner ${cls}">
       <span>${esc(bannerState.msg)}</span>
-      <button onclick="bannerState=null;renderMain();" style="color:inherit;font-weight:700;">✕</button>
+      <button onclick="bannerState=null;renderMain();" style="color:inherit;font-weight:700;padding:0 4px;">×</button>
     </div>`;
   }
 
-  html += `<div class="scroll-body">`;
   if (activeTab === 'overview') {
     html += renderOverviewTab(host, p, m);
   } else if (activeTab === 'remote') {
-    html += renderRemoteTab(host, p);
+    html += renderRemoteTab(host, p, fwds);
   } else {
-    html += renderOpsTab(host, p, fwds);
+    html += renderWorkspaceTab(host, p);
   }
+
   html += `</div>`;
   pane.innerHTML = html;
 }
 
-function pctClass(pct) { return pct >= 85 ? 'hot' : (pct >= 65 ? 'warn' : ''); }
-
 function renderOverviewTab(host, p, m) {
   if (!m) {
-    return `<div class="card">
-      <div class="card-title">${t('tabOverview')}</div>
-      <div class="muted" style="line-height:1.6;">${t('noMetrics')}</div>
-      ${p.last_error ? `<div class="mono" style="margin-top:8px;color:var(--amber);font-size:11.5px;">${esc(p.last_error)}</div>` : ''}
+    return `<div class="card card-pad">
+      <div style="font-weight:600;margin-bottom:6px;">${t('resUsage')}</div>
+      <div class="muted" style="font-size:12.5px;line-height:1.55;">${t('noMetrics')}</div>
+      ${p.last_error ? `<div class="mono" style="margin-top:8px;color:var(--warning);font-size:11.5px;">${esc(p.last_error)}</div>` : ''}
+    </div>` + renderInfoPanels(host, p, null);
+  }
+
+  const cpuFrac = (m.cpu_pct || 0) / 100;
+  const memFrac = m.mem_total_mb > 0 ? (m.mem_used_mb / m.mem_total_mb) : 0;
+  const diskFrac = (m.disk_pct || 0) / 100;
+  const load1 = parseFloat(m.load_1m) || 0;
+  const loadFrac = m.cpu_cores > 0 ? Math.min(1, load1 / m.cpu_cores) : 0;
+
+  let out = `
+    <div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('resUsage')}</span>
+          <span class="section-detail">${esc(m.os_name || '')}</span>
+        </div>
+      </div>
+      <div class="metric-grid">
+        <div class="metric-tile">
+          <div class="metric-tile-top"><span>CPU</span><span style="color:var(--cpu)">${ICO.cpu}</span></div>
+          <div class="metric-tile-val">${Math.round(m.cpu_pct || 0)}%</div>
+          ${meterBarHtml(cpuFrac, '#1a8a7a')}
+          <div class="metric-tile-sub">${m.cpu_cores} cores · load ${esc(m.load_1m)}</div>
+        </div>
+        <div class="metric-tile">
+          <div class="metric-tile-top"><span>Memory</span><span style="color:var(--memory)">${ICO.memory}</span></div>
+          <div class="metric-tile-val">${Math.round(memFrac * 100)}%</div>
+          ${meterBarHtml(memFrac, '#c77326')}
+          <div class="metric-tile-sub">${(m.mem_used_mb/1024).toFixed(1)} / ${(m.mem_total_mb/1024).toFixed(1)} GB</div>
+        </div>
+        <div class="metric-tile">
+          <div class="metric-tile-top"><span>Disk (/)</span><span style="color:var(--disk)">${ICO.drive}</span></div>
+          <div class="metric-tile-val">${Math.round(m.disk_pct || 0)}%</div>
+          ${meterBarHtml(diskFrac, '#2e6bb3')}
+          <div class="metric-tile-sub">${Math.max(0, m.disk_total_gb - m.disk_used_gb).toFixed(1)} GB free of ${m.disk_total_gb.toFixed(1)} GB</div>
+        </div>
+        <div class="metric-tile">
+          <div class="metric-tile-top"><span>Load</span><span style="color:var(--load)">${ICO.wave}</span></div>
+          <div class="metric-tile-val">${esc(m.load_1m)}</div>
+          ${meterBarHtml(loadFrac, '#ab4a4f')}
+          <div class="metric-tile-sub">5m ${esc(m.load_5m)} · 15m ${esc(m.load_15m)}</div>
+        </div>
+      </div>
+    </div>`;
+
+  // GPU Accelerators (1:1 GPURow)
+  if (m.gpus && m.gpus.length > 0) {
+    out += `<div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('gpuSection')}</span>
+          <span class="section-detail">${m.gpus.length} ${lang()==='zh'?'张设备':'device(s)'}</span>
+        </div>
+      </div>
+      <div class="card">
+        ${m.gpus.map(g => {
+          const vp = g.memory_total_mb > 0 ? (g.memory_used_mb / g.memory_total_mb) : 0;
+          const isAmd = (g.name || '').toLowerCase().includes('amd') || (g.name || '').toLowerCase().includes('radeon');
+          const barCol = isAmd ? '#c7473d' : '#1a8a7a';
+          return `<div class="gpu-row">
+            <div class="gpu-row-top">
+              <div class="gpu-name">
+                <span style="color:${barCol}">${ICO.cpu}</span>
+                <span>GPU ${g.index} · ${esc(g.name)}</span>
+                ${g.state === 'suspended' ? '<span class="capsule compact">Suspended</span>' : ''}
+              </div>
+              <div class="gpu-stats">
+                <span>${Math.round(g.utilization_pct || 0)}%</span>
+                <span>${(g.memory_used_mb/1024).toFixed(1)} / ${(g.memory_total_mb/1024).toFixed(1)} GB</span>
+                ${g.temperature_c != null ? `<span>${Math.round(g.temperature_c)}°C</span>` : ''}
+                ${g.power_watts != null ? `<span>${Math.round(g.power_watts)}W</span>` : ''}
+              </div>
+            </div>
+            ${meterBarHtml(vp, barCol)}
+          </div>`;
+        }).join('')}
+      </div>
     </div>`;
   }
-  const memPct = m.mem_total_mb > 0 ? (m.mem_used_mb / m.mem_total_mb * 100) : 0;
-  let out = `<div class="grid-4">
-    <div class="card">
-      <div class="muted" style="font-size:12px;">${t('cpu')} (${m.cpu_cores}C)</div>
-      <div class="metric-val">${m.cpu_pct.toFixed(1)}%</div>
-      <div class="metric-sub">Load ${m.load_1m} / ${m.load_5m} / ${m.load_15m}</div>
-      <div class="bar-bg"><div class="bar-fill ${pctClass(m.cpu_pct)}" style="width:${Math.min(100,m.cpu_pct)}%"></div></div>
-    </div>
-    <div class="card">
-      <div class="muted" style="font-size:12px;">${t('memory')}</div>
-      <div class="metric-val">${(m.mem_used_mb/1024).toFixed(1)} <span style="font-size:13px;color:var(--muted)">/ ${(m.mem_total_mb/1024).toFixed(1)} GB</span></div>
-      <div class="metric-sub">Swap ${(m.swap_used_mb/1024).toFixed(1)} / ${(m.swap_total_mb/1024).toFixed(1)} GB</div>
-      <div class="bar-bg"><div class="bar-fill ${pctClass(memPct)}" style="width:${Math.min(100,memPct)}%"></div></div>
-    </div>
-    <div class="card">
-      <div class="muted" style="font-size:12px;">${t('disk')}</div>
-      <div class="metric-val">${m.disk_pct.toFixed(0)}%</div>
-      <div class="metric-sub">${m.disk_used_gb.toFixed(1)} / ${m.disk_total_gb.toFixed(1)} GB</div>
-      <div class="bar-bg"><div class="bar-fill ${pctClass(m.disk_pct)}" style="width:${Math.min(100,m.disk_pct)}%"></div></div>
-    </div>
-    <div class="card">
-      <div class="muted" style="font-size:12px;">${t('uptime')}</div>
-      <div class="metric-val" style="font-size:17px;margin-top:4px;">${esc(m.uptime_text || '—')}</div>
-      <div class="metric-sub">${esc(m.os_name)} · ${esc(m.arch)}</div>
-      <div class="metric-sub mono">${esc(m.kernel)}</div>
-    </div>
-  </div>`;
 
-  // GPUs
-  if (m.gpus && m.gpus.length > 0) {
-    out += `<div class="card"><div class="card-title"><span>${t('gpuSection')}</span><span class="badge accent">${m.gpus.length}</span></div>`;
-    for (const g of m.gpus) {
-      const vp = g.memory_total_mb > 0 ? (g.memory_used_mb / g.memory_total_mb * 100) : 0;
-      out += `<div class="row-item" style="flex-direction:column;align-items:stretch;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <div><strong>GPU ${g.index}</strong> · ${esc(g.name)} ${g.state === 'suspended' ? '<span class="badge">Suspended</span>' : ''}</div>
-          <div class="mono" style="font-size:12px;">
-            ${g.utilization_pct.toFixed(0)}% · ${(g.memory_used_mb/1024).toFixed(1)}/${(g.memory_total_mb/1024).toFixed(1)} GB
-            ${g.temperature_c != null ? ` · ${g.temperature_c.toFixed(0)}°C` : ''}
-            ${g.power_watts != null ? ` · ${g.power_watts.toFixed(0)}W` : ''}
-          </div>
-        </div>
-        <div class="bar-bg"><div class="bar-fill ${pctClass(vp)}" style="width:${Math.min(100,vp)}%"></div></div>
-      </div>`;
-    }
-    out += `</div>`;
-  }
-
-  // Slurm
+  // Slurm Cluster
   if (m.slurm_nodes && m.slurm_nodes.length > 0) {
+    const idleCnt = m.slurm_nodes.filter(n => n.state.toLowerCase().includes('idle')).length;
+    const allocCnt = m.slurm_nodes.filter(n => n.state.toLowerCase().includes('alloc')).length;
+    const mixCnt = m.slurm_nodes.filter(n => n.state.toLowerCase().includes('mix')).length;
     const filtered = m.slurm_nodes.filter(n => {
       const st = n.state.toLowerCase();
       if (slurmFilter === 'idle') return st.includes('idle');
@@ -590,208 +1043,293 @@ function renderOverviewTab(host, p, m) {
       if (slurmFilter === 'full') return st.includes('alloc');
       return true;
     });
-    out += `<div class="card">
-      <div class="card-title">
-        <span>${t('slurmSection')} (${filtered.length}/${m.slurm_nodes.length})</span>
-        <div style="display:flex;gap:4px;">
-          ${['all','idle','partial','full'].map(f => `<button class="btn sm ${slurmFilter===f?'primary':''}" onclick="slurmFilter='${f}';renderMain();">${f.toUpperCase()}</button>`).join('')}
+    out += `<div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('slurmSection')}</span>
+          <span class="section-detail">${m.slurm_nodes.length} nodes · ${idleCnt} idle · ${allocCnt + mixCnt} occupied</span>
+        </div>
+        <div class="seg-picker">
+          ${[['idle',`Idle ${idleCnt}`],['partial',`Mix ${mixCnt}`],['full',`Alloc ${allocCnt}`],['all',`All ${m.slurm_nodes.length}`]].map(([k,lbl]) =>
+            `<button class="${slurmFilter===k?'active':''}" onclick="slurmFilter='${k}';renderMain();">${lbl}</button>`
+          ).join('')}
         </div>
       </div>
-      <table><thead><tr><th>Node</th><th>Partition</th><th>State</th><th>CPU</th><th>GRES</th></tr></thead><tbody>
-        ${filtered.slice(0, 24).map(n => `<tr>
-          <td class="mono">${esc(n.name)}</td>
-          <td>${esc(n.partition)}</td>
-          <td><span class="badge ${n.state.includes('idle')?'green':n.state.includes('mix')?'amber':'blue'}">${esc(n.state)}</span></td>
-          <td class="mono">${n.cpus_alloc}/${n.cpus_total}</td>
-          <td class="mono muted">${esc(n.gres)}</td>
-        </tr>`).join('')}
-      </tbody></table>
+      <div class="card" style="overflow-x:auto;">
+        <table class="nd-table">
+          <thead><tr><th>Node</th><th>State</th><th class="num">CPUs</th><th>GRES</th><th>Partition</th></tr></thead>
+          <tbody>
+            ${filtered.slice(0, 24).map(n => {
+              const st = n.state.toLowerCase();
+              const cls = st.includes('idle') ? 'online' : (st.includes('mix') ? 'relay' : 'offline');
+              return `<tr>
+                <td class="mono">${esc(n.name)}</td>
+                <td><span class="capsule compact ${cls}">${esc(n.state)}</span></td>
+                <td class="num">${n.cpus_alloc}/${n.cpus_total}</td>
+                <td class="mono muted">${esc(n.gres || '—')}</td>
+                <td class="muted">${esc(n.partition)}</td>
+              </tr>`;
+            }).join('') || `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px;">No nodes match filter</td></tr>`}
+          </tbody>
+        </table>
+      </div>
     </div>`;
   }
 
-  // Top 5 processes
+  // Top Processes (1:1 HostDetailView.swift line 667)
   if (m.top_processes && m.top_processes.length > 0) {
-    out += `<div class="card">
-      <div class="card-title">${t('procSection')}</div>
-      <table><thead><tr><th>PID</th><th>User</th><th>CPU</th><th>MEM</th><th>Command</th></tr></thead><tbody>
-        ${m.top_processes.map(pr => `<tr>
-          <td class="mono">${pr.pid}</td>
-          <td>${esc(pr.user)}</td>
-          <td class="mono">${pr.cpu_pct.toFixed(1)}%</td>
-          <td class="mono">${pr.mem_pct.toFixed(1)}%</td>
-          <td class="cmd-cell" title="${esc(pr.command)}">${esc(pr.command)}</td>
-        </tr>`).join('')}
-      </tbody></table>
+    out += `<div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('procSection')}</span>
+          <span class="section-detail">${t('sortedByCpu')}</span>
+        </div>
+      </div>
+      <div class="card">
+        <table class="nd-table">
+          <thead><tr><th>${lang()==='zh'?'进程与参数':'Command & Arguments'}</th><th class="num" style="width:72px;">CPU</th><th class="num" style="width:72px;">${lang()==='zh'?'内存':'Memory'}</th></tr></thead>
+          <tbody>
+            ${m.top_processes.map(pr => `<tr>
+              <td class="cmd-cell" title="${esc(pr.command)}">${esc(pr.command)}</td>
+              <td class="num" style="color:${pr.cpu_pct > 50 ? 'var(--load)' : 'var(--text)'}">${pr.cpu_pct.toFixed(1)}%</td>
+              <td class="num muted">${pr.mem_pct.toFixed(1)}%</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
     </div>`;
   }
+
+  out += renderInfoPanels(host, p, m);
   return out;
 }
 
-function renderRemoteTab(host, p) {
-  const apps = p.sunshine_apps || [];
-  return `<div class="grid-2">
+function renderInfoPanels(host, p, m) {
+  const addr = p.active_address || host.virtual_ip || host.hostname || '—';
+  return `<div class="info-grid">
     <div class="card">
-      <div class="card-title">${t('streamQuality')}</div>
-      <div class="form-row">
-        <span>${t('resolution')}</span>
-        <select onchange="updateHostPref('${esc(host.id)}',{resolution:this.value})">
-          ${['720p','1080p','1440p','4k','native'].map(v => `<option value="${v}" ${host.resolution===v?'selected':''}>${v.toUpperCase()}</option>`).join('')}
-        </select>
-      </div>
-      <div class="form-row">
-        <span>${t('refreshRate')}</span>
-        <select onchange="updateHostPref('${esc(host.id)}',{fps:Number(this.value)})">
-          ${[30,60,120,144,165].map(v => `<option value="${v}" ${host.fps===v?'selected':''}>${v} Hz</option>`).join('')}
-        </select>
-      </div>
-      <div class="form-row">
-        <span>${t('codec')}</span>
-        <select onchange="updateHostPref('${esc(host.id)}',{codec:this.value})">
-          ${[['auto','Auto'],['hevc','HEVC (H.265)'],['h264','H.264'],['av1','AV1']].map(([v,l]) => `<option value="${v}" ${host.codec===v?'selected':''}>${l}</option>`).join('')}
-        </select>
-      </div>
-      <div class="form-row">
-        <span>${t('hwaccel')}</span>
-        <select onchange="updateHostPref('${esc(host.id)}',{hwaccel:this.value})">
-          ${[['auto','Auto (D3D11VA / DXVA2 / CUDA)'],['d3d11va','D3D11VA'],['dxva2','DXVA2'],['cuda','NVIDIA CUDA / NVDEC'],['none','Software CPU']].map(([v,l]) => `<option value="${v}" ${host.hwaccel===v?'selected':''}>${l}</option>`).join('')}
-        </select>
-      </div>
-      <div class="form-row">
-        <span>${t('bitrate')}</span>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <label style="font-size:12px;"><input type="checkbox" ${host.auto_bitrate?'checked':''} onchange="updateHostPref('${esc(host.id)}',{auto_bitrate:this.checked})"> ${t('auto')}</label>
-          ${!host.auto_bitrate ? `<input type="number" class="input mono" style="width:84px" min="2" max="100" value="${Math.round(host.custom_bitrate_kbps/1000)}" onchange="updateHostPref('${esc(host.id)}',{custom_bitrate_kbps:Number(this.value)*1000})"> <span class="muted">Mbps</span>` : ''}
-        </div>
-      </div>
-      <div class="form-row">
-        <span>${t('clipboardSync')}</span>
-        <input type="checkbox" ${host.clipboard_sync?'checked':''} onchange="updateHostPref('${esc(host.id)}',{clipboard_sync:this.checked})" />
-      </div>
-      <div class="form-row">
-        <span>${t('privacyScreen')}</span>
-        <input type="checkbox" ${host.privacy_screen?'checked':''} onchange="updateHostPref('${esc(host.id)}',{privacy_screen:this.checked})" />
-      </div>
-      <div style="margin-top:12px;display:flex;gap:8px;">
-        <button class="btn primary" style="flex:1;justify-content:center;" onclick="launchStreamNow('${esc(host.id)}')">▶ ${t('launchDesktop')}</button>
-      </div>
+      <div class="info-panel-title">${t('connInfo')}</div>
+      <div class="info-kv"><span class="info-k">Alias</span><span class="info-v mono">${esc(host.alias)}</span></div>
+      <div class="info-kv"><span class="info-k">Host</span><span class="info-v mono">${esc(addr)}</span></div>
+      <div class="info-kv"><span class="info-k">Mesh IP</span><span class="info-v mono">${esc(host.virtual_ip || '—')}</span></div>
+      <div class="info-kv"><span class="info-k">User</span><span class="info-v mono">${esc(host.ssh_user || 'Default')}</span></div>
+      <div class="info-kv"><span class="info-k">SSH Port</span><span class="info-v mono">${host.ssh_port || 22}</span></div>
+      <div class="info-kv"><span class="info-k">Identity</span><span class="info-v mono">${esc(host.identity_file || 'Default key')}</span></div>
+      <div class="info-kv"><span class="info-k">Sunshine</span><span class="info-v mono">${host.http_port} / ${host.https_port}</span></div>
     </div>
-
-    <div style="display:flex;flex-direction:column;gap:12px;">
-      <div class="card">
-        <div class="card-title">${t('pairAndEncoder')}</div>
-        <div class="form-row">
-          <span>Sunshine</span>
-          <span class="badge ${p.sunshine_reachable?'green':'red'}">${p.sunshine_reachable ? t('sunshineOnline') : t('sunshineOffline')}</span>
-        </div>
-        <div class="form-row">
-          <span>${t('pair')}</span>
-          <span class="badge ${p.sunshine_paired?'green':'amber'}">${p.sunshine_paired ? t('paired') : t('unpaired')}</span>
-        </div>
-        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-          <button class="btn" onclick="openPairModal('${esc(host.id)}')">🔑 ${t('sshPairBtn')}</button>
-          <button class="btn" onclick="openEncoderModal('${esc(host.id)}')">⚙ ${t('encoderBtn')}</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">${t('networkInfo')}</div>
-        <div class="form-row"><span class="muted">Active</span><span class="mono">${esc(p.active_address || host.primary_address || host.hostname)}</span></div>
-        <div class="form-row"><span class="muted">Mesh IP</span><span class="mono">${esc(host.virtual_ip || '—')}</span></div>
-        <div class="form-row"><span class="muted">LAN / HostName</span><span class="mono">${esc(host.lan_ip || host.hostname || '—')}</span></div>
-        <div class="form-row"><span class="muted">SSH</span><span class="mono">${esc(host.ssh_user ? `${host.ssh_user}@` : '')}${esc(p.active_address || host.hostname)}:${host.ssh_port}</span></div>
-        <div class="form-row"><span class="muted">Sunshine Ports</span><span class="mono">${host.http_port} / ${host.https_port}</span></div>
-      </div>
-
-      ${apps.length > 0 ? `<div class="card">
-        <div class="card-title">${t('remoteApps')}</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          ${apps.map(a => `<button class="btn sm" onclick="launchStreamNow('${esc(host.id)}','${esc(a.title)}')">▶ ${esc(a.title)}</button>`).join('')}
-        </div>
-      </div>` : ''}
+    <div class="card">
+      <div class="info-panel-title">${t('sysInfo')}</div>
+      <div class="info-kv"><span class="info-k">OS</span><span class="info-v">${esc(m?.os_name || host.platform || '—')}</span></div>
+      <div class="info-kv"><span class="info-k">Kernel</span><span class="info-v mono">${esc(m?.kernel || '—')}</span></div>
+      <div class="info-kv"><span class="info-k">Arch</span><span class="info-v mono">${esc(m?.arch || '—')}</span></div>
+      <div class="info-kv"><span class="info-k">Uptime</span><span class="info-v">${esc(m?.uptime_text || '—')}</span></div>
+      <div class="info-kv"><span class="info-k">Swap</span><span class="info-v">${m && m.swap_total_mb > 0 ? `${(m.swap_used_mb/1024).toFixed(1)} / ${(m.swap_total_mb/1024).toFixed(1)} GB` : 'Disabled'}</span></div>
+      <div class="info-kv"><span class="info-k">RTT</span><span class="info-v mono">${p.latency_ms != null ? Math.round(p.latency_ms) + ' ms' : '--'}</span></div>
     </div>
   </div>`;
 }
 
-function renderOpsTab(host, p, fwds) {
+// Tab 2: Desktop & Network (1:1 RemoteDesktopSectionView.swift + PortForwardSectionView.swift)
+function renderRemoteTab(host, p, fwds) {
+  const apps = p.sunshine_apps || [];
+  const addr = p.active_address || host.virtual_ip || host.hostname;
+  const estMbps = host.auto_bitrate ? recommendedMbps(host.resolution, host.fps) : Math.round((host.custom_bitrate_kbps || 20000) / 1000);
+
+  return `
+    <div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('remoteDesktop')}</span>
+          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : t('notPairedYet')}</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn sm" onclick="openPairModal('${esc(host.id)}')">${ICO.key} ${t('sshPairBtn')}</button>
+          <button class="btn sm" onclick="openEncoderModal('${esc(host.id)}')">${ICO.sliders} ${t('hostSettings')}</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="rd-top">
+          <div class="rd-sun-badge">${ICO.sun}</div>
+          <div style="flex:1;min-width:140px;">
+            <div style="display:flex;align-items:center;gap:7px;">
+              <span style="font-size:13.5px;font-weight:600;">${esc(host.alias)}</span>
+              ${p.sunshine_paired
+                ? `<span class="capsule compact online">${t('readyPill')}</span>`
+                : `<span class="capsule compact ${p.sunshine_reachable?'relay':'offline'}">${p.sunshine_reachable ? t('unpaired') : t('sunshineOffline')}</span>`}
+            </div>
+            <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(addr)}:${host.http_port}</div>
+          </div>
+          <div style="display:flex;gap:7px;">
+            ${!p.sunshine_paired ? `<button class="btn" onclick="openPairModal('${esc(host.id)}')">${ICO.key} ${t('pair')}</button>` : ''}
+            <button class="btn prominent" onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${t('streamDesktop')}</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- 1:1 macOS Segmented Resolution & FPS Pickers + Mbps -->
+        <div class="rd-controls">
+          <div class="rd-seg-group">
+            <span class="rd-seg-label">${t('resolution')}</span>
+            <div class="seg-picker">
+              ${[['720p','720p'],['1080p','1080p'],['1440p','1440p'],['4k','4K'],['native','Native']].map(([v,lbl]) =>
+                `<button class="${host.resolution===v?'active':''}" onclick="updateHostPref('${esc(host.id)}',{resolution:'${v}'})">${lbl}</button>`
+              ).join('')}
+            </div>
+          </div>
+
+          <div class="rd-seg-group">
+            <span class="rd-seg-label">${t('refreshRate')}</span>
+            <div class="seg-picker">
+              ${[30,60,120,144,165].map(v =>
+                `<button class="${host.fps===v?'active':''}" onclick="updateHostPref('${esc(host.id)}',{fps:${v}})">${v}Hz</button>`
+              ).join('')}
+            </div>
+          </div>
+
+          <div style="flex:1"></div>
+          <span class="mono muted" style="font-size:11px;">${estMbps} Mbps</span>
+        </div>
+
+        <div class="rd-extra">
+          <label style="display:inline-flex;align-items:center;gap:6px;">
+            <span class="muted">${t('codec')}</span>
+            <select onchange="updateHostPref('${esc(host.id)}',{codec:this.value})">
+              ${[['auto','Auto'],['hevc','HEVC'],['h264','H.264'],['av1','AV1']].map(([v,l]) => `<option value="${v}" ${host.codec===v?'selected':''}>${l}</option>`).join('')}
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;">
+            <span class="muted">${t('hwaccel')}</span>
+            <select onchange="updateHostPref('${esc(host.id)}',{hwaccel:this.value})">
+              ${[['auto','Auto (D3D11VA/DXVA2/CUDA)'],['d3d11va','D3D11VA'],['dxva2','DXVA2'],['cuda','CUDA'],['none','Software']].map(([v,l]) => `<option value="${v}" ${host.hwaccel===v?'selected':''}>${l}</option>`).join('')}
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" ${host.auto_bitrate?'checked':''} onchange="updateHostPref('${esc(host.id)}',{auto_bitrate:this.checked})" />
+            <span>${t('auto')} ${t('bitrate')}</span>
+          </label>
+          ${!host.auto_bitrate ? `<input type="number" class="input mono" style="width:68px" min="2" max="100" value="${Math.round(host.custom_bitrate_kbps/1000)}" onchange="updateHostPref('${esc(host.id)}',{custom_bitrate_kbps:Number(this.value)*1000})" />` : ''}
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" ${host.clipboard_sync?'checked':''} onchange="updateHostPref('${esc(host.id)}',{clipboard_sync:this.checked})" />
+            <span>${t('clipboardSync')}</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" ${host.privacy_screen?'checked':''} onchange="updateHostPref('${esc(host.id)}',{privacy_screen:this.checked})" />
+            <span>${t('privacyScreen')}</span>
+          </label>
+        </div>
+
+        ${apps.length > 0 ? `<div class="rd-extra" style="gap:7px;">
+          <span class="muted">${t('remoteApps')}:</span>
+          ${apps.map(a => `<button class="btn sm" onclick="launchStreamNow('${esc(host.id)}','${esc(a.title)}')">${ICO.playDisplay} ${esc(a.title)}</button>`).join('')}
+        </div>` : ''}
+      </div>
+    </div>
+
+    <!-- Port Forwards Section (1:1 PortForwardSectionView.swift) -->
+    <div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('portForwardsTitle')}</span>
+          <span class="section-detail">${fwds.length} rules</span>
+        </div>
+        <button class="btn sm prominent" onclick="openForwardModal('${esc(host.id)}')">${ICO.plus} ${t('addForward')}</button>
+      </div>
+      <div class="card">
+        ${fwds.length === 0
+          ? `<div class="muted" style="padding:14px 16px;font-size:12px;">Jupyter (8888), TensorBoard (6006), WebUI (7860), SOCKS5 (1080)...</div>`
+          : fwds.map(f => {
+              const on = S.active_forward_ids.includes(f.id);
+              const desc = f.direction === 'socks' ? `-D 127.0.0.1:${f.local_port}`
+                : (f.direction === 'remote' ? `-R :${f.remote_port} -> :${f.local_port}` : `-L 127.0.0.1:${f.local_port} -> ${f.remote_host}:${f.remote_port}`);
+              return `<div class="row-item">
+                <div>
+                  <div style="font-weight:600;display:flex;align-items:center;gap:6px;">
+                    <span>${esc(f.name)}</span>
+                    ${on ? '<span class="capsule compact online">Active</span>' : ''}
+                  </div>
+                  <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(desc)}</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  ${on && f.direction === 'local' ? `<button class="btn sm" onclick="openUrl('http://127.0.0.1:${f.local_port}')">Open</button>` : ''}
+                  <button class="btn sm ${on?'danger':'prominent'}" onclick="toggleForward('${esc(f.id)}')">${on ? 'Stop' : 'Start'}</button>
+                  <button class="btn sm" onclick="deleteForward('${esc(f.id)}')">×</button>
+                </div>
+              </div>`;
+            }).join('')}
+      </div>
+    </div>`;
+}
+
+// Tab 3: Workspace (VS Code + SMB + SFTP)
+function renderWorkspaceTab(host, p) {
   const defaultPath = (host.recent_vscode_paths && host.recent_vscode_paths[0]) || '/home';
   const addr = p.active_address || host.virtual_ip || host.hostname;
-  return `<div class="grid-2">
-    <div class="card">
-      <div class="card-title">${t('vscodeTitle')}</div>
-      <div style="display:flex;gap:8px;">
-        <input class="input mono" id="vscodePathInput" style="flex:1" value="${esc(defaultPath)}" placeholder="/home/user/project" />
-        <button class="btn primary" onclick="openVscodeNow('${esc(host.id)}')">${t('openVscode')}</button>
+  return `
+    <div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('vscodeTitle')}</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn sm" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
+          <button class="btn sm" onclick="openSmbNow('${esc(addr)}')">${ICO.folder} SMB (\\\\${esc(addr)})</button>
+        </div>
       </div>
-      ${(host.recent_vscode_paths||[]).length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-        ${host.recent_vscode_paths.map(rp => `<button class="btn sm mono" onclick="openVscodeNow('${esc(host.id)}','${esc(rp)}')">${esc(rp)}</button>`).join('')}
-      </div>` : ''}
-      <div style="display:flex;gap:8px;margin-top:12px;">
-        <button class="btn sm" onclick="openTerminalNow('${esc(host.id)}')">⌘ ${t('terminal')}</button>
-        <button class="btn sm" onclick="openSmbNow('${esc(addr)}')">📁 SMB (\\\\${esc(addr)})</button>
+      <div class="card card-pad">
+        <div style="display:flex;gap:8px;">
+          <input class="input mono" id="vscodePathInput" style="flex:1" value="${esc(defaultPath)}" placeholder="/home/user/project" />
+          <button class="btn prominent" onclick="openVscodeNow('${esc(host.id)}')">${t('openVscode')}</button>
+        </div>
+        ${(host.recent_vscode_paths||[]).length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
+          ${host.recent_vscode_paths.map(rp => `<button class="btn sm mono" onclick="openVscodeNow('${esc(host.id)}','${esc(rp)}')">${esc(rp)}</button>`).join('')}
+        </div>` : ''}
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">
-        <span>${t('portForwardsTitle')}</span>
-        <button class="btn sm primary" onclick="openForwardModal('${esc(host.id)}')">＋ ${t('addForward')}</button>
+    <div class="section-block">
+      <div class="section-hdr">
+        <div class="section-title-group">
+          <span class="section-title">${t('sftpTitle')}</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <input class="input mono" id="sftpPathInput" style="width:240px" value="${esc(sftpState.cwd)}" />
+          <button class="btn sm" onclick="loadSftp('${esc(host.id)}', document.getElementById('sftpPathInput').value)">Go</button>
+          <button class="btn sm" onclick="sftpGoUp('${esc(host.id)}')">${t('upDir')}</button>
+          <button class="btn sm" onclick="sftpMkdirPrompt('${esc(host.id)}')">${ICO.plus} ${t('mkdir')}</button>
+          <label class="btn sm prominent" style="margin:0;cursor:pointer;">${t('upload')}<input type="file" style="display:none" onchange="sftpUploadFile('${esc(host.id)}', this.files[0])" /></label>
+        </div>
       </div>
-      ${fwds.length === 0 ? `<div class="muted" style="font-size:12px;">Jupyter (8888), TensorBoard (6006), WebUI (7860), SOCKS5 (1080)...</div>` :
-        fwds.map(f => {
-          const on = S.active_forward_ids.includes(f.id);
-          const desc = f.direction === 'socks' ? `-D 127.0.0.1:${f.local_port}`
-            : (f.direction === 'remote' ? `-R :${f.remote_port} → :${f.local_port}` : `-L 127.0.0.1:${f.local_port} → ${f.remote_host}:${f.remote_port}`);
-          return `<div class="row-item">
-            <div>
-              <div style="font-weight:600">${esc(f.name)} ${on ? '<span class="badge green">ON</span>' : ''}</div>
-              <div class="mono muted" style="font-size:11.5px;">${esc(desc)}</div>
-            </div>
-            <div style="display:flex;gap:6px;">
-              ${on && f.direction === 'local' ? `<button class="btn sm" onclick="openUrl('http://127.0.0.1:${f.local_port}')">↗</button>` : ''}
-              <button class="btn sm ${on?'danger':'primary'}" onclick="toggleForward('${esc(f.id)}')">${on ? 'Stop' : 'Start'}</button>
-              <button class="btn sm" onclick="deleteForward('${esc(f.id)}')">✕</button>
-            </div>
-          </div>`;
-        }).join('')}
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-title">
-      <span>${t('sftpTitle')}</span>
-      <div style="display:flex;gap:6px;align-items:center;">
-        <input class="input mono" id="sftpPathInput" style="width:280px" value="${esc(sftpState.cwd)}" />
-        <button class="btn sm" onclick="loadSftp('${esc(host.id)}', document.getElementById('sftpPathInput').value)">Go</button>
-        <button class="btn sm" onclick="sftpGoUp('${esc(host.id)}')">↑ ${t('upDir')}</button>
-        <button class="btn sm" onclick="sftpMkdirPrompt('${esc(host.id)}')">＋ ${t('mkdir')}</button>
-        <label class="btn sm primary" style="margin:0;">⬆ ${t('upload')}<input type="file" style="display:none" onchange="sftpUploadFile('${esc(host.id)}', this.files[0])" /></label>
+      <div class="card">
+        ${sftpState.loading ? `<div class="muted" style="padding:16px;">Loading...</div>` :
+          (sftpState.hostId !== host.id || sftpState.entries.length === 0
+            ? `<div style="padding:16px;"><button class="btn sm" onclick="loadSftp('${esc(host.id)}', '~')">${ICO.folder} Browse Remote Files</button></div>`
+            : `<table class="nd-table"><thead><tr><th>Name</th><th class="num" style="width:110px;">Size</th><th style="width:120px;text-align:right;">Action</th></tr></thead><tbody>
+                ${sftpState.entries.map(e => `<tr>
+                  <td class="mono" style="cursor:${e.is_dir?'pointer':'default'};display:flex;align-items:center;gap:7px;" onclick="${e.is_dir ? `loadSftp('${esc(host.id)}','${esc(e.path)}')` : ''}">
+                    <span style="color:${e.is_dir?'var(--accent)':'var(--secondary)'}">${e.is_dir ? ICO.folder : ICO.file}</span>
+                    <span>${esc(e.name)}</span>
+                  </td>
+                  <td class="num muted">${e.is_dir ? '—' : formatBytes(e.size)}</td>
+                  <td style="text-align:right;">
+                    ${!e.is_dir ? `<button class="btn sm" onclick="sftpDownload('${esc(host.id)}','${esc(e.path)}')">Download</button> ` : ''}
+                    <button class="btn sm danger" onclick="sftpDelete('${esc(host.id)}','${esc(e.path)}')">×</button>
+                  </td>
+                </tr>`).join('')}
+              </tbody></table>`)}
       </div>
-    </div>
-    ${sftpState.loading ? `<div class="muted">Loading...</div>` :
-      (sftpState.hostId !== host.id || sftpState.entries.length === 0
-        ? `<button class="btn sm" onclick="loadSftp('${esc(host.id)}', '~')">📂 Browse Remote Files</button>`
-        : `<table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody>
-            ${sftpState.entries.map(e => `<tr>
-              <td class="mono" style="cursor:pointer;" onclick="${e.is_dir ? `loadSftp('${esc(host.id)}','${esc(e.path)}')` : ''}">${e.is_dir ? '📁 ' : '📄 '}${esc(e.name)}</td>
-              <td class="mono muted">${e.is_dir ? '—' : formatBytes(e.size)}</td>
-              <td style="display:flex;gap:6px;">
-                ${!e.is_dir ? `<button class="btn sm" onclick="sftpDownload('${esc(host.id)}','${esc(e.path)}')">⬇</button>` : ''}
-                <button class="btn sm danger" onclick="sftpDelete('${esc(host.id)}','${esc(e.path)}')">✕</button>
-              </td>
-            </tr>`).join('')}
-          </tbody></table>`)}
-  </div>`;
+    </div>`;
 }
 
 function formatBytes(n) {
   if (n < 1024) return `${n} B`;
-  if (n < 1024*1024) return `${(n/1024).toFixed(1)} KB`;
-  if (n < 1024*1024*1024) return `${(n/1048576).toFixed(1)} MB`;
+  if (n < 1048576) return `${(n/1024).toFixed(1)} KB`;
+  if (n < 1073741824) return `${(n/1048576).toFixed(1)} MB`;
   return `${(n/1073741824).toFixed(2)} GB`;
 }
 
 // ---- Actions ----
-
 function switchTab(tab) {
   activeTab = tab;
   renderMain();
@@ -799,75 +1337,55 @@ function switchTab(tab) {
     loadSftp(selectedHostId, '~');
   }
 }
-
 async function probeSelected() {
   if (!selectedHostId) return;
-  try {
-    await api('/api/probe', { host_id: selectedHostId });
-    renderSidebar(); renderMain();
-  } catch (e) { showBanner(e.message, true); }
+  try { await api('/api/probe', { host_id: selectedHostId }); renderSidebar(); renderMain(); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function probeAll() {
-  try {
-    await api('/api/probe_all', {});
-    renderSidebar(); renderMain();
-  } catch (e) { showBanner(e.message, true); }
+  try { await api('/api/probe_all', {}); renderSidebar(); renderMain(); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function updateHostPref(hostId, patch) {
-  try {
-    await api('/api/hosts/prefs', { host_id: hostId, ...patch });
-    renderMain();
-  } catch (e) { showBanner(e.message, true); }
+  try { await api('/api/hosts/prefs', { host_id: hostId, ...patch }); renderMain(); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function togglePinHost(hostId) {
   await api('/api/hosts/pin', { host_id: hostId });
   renderSidebar(); renderMain();
 }
-
 async function launchStreamNow(hostId, appTitle = null) {
   try {
     const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle });
-    showBanner(res.message || 'Started stream');
-  } catch (e) { showBanner(e.message, true); }
+    showBanner(res.message || 'Started stream', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function wakeHostNow(hostId) {
   try {
     const res = await api('/api/host/wake', { host_id: hostId });
-    showBanner(res.message || 'Wake sent');
+    showBanner(res.message || 'Wake sent', 'info');
     setTimeout(probeSelected, 1500);
-  } catch (e) { showBanner(e.message, true); }
+  } catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function openTerminalNow(hostId) {
   try { await api('/api/ops/terminal', { host_id: hostId }); }
-  catch (e) { showBanner(e.message, true); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function openVscodeNow(hostId, pathOverride = null) {
   const rp = pathOverride ?? (document.getElementById('vscodePathInput')?.value || '/home');
-  try {
-    await api('/api/ops/vscode', { host_id: hostId, remote_path: rp });
-    renderMain();
-  } catch (e) { showBanner(e.message, true); }
+  try { await api('/api/ops/vscode', { host_id: hostId, remote_path: rp }); renderMain(); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 function openUrl(url) { api('/api/ops/open_url', { url }).catch(()=>{}); }
 function openSmbNow(addr) { api('/api/ops/explorer', { path: `\\\\${addr}` }).catch(()=>{}); }
-
 async function toggleForward(id) {
   try { await api('/api/forwards/toggle', { id }); renderMain(); }
-  catch (e) { showBanner(e.message, true); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function deleteForward(id) {
   await api('/api/forwards/delete', { id });
   renderMain();
 }
-
 async function loadSftp(hostId, path) {
   sftpState = { hostId, cwd: path, entries: [], loading: true };
   renderMain();
@@ -875,69 +1393,55 @@ async function loadSftp(hostId, path) {
     const res = await api('/api/sftp/list', { host_id: hostId, path });
     sftpState = { hostId, cwd: res.cwd, entries: res.entries, loading: false };
     renderMain();
-  } catch (e) {
-    sftpState.loading = false;
-    showBanner(e.message, true);
-  }
+  } catch (e) { sftpState.loading = false; showBanner(e.message, 'err'); }
 }
-
 function sftpGoUp(hostId) {
   const cur = sftpState.cwd || '/';
   const parent = cur.replace(/\/+$/, '').split('/').slice(0, -1).join('/') || '/';
   loadSftp(hostId, parent);
 }
-
 async function sftpMkdirPrompt(hostId) {
   const name = prompt(t('mkdir'));
   if (!name) return;
   const full = sftpState.cwd.endsWith('/') ? sftpState.cwd + name : sftpState.cwd + '/' + name;
   try { await api('/api/sftp/mkdir', { host_id: hostId, path: full }); loadSftp(hostId, sftpState.cwd); }
-  catch (e) { showBanner(e.message, true); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function sftpDelete(hostId, path) {
   if (!confirm(`Delete ${path}?`)) return;
   try { await api('/api/sftp/delete', { host_id: hostId, path }); loadSftp(hostId, sftpState.cwd); }
-  catch (e) { showBanner(e.message, true); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function sftpDownload(hostId, path) {
-  try {
-    const res = await api('/api/sftp/download', { host_id: hostId, path });
-    showBanner(`Saved: ${res.local_path}`);
-  } catch (e) { showBanner(e.message, true); }
+  try { const res = await api('/api/sftp/download', { host_id: hostId, path }); showBanner(`Saved: ${res.local_path}`); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
 async function sftpUploadFile(hostId, file) {
   if (!file) return;
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const b64 = btoa(bin);
   try {
-    const res = await api('/api/sftp/upload', { host_id: hostId, dir: sftpState.cwd, filename: file.name, data_base64: b64 });
+    const res = await api('/api/sftp/upload', { host_id: hostId, dir: sftpState.cwd, filename: file.name, data_base64: btoa(bin) });
     showBanner(`Uploaded: ${res.remote_path}`);
     loadSftp(hostId, sftpState.cwd);
-  } catch (e) { showBanner(e.message, true); }
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 
 // ---- Modals ----
-
 function openModal(html) {
   document.getElementById('modalBox').innerHTML = html;
   document.getElementById('modalBackdrop').classList.add('open');
 }
-function closeModal() {
-  document.getElementById('modalBackdrop').classList.remove('open');
-}
+function closeModal() { document.getElementById('modalBackdrop').classList.remove('open'); }
 document.getElementById('modalBackdrop').onclick = e => { if (e.target.id === 'modalBackdrop') closeModal(); };
 
 function openAccountModal() {
   const m = S.mesh;
   if (m.logged_in) {
     openModal(`
-      <div class="modal-hdr"><span>账号与自动组网</span><button onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><span>账号与内置组网</span><button onclick="closeModal()">×</button></div>
       <div class="form-row"><span class="muted">账号</span><strong>${esc(m.username)}</strong></div>
       <div class="form-row"><span class="muted">设备名</span><span class="mono">${esc(m.device_name)}</span></div>
       <div class="form-row"><span class="muted">组网 IP</span><span class="mono">${esc(m.virtual_cidr || m.virtual_ip)}</span></div>
@@ -948,36 +1452,35 @@ function openAccountModal() {
           <option value="quality" ${m.routing_mode==='quality'?'selected':''}>${t('qualityFirst')}</option>
         </select>
       </div>
-      <div style="margin-top:12px;font-weight:600;font-size:12.5px;">活跃组网节点 (${m.peers.length})</div>
-      <div style="max-height:200px;overflow-y:auto;margin-top:6px;">
+      <div style="margin-top:12px;font-weight:600;font-size:12px;color:var(--secondary);">活跃组网节点 (${m.peers.length})</div>
+      <div class="card" style="max-height:200px;overflow-y:auto;margin-top:6px;">
         ${m.peers.map(p => `<div class="row-item">
-          <div><strong>${esc(p.hostname)}</strong> <span class="mono muted">${esc(p.ipv4)}</span></div>
-          <span class="badge ${routeBadgeClass(p.tunnel_proto + (p.is_p2p?' p2p':' relay'))}">${p.is_p2p?'P2P':'Relay'} · ${esc(p.tunnel_proto||'udp')}${p.latency_ms?` · ${Math.round(p.latency_ms)}ms`:''}</span>
-        </div>`).join('') || '<div class="muted" style="padding:8px 0;">正在发现节点...</div>'}
+          <div><strong>${esc(p.hostname)}</strong> <span class="mono muted" style="font-size:11px;">${esc(p.ipv4)}</span></div>
+          <span class="capsule compact mono ${routeCapsuleClass(p.tunnel_proto + (p.is_p2p?' p2p':' relay'))}">${p.is_p2p?'P2P':'Relay'} · ${esc(p.tunnel_proto||'udp')}${p.latency_ms?` · ${Math.round(p.latency_ms)}ms`:''}</span>
+        </div>`).join('') || '<div class="muted" style="padding:12px;font-size:12px;">正在发现节点...</div>'}
       </div>
       <div class="modal-footer">
-        <button class="btn" onclick="syncAccountModal()">↻ 同步设备</button>
+        <button class="btn" onclick="syncAccountModal()">${ICO.refresh} 同步设备</button>
         <button class="btn danger" onclick="logoutNow()">退出登录</button>
-        <button class="btn primary" onclick="closeModal()">${t('close')}</button>
+        <button class="btn prominent" onclick="closeModal()">${t('close')}</button>
       </div>
     `);
   } else {
     openModal(`
-      <div class="modal-hdr"><span>登录或注册 NodeDeck 账号</span><button onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><span>登录或注册 NodeDeck 账号</span><button onclick="closeModal()">×</button></div>
       <div class="field"><label>控制面地址</label><input class="input mono" id="acServer" value="${esc(m.server_url)}" /></div>
       <div class="field"><label>用户名</label><input class="input" id="acUser" /></div>
       <div class="field"><label>密码</label><input class="input" type="password" id="acPass" /></div>
       <div class="field"><label>本机设备名称</label><input class="input" id="acDev" value="${esc(m.device_name)}" /></div>
       <div class="field"><label>邀请码（仅新注册时填写）</label><input class="input" id="acInvite" /></div>
-      <div id="acErr" style="color:var(--red);font-size:12px;margin-bottom:8px;"></div>
+      <div id="acErr" style="color:var(--critical);font-size:12px;margin-bottom:6px;"></div>
       <div class="modal-footer">
         <button class="btn" onclick="submitAccount(true)">注册并加入</button>
-        <button class="btn primary" onclick="submitAccount(false)">登录并组网</button>
+        <button class="btn prominent" onclick="submitAccount(false)">登录并组网</button>
       </div>
     `);
   }
 }
-
 async function submitAccount(isReg) {
   const errEl = document.getElementById('acErr');
   errEl.textContent = '';
@@ -989,52 +1492,40 @@ async function submitAccount(isReg) {
       device_name: document.getElementById('acDev').value,
       invite_code: document.getElementById('acInvite').value,
     });
-    closeModal();
-    renderSidebar(); renderMain();
-    showBanner('账号已登录，正在同步组网节点...');
+    closeModal(); renderSidebar(); renderMain();
+    showBanner('账号已登录，正在同步组网节点...', 'ok');
     setTimeout(probeAll, 1500);
   } catch (e) { errEl.textContent = e.message; }
 }
-
 async function syncAccountModal() {
   try { await api('/api/account/sync', {}); renderSidebar(); renderMain(); openAccountModal(); }
-  catch (e) { showBanner(e.message, true); }
+  catch (e) { showBanner(e.message, 'err'); }
 }
-
-async function saveRoutingMode(mode) {
-  await api('/api/settings', { mesh_routing_mode: mode });
-  renderSidebar();
-}
-
-async function logoutNow() {
-  await api('/api/account/logout', {});
-  closeModal(); renderSidebar(); renderMain();
-}
+async function saveRoutingMode(mode) { await api('/api/settings', { mesh_routing_mode: mode }); renderSidebar(); }
+async function logoutNow() { await api('/api/account/logout', {}); closeModal(); renderSidebar(); renderMain(); }
 
 function openPairModal(hostId) {
   const h = S.hosts.find(x => x.id === hostId);
   if (!h) return;
   openModal(`
-    <div class="modal-hdr"><span>配对 ${esc(h.alias)}</span><button onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><span>配对 ${esc(h.alias)}</span><button onclick="closeModal()">×</button></div>
     <div style="font-weight:600;margin-bottom:8px;">SSH 免 PIN 证书配对</div>
     <div class="field"><label>SSH 用户名</label><input class="input" id="pairUser" value="${esc(h.ssh_user)}" /></div>
     <div class="field"><label>SSH 密码（留空则使用本机 SSH 公钥）</label><input class="input" type="password" id="pairPass" value="${esc(h.ssh_password)}" /></div>
     <div style="margin-bottom:10px;"><label style="font-size:12px;"><input type="checkbox" id="pairRem" checked /> 记住凭据用于实时监控与剪贴板同步</label></div>
-    <button class="btn primary" style="width:100%;justify-content:center;" onclick="submitSshPair('${esc(hostId)}')">🔑 SSH 一键配对</button>
-    <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+    <button class="btn prominent" style="width:100%;" onclick="submitSshPair('${esc(hostId)}')">${ICO.key} SSH 一键配对</button>
+    <div class="divider" style="margin:14px 0;"></div>
     <div style="font-weight:600;margin-bottom:8px;">备用方式：4 位 PIN 码配对</div>
     <div style="display:flex;gap:8px;">
       <input class="input mono" id="pairPin" placeholder="4位数字 PIN" style="flex:1" value="${Math.floor(1000+Math.random()*9000)}" />
       <button class="btn" onclick="submitPinPair('${esc(hostId)}')">发起 PIN 配对</button>
     </div>
-    <div id="pairErr" style="color:var(--red);font-size:12px;margin-top:10px;"></div>
+    <div id="pairErr" style="color:var(--critical);font-size:12px;margin-top:10px;"></div>
   `);
 }
-
 async function submitSshPair(hostId) {
   const errEl = document.getElementById('pairErr');
-  errEl.textContent = '正在配对并重启远端被控端...';
-  errEl.style.color = 'var(--muted)';
+  errEl.textContent = '正在配对并重启远端被控端...'; errEl.style.color = 'var(--secondary)';
   try {
     await api('/api/pair/ssh', {
       host_id: hostId,
@@ -1043,27 +1534,25 @@ async function submitSshPair(hostId) {
       remember_password: document.getElementById('pairRem').checked,
     });
     closeModal(); renderSidebar(); renderMain();
-    showBanner('SSH 配对成功，可以立即发起串流。');
-  } catch (e) { errEl.style.color = 'var(--red)'; errEl.textContent = e.message; }
+    showBanner('SSH 配对成功，可以立即发起串流。', 'ok');
+  } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
 }
-
 async function submitPinPair(hostId) {
   const errEl = document.getElementById('pairErr');
-  errEl.style.color = 'var(--muted)';
-  errEl.textContent = '请在远端 Sunshine 网页后台输入该 PIN 码...';
+  errEl.style.color = 'var(--secondary)'; errEl.textContent = '请在远端被控端管理台输入该 PIN 码...';
   try {
     await api('/api/pair/pin', { host_id: hostId, pin: document.getElementById('pairPin').value });
     closeModal(); renderSidebar(); renderMain();
-    showBanner('PIN 码配对成功。');
-  } catch (e) { errEl.style.color = 'var(--red)'; errEl.textContent = e.message; }
+    showBanner('PIN 码配对成功。', 'ok');
+  } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
 }
 
 async function openEncoderModal(hostId) {
   const h = S.hosts.find(x => x.id === hostId);
   if (!h) return;
   openModal(`
-    <div class="modal-hdr"><span>远端编码器与采集 · ${esc(h.alias)}</span><button onclick="closeModal()">✕</button></div>
-    <div class="muted" id="encLoading">正在通过 SSH 读取远端 host.conf 与编码器状态...</div>
+    <div class="modal-hdr"><span>远端编码器与采集 · ${esc(h.alias)}</span><button onclick="closeModal()">×</button></div>
+    <div class="muted" id="encLoading">正在通过 SSH 读取远端配置与编码器状态...</div>
     <div id="encBody" style="display:none;"></div>
   `);
   try {
@@ -1075,11 +1564,11 @@ async function openEncoderModal(hostId) {
     const body = document.getElementById('encBody');
     body.style.display = 'block';
     body.innerHTML = `
-      <div class="card" style="margin-bottom:12px;padding:10px 12px;">
+      <div class="card card-pad" style="margin-bottom:12px;">
         <div class="form-row"><span class="muted">桌面会话</span><span class="mono">${esc((st.session_type||'—').toUpperCase())}</span></div>
-        <div class="form-row"><span class="muted">当前生效编码器</span><span class="mono" style="color:${st.active_encoder?'var(--green)':'var(--amber)'}">${esc(st.active_encoder || '未检测到')}</span></div>
+        <div class="form-row"><span class="muted">当前生效编码器</span><span class="mono" style="color:${st.active_encoder?'var(--online)':'var(--warning)'}">${esc(st.active_encoder || '未检测到')}</span></div>
         <div class="form-row"><span class="muted">配置文件</span><span class="mono muted" style="font-size:11px;">${esc(st.conf_path)}</span></div>
-        ${st.encoder_warning ? `<div style="color:var(--amber);font-size:11.5px;margin-top:6px;">上次启动编码器初始化异常，建议切换为软编或 VA-API。</div>` : ''}
+        ${st.encoder_warning ? `<div style="color:var(--warning);font-size:11.5px;margin-top:6px;">上次启动编码器初始化异常，建议切换为软编或 VA-API。</div>` : ''}
       </div>
       <div class="field"><label>视频编码器</label>
         <select id="encSel">
@@ -1097,21 +1586,19 @@ async function openEncoderModal(hostId) {
         </select>
       </div>
       <div class="field"><label>监听端口</label><input class="input mono" id="encPort" type="number" value="${st.port || 47989}" /></div>
-      <div id="encErr" style="color:var(--red);font-size:12px;"></div>
+      <div id="encErr" style="color:var(--critical);font-size:12px;"></div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-        <button class="btn primary" onclick="saveEncoderNow('${esc(hostId)}')">${t('saveAndApply')}</button>
+        <button class="btn prominent" onclick="saveEncoderNow('${esc(hostId)}')">${t('saveAndApply')}</button>
       </div>
     `;
   } catch (e) {
-    document.getElementById('encLoading').innerHTML = `<span style="color:var(--red)">${esc(e.message)}</span>`;
+    document.getElementById('encLoading').innerHTML = `<span style="color:var(--critical)">${esc(e.message)}</span>`;
   }
 }
-
 async function saveEncoderNow(hostId) {
   const errEl = document.getElementById('encErr');
-  errEl.style.color = 'var(--muted)';
-  errEl.textContent = '正在写入配置并重启远端服务...';
+  errEl.style.color = 'var(--secondary)'; errEl.textContent = '正在写入配置并重启远端服务...';
   try {
     const res = await api('/api/encoder/save', {
       host_id: hostId,
@@ -1120,22 +1607,21 @@ async function saveEncoderNow(hostId) {
         capture: document.getElementById('capSel').value,
         adapter_name: document.getElementById('driSel').value,
         port: Number(document.getElementById('encPort').value) || 47989,
-        virtual_mode: false,
-        display: ':0',
+        virtual_mode: false, display: ':0',
       }
     });
     closeModal(); renderSidebar(); renderMain();
     const ae = res.status?.active_encoder;
-    showBanner(ae ? `已生效 · 当前编码器：${ae}` : '远端编码器配置已保存并重启。');
-  } catch (e) { errEl.style.color = 'var(--red)'; errEl.textContent = e.message; }
+    showBanner(ae ? `已生效 · 当前编码器：${ae}` : '远端编码器配置已保存并重启。', 'ok');
+  } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
 }
 
 function openLocalHostModal() {
   const lh = S.local_host;
   openModal(`
-    <div class="modal-hdr"><span>${t('localHostTitle')}</span><button onclick="closeModal()">✕</button></div>
-    <div class="card" style="margin-bottom:12px;padding:10px 12px;">
-      <div class="form-row"><span>服务状态</span><span class="badge ${lh.running?'green':'red'}">${lh.running ? t('running') : t('stopped')}</span></div>
+    <div class="modal-hdr"><span>${t('localHostTitle')}</span><button onclick="closeModal()">×</button></div>
+    <div class="card card-pad" style="margin-bottom:12px;">
+      <div class="form-row"><span>服务状态</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')}</span></div>
       <div class="form-row"><span>已同步客户端证书</span><span class="mono">${lh.paired_clients_count}</span></div>
       <div class="form-row"><span>配置文件</span><span class="mono muted" style="font-size:11px;">${esc(lh.conf_path)}</span></div>
     </div>
@@ -1145,49 +1631,54 @@ function openLocalHostModal() {
       </select>
     </div>
     <div class="field"><label>监听端口</label><input class="input mono" id="lhPort" type="number" value="${lh.port}" /></div>
-    <div id="lhErr" style="color:var(--red);font-size:12px;"></div>
+    <div id="lhErr" style="color:var(--critical);font-size:12px;"></div>
     <div class="modal-footer">
       ${lh.running
         ? `<button class="btn danger" onclick="localHostAction('stop')">${t('stopHost')}</button>`
-        : `<button class="btn primary" onclick="localHostAction('start')">${t('startHost')}</button>`}
+        : `<button class="btn prominent" onclick="localHostAction('start')">${t('startHost')}</button>`}
       <button class="btn" onclick="localHostSave()">${t('saveAndApply')}</button>
       <button class="btn" onclick="closeModal()">${t('close')}</button>
     </div>
   `);
 }
-
 async function localHostAction(act) {
   try {
     await api(act === 'start' ? '/api/local_host/start' : '/api/local_host/stop', { restart: false });
-    openLocalHostModal();
-    showBanner(act === 'start' ? '本机 Windows 被控端已启动。' : '本机被控端已停止。');
+    renderSidebar(); openLocalHostModal();
+    showBanner(act === 'start' ? '本机 Windows 被控端已启动。' : '本机被控端已停止。', 'ok');
   } catch (e) { document.getElementById('lhErr').textContent = e.message; }
 }
-
 async function localHostSave() {
   try {
     await api('/api/local_host/config', {
       encoder: document.getElementById('lhEnc').value,
       port: Number(document.getElementById('lhPort').value) || 47989,
     });
-    openLocalHostModal();
-    showBanner('本机被控端配置已保存。');
+    renderSidebar(); openLocalHostModal();
+    showBanner('本机被控端配置已保存。', 'ok');
   } catch (e) { document.getElementById('lhErr').textContent = e.message; }
 }
 
 function openHostEditor(hostId) {
   const ex = hostId ? S.hosts.find(x => x.id === hostId) : null;
   openModal(`
-    <div class="modal-hdr"><span>${ex ? '编辑主机' : '添加主机'}</span><button onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><span>${ex ? '编辑设备' : '添加设备'}</span><button onclick="closeModal()">×</button></div>
     <div class="field"><label>别名</label><input class="input" id="heAlias" value="${esc(ex?.alias||'')}" placeholder="5090" /></div>
     <div class="field"><label>主机地址 / IP</label><input class="input mono" id="heHost" value="${esc(ex?.hostname||ex?.virtual_ip||'')}" placeholder="10.99.0.1" /></div>
-    <div class="field"><label>局域网直连 IP（可选）</label><input class="input mono" id="heLan" value="${esc(ex?.lan_ip||'')}" /></div>
-    <div class="grid-2" style="gap:8px;">
+    <div class="grid-2">
+      <div class="field"><label>局域网直连 IP（可选）</label><input class="input mono" id="heLan" value="${esc(ex?.lan_ip||'')}" /></div>
+      <div class="field"><label>系统平台</label>
+        <select id="hePlat">
+          ${[['linux','Linux'],['macos','macOS'],['windows','Windows']].map(([v,l]) => `<option value="${v}" ${(ex?.platform||'linux')===v?'selected':''}>${l}</option>`).join('')}
+        </select>
+      </div>
+    </div>
+    <div class="grid-2">
       <div class="field"><label>SSH 用户名</label><input class="input" id="heUser" value="${esc(ex?.ssh_user||'')}" /></div>
       <div class="field"><label>SSH 端口</label><input class="input mono" id="hePort" type="number" value="${ex?.ssh_port||22}" /></div>
     </div>
     <div class="field"><label>SSH 密码（可选，留空走公钥）</label><input class="input" type="password" id="hePass" value="${esc(ex?.ssh_password||'')}" /></div>
-    <div class="grid-2" style="gap:8px;">
+    <div class="grid-2">
       <div class="field"><label>IdentityFile（可选）</label><input class="input mono" id="heKey" value="${esc(ex?.identity_file||'')}" placeholder="~/.ssh/id_ed25519" /></div>
       <div class="field"><label>ProxyJump（可选）</label><input class="input mono" id="heJump" value="${esc(ex?.proxy_jump||'')}" /></div>
     </div>
@@ -1195,11 +1686,10 @@ function openHostEditor(hostId) {
     <div class="modal-footer">
       ${ex ? `<button class="btn danger" onclick="deleteHostNow('${esc(ex.id)}')">删除</button>` : ''}
       <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-      <button class="btn primary" onclick="saveHostEditor('${esc(ex?.id||'')}')">${t('save')}</button>
+      <button class="btn prominent" onclick="saveHostEditor('${esc(ex?.id||'')}')">${t('save')}</button>
     </div>
   `);
 }
-
 async function saveHostEditor(existingId) {
   const ex = existingId ? S.hosts.find(x => x.id === existingId) : null;
   const alias = document.getElementById('heAlias').value.trim();
@@ -1208,38 +1698,33 @@ async function saveHostEditor(existingId) {
   const httpPort = Number(document.getElementById('heSunPort').value) || 47989;
   const rec = {
     ...(ex || {
-      virtual_ip: '', pinned: false, source: 'manual', device_id: '', platform: 'linux',
+      virtual_ip: '', pinned: false, source: 'manual', device_id: '',
       resolution: '1080p', fps: 60, codec: 'auto', hwaccel: 'auto', auto_bitrate: true,
       custom_bitrate_kbps: 25000, clipboard_sync: true, privacy_screen: false, recent_vscode_paths: []
     }),
     id: ex ? ex.id : `manual-${Date.now()}`,
-    alias,
-    hostname,
+    alias, hostname,
     lan_ip: document.getElementById('heLan').value.trim(),
+    platform: document.getElementById('hePlat').value,
     ssh_user: document.getElementById('heUser').value.trim(),
     ssh_port: Number(document.getElementById('hePort').value) || 22,
     ssh_password: document.getElementById('hePass').value,
     identity_file: document.getElementById('heKey').value.trim(),
     proxy_jump: document.getElementById('heJump').value.trim(),
-    http_port: httpPort,
-    https_port: Math.max(1, httpPort - 5),
-    has_custom_port: httpPort !== 47989,
+    http_port: httpPort, https_port: Math.max(1, httpPort - 5), has_custom_port: httpPort !== 47989,
   };
   await api('/api/hosts/upsert', { host: rec, write_ssh_config: true });
   selectedHostId = rec.id;
-  closeModal(); renderSidebar(); renderMain();
-  probeSelected();
+  closeModal(); renderSidebar(); renderMain(); probeSelected();
 }
-
 async function deleteHostNow(hostId) {
   await api('/api/hosts/delete', { host_id: hostId });
-  selectedHostId = null;
-  closeModal(); renderSidebar(); renderMain();
+  selectedHostId = null; closeModal(); renderSidebar(); renderMain();
 }
 
 function openForwardModal(hostId) {
   openModal(`
-    <div class="modal-hdr"><span>新增 SSH 端口转发</span><button onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><span>新增 SSH 端口转发</span><button onclick="closeModal()">×</button></div>
     <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;">
       <button class="btn sm" onclick="fillFwd('Jupyter',8888,8888)">Jupyter 8888</button>
       <button class="btn sm" onclick="fillFwd('TensorBoard',6006,6006)">TensorBoard 6006</button>
@@ -1253,14 +1738,14 @@ function openForwardModal(hostId) {
         <option value="socks">SOCKS5 动态代理 (-D)</option>
       </select>
     </div>
-    <div class="grid-2" style="gap:8px;">
+    <div class="grid-2">
       <div class="field"><label>本地端口</label><input class="input mono" id="fwLocal" type="number" value="8888" /></div>
       <div class="field"><label>远端端口</label><input class="input mono" id="fwRemote" type="number" value="8888" /></div>
     </div>
     <div class="field"><label>远端目标地址</label><input class="input mono" id="fwRHost" value="127.0.0.1" /></div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-      <button class="btn primary" onclick="saveForwardNow('${esc(hostId)}')">${t('save')}</button>
+      <button class="btn prominent" onclick="saveForwardNow('${esc(hostId)}')">${t('save')}</button>
     </div>
   `);
 }
@@ -1272,8 +1757,7 @@ function fillFwd(n, l, r) {
 async function saveForwardNow(hostId) {
   await api('/api/forwards/upsert', {
     rule: {
-      id: `fwd-${Date.now()}`,
-      host_id: hostId,
+      id: `fwd-${Date.now()}`, host_id: hostId,
       name: document.getElementById('fwName').value.trim() || 'Forward',
       direction: document.getElementById('fwDir').value,
       local_port: Number(document.getElementById('fwLocal').value) || 8888,
@@ -1286,30 +1770,40 @@ async function saveForwardNow(hostId) {
 
 function openArchitectureModal() {
   openModal(`
-    <div class="modal-hdr"><span>技术原理与安全透明</span><button onclick="closeModal()">✕</button></div>
-    <div style="line-height:1.65;color:#cbd8e6;font-size:12.5px;">
-      <p><strong>本地优先、零遥测架构</strong>：NodeDeck Windows 版将所有主机配置、RSA-2048 客户端证书、被控端配置保存在本机目录：</p>
-      <div class="card mono" style="padding:8px 10px;font-size:11.5px;margin-bottom:10px;">${esc(S.state_dir)}</div>
-      <p><strong>原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>nodedeck-stream.exe</code> 承载（Moonlight 协议栈 + FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染 + Opus 48kHz 音频），不经由网页渲染视频。</p>
-      <p><strong>加密传输</strong>：组网层通过 EasyTier 端到端加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板同步仅经由你本机 SSH 通道直达目标主机。</p>
-      <p class="muted">开源组件：NodeDeck（MIT）、moonlight-common-c（GPL-3.0）、Sunshine（GPL-3.0）、EasyTier（LGPL-3.0）、FFmpeg、SDL2、Opus、OpenSSL。</p>
+    <div class="modal-hdr"><span>技术原理与安全透明</span><button onclick="closeModal()">×</button></div>
+    <div style="line-height:1.65;color:var(--secondary);font-size:12.5px;">
+      <p><strong style="color:var(--text);">本地优先、零遥测架构</strong>：NodeDeck 将所有主机配置、RSA-2048 客户端证书、被控端配置保存在本机目录：</p>
+      <div class="card card-pad mono" style="font-size:11px;margin:8px 0 12px;color:var(--text);">${esc(S.state_dir)}</div>
+      <p><strong style="color:var(--text);">原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>nodedeck-stream.exe</code> 承载（Moonlight 协议栈 + FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染 + Opus 48kHz 音频），不经由网页渲染视频。</p>
+      <p><strong style="color:var(--text);">端到端加密</strong>：组网层通过 EasyTier 加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板同步仅经由你本机 SSH 通道直达目标主机。</p>
+      <p style="font-size:11.5px;">开源组件：NodeDeck（MIT）、moonlight-common-c（GPL-3.0）、Sunshine（GPL-3.0）、EasyTier（LGPL-3.0）、FFmpeg、SDL2、Opus、OpenSSL。</p>
     </div>
-    <div class="modal-footer"><button class="btn primary" onclick="closeModal()">${t('close')}</button></div>
+    <div class="modal-footer"><button class="btn prominent" onclick="closeModal()">${t('close')}</button></div>
   `);
 }
 
 // ---- Wire toolbar & boot ----
-
+document.getElementById('btnAccount').onclick = openAccountModal;
 document.getElementById('meshCard').onclick = openAccountModal;
 document.getElementById('btnAddHost').onclick = () => openHostEditor(null);
 document.getElementById('btnLocalHost').onclick = openLocalHostModal;
 document.getElementById('btnArch').onclick = openArchitectureModal;
 document.getElementById('btnProbeAll').onclick = probeAll;
+document.getElementById('btnRefreshInterval').onclick = async () => {
+  const steps = [0, 15, 30, 60, 120, 300];
+  const cur = Number(S?.settings?.refresh_interval_secs ?? 30);
+  const next = steps[(steps.indexOf(cur) + 1) % steps.length];
+  await api('/api/settings', { refresh_interval_secs: next });
+  renderSidebar();
+};
 document.getElementById('btnLang').onclick = async () => {
   await api('/api/settings', { language: lang() === 'zh' ? 'en' : 'zh' });
   renderSidebar(); renderMain();
 };
 document.getElementById('searchInput').oninput = e => { searchText = e.target.value; renderSidebar(); };
+document.getElementById('btnSearchClear').onclick = () => {
+  searchText = ''; document.getElementById('searchInput').value = ''; renderSidebar();
+};
 document.querySelectorAll('#filterSeg button').forEach(b => {
   b.onclick = () => { hostFilter = b.dataset.filter; renderSidebar(); };
 });
@@ -1317,9 +1811,7 @@ document.querySelectorAll('#filterSeg button').forEach(b => {
 async function boot() {
   try {
     S = await api('/api/state');
-    renderSidebar();
-    renderMain();
-    probeAll();
+    renderSidebar(); renderMain(); probeAll();
     setInterval(async () => {
       try { S = await api('/api/state'); renderSidebar(); } catch {}
     }, 5000);

@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/win_crypto.c");
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.c");
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.h");
+    println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.rc");
+    println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.ico");
 
     cc::Build::new()
         .file("src/win_crypto.c")
@@ -18,6 +20,29 @@ fn main() {
         .include(&include_dir)
         .opt_level(2)
         .compile("nd_win_crypto");
+
+    // Compile Windows PE resource (RT_GROUP_ICON + VERSIONINFO) so Explorer/Taskbar/Titlebar show NodeDeck icon
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let assets_dir = root.join("windows").join("assets");
+        let rc_file = assets_dir.join("nodedeck.rc");
+        let res_obj = out_dir.join("nodedeck_res.o");
+        let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+        let status = std::process::Command::new(&windres)
+            .arg("-I")
+            .arg(&assets_dir)
+            .arg("-i")
+            .arg(&rc_file)
+            .arg("-O")
+            .arg("coff")
+            .arg("-o")
+            .arg(&res_obj)
+            .status()
+            .expect("Failed to invoke windres for nodedeck.rc");
+        assert!(status.success(), "windres failed compiling nodedeck.rc");
+        println!("cargo:rustc-link-arg={}", res_obj.display());
+    }
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=crypto");

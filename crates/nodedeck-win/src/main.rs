@@ -79,6 +79,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::platform::windows::WindowExtWindows;
     use tao::window::{Theme, WindowBuilder};
     use wry::WebViewBuilder;
 
@@ -91,12 +92,32 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
         .build(&event_loop)
         .expect("Failed to create Win32 window");
 
+    // Apply embedded PE resource icon (#1) to Win32 titlebar, taskbar, and Alt+Tab switcher
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+            WM_SETICON,
+        };
+        let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let res_id = 1usize as *const u16;
+        let big = LoadImageW(hinst, res_id, IMAGE_ICON, 256, 256, LR_SHARED | LR_DEFAULTSIZE);
+        let small = LoadImageW(hinst, res_id, IMAGE_ICON, 32, 32, LR_SHARED);
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+    }
+
     let user_data_dir = state.state_dir.join("webview2");
     let _ = std::fs::create_dir_all(&user_data_dir);
     let mut web_ctx = wry::WebContext::new(Some(user_data_dir));
 
     let webview_res = WebViewBuilder::with_web_context(&mut web_ctx)
-        .with_background_color((12, 14, 20, 255))
+        .with_background_color((30, 30, 30, 255))
         .with_url(url)
         .build(&window);
 

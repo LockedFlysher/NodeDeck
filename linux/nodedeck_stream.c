@@ -475,6 +475,11 @@ static void disable_local_ime(SDL_Window *win, bool raise_focus) {
         ImmAssociateContext(hwnd, NULL);
         ImmAssociateContextEx(hwnd, NULL, 0);
         if (raise_focus) {
+            HINSTANCE hinst = GetModuleHandleW(NULL);
+            HANDLE big = LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, 256, 256, LR_SHARED | LR_DEFAULTSIZE);
+            HANDLE small = LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_SHARED);
+            if (big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big);
+            if (small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);

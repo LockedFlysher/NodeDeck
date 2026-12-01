@@ -349,7 +349,41 @@ elif sys_name == "Darwin":
         out["load_1m"], out["load_5m"], out["load_15m"] = round(l1, 2), round(l5, 2), round(l15, 2)
     except Exception:
         pass
-    out["uptime_text"] = run_cmd(["uptime"]).strip()
+    try:
+        mem_b = int(run_cmd(["sysctl", "-n", "hw.memsize"]).strip() or "0")
+        out["mem_total_mb"] = round(mem_b / (1024 * 1024), 1)
+        vm = run_cmd(["vm_stat"])
+        pg = 16384
+        m_pg = re.search(r"page size of (\d+) bytes", vm)
+        if m_pg:
+            pg = int(m_pg.group(1))
+        def vm_pages(key):
+            mm = re.search(rf"{re.escape(key)}:\s+(\d+)", vm)
+            return int(mm.group(1)) if mm else 0
+        used_p = vm_pages("Pages active") + vm_pages("Pages wired down") + vm_pages("Pages occupied by compressor")
+        out["mem_used_mb"] = round((used_p * pg) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    try:
+        top_out = run_cmd(["top", "-l", "1", "-n", "0"])
+        mc = re.search(r"CPU usage:\s+([\d.]+)%\s+user,\s+([\d.]+)%\s+sys", top_out)
+        if mc:
+            out["cpu_pct"] = round(float(mc.group(1)) + float(mc.group(2)), 1)
+    except Exception:
+        pass
+    try:
+        bt = run_cmd(["sysctl", "-n", "kern.boottime"])
+        mb = re.search(r"sec\s*=\s*(\d+)", bt)
+        if mb:
+            sec = max(0, int(time.time()) - int(mb.group(1)))
+            d, rem = divmod(sec, 86400)
+            h, rem = divmod(rem, 3600)
+            m, _ = divmod(rem, 60)
+            out["uptime_text"] = f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
+        else:
+            out["uptime_text"] = run_cmd(["uptime"]).strip()
+    except Exception:
+        out["uptime_text"] = run_cmd(["uptime"]).strip()
 
 try:
     st = os.statvfs("/")
