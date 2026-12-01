@@ -1,0 +1,1344 @@
+use anyhow::{anyhow, bail, Context, Result};
+use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
+use nodedeck_core::{
+    discover_lan_ips, fetch_live_peer_transports, load_routing_mode, match_peer_transport,
+    parse_host_conf, parse_ssh_config, recommended_bitrate_kbps, resolve_state_file_path,
+    sync_client_certs_to_state, upsert_ssh_host, write_host_conf, AccountSession,
+    ControlPlaneClient, HostConfPatch, MeshPeerTransport, SshHost,
+    DEFAULT_CONTROL_PLANE_URL,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::crypto::{self, ClientIdentity};
+use crate::ssh_ops::{
+    self, FullHostMetrics, PortForwardRule, PortForwardSupervisor, RemoteEncoderProfile,
+    RemoteEncoderStatus, SshTarget,
+};
+use crate::sunshine::{self, SunshineAppItem};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostRecord {
+    pub id: String,
+    pub alias: String,
+    pub hostname: String,
+    #[serde(default)]
+    pub virtual_ip: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_password: String,
+    #[serde(default)]
+    pub identity_file: String,
+    #[serde(default)]
+    pub proxy_jump: String,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    #[serde(default = "default_https_port")]
+    pub https_port: u16,
+    #[serde(default)]
+    pub has_custom_port: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub source: String, // "account" | "ssh_config" | "manual"
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default = "default_res")]
+    pub resolution: String, // "720p" | "1080p" | "1440p" | "4k" | "native"
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_codec")]
+    pub codec: String, // "auto" | "hevc" | "h264" | "av1"
+    #[serde(default = "default_hwaccel")]
+    pub hwaccel: String, // "auto" | "d3d11va" | "dxva2" | "cuda" | "none"
+    #[serde(default = "default_true")]
+    pub auto_bitrate: bool,
+    #[serde(default = "default_bitrate")]
+    pub custom_bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub recent_vscode_paths: Vec<String>,
+}
+
+fn default_ssh_port() -> u16 { 22 }
+fn default_http_port() -> u16 { 47989 }
+fn default_https_port() -> u16 { 47984 }
+fn default_res() -> String { "1080p".into() }
+fn default_fps() -> u32 { 60 }
+fn default_codec() -> String { "auto".into() }
+fn default_hwaccel() -> String { "auto".into() }
+fn default_true() -> bool { true }
+fn default_bitrate() -> u32 { 25000 }
+
+impl HostRecord {
+    pub fn primary_address(&self) -> String {
+        if !self.virtual_ip.is_empty() {
+            self.virtual_ip.clone()
+        } else if !self.hostname.is_empty() {
+            self.hostname.clone()
+        } else {
+            self.lan_ip.clone()
+        }
+    }
+
+    pub fn candidate_addresses(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for addr in [&self.lan_ip, &self.hostname, &self.virtual_ip] {
+            let s = addr.trim();
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn ssh_target(&self, resolved_host: Option<&str>) -> SshTarget {
+        let host = resolved_host
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.primary_address());
+        SshTarget {
+            host,
+            port: if self.ssh_port > 0 { self.ssh_port } else { 22 },
+            user: self.ssh_user.clone(),
+            password: self.ssh_password.clone(),
+            identity_file: self.identity_file.clone(),
+            proxy_jump: self.proxy_jump.clone(),
+            alias: self.alias.clone(),
+        }
+    }
+
+    pub fn resolution_dims(&self) -> (u32, u32) {
+        match self.resolution.as_str() {
+            "720p" => (1280, 720),
+            "1440p" => (2560, 1440),
+            "4k" => (3840, 2160),
+            "native" => (2560, 1440),
+            _ => (1920, 1080),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostProbeSnapshot {
+    pub host_id: String,
+    pub online: bool,
+    pub active_address: String,
+    pub route_badge: String,
+    pub is_p2p: bool,
+    pub latency_ms: Option<f64>,
+    pub sunshine_reachable: bool,
+    pub sunshine_paired: bool,
+    pub sunshine_pair_verified: bool,
+    pub sunshine_apps: Vec<SunshineAppItem>,
+    pub metrics: Option<FullHostMetrics>,
+    pub last_checked_epoch: i64,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalHostStatus {
+    pub available: bool,
+    pub binary_path: String,
+    pub running: bool,
+    pub conf_path: String,
+    pub encoder: String,
+    pub port: u16,
+    pub paired_clients_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_lang")]
+    pub language: String, // "zh" | "en"
+    #[serde(default = "default_refresh")]
+    pub refresh_interval_secs: u64,
+    #[serde(default = "default_routing_mode")]
+    pub mesh_routing_mode: String, // "latency" | "quality"
+}
+
+fn default_lang() -> String { "zh".into() }
+fn default_refresh() -> u64 { 30 }
+fn default_routing_mode() -> String { "latency".into() }
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: default_lang(),
+            refresh_interval_secs: default_refresh(),
+            mesh_routing_mode: default_routing_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshOverview {
+    pub logged_in: bool,
+    pub username: String,
+    pub server_url: String,
+    pub device_name: String,
+    pub virtual_ip: String,
+    pub virtual_cidr: String,
+    pub seed_uri: String,
+    pub routing_mode: String,
+    pub daemon_running: bool,
+    pub peers: Vec<MeshPeerTransport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullStatePayload {
+    pub hosts: Vec<HostRecord>,
+    pub probes: HashMap<String, HostProbeSnapshot>,
+    pub mesh: MeshOverview,
+    pub local_host: LocalHostStatus,
+    pub port_forwards: Vec<PortForwardRule>,
+    pub active_forward_ids: Vec<String>,
+    pub settings: AppSettings,
+    pub state_dir: String,
+    pub client_unique_id: String,
+}
+
+pub struct AppState {
+    pub state_dir: PathBuf,
+    pub identity: ClientIdentity,
+    pub cp: ControlPlaneClient,
+    pub hosts: Mutex<Vec<HostRecord>>,
+    pub probes: Mutex<HashMap<String, HostProbeSnapshot>>,
+    pub account: Mutex<Option<AccountSession>>,
+    pub mesh_peers: Mutex<Vec<MeshPeerTransport>>,
+    pub port_forwards: Mutex<Vec<PortForwardRule>>,
+    pub settings: Mutex<AppSettings>,
+    pub forwards_sup: PortForwardSupervisor,
+    pub mesh_daemon_pid: Mutex<Option<u32>>,
+    pub active_stream_pid: Mutex<Option<u32>>,
+    pub local_host_child: Mutex<Option<std::process::Child>>,
+}
+
+impl AppState {
+    pub fn new() -> Result<Arc<Self>> {
+        let paths = default_platform_paths();
+        let state_dir = paths.state_dir;
+        fs::create_dir_all(&state_dir)?;
+        let identity = crypto::ensure_client_identity(&state_dir)?;
+
+        let settings: AppSettings = fs::read_to_string(state_dir.join("settings.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
+            .ok()
+            .and_then(|s| AccountSession::parse_compat_json(&s).ok());
+
+        let mut hosts: Vec<HostRecord> = fs::read_to_string(state_dir.join("hosts.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let port_forwards: Vec<PortForwardRule> = fs::read_to_string(state_dir.join("port_forwards.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        // Merge hosts from ~/.ssh/config
+        merge_ssh_config_hosts(&mut hosts);
+        if let Some(ref acct) = account {
+            merge_account_devices(&mut hosts, acct);
+        }
+
+        let state = Arc::new(Self {
+            state_dir,
+            identity,
+            cp: ControlPlaneClient::new(),
+            hosts: Mutex::new(hosts),
+            probes: Mutex::new(HashMap::new()),
+            account: Mutex::new(account),
+            mesh_peers: Mutex::new(Vec::new()),
+            port_forwards: Mutex::new(port_forwards),
+            settings: Mutex::new(settings),
+            forwards_sup: PortForwardSupervisor::default(),
+            mesh_daemon_pid: Mutex::new(None),
+            active_stream_pid: Mutex::new(None),
+            local_host_child: Mutex::new(None),
+        });
+        state.save_hosts();
+        Ok(state)
+    }
+
+    pub fn save_hosts(&self) {
+        let hosts = self.hosts.lock().unwrap().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&hosts) {
+            let _ = fs::write(self.state_dir.join("hosts.json"), json);
+        }
+    }
+
+    pub fn save_settings(&self) {
+        let settings = self.settings.lock().unwrap().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&settings) {
+            let _ = fs::write(self.state_dir.join("settings.json"), json);
+        }
+        let pref = serde_json::json!({ "routing_mode": settings.mesh_routing_mode });
+        let _ = fs::write(
+            self.state_dir.join("mesh_prefs.json"),
+            serde_json::to_string_pretty(&pref).unwrap_or_default(),
+        );
+    }
+
+    pub fn save_port_forwards(&self) {
+        let rules = self.port_forwards.lock().unwrap().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&rules) {
+            let _ = fs::write(self.state_dir.join("port_forwards.json"), json);
+        }
+    }
+
+    pub fn save_account(&self) {
+        let acct = self.account.lock().unwrap().clone();
+        let path = self.state_dir.join("account.json");
+        if let Some(a) = acct {
+            if let Ok(json) = serde_json::to_string_pretty(&a) {
+                let _ = fs::write(path, json);
+            }
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn snapshot(&self) -> FullStatePayload {
+        let hosts = self.hosts.lock().unwrap().clone();
+        let probes = self.probes.lock().unwrap().clone();
+        let acct = self.account.lock().unwrap().clone();
+        let peers = self.mesh_peers.lock().unwrap().clone();
+        let port_forwards = self.port_forwards.lock().unwrap().clone();
+        let active_forward_ids = self.forwards_sup.active_ids();
+        let settings = self.settings.lock().unwrap().clone();
+        let daemon_running = self.is_mesh_daemon_running();
+        let local_host = self.inspect_local_host();
+
+        let mesh = if let Some(a) = acct {
+            MeshOverview {
+                logged_in: !a.token.is_empty(),
+                username: a.user.username,
+                server_url: a.server_url,
+                device_name: a.device.device_name,
+                virtual_ip: a.device.virtual_ip,
+                virtual_cidr: a.device.virtual_cidr,
+                seed_uri: a.mesh.seed_uri,
+                routing_mode: load_routing_mode(&self.state_dir).as_str().to_string(),
+                daemon_running,
+                peers,
+            }
+        } else {
+            MeshOverview {
+                logged_in: false,
+                username: String::new(),
+                server_url: DEFAULT_CONTROL_PLANE_URL.to_string(),
+                device_name: default_device_name(),
+                virtual_ip: String::new(),
+                virtual_cidr: String::new(),
+                seed_uri: String::new(),
+                routing_mode: settings.mesh_routing_mode.clone(),
+                daemon_running,
+                peers,
+            }
+        };
+
+        FullStatePayload {
+            hosts,
+            probes,
+            mesh,
+            local_host,
+            port_forwards,
+            active_forward_ids,
+            settings,
+            state_dir: self.state_dir.to_string_lossy().into_owned(),
+            client_unique_id: self.identity.unique_id.clone(),
+        }
+    }
+
+    // ---- Mesh Daemon Supervision ----
+
+    pub fn ensure_mesh_daemon_running(&self) {
+        let logged_in = self
+            .account
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| !a.token.is_empty())
+            .unwrap_or(false);
+        if !logged_in {
+            self.stop_mesh_daemon();
+            return;
+        }
+        if self.is_mesh_daemon_running() {
+            return;
+        }
+        let Some(bin) = resolve_sibling_exe("nodedeck-mesh-daemon.exe") else {
+            return;
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            if !is_process_elevated() {
+                // Request UAC elevation once for background mesh daemon so Wintun virtual NIC can be created.
+                let state_arg = self.state_dir.to_string_lossy();
+                let params = format!("--state-dir \"{}\" daemon", state_arg.replace('"', "\\\""));
+                let work_dir = bin.parent().unwrap_or(Path::new("."));
+                if launch_elevated_hidden(&bin, &params, work_dir) {
+                    *self.mesh_daemon_pid.lock().unwrap() = Some(u32::MAX);
+                }
+                return;
+            }
+        }
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(["--state-dir"])
+            .arg(&self.state_dir)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(child) = cmd.spawn() {
+            *self.mesh_daemon_pid.lock().unwrap() = Some(child.id());
+        }
+    }
+
+    pub fn is_mesh_daemon_running(&self) -> bool {
+        if let Some(cli) = resolve_sibling_exe("easytier-cli.exe") {
+            if !fetch_live_peer_transports(&cli).is_empty() {
+                return true;
+            }
+        }
+        let guard = self.mesh_daemon_pid.lock().unwrap();
+        guard.is_some()
+    }
+
+    pub fn stop_mesh_daemon(&self) {
+        if let Some(pid) = self.mesh_daemon_pid.lock().unwrap().take() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                if pid != u32::MAX {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                } else {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/IM", "nodedeck-mesh-daemon.exe", "/IM", "easytier-core.exe"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = pid;
+        }
+    }
+
+    pub fn refresh_mesh_peers(&self) {
+        let paths = default_platform_paths();
+        let cli = resolve_sibling_exe("easytier-cli.exe")
+            .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
+        if let Some(cli_path) = cli {
+            let peers = fetch_live_peer_transports(&cli_path);
+            *self.mesh_peers.lock().unwrap() = peers;
+        }
+    }
+
+    // ---- Account & Control Plane ----
+
+    pub async fn account_auth(
+        &self,
+        is_register: bool,
+        server_url: &str,
+        username: &str,
+        password: &str,
+        invite_code: &str,
+        device_name: &str,
+    ) -> Result<()> {
+        let server = if server_url.trim().is_empty() {
+            DEFAULT_CONTROL_PLANE_URL
+        } else {
+            server_url.trim()
+        };
+        let dname = if device_name.trim().is_empty() {
+            default_device_name()
+        } else {
+            device_name.trim().to_string()
+        };
+        let dev_id = get_or_create_device_id(&self.state_dir, &dname);
+        let ssh_user = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "user".to_string());
+        let lan_ips = discover_lan_ips("");
+
+        let resp = if is_register {
+            self.cp
+                .register(
+                    server,
+                    username,
+                    password,
+                    invite_code,
+                    &dev_id,
+                    &dname,
+                    current_platform_name(),
+                    "both",
+                    &ssh_user,
+                    &lan_ips,
+                )
+                .await?
+        } else {
+            self.cp
+                .login(
+                    server,
+                    username,
+                    password,
+                    &dev_id,
+                    &dname,
+                    current_platform_name(),
+                    "both",
+                    &ssh_user,
+                    &lan_ips,
+                )
+                .await?
+        };
+
+        let sess = AccountSession::from_response(server, "", &ssh_user, resp);
+        // Register local Moonlight cert with Control Plane for seamless cross-device pairing
+        let _ = self
+            .cp
+            .register_client_cert(
+                &sess.server_url,
+                &sess.token,
+                &sess.device.device_name,
+                &self.identity.unique_id,
+                &self.identity.cert_pem,
+            )
+            .await;
+
+        {
+            let mut h = self.hosts.lock().unwrap();
+            merge_account_devices(&mut h, &sess);
+        }
+        *self.account.lock().unwrap() = Some(sess.clone());
+        self.save_account();
+        self.save_hosts();
+        self.sync_local_host_certs_from_account(&sess);
+        self.ensure_mesh_daemon_running();
+        Ok(())
+    }
+
+    pub async fn sync_account_now(&self) -> Result<()> {
+        let cur = self.account.lock().unwrap().clone();
+        let Some(acct) = cur else {
+            return Ok(());
+        };
+        if acct.token.is_empty() {
+            return Ok(());
+        }
+        let lan_ips = discover_lan_ips(&acct.device.virtual_cidr);
+        let lh = self.inspect_local_host();
+        let resp = self
+            .cp
+            .heartbeat(
+                &acct.server_url,
+                &acct.token,
+                &acct.device.device_name,
+                current_platform_name(),
+                if lh.running { "both" } else { &acct.device.role },
+                &acct.ssh_user,
+                acct.device.ssh_port,
+                lh.port,
+                lh.port.saturating_sub(5).max(1),
+                lh.running,
+                &lan_ips,
+            )
+            .await?;
+
+        let updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
+        {
+            let mut h = self.hosts.lock().unwrap();
+            merge_account_devices(&mut h, &updated);
+        }
+        *self.account.lock().unwrap() = Some(updated.clone());
+        self.save_account();
+        self.save_hosts();
+        self.sync_local_host_certs_from_account(&updated);
+        self.refresh_mesh_peers();
+        Ok(())
+    }
+
+    pub fn logout(&self) {
+        *self.account.lock().unwrap() = None;
+        *self.mesh_peers.lock().unwrap() = Vec::new();
+        self.save_account();
+        self.stop_mesh_daemon();
+    }
+
+    pub async fn wake_remote_host(&self, host_id: &str) -> Result<String> {
+        let host = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Host not found"))?;
+        let acct = self
+            .account
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("Sign in to your account to wake remote hosts."))?;
+        if host.device_id.is_empty() {
+            bail!("Host is not linked to a Control Plane device.");
+        }
+        let act = self
+            .cp
+            .activate_device(
+                &acct.server_url,
+                &acct.token,
+                &host.alias,
+                &host.virtual_ip,
+                "activate_host",
+            )
+            .await?;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if let Ok(st) = self
+                .cp
+                .get_command_status(&acct.server_url, &acct.token, act.command_id)
+                .await
+            {
+                let s = st.status.to_lowercase();
+                if s == "done" || s == "completed" || s == "success" {
+                    return Ok("Remote host activated.".to_string());
+                }
+                if s == "failed" || s == "error" {
+                    bail!(st.error.unwrap_or_else(|| "Remote activation failed".into()));
+                }
+            }
+        }
+        Ok("Wake signal sent.".to_string())
+    }
+
+    // ---- Local Windows Host (`host/sunshine.exe`) ----
+
+    pub fn inspect_local_host(&self) -> LocalHostStatus {
+        let bin = resolve_windows_host_exe();
+        let conf_path = self.state_dir.join("host.conf");
+        let cfg = fs::read_to_string(&conf_path)
+            .map(|s| parse_host_conf(&s))
+            .unwrap_or_default();
+        let port = cfg
+            .get("port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(47989);
+        let encoder = cfg
+            .get("encoder")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        let child_alive = {
+            let mut guard = self.local_host_child.lock().unwrap();
+            match guard.as_mut() {
+                Some(ch) => match ch.try_wait() {
+                    Ok(None) => true,
+                    _ => {
+                        *guard = None;
+                        false
+                    }
+                },
+                None => false,
+            }
+        };
+        let running = child_alive
+            || TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(220),
+            )
+            .is_ok();
+
+        let state_file = resolve_state_file_path(&self.state_dir);
+        let paired_clients_count = fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("root")
+                    .and_then(|r| r.get("named_devices"))
+                    .and_then(|d| d.as_array())
+                    .map(|a| a.len())
+            })
+            .unwrap_or(0);
+
+        LocalHostStatus {
+            available: bin.is_some(),
+            binary_path: bin.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            running,
+            conf_path: conf_path.to_string_lossy().into_owned(),
+            encoder,
+            port,
+            paired_clients_count,
+        }
+    }
+
+    pub fn save_local_host_config(&self, encoder: &str, port: u16, restart_if_running: bool) -> Result<LocalHostStatus> {
+        let conf_path = self.state_dir.join("host.conf");
+        let patch = HostConfPatch {
+            encoder: Some(encoder.to_string()),
+            capture: None,
+            adapter_name: None,
+            port: Some(if port > 0 { port } else { 47989 }),
+        };
+        write_host_conf(&self.state_dir, &conf_path, &patch)?;
+        if let Some(acct) = self.account.lock().unwrap().clone() {
+            self.sync_local_host_certs_from_account(&acct);
+        }
+        if restart_if_running && self.inspect_local_host().running {
+            self.start_local_host(true)?;
+        }
+        Ok(self.inspect_local_host())
+    }
+
+    pub fn start_local_host(&self, restart: bool) -> Result<LocalHostStatus> {
+        let Some(bin) = resolve_windows_host_exe() else {
+            bail!("Bundled Windows host binary (host\\sunshine.exe) not found.");
+        };
+        let conf_path = self.state_dir.join("host.conf");
+        write_host_conf(&self.state_dir, &conf_path, &HostConfPatch::default())?;
+        if let Some(acct) = self.account.lock().unwrap().clone() {
+            self.sync_local_host_certs_from_account(&acct);
+        }
+        if restart {
+            self.stop_local_host();
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg(&conf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(parent) = bin.parent() {
+            let _ = fs::create_dir_all(parent.join("config"));
+            cmd.current_dir(parent);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().context("start local Windows Sunshine host")?;
+        *self.local_host_child.lock().unwrap() = Some(child);
+        std::thread::sleep(Duration::from_millis(700));
+        Ok(self.inspect_local_host())
+    }
+
+    pub fn stop_local_host(&self) -> LocalHostStatus {
+        if let Some(mut ch) = self.local_host_child.lock().unwrap().take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", "sunshine.exe", "/IM", "nodedeck-host.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        self.inspect_local_host()
+    }
+
+    fn sync_local_host_certs_from_account(&self, acct: &AccountSession) {
+        if acct.client_certs.is_empty() {
+            return;
+        }
+        let state_file = resolve_state_file_path(&self.state_dir);
+        let _ = sync_client_certs_to_state(&state_file, &acct.client_certs);
+    }
+
+    // ---- Host Probe (Sunshine + SSH Metrics + Live Mesh Transport) ----
+
+    pub async fn probe_host(&self, host_id: &str) -> Result<HostProbeSnapshot> {
+        let host = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Host not found"))?;
+
+        let prev = self.probes.lock().unwrap().get(host_id).cloned();
+        let peers = self.mesh_peers.lock().unwrap().clone();
+        let matched_peer = match_peer_transport(
+            &peers,
+            &host.virtual_ip,
+            Some(host.alias.as_str()),
+        );
+
+        let mut active_addr = host.primary_address();
+        let mut route_badge = matched_peer
+            .map(|p| p.short_badge())
+            .unwrap_or_else(|| "Direct".to_string());
+        let mut is_p2p = matched_peer.map(|p| p.is_p2p).unwrap_or(true);
+        let mut latency_ms = matched_peer.and_then(|p| p.latency_ms);
+
+        // Prefer reachable direct LAN address if Sunshine answers fast (<800ms)
+        let mut sun_info = None;
+        for cand in host.candidate_addresses() {
+            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &cand, host.http_port, 2, true).await {
+                active_addr = cand.clone();
+                if cand != host.virtual_ip {
+                    route_badge = "LAN".to_string();
+                    is_p2p = true;
+                }
+                sun_info = Some(info);
+                break;
+            }
+        }
+
+        let mut ssh_metrics: Option<FullHostMetrics> = None;
+        let mut last_error = String::new();
+        let ssh_target = host.ssh_target(Some(&active_addr));
+        if !ssh_target.host.is_empty() {
+            match ssh_ops::collect_full_metrics(&ssh_target).await {
+                Ok(m) => {
+                    // If SSH detected Sunshine on a non-default port and we didn't reach it yet, re-probe that port!
+                    if sun_info.is_none() && m.sunshine_running && m.sunshine_port > 0 && m.sunshine_port != host.http_port {
+                        if let Ok(info) = sunshine::fetch_server_info(&self.identity, &active_addr, m.sunshine_port, 2, true).await {
+                            sun_info = Some(info);
+                            let mut hs = self.hosts.lock().unwrap();
+                            if let Some(rec) = hs.iter_mut().find(|x| x.id == host_id) {
+                                rec.http_port = m.sunshine_port;
+                                rec.https_port = m.sunshine_port.saturating_sub(5).max(1);
+                                rec.has_custom_port = true;
+                            }
+                            drop(hs);
+                            self.save_hosts();
+                        }
+                    }
+                    ssh_metrics = Some(m);
+                }
+                Err(e) => {
+                    last_error = e.to_string();
+                }
+            }
+        }
+
+        let sunshine_reachable = sun_info.is_some();
+        let (sunshine_paired, sunshine_pair_verified) = if let Some(ref si) = sun_info {
+            if si.pair_verified {
+                (si.pair_status, true)
+            } else {
+                (prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false), false)
+            }
+        } else {
+            (prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false), false)
+        };
+
+        let sunshine_apps = if let Some(ref si) = sun_info {
+            if sunshine_paired {
+                sunshine::fetch_app_list(&self.identity, &active_addr, si.https_port)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let online = sunshine_reachable || ssh_metrics.is_some() || matched_peer.is_some();
+        if online {
+            last_error.clear();
+        }
+        if latency_ms.is_none() && online {
+            latency_ms = Some(1.0);
+        }
+
+        let snap = HostProbeSnapshot {
+            host_id: host_id.to_string(),
+            online,
+            active_address: active_addr,
+            route_badge,
+            is_p2p,
+            latency_ms,
+            sunshine_reachable,
+            sunshine_paired,
+            sunshine_pair_verified,
+            sunshine_apps,
+            metrics: ssh_metrics,
+            last_checked_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            last_error,
+        };
+        self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
+        Ok(snap)
+    }
+
+    // ---- Stream Launch (Spawns 100% Native Hardware-Accelerated `nodedeck-stream.exe`) ----
+
+    pub async fn start_stream(
+        self: &Arc<Self>,
+        host_id: &str,
+        app_title: Option<&str>,
+    ) -> Result<String> {
+        let host = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Host not found"))?;
+
+        let stream_bin = resolve_sibling_exe("nodedeck-stream.exe")
+            .ok_or_else(|| anyhow!("nodedeck-stream.exe not found next to NodeDeck.exe"))?;
+
+        let probe = self.probes.lock().unwrap().get(host_id).cloned();
+        let addr = probe
+            .as_ref()
+            .filter(|p| p.sunshine_reachable && !p.active_address.is_empty())
+            .map(|p| p.active_address.clone())
+            .unwrap_or_else(|| host.primary_address());
+        let route_badge = probe
+            .as_ref()
+            .filter(|p| !p.route_badge.is_empty())
+            .map(|p| p.route_badge.clone())
+            .unwrap_or_else(|| "Direct".to_string());
+
+        let (width, height) = host.resolution_dims();
+        let fps = host.fps.max(30);
+        let mut bitrate = if host.auto_bitrate {
+            recommended_bitrate_kbps(width, height, fps)
+        } else {
+            host.custom_bitrate_kbps.clamp(2_000, 100_000)
+        };
+        if route_badge.to_lowercase().contains("relay") && host.auto_bitrate {
+            bitrate = bitrate.min(18_000);
+        }
+
+        let chosen_app = app_title.unwrap_or("Desktop");
+        let launched = sunshine::launch_stream(
+            &self.identity,
+            &addr,
+            host.http_port,
+            chosen_app,
+            width,
+            height,
+            fps,
+        )
+        .await?;
+
+        let route_file = self.state_dir.join("stream_route.txt");
+        let _ = fs::write(&route_file, &route_badge);
+
+        // Optional privacy screen before launch
+        let ssh_target = host.ssh_target(Some(&addr));
+        if host.privacy_screen && !ssh_target.user.is_empty() {
+            let _ = ssh_ops::set_privacy_screen(&ssh_target, true).await;
+        }
+
+        let mut cmd = std::process::Command::new(&stream_bin);
+        cmd.args([
+            "--host", &launched.address,
+            "--alias", &host.alias,
+            "--appver", &launched.app_version,
+            "--gfever", &launched.gfe_version,
+            "--rtsp", &launched.rtsp_session_url,
+            "--rikey", &launched.rikey_hex,
+            "--rikeyid", &launched.rikey_id.to_string(),
+            "--width", &width.to_string(),
+            "--height", &height.to_string(),
+            "--fps", &fps.to_string(),
+            "--bitrate", &bitrate.to_string(),
+            "--codec-support", &launched.server_codec_mode_support.to_string(),
+            "--codec", &host.codec,
+            "--hwaccel", &host.hwaccel,
+            "--route", &route_badge,
+            "--route-file", &route_file.to_string_lossy(),
+        ]);
+        if let Some(dir) = stream_bin.parent() {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn().context("launch nodedeck-stream.exe")?;
+        let pid = child.id();
+        *self.active_stream_pid.lock().unwrap() = Some(pid);
+
+        // Background task: sync Win32 clipboard <-> remote SSH while stream runs, update route file, and restore privacy screen on exit
+        let state_arc = Arc::clone(self);
+        let host_clone = host.clone();
+        let addr_clone = addr.clone();
+        tokio::spawn(async move {
+            let mut last_local_clip = ssh_ops::get_windows_clipboard_text().unwrap_or_default();
+            let mut last_remote_clip = String::new();
+            let mut initialized_remote = false;
+
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {}
+                }
+                // Update live route file for floating HUD
+                let peers = state_arc.mesh_peers.lock().unwrap().clone();
+                if let Some(p) = match_peer_transport(
+                    &peers,
+                    &host_clone.virtual_ip,
+                    Some(host_clone.alias.as_str()),
+                ) {
+                    let badge = if addr_clone != host_clone.virtual_ip {
+                        "LAN".to_string()
+                    } else {
+                        p.short_badge()
+                    };
+                    let _ = fs::write(&route_file, badge);
+                }
+
+                // Bidirectional clipboard sync
+                if host_clone.clipboard_sync && !ssh_target.user.is_empty() {
+                    if let Some(cur_local) = ssh_ops::get_windows_clipboard_text() {
+                        if !cur_local.is_empty() && cur_local != last_local_clip && cur_local.len() <= 65536 {
+                            if ssh_ops::push_remote_clipboard(&ssh_target, &cur_local).await.is_ok() {
+                                last_local_clip = cur_local.clone();
+                                last_remote_clip = cur_local;
+                            }
+                        }
+                    }
+                    if let Ok(cur_remote) = ssh_ops::pull_remote_clipboard(&ssh_target).await {
+                        if !cur_remote.is_empty() && cur_remote.len() <= 65536 {
+                            if !initialized_remote {
+                                initialized_remote = true;
+                                last_remote_clip = cur_remote;
+                            } else if cur_remote != last_remote_clip && cur_remote != last_local_clip {
+                                ssh_ops::set_windows_clipboard_text(&cur_remote);
+                                last_local_clip = cur_remote.clone();
+                                last_remote_clip = cur_remote;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+
+            if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
+                *state_arc.active_stream_pid.lock().unwrap() = None;
+            }
+            if host_clone.privacy_screen && !ssh_target.user.is_empty() {
+                let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+            }
+        });
+
+        Ok(format!(
+            "Streaming {} ({}x{} @ {}Hz)",
+            host.alias, width, height, fps
+        ))
+    }
+
+    pub fn upsert_host_record(&self, rec: HostRecord, write_to_ssh_config: bool) -> HostRecord {
+        let mut hosts = self.hosts.lock().unwrap();
+        if let Some(existing) = hosts.iter_mut().find(|h| h.id == rec.id) {
+            *existing = rec.clone();
+        } else {
+            hosts.push(rec.clone());
+        }
+        drop(hosts);
+        self.save_hosts();
+
+        if write_to_ssh_config && !rec.alias.is_empty() && !rec.primary_address().is_empty() {
+            if let Some(home) = dirs::home_dir() {
+                let cfg_path = home.join(".ssh").join("config");
+                let _ = upsert_ssh_host(
+                    &cfg_path,
+                    &SshHost {
+                        alias: rec.alias.clone(),
+                        alternate_aliases: Vec::new(),
+                        hostname: rec.primary_address(),
+                        user: rec.ssh_user.clone(),
+                        port: rec.ssh_port,
+                        identity_file: rec.identity_file.clone(),
+                        proxy_jump: rec.proxy_jump.clone(),
+                    },
+                );
+            }
+        }
+        rec
+    }
+
+    pub fn delete_host_record(&self, host_id: &str) {
+        self.hosts.lock().unwrap().retain(|h| h.id != host_id);
+        self.probes.lock().unwrap().remove(host_id);
+        self.save_hosts();
+    }
+
+    pub async fn read_remote_encoder(&self, host_id: &str) -> Result<RemoteEncoderStatus> {
+        let target = self.resolved_ssh_target(host_id)?;
+        ssh_ops::fetch_remote_encoder_status(&target).await
+    }
+
+    pub async fn save_remote_encoder(&self, host_id: &str, profile: &RemoteEncoderProfile) -> Result<RemoteEncoderStatus> {
+        let target = self.resolved_ssh_target(host_id)?;
+        let st = ssh_ops::reconcile_remote_encoder_profile(&target, profile).await?;
+        if profile.port > 0 {
+            let mut hs = self.hosts.lock().unwrap();
+            if let Some(rec) = hs.iter_mut().find(|h| h.id == host_id) {
+                rec.http_port = profile.port;
+                rec.https_port = profile.port.saturating_sub(5).max(1);
+                rec.has_custom_port = profile.port != 47989;
+            }
+            drop(hs);
+            self.save_hosts();
+        }
+        Ok(st)
+    }
+
+    pub fn resolved_ssh_target(&self, host_id: &str) -> Result<SshTarget> {
+        let host = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Host not found"))?;
+        let active = self
+            .probes
+            .lock()
+            .unwrap()
+            .get(host_id)
+            .map(|p| p.active_address.clone())
+            .filter(|s| !s.is_empty());
+        Ok(host.ssh_target(active.as_deref()))
+    }
+
+    pub fn shutdown_all(&self) {
+        self.forwards_sup.stop_all();
+        self.stop_mesh_daemon();
+    }
+}
+
+fn resolve_sibling_exe(name: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for cand in [exe_dir.join(name), exe_dir.join("bin").join(name)] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_windows_host_exe() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for cand in [
+        exe_dir.join("host").join("nodedeck-host.exe"),
+        exe_dir.join("host").join("sunshine.exe"),
+        exe_dir.join("sunshine.exe"),
+        PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn default_device_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows-PC".to_string())
+}
+
+fn get_or_create_device_id(state_dir: &Path, device_name: &str) -> String {
+    let id_file = state_dir.join("device_id");
+    if let Ok(existing) = fs::read_to_string(&id_file) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let clean: String = device_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let suffix: u32 = rand::random();
+    let id = format!("windows-{clean}-{suffix:08x}");
+    let _ = fs::write(id_file, &id);
+    id
+}
+
+fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
+    let Some(home) = dirs::home_dir() else { return };
+    let cfg_path = home.join(".ssh").join("config");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else { return };
+    for sh in parse_ssh_config(&raw) {
+        if let Some(existing) = hosts
+            .iter_mut()
+            .find(|h| h.alias.eq_ignore_ascii_case(&sh.alias) || (!sh.hostname.is_empty() && h.hostname == sh.hostname))
+        {
+            if existing.ssh_user.is_empty() && !sh.user.is_empty() {
+                existing.ssh_user = sh.user;
+            }
+            if existing.identity_file.is_empty() && !sh.identity_file.is_empty() {
+                existing.identity_file = sh.identity_file;
+            }
+            if existing.proxy_jump.is_empty() && !sh.proxy_jump.is_empty() {
+                existing.proxy_jump = sh.proxy_jump;
+            }
+        } else {
+            hosts.push(HostRecord {
+                id: format!("ssh-{}", sh.alias.to_lowercase()),
+                alias: sh.alias,
+                hostname: sh.hostname,
+                virtual_ip: String::new(),
+                lan_ip: String::new(),
+                ssh_user: sh.user,
+                ssh_port: sh.port,
+                ssh_password: String::new(),
+                identity_file: sh.identity_file,
+                proxy_jump: sh.proxy_jump,
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                pinned: false,
+                source: "ssh_config".into(),
+                device_id: String::new(),
+                platform: "linux".into(),
+                resolution: default_res(),
+                fps: default_fps(),
+                codec: default_codec(),
+                hwaccel: default_hwaccel(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: default_bitrate(),
+                clipboard_sync: true,
+                privacy_screen: false,
+                recent_vscode_paths: Vec::new(),
+            });
+        }
+    }
+}
+
+fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
+    let my_id = &acct.device.device_id;
+    let my_ip = &acct.device.virtual_ip;
+    for dev in &acct.devices {
+        if dev.device_id == *my_id || (!my_ip.is_empty() && dev.virtual_ip == *my_ip) {
+            continue;
+        }
+        if let Some(existing) = hosts.iter_mut().find(|h| {
+            (!dev.device_id.is_empty() && h.device_id == dev.device_id)
+                || (!dev.virtual_ip.is_empty() && h.virtual_ip == dev.virtual_ip)
+                || h.alias.eq_ignore_ascii_case(&dev.device_name)
+        }) {
+            existing.device_id = dev.device_id.clone();
+            existing.virtual_ip = dev.virtual_ip.clone();
+            if existing.hostname.is_empty() {
+                existing.hostname = dev.virtual_ip.clone();
+            }
+            if existing.ssh_user.is_empty() && !dev.ssh_user.is_empty() {
+                existing.ssh_user = dev.ssh_user.clone();
+            }
+            if !existing.has_custom_port && dev.sunshine_http_port > 0 {
+                existing.http_port = dev.sunshine_http_port;
+                existing.https_port = dev.sunshine_https_port;
+            }
+            existing.platform = dev.platform.clone();
+        } else {
+            hosts.push(HostRecord {
+                id: if dev.device_id.is_empty() {
+                    format!("dev-{}", dev.device_name.to_lowercase())
+                } else {
+                    dev.device_id.clone()
+                },
+                alias: dev.device_name.clone(),
+                hostname: dev.virtual_ip.clone(),
+                virtual_ip: dev.virtual_ip.clone(),
+                lan_ip: String::new(),
+                ssh_user: dev.ssh_user.clone(),
+                ssh_port: if dev.ssh_port > 0 { dev.ssh_port } else { 22 },
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port: if dev.sunshine_http_port > 0 { dev.sunshine_http_port } else { 47989 },
+                https_port: if dev.sunshine_https_port > 0 { dev.sunshine_https_port } else { 47984 },
+                has_custom_port: false,
+                pinned: false,
+                source: "account".into(),
+                device_id: dev.device_id.clone(),
+                platform: dev.platform.clone(),
+                resolution: default_res(),
+                fps: default_fps(),
+                codec: default_codec(),
+                hwaccel: default_hwaccel(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: default_bitrate(),
+                clipboard_sync: true,
+                privacy_screen: false,
+                recent_vscode_paths: Vec::new(),
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn is_process_elevated() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_elevated_hidden(exe: &Path, params: &str, work_dir: &Path) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(&exe.to_string_lossy());
+    let args = to_wide_null(params);
+    let dir = to_wide_null(&work_dir.to_string_lossy());
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            dir.as_ptr(),
+            SW_HIDE,
+        )
+    };
+    (ret as isize) > 32
+}

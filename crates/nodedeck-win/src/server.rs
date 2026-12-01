@@ -1,0 +1,479 @@
+use anyhow::Result;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::app_state::{AppState, HostRecord};
+use crate::ssh_ops::{self, PortForwardRule, RemoteEncoderProfile};
+use crate::sunshine;
+
+const INDEX_HTML: &str = include_str!("ui/index.html");
+
+pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = handle_conn(stream, st).await;
+            });
+        }
+    });
+
+    Ok(port)
+}
+
+async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_str.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    content_len = content_len.min(32 * 1024 * 1024);
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        write_response(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let req_json: Value = if body.is_empty() {
+        Value::Object(Default::default())
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| Value::Object(Default::default()))
+    };
+
+    let res = dispatch_api(method, path, req_json, &state).await;
+    match res {
+        Ok(val) => {
+            let bytes = serde_json::to_vec(&val)?;
+            write_response(&mut stream, 200, "application/json; charset=utf-8", &bytes).await?;
+        }
+        Err(err) => {
+            let bytes = serde_json::to_vec(&json!({ "ok": false, "error": err.to_string() }))?;
+            write_response(&mut stream, 400, "application/json; charset=utf-8", &bytes).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
+    match (method, path) {
+        ("GET", "/api/state") => Ok(serde_json::to_value(state.snapshot())?),
+
+        ("POST", "/api/probe") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let snap = state.probe_host(host_id).await?;
+            Ok(json!({ "ok": true, "probe": snap, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/probe_all") => {
+            state.refresh_mesh_peers();
+            let ids: Vec<String> = state.hosts.lock().unwrap().iter().map(|h| h.id.clone()).collect();
+            let mut handles = Vec::new();
+            for id in ids {
+                let st = Arc::clone(state);
+                handles.push(tokio::spawn(async move {
+                    let _ = st.probe_host(&id).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/hosts/upsert") => {
+            let rec: HostRecord = serde_json::from_value(body["host"].clone())?;
+            let write_ssh = body["write_ssh_config"].as_bool().unwrap_or(true);
+            let saved = state.upsert_host_record(rec, write_ssh);
+            Ok(json!({ "ok": true, "host": saved, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/hosts/delete") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            state.delete_host_record(host_id);
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/hosts/pin") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            {
+                let mut hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
+                    h.pinned = !h.pinned;
+                }
+            }
+            state.save_hosts();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/hosts/prefs") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            {
+                let mut hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
+                    if let Some(v) = body["resolution"].as_str() { h.resolution = v.into(); }
+                    if let Some(v) = body["fps"].as_u64() { h.fps = v as u32; }
+                    if let Some(v) = body["codec"].as_str() { h.codec = v.into(); }
+                    if let Some(v) = body["hwaccel"].as_str() { h.hwaccel = v.into(); }
+                    if let Some(v) = body["auto_bitrate"].as_bool() { h.auto_bitrate = v; }
+                    if let Some(v) = body["custom_bitrate_kbps"].as_u64() { h.custom_bitrate_kbps = v as u32; }
+                    if let Some(v) = body["clipboard_sync"].as_bool() { h.clipboard_sync = v; }
+                    if let Some(v) = body["privacy_screen"].as_bool() { h.privacy_screen = v; }
+                }
+            }
+            state.save_hosts();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/stream/start") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let app_title = body["app_title"].as_str();
+            let msg = state.start_stream(host_id, app_title).await?;
+            Ok(json!({ "ok": true, "message": msg }))
+        }
+
+        ("POST", "/api/pair/ssh") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let ssh_user = body["ssh_user"].as_str().unwrap_or("").trim().to_string();
+            let ssh_password = body["ssh_password"].as_str().unwrap_or("").to_string();
+            let remember_pw = body["remember_password"].as_bool().unwrap_or(true);
+            {
+                let mut hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
+                    if !ssh_user.is_empty() { h.ssh_user = ssh_user.clone(); }
+                    if remember_pw && !ssh_password.is_empty() { h.ssh_password = ssh_password.clone(); }
+                }
+            }
+            state.save_hosts();
+            let mut target = state.resolved_ssh_target(host_id)?;
+            if !ssh_user.is_empty() { target.user = ssh_user; }
+            if !ssh_password.is_empty() { target.password = ssh_password; }
+
+            let cname = hostname::get()
+                .ok()
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_else(|| "NodeDeck-Windows".into());
+            let (port, state_path) = ssh_ops::pair_pinless_via_ssh(
+                &target,
+                &state.identity.cert_pem,
+                &state.identity.unique_id,
+                &cname,
+            )
+            .await?;
+            if port > 0 {
+                let mut hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
+                    h.http_port = port;
+                    h.https_port = port.saturating_sub(5).max(1);
+                }
+                drop(hs);
+                state.save_hosts();
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = state.probe_host(host_id).await;
+            Ok(json!({ "ok": true, "port": port, "state_path": state_path, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/pair/pin") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let pin = body["pin"].as_str().unwrap_or("").trim();
+            let host = state
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == host_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+            let addr = state
+                .probes
+                .lock()
+                .unwrap()
+                .get(host_id)
+                .map(|p| p.active_address.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.primary_address());
+            let name = sunshine::pair_with_pin(&state.identity, &addr, host.http_port, pin).await?;
+            let _ = state.probe_host(host_id).await;
+            Ok(json!({ "ok": true, "hostname": name, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/encoder/read") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let status = state.read_remote_encoder(host_id).await?;
+            Ok(json!({ "ok": true, "status": status }))
+        }
+
+        ("POST", "/api/encoder/save") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let profile: RemoteEncoderProfile = serde_json::from_value(body["profile"].clone())?;
+            let status = state.save_remote_encoder(host_id, &profile).await?;
+            let _ = state.probe_host(host_id).await;
+            Ok(json!({ "ok": true, "status": status, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/account/login") => {
+            state
+                .account_auth(
+                    false,
+                    body["server_url"].as_str().unwrap_or(""),
+                    body["username"].as_str().unwrap_or(""),
+                    body["password"].as_str().unwrap_or(""),
+                    "",
+                    body["device_name"].as_str().unwrap_or(""),
+                )
+                .await?;
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/account/register") => {
+            state
+                .account_auth(
+                    true,
+                    body["server_url"].as_str().unwrap_or(""),
+                    body["username"].as_str().unwrap_or(""),
+                    body["password"].as_str().unwrap_or(""),
+                    body["invite_code"].as_str().unwrap_or(""),
+                    body["device_name"].as_str().unwrap_or(""),
+                )
+                .await?;
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/account/logout") => {
+            state.logout();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/account/sync") => {
+            state.sync_account_now().await?;
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/host/wake") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let msg = state.wake_remote_host(host_id).await?;
+            Ok(json!({ "ok": true, "message": msg, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/local_host/start") => {
+            let restart = body["restart"].as_bool().unwrap_or(false);
+            let st = state.start_local_host(restart)?;
+            Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/local_host/stop") => {
+            let st = state.stop_local_host();
+            Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/local_host/config") => {
+            let encoder = body["encoder"].as_str().unwrap_or("auto");
+            let port = body["port"].as_u64().unwrap_or(47989) as u16;
+            let st = state.save_local_host_config(encoder, port, true)?;
+            Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/settings") => {
+            {
+                let mut s = state.settings.lock().unwrap();
+                if let Some(v) = body["language"].as_str() { s.language = v.into(); }
+                if let Some(v) = body["refresh_interval_secs"].as_u64() { s.refresh_interval_secs = v; }
+                if let Some(v) = body["mesh_routing_mode"].as_str() { s.mesh_routing_mode = v.into(); }
+            }
+            state.save_settings();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/ops/terminal") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let target = state.resolved_ssh_target(host_id)?;
+            ssh_ops::open_ssh_terminal(&target)?;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/ops/vscode") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["remote_path"].as_str().unwrap_or("/home");
+            let alias = {
+                let mut hs = state.hosts.lock().unwrap();
+                let h = hs
+                    .iter_mut()
+                    .find(|x| x.id == host_id)
+                    .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+                if !remote_path.is_empty() && !h.recent_vscode_paths.contains(&remote_path.to_string()) {
+                    h.recent_vscode_paths.insert(0, remote_path.to_string());
+                    h.recent_vscode_paths.truncate(6);
+                }
+                h.alias.clone()
+            };
+            state.save_hosts();
+            ssh_ops::open_vscode_remote(&alias, remote_path)?;
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/ops/open_url") => {
+            if let Some(url) = body["url"].as_str() {
+                ssh_ops::open_url_in_browser(url);
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/ops/explorer") => {
+            if let Some(p) = body["path"].as_str() {
+                ssh_ops::open_explorer_path(p);
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/forwards/upsert") => {
+            let rule: PortForwardRule = serde_json::from_value(body["rule"].clone())?;
+            {
+                let mut rules = state.port_forwards.lock().unwrap();
+                if let Some(ex) = rules.iter_mut().find(|r| r.id == rule.id) {
+                    *ex = rule;
+                } else {
+                    rules.push(rule);
+                }
+            }
+            state.save_port_forwards();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/forwards/delete") => {
+            let id = body["id"].as_str().unwrap_or("");
+            state.forwards_sup.stop(id);
+            state.port_forwards.lock().unwrap().retain(|r| r.id != id);
+            state.save_port_forwards();
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/forwards/toggle") => {
+            let id = body["id"].as_str().unwrap_or("");
+            if state.forwards_sup.is_active(id) {
+                state.forwards_sup.stop(id);
+            } else {
+                let rule = state
+                    .port_forwards
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.id == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("Port forward rule not found"))?;
+                let target = state.resolved_ssh_target(&rule.host_id)?;
+                state.forwards_sup.start(&rule, &target)?;
+            }
+            Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/sftp/list") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["path"].as_str().unwrap_or("~");
+            let target = state.resolved_ssh_target(host_id)?;
+            let (cwd, entries) = ssh_ops::sftp_list_dir(&target, remote_path).await?;
+            Ok(json!({ "ok": true, "cwd": cwd, "entries": entries }))
+        }
+
+        ("POST", "/api/sftp/mkdir") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["path"].as_str().unwrap_or("");
+            let target = state.resolved_ssh_target(host_id)?;
+            ssh_ops::sftp_mkdir(&target, remote_path).await?;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/sftp/delete") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["path"].as_str().unwrap_or("");
+            let target = state.resolved_ssh_target(host_id)?;
+            ssh_ops::sftp_delete(&target, remote_path).await?;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/sftp/download") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["path"].as_str().unwrap_or("");
+            let target = state.resolved_ssh_target(host_id)?;
+            let local_dst = ssh_ops::sftp_download_to_downloads(&target, remote_path).await?;
+            Ok(json!({ "ok": true, "local_path": local_dst.to_string_lossy() }))
+        }
+
+        ("POST", "/api/sftp/upload") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_dir = body["dir"].as_str().unwrap_or("~");
+            let filename = body["filename"].as_str().unwrap_or("upload.bin");
+            let data_b64 = body["data_base64"].as_str().unwrap_or("");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64)?;
+            let target = state.resolved_ssh_target(host_id)?;
+            let remote_full = ssh_ops::sftp_upload_bytes(&target, remote_dir, filename, &bytes).await?;
+            Ok(json!({ "ok": true, "remote_path": remote_full }))
+        }
+
+        _ => Err(anyhow::anyhow!("Unknown API endpoint: {method} {path}")),
+    }
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}

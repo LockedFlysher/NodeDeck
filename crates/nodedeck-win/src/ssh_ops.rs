@@ -1,0 +1,1263 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub identity_file: String,
+    pub proxy_jump: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GpuTelemetry {
+    pub index: i32,
+    pub vendor: String,
+    pub name: String,
+    pub utilization_pct: f64,
+    pub memory_used_mb: f64,
+    pub memory_total_mb: f64,
+    pub temperature_c: Option<f64>,
+    pub power_watts: Option<f64>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SlurmNodeTelemetry {
+    pub name: String,
+    pub partition: String,
+    pub state: String,
+    pub cpus_alloc: i32,
+    pub cpus_total: i32,
+    pub memory_mb: i32,
+    pub gres: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TopProcessTelemetry {
+    pub pid: i32,
+    pub user: String,
+    pub cpu_pct: f64,
+    pub mem_pct: f64,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FullHostMetrics {
+    pub os_name: String,
+    pub kernel: String,
+    pub arch: String,
+    pub uptime_text: String,
+    pub cpu_model: String,
+    pub cpu_cores: i32,
+    pub cpu_pct: f64,
+    pub load_1m: f64,
+    pub load_5m: f64,
+    pub load_15m: f64,
+    pub mem_used_mb: f64,
+    pub mem_total_mb: f64,
+    pub swap_used_mb: f64,
+    pub swap_total_mb: f64,
+    pub disk_used_gb: f64,
+    pub disk_total_gb: f64,
+    pub disk_pct: f64,
+    pub gpus: Vec<GpuTelemetry>,
+    pub slurm_nodes: Vec<SlurmNodeTelemetry>,
+    pub top_processes: Vec<TopProcessTelemetry>,
+    pub sunshine_running: bool,
+    pub sunshine_port: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteEncoderStatus {
+    pub conf_path: String,
+    pub encoder: String,
+    pub capture: String,
+    pub adapter_name: String,
+    pub port: u16,
+    pub session_type: String,
+    pub active_encoder: String,
+    pub encoder_warning: String,
+    pub render_nodes: Vec<String>,
+    pub virtual_mode: bool,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEncoderProfile {
+    pub encoder: String,
+    pub capture: String,
+    pub adapter_name: String,
+    pub port: u16,
+    pub virtual_mode: bool,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    pub direction: String, // "local" (-L), "remote" (-R), "socks" (-D)
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+fn ssh_binary() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let sys = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        if sys.is_file() {
+            return sys;
+        }
+        PathBuf::from("ssh.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("ssh")
+    }
+}
+
+fn scp_binary() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let sys = PathBuf::from(r"C:\Windows\System32\OpenSSH\scp.exe");
+        if sys.is_file() {
+            return sys;
+        }
+        PathBuf::from("scp.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("scp")
+    }
+}
+
+fn configure_ssh_cmd(cmd: &mut Command, target: &SshTarget, connect_timeout: u64) {
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd.args([
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        &format!("ConnectTimeout={connect_timeout}"),
+    ]);
+
+    if !target.password.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("SSH_ASKPASS", exe);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "nodedeck:0");
+            cmd.env("NODEDECK_ASKPASS_SECRET", &target.password);
+        }
+        cmd.args(["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1"]);
+    } else {
+        cmd.args(["-o", "BatchMode=yes"]);
+    }
+
+    if target.port > 0 && target.port != 22 {
+        cmd.args(["-p", &target.port.to_string()]);
+    }
+    if !target.identity_file.is_empty() {
+        let expanded = expand_tilde(&target.identity_file);
+        cmd.args(["-i", &expanded]);
+    }
+    if !target.proxy_jump.is_empty() {
+        cmd.args(["-J", &target.proxy_jump]);
+    }
+}
+
+fn expand_tilde(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    p.to_string()
+}
+
+fn ssh_destination(target: &SshTarget) -> String {
+    let host = if target.host.is_empty() {
+        &target.alias
+    } else {
+        &target.host
+    };
+    if target.user.is_empty() {
+        host.to_string()
+    } else {
+        format!("{}@{host}", target.user)
+    }
+}
+
+pub async fn run_ssh_command(
+    target: &SshTarget,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+) -> Result<(i32, String, String)> {
+    let mut cmd = Command::new(ssh_binary());
+    configure_ssh_cmd(&mut cmd, target, timeout_secs.min(10));
+    cmd.arg("-T")
+        .arg(ssh_destination(target))
+        .arg(remote_cmd)
+        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("spawn OpenSSH ssh.exe")?;
+    if let Some(data) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data).await;
+            let _ = stdin.shutdown().await;
+        }
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("SSH command timed out after {timeout_secs}s"))??;
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((code, stdout, stderr))
+}
+
+const FULL_METRICS_PY: &str = r#"
+import json, os, platform, re, shutil, subprocess, time
+
+out = {
+    "os_name": platform.system(),
+    "kernel": platform.release(),
+    "arch": platform.machine(),
+    "uptime_text": "",
+    "cpu_model": "",
+    "cpu_cores": os.cpu_count() or 1,
+    "cpu_pct": 0.0,
+    "load_1m": 0.0, "load_5m": 0.0, "load_15m": 0.0,
+    "mem_used_mb": 0.0, "mem_total_mb": 0.0,
+    "swap_used_mb": 0.0, "swap_total_mb": 0.0,
+    "disk_used_gb": 0.0, "disk_total_gb": 0.0, "disk_pct": 0.0,
+    "gpus": [],
+    "slurm_nodes": [],
+    "top_processes": [],
+    "sunshine_running": False,
+    "sunshine_port": 47989
+}
+
+def run_cmd(cmd, timeout=2.5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+sys_name = platform.system()
+if sys_name == "Linux":
+    try:
+        with open("/etc/os-release") as f:
+            for ln in f:
+                if ln.startswith("PRETTY_NAME="):
+                    out["os_name"] = ln.split("=", 1)[1].strip().strip('"')
+                    break
+    except Exception:
+        pass
+    try:
+        with open("/proc/cpuinfo") as f:
+            for ln in f:
+                if "model name" in ln:
+                    out["cpu_model"] = ln.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+    try:
+        def read_stat():
+            with open("/proc/stat") as f:
+                parts = list(map(int, f.readline().split()[1:]))
+            idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+            return sum(parts), idle
+        t1, i1 = read_stat()
+        time.sleep(0.22)
+        t2, i2 = read_stat()
+        dt = max(1, t2 - t1)
+        out["cpu_pct"] = round(max(0.0, min(100.0, (1.0 - (i2 - i1) / dt) * 100.0)), 1)
+    except Exception:
+        pass
+    try:
+        l1, l5, l15 = os.getloadavg()
+        out["load_1m"], out["load_5m"], out["load_15m"] = round(l1, 2), round(l5, 2), round(l15, 2)
+    except Exception:
+        pass
+    try:
+        with open("/proc/uptime") as f:
+            sec = int(float(f.read().split()[0]))
+        d, rem = divmod(sec, 86400)
+        h, rem = divmod(rem, 3600)
+        m, _ = divmod(rem, 60)
+        out["uptime_text"] = f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
+    except Exception:
+        pass
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                k, v = ln.split(":", 1)
+                mi[k.strip()] = int(v.strip().split()[0])
+        mt = mi.get("MemTotal", 0)
+        ma = mi.get("MemAvailable", mi.get("MemFree", 0))
+        st = mi.get("SwapTotal", 0)
+        sf = mi.get("SwapFree", 0)
+        out["mem_total_mb"] = round(mt / 1024.0, 1)
+        out["mem_used_mb"] = round(max(0, mt - ma) / 1024.0, 1)
+        out["swap_total_mb"] = round(st / 1024.0, 1)
+        out["swap_used_mb"] = round(max(0, st - sf) / 1024.0, 1)
+    except Exception:
+        pass
+elif sys_name == "Darwin":
+    out["os_name"] = "macOS " + platform.mac_ver()[0]
+    out["cpu_model"] = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+    try:
+        l1, l5, l15 = os.getloadavg()
+        out["load_1m"], out["load_5m"], out["load_15m"] = round(l1, 2), round(l5, 2), round(l15, 2)
+    except Exception:
+        pass
+    out["uptime_text"] = run_cmd(["uptime"]).strip()
+
+try:
+    st = os.statvfs("/")
+    total = st.f_blocks * st.f_frsize
+    free = st.f_bavail * st.f_frsize
+    used = max(0, total - free)
+    out["disk_total_gb"] = round(total / (1024**3), 1)
+    out["disk_used_gb"] = round(used / (1024**3), 1)
+    out["disk_pct"] = round((used / total) * 100.0, 1) if total > 0 else 0.0
+except Exception:
+    pass
+
+# NVIDIA multi-GPU
+if shutil.which("nvidia-smi"):
+    nv = run_cmd(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
+    for ln in nv.splitlines():
+        cols = [c.strip() for c in ln.split(",")]
+        if len(cols) >= 5:
+            def pf(s):
+                try: return float(s)
+                except: return None
+            out["gpus"].append({
+                "index": int(cols[0]) if cols[0].isdigit() else len(out["gpus"]),
+                "vendor": "NVIDIA",
+                "name": cols[1],
+                "utilization_pct": pf(cols[2]) or 0.0,
+                "memory_used_mb": pf(cols[3]) or 0.0,
+                "memory_total_mb": pf(cols[4]) or 0.0,
+                "temperature_c": pf(cols[5]) if len(cols) > 5 else None,
+                "power_watts": pf(cols[6]) if len(cols) > 6 else None,
+                "state": "active"
+            })
+
+# AMD Radeon DRM GPUs
+if sys_name == "Linux" and os.path.isdir("/sys/class/drm"):
+    for card in sorted(os.listdir("/sys/class/drm")):
+        if not re.match(r"^card\d+$", card): continue
+        dev = f"/sys/class/drm/{card}/device"
+        try:
+            vendor = open(f"{dev}/vendor").read().strip().lower()
+            if vendor != "0x1002": continue
+            st_pwr = open(f"{dev}/power/runtime_status").read().strip() if os.path.exists(f"{dev}/power/runtime_status") else "active"
+            util = 0.0
+            if st_pwr != "suspended" and os.path.exists(f"{dev}/gpu_busy_percent"):
+                util = float(open(f"{dev}/gpu_busy_percent").read().strip())
+            vused = float(open(f"{dev}/mem_info_vram_used").read().strip()) / (1024*1024) if os.path.exists(f"{dev}/mem_info_vram_used") else 0.0
+            vtot = float(open(f"{dev}/mem_info_vram_total").read().strip()) / (1024*1024) if os.path.exists(f"{dev}/mem_info_vram_total") else 0.0
+            out["gpus"].append({
+                "index": len(out["gpus"]),
+                "vendor": "AMD",
+                "name": f"AMD Radeon ({card})",
+                "utilization_pct": util,
+                "memory_used_mb": round(vused, 1),
+                "memory_total_mb": round(vtot, 1),
+                "temperature_c": None,
+                "power_watts": None,
+                "state": st_pwr
+            })
+        except Exception:
+            pass
+
+# Slurm sinfo
+if shutil.which("sinfo"):
+    si = run_cmd(["sinfo", "-N", "-h", "-o", "%N|%P|%T|%C|%m|%G"], timeout=3.0)
+    for ln in si.splitlines():
+        cols = ln.split("|")
+        if len(cols) >= 6:
+            cparts = cols[3].split("/")
+            alloc = int(cparts[0]) if len(cparts) >= 4 and cparts[0].isdigit() else 0
+            total = int(cparts[3]) if len(cparts) >= 4 and cparts[3].isdigit() else 0
+            mem_m = int(re.sub(r"\D", "", cols[4]) or "0")
+            out["slurm_nodes"].append({
+                "name": cols[0].strip(),
+                "partition": cols[1].strip().rstrip("*"),
+                "state": cols[2].strip(),
+                "cpus_alloc": alloc,
+                "cpus_total": total,
+                "memory_mb": mem_m,
+                "gres": cols[5].strip()
+            })
+
+# Top 5 CPU processes
+ps_out = run_cmd(["ps", "-eo", "pid,user,pcpu,pmem,args", "--sort=-pcpu"]) if sys_name == "Linux" else run_cmd(["ps", "-axo", "pid,user,%cpu,%mem,command"])
+for ln in ps_out.splitlines()[1:6]:
+    parts = ln.strip().split(None, 4)
+    if len(parts) >= 5:
+        try:
+            out["top_processes"].append({
+                "pid": int(parts[0]),
+                "user": parts[1],
+                "cpu_pct": float(parts[2]),
+                "mem_pct": float(parts[3]),
+                "command": parts[4][:180]
+            })
+        except Exception:
+            pass
+
+# Active Sunshine / nodedeck-host detection
+ps_all = run_cmd(["ps", "-eo", "pid,args"])
+for ln in ps_all.splitlines():
+    low = ln.lower()
+    if ("nodedeck-host" in low or "/sunshine" in low or " sunshine" in low) and "python" not in low and "grep" not in low:
+        out["sunshine_running"] = True
+        m = re.search(r"(\S+\.conf)", ln)
+        if m and os.path.isfile(m.group(1)):
+            try:
+                for cl in open(m.group(1)):
+                    if cl.strip().startswith("port"):
+                        p = int(cl.split("=", 1)[1].strip())
+                        if p > 0: out["sunshine_port"] = p
+            except Exception:
+                pass
+        break
+
+print(json.dumps(out))
+"#;
+
+pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(FULL_METRICS_PY.as_bytes());
+    let cmd = format!(
+        "python3 -c \"import base64; exec(base64.b64decode('{encoded}').decode())\""
+    );
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 10).await?;
+    if code != 0 || stdout.trim().is_empty() {
+        bail!("SSH metrics failed (code {code}): {}", stderr.trim());
+    }
+    let last_line = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or(&stdout);
+    let metrics: FullHostMetrics = serde_json::from_str(last_line)
+        .with_context(|| format!("parse remote metrics JSON: {last_line}"))?;
+    Ok(metrics)
+}
+
+pub async fn pair_pinless_via_ssh(
+    target: &SshTarget,
+    cert_pem: &str,
+    unique_id: &str,
+    client_name: &str,
+) -> Result<(u16, String)> {
+    let payload = serde_json::json!({
+        "cert_pem": cert_pem,
+        "unique_id": unique_id,
+        "client_name": client_name,
+        "password": target.password,
+    });
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes());
+
+    let py = format!(r#"
+import base64, json, os, re, shutil, subprocess, time
+
+cfg_in = json.loads(base64.b64decode('{payload_b64}').decode())
+cert_pem = cfg_in['cert_pem']
+uid = cfg_in['unique_id']
+cname = cfg_in['client_name']
+pw = cfg_in.get('password') or ''
+
+home = os.path.expanduser('~')
+uid_num = os.getuid() if hasattr(os, 'getuid') else 1000
+env = os.environ.copy()
+env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{{uid_num}}')
+if os.path.exists(f'/run/user/{{uid_num}}/bus'):
+    env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path=/run/user/{{uid_num}}/bus')
+
+# 1. Inspect running sunshine / nodedeck-host process to locate real active .conf
+active_conf = None
+active_pid = None
+try:
+    ps = subprocess.run(['ps', '-eo', 'pid,args'], capture_output=True, text=True, timeout=3).stdout
+    for ln in ps.splitlines():
+        low = ln.lower()
+        if ('nodedeck-host' in low or '/sunshine' in low or ' sunshine' in low) and 'python' not in low and 'grep' not in low:
+            parts = ln.strip().split(None, 1)
+            if parts and parts[0].isdigit():
+                active_pid = int(parts[0])
+            m = re.search(r'(\S+\.conf)', ln)
+            if m and os.path.isfile(m.group(1)):
+                active_conf = m.group(1)
+            break
+except Exception:
+    pass
+
+candidates = [p for p in [
+    active_conf,
+    os.path.join(home, '.config/nodedeck/host.conf'),
+    os.path.join(home, '.config/nodedeck/host/host.conf'),
+    os.path.join(home, '.config/sunshine/sunshine.conf'),
+    os.path.join(home, 'Library/Application Support/NodeDeck/host.conf'),
+] if p and os.path.isfile(p)]
+
+conf_path = candidates[0] if candidates else os.path.join(home, '.config/nodedeck/host.conf')
+state_path = None
+http_port = 47989
+if os.path.isfile(conf_path):
+    for ln in open(conf_path):
+        s = ln.strip()
+        if not s or s.startswith('#') or '=' not in s: continue
+        k, v = [x.strip() for x in s.split('=', 1)]
+        if k == 'file_state' and v: state_path = os.path.expanduser(v)
+        elif k == 'port' and v.isdigit(): http_port = int(v)
+
+if not state_path:
+    for sp in [
+        os.path.join(os.path.dirname(conf_path), 'host_state.json'),
+        os.path.join(home, '.config/nodedeck/host_state.json'),
+        os.path.join(home, '.config/sunshine/sunshine_state.json'),
+        os.path.join(home, 'Library/Application Support/NodeDeck/host_state.json'),
+    ]:
+        if os.path.isfile(sp):
+            state_path = sp
+            break
+if not state_path:
+    state_path = os.path.join(os.path.dirname(conf_path), 'host_state.json')
+
+os.makedirs(os.path.dirname(state_path), exist_ok=True)
+doc = {{'root': {{'uniqueid': '0123456789ABCDEF', 'named_devices': []}}}}
+if os.path.isfile(state_path):
+    try:
+        doc = json.load(open(state_path))
+    except Exception:
+        pass
+root = doc.setdefault('root', {{}})
+devs = root.setdefault('named_devices', [])
+if not isinstance(devs, list):
+    devs = []
+    root['named_devices'] = devs
+
+replaced = False
+for d in devs:
+    if isinstance(d, dict) and (d.get('uuid') == uid or d.get('name') == cname):
+        d['cert'] = cert_pem
+        d['name'] = cname
+        d['uuid'] = uid
+        replaced = True
+if not replaced:
+    devs.append({{'uuid': uid, 'name': cname, 'cert': cert_pem}})
+
+tmp = state_path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(doc, f, indent=2)
+os.replace(tmp, state_path)
+
+# Restart remote host cleanly so new cert is loaded
+restarted = False
+if shutil.which('systemctl'):
+    for svc in ['nodedeck-host.service', 'sunshine.service']:
+        r = subprocess.run(['systemctl', '--user', 'restart', svc], env=env, capture_output=True, timeout=8)
+        if r.returncode == 0:
+            restarted = True
+            break
+    if not restarted and pw:
+        for svc in ['nodedeck-host.service', 'sunshine.service']:
+            r = subprocess.run(['sudo', '-S', 'systemctl', 'restart', svc], input=pw + '\n', text=True, capture_output=True, timeout=8)
+            if r.returncode == 0:
+                restarted = True
+                break
+if not restarted and active_pid:
+    try:
+        os.kill(active_pid, 15)
+        time.sleep(0.5)
+    except Exception:
+        pass
+
+print(json.dumps({{'port': http_port, 'state_path': state_path, 'restarted': restarted}}))
+"#);
+
+    let script_b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
+    let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{script_b64}').decode())\"");
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 18).await?;
+    if code != 0 {
+        bail!("SSH pairing failed (code {code}): {}", stderr.trim());
+    }
+    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
+    let v: serde_json::Value = serde_json::from_str(last).unwrap_or_default();
+    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(47989) as u16;
+    let state_path = v.get("state_path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    Ok((port, state_path))
+}
+
+pub async fn fetch_remote_encoder_status(target: &SshTarget) -> Result<RemoteEncoderStatus> {
+    let py = r#"
+import glob, json, os, re, shutil, subprocess
+
+home = os.path.expanduser('~')
+uid_num = os.getuid() if hasattr(os, 'getuid') else 1000
+env = os.environ.copy()
+env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid_num}')
+if os.path.exists(f'/run/user/{uid_num}/bus'):
+    env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path=/run/user/{uid_num}/bus')
+
+active_conf = None
+try:
+    ps = subprocess.run(['ps', '-eo', 'args'], capture_output=True, text=True, timeout=3).stdout
+    for ln in ps.splitlines():
+        low = ln.lower()
+        if ('nodedeck-host' in low or '/sunshine' in low or ' sunshine' in low) and 'python' not in low and 'grep' not in low:
+            m = re.search(r'(\S+\.conf)', ln)
+            if m and os.path.isfile(m.group(1)):
+                active_conf = m.group(1)
+            break
+except Exception:
+    pass
+
+conf_path = next((p for p in [
+    active_conf,
+    os.path.join(home, '.config/nodedeck/host.conf'),
+    os.path.join(home, '.config/nodedeck/host/host.conf'),
+    os.path.join(home, '.config/sunshine/sunshine.conf'),
+] if p and os.path.isfile(p)), os.path.join(home, '.config/nodedeck/host.conf'))
+
+cfg = {}
+if os.path.isfile(conf_path):
+    for ln in open(conf_path):
+        s = ln.strip()
+        if not s or s.startswith('#') or '=' not in s: continue
+        k, v = [x.strip() for x in s.split('=', 1)]
+        cfg[k] = v
+
+session_type = os.environ.get('XDG_SESSION_TYPE', '')
+if not session_type and shutil.which('loginctl'):
+    try:
+        out = subprocess.run(['loginctl', 'show-user', os.environ.get('USER', ''), '-p', 'Display', '--value'], capture_output=True, text=True, timeout=2).stdout.strip()
+        if out:
+            session_type = subprocess.run(['loginctl', 'show-session', out, '-p', 'Type', '--value'], capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        pass
+if not session_type:
+    session_type = 'wayland' if glob.glob(f'/run/user/{uid_num}/wayland-*') else ('x11' if os.path.exists('/tmp/.X11-unix/X0') else '')
+
+active_enc = ''
+enc_warn = ''
+if shutil.which('journalctl'):
+    try:
+        j = subprocess.run(['journalctl', '--user', '-u', 'nodedeck-host.service', '-n', '80', '--no-pager'], env=env, capture_output=True, text=True, timeout=3).stdout
+        for ln in reversed(j.splitlines()):
+            m = re.search(r'Found (?:H\.264|HEVC|AV1) encoder:\s*(.+)$', ln)
+            if m and not active_enc:
+                active_enc = m.group(1).strip()
+            if ('Unable to find display or encoder' in ln or 'No working encoder found' in ln) and not enc_warn:
+                enc_warn = ln.strip()
+    except Exception:
+        pass
+
+render_nodes = sorted(glob.glob('/dev/dri/renderD*'))
+virtual_mode = os.path.exists(os.path.join(home, '.config/nodedeck/virtual_desktop_enabled'))
+
+print(json.dumps({
+    'conf_path': conf_path,
+    'encoder': cfg.get('encoder', 'auto') or 'auto',
+    'capture': cfg.get('capture', 'auto') or 'auto',
+    'adapter_name': cfg.get('adapter_name', 'auto') or 'auto',
+    'port': int(cfg['port']) if cfg.get('port', '').isdigit() else 47989,
+    'session_type': session_type,
+    'active_encoder': active_enc,
+    'encoder_warning': enc_warn,
+    'render_nodes': render_nodes,
+    'virtual_mode': virtual_mode,
+    'display': ':99' if virtual_mode else ':0'
+}))
+"#;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
+    let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
+    if code != 0 {
+        bail!("Read remote encoder config failed: {}", stderr.trim());
+    }
+    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
+    let status: RemoteEncoderStatus = serde_json::from_str(last)?;
+    Ok(status)
+}
+
+pub async fn reconcile_remote_encoder_profile(
+    target: &SshTarget,
+    profile: &RemoteEncoderProfile,
+) -> Result<RemoteEncoderStatus> {
+    let payload = serde_json::json!({
+        "encoder": profile.encoder,
+        "capture": profile.capture,
+        "adapter_name": profile.adapter_name,
+        "port": profile.port,
+        "virtual_mode": profile.virtual_mode,
+        "display": profile.display,
+        "password": target.password,
+    });
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes());
+
+    let py = format!(r#"
+import base64, glob, json, os, re, shutil, subprocess, time
+
+req = json.loads(base64.b64decode('{payload_b64}').decode())
+home = os.path.expanduser('~')
+uid_num = os.getuid() if hasattr(os, 'getuid') else 1000
+env = os.environ.copy()
+env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{{uid_num}}')
+if os.path.exists(f'/run/user/{{uid_num}}/bus'):
+    env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path=/run/user/{{uid_num}}/bus')
+
+active_conf = None
+try:
+    ps = subprocess.run(['ps', '-eo', 'args'], capture_output=True, text=True, timeout=3).stdout
+    for ln in ps.splitlines():
+        low = ln.lower()
+        if ('nodedeck-host' in low or '/sunshine' in low or ' sunshine' in low) and 'python' not in low and 'grep' not in low:
+            m = re.search(r'(\S+\.conf)', ln)
+            if m and os.path.isfile(m.group(1)):
+                active_conf = m.group(1)
+            break
+except Exception:
+    pass
+
+conf_path = next((p for p in [
+    active_conf,
+    os.path.join(home, '.config/nodedeck/host.conf'),
+    os.path.join(home, '.config/nodedeck/host/host.conf'),
+    os.path.join(home, '.config/sunshine/sunshine.conf'),
+] if p and os.path.isfile(p)), os.path.join(home, '.config/nodedeck/host.conf'))
+
+os.makedirs(os.path.dirname(conf_path), exist_ok=True)
+cfg = {{}}
+if os.path.isfile(conf_path):
+    for ln in open(conf_path):
+        s = ln.strip()
+        if not s or s.startswith('#') or '=' not in s: continue
+        k, v = [x.strip() for x in s.split('=', 1)]
+        cfg[k] = v
+
+def set_or_pop(k, v):
+    if not v or v.lower() == 'auto':
+        cfg.pop(k, None)
+    else:
+        cfg[k] = v
+
+set_or_pop('encoder', req.get('encoder', 'auto'))
+set_or_pop('capture', req.get('capture', 'auto'))
+set_or_pop('adapter_name', req.get('adapter_name', 'auto'))
+if req.get('port'):
+    cfg['port'] = str(int(req['port']))
+
+with open(conf_path + '.tmp', 'w') as f:
+    for k in sorted(cfg.keys()):
+        f.write(f'{{k}} = {{cfg[k]}}\n')
+os.replace(conf_path + '.tmp', conf_path)
+
+if shutil.which('systemctl'):
+    for svc in ['nodedeck-host.service', 'sunshine.service']:
+        r = subprocess.run(['systemctl', '--user', 'restart', svc], env=env, capture_output=True, timeout=10)
+        if r.returncode == 0:
+            break
+    time.sleep(1.2)
+
+active_enc = ''
+enc_warn = ''
+if shutil.which('journalctl'):
+    try:
+        j = subprocess.run(['journalctl', '--user', '-u', 'nodedeck-host.service', '-n', '50', '--no-pager'], env=env, capture_output=True, text=True, timeout=3).stdout
+        for ln in reversed(j.splitlines()):
+            m = re.search(r'Found (?:H\.264|HEVC|AV1) encoder:\s*(.+)$', ln)
+            if m and not active_enc:
+                active_enc = m.group(1).strip()
+            if ('Unable to find display or encoder' in ln or 'No working encoder found' in ln) and not enc_warn:
+                enc_warn = ln.strip()
+    except Exception:
+        pass
+
+print(json.dumps({{
+    'conf_path': conf_path,
+    'encoder': cfg.get('encoder', 'auto'),
+    'capture': cfg.get('capture', 'auto'),
+    'adapter_name': cfg.get('adapter_name', 'auto'),
+    'port': int(cfg.get('port', '47989')),
+    'session_type': '',
+    'active_encoder': active_enc,
+    'encoder_warning': enc_warn,
+    'render_nodes': sorted(glob.glob('/dev/dri/renderD*')),
+    'virtual_mode': bool(req.get('virtual_mode', False)),
+    'display': req.get('display', ':0')
+}}))
+"#);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
+    let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 20).await?;
+    if code != 0 {
+        bail!("Sync remote encoder failed: {}", stderr.trim());
+    }
+    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
+    Ok(serde_json::from_str(last)?)
+}
+
+pub async fn set_privacy_screen(target: &SshTarget, enabled: bool) -> bool {
+    let remote_cmd = if enabled {
+        "if command -v xset >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xset dpms force off 2>/dev/null || true; fi"
+    } else {
+        "if command -v xset >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xset dpms force on 2>/dev/null || true; fi"
+    };
+    run_ssh_command(target, remote_cmd, None, 6)
+        .await
+        .map(|(c, _, _)| c == 0)
+        .unwrap_or(false)
+}
+
+pub async fn push_remote_clipboard(target: &SshTarget, text: &str) -> Result<()> {
+    let remote_cmd = r#"
+if command -v pbcopy >/dev/null 2>&1; then pbcopy
+elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy
+elif command -v xclip >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xclip -selection clipboard
+elif command -v xsel >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xsel --clipboard --input
+else exit 1; fi
+"#;
+    let (code, _, stderr) = run_ssh_command(target, remote_cmd, Some(text.as_bytes()), 6).await?;
+    if code != 0 {
+        bail!("Push clipboard failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn pull_remote_clipboard(target: &SshTarget) -> Result<String> {
+    let remote_cmd = r#"
+if command -v pbpaste >/dev/null 2>&1; then pbpaste
+elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste --no-newline
+elif command -v xclip >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xclip -o -selection clipboard 2>/dev/null
+elif command -v xsel >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xsel --clipboard --output 2>/dev/null
+else exit 1; fi
+"#;
+    let (code, stdout, _) = run_ssh_command(target, remote_cmd, None, 6).await?;
+    if code != 0 {
+        return Ok(String::new());
+    }
+    Ok(stdout)
+}
+
+// ---- SFTP over SSH (works reliably with Windows OpenSSH, ProxyJump, and password/key auth) ----
+
+pub async fn sftp_list_dir(target: &SshTarget, remote_path: &str) -> Result<(String, Vec<SftpEntry>)> {
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
+    let py = format!(r#"
+import base64, json, os, stat
+req = base64.b64decode('{p_b64}').decode()
+target = os.path.expanduser(req or '~')
+target = os.path.abspath(target)
+items = []
+for name in sorted(os.listdir(target), key=lambda x: x.lower()):
+    full = os.path.join(target, name)
+    try:
+        st = os.stat(full)
+        items.append({{
+            'name': name,
+            'path': full,
+            'is_dir': stat.S_ISDIR(st.st_mode),
+            'size': st.st_size,
+            'modified': int(st.st_mtime)
+        }})
+    except Exception:
+        pass
+items.sort(key=lambda x: (not x['is_dir'], x['name'].lower()))
+print(json.dumps({{'cwd': target, 'entries': items}}))
+"#);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
+    let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
+    if code != 0 {
+        bail!("SFTP list failed: {}", stderr.trim());
+    }
+    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
+    let v: serde_json::Value = serde_json::from_str(last)?;
+    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or(remote_path).to_string();
+    let entries: Vec<SftpEntry> = serde_json::from_value(v.get("entries").cloned().unwrap_or_default())?;
+    Ok((cwd, entries))
+}
+
+pub async fn sftp_mkdir(target: &SshTarget, remote_path: &str) -> Result<()> {
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
+    let cmd = format!("python3 -c \"import base64,os; os.makedirs(os.path.expanduser(base64.b64decode('{p_b64}').decode()), exist_ok=True)\"");
+    let (code, _, stderr) = run_ssh_command(target, &cmd, None, 10).await?;
+    if code != 0 {
+        bail!("mkdir failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn sftp_delete(target: &SshTarget, remote_path: &str) -> Result<()> {
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
+    let cmd = format!("python3 -c \"import base64,os,shutil; p=os.path.expanduser(base64.b64decode('{p_b64}').decode()); shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)\"");
+    let (code, _, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
+    if code != 0 {
+        bail!("delete failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn sftp_download_to_downloads(target: &SshTarget, remote_path: &str) -> Result<PathBuf> {
+    let file_name = Path::new(remote_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download.bin".to_string());
+    let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    std::fs::create_dir_all(&dl_dir)?;
+    let local_dst = dl_dir.join(&file_name);
+
+    let mut cmd = Command::new(scp_binary());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+    ]);
+    if !target.password.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("SSH_ASKPASS", exe);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "nodedeck:0");
+            cmd.env("NODEDECK_ASKPASS_SECRET", &target.password);
+        }
+    } else {
+        cmd.args(["-o", "BatchMode=yes"]);
+    }
+    if target.port > 0 && target.port != 22 {
+        cmd.args(["-P", &target.port.to_string()]);
+    }
+    if !target.identity_file.is_empty() {
+        cmd.args(["-i", &expand_tilde(&target.identity_file)]);
+    }
+    if !target.proxy_jump.is_empty() {
+        cmd.args(["-J", &target.proxy_jump]);
+    }
+    cmd.arg(format!("{}:{remote_path}", ssh_destination(target)));
+    cmd.arg(&local_dst);
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        bail!("Download failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(local_dst)
+}
+
+pub async fn sftp_upload_bytes(target: &SshTarget, remote_dir: &str, filename: &str, bytes: &[u8]) -> Result<String> {
+    let remote_full = if remote_dir.ends_with('/') {
+        format!("{remote_dir}{filename}")
+    } else {
+        format!("{remote_dir}/{filename}")
+    };
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_full.as_bytes());
+    let cmd = format!(
+        "python3 -c \"import base64,os,sys; p=os.path.expanduser(base64.b64decode('{p_b64}').decode()); open(p,'wb').write(sys.stdin.buffer.read())\""
+    );
+    let (code, _, stderr) = run_ssh_command(target, &cmd, Some(bytes), 60).await?;
+    if code != 0 {
+        bail!("Upload failed: {}", stderr.trim());
+    }
+    Ok(remote_full)
+}
+
+// ---- Windows Desktop Launchers (Terminal, VS Code Remote-SSH, Explorer) ----
+
+pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
+    let dest = ssh_destination(target);
+    let mut ssh_args = vec!["ssh".to_string()];
+    if target.port > 0 && target.port != 22 {
+        ssh_args.push("-p".into());
+        ssh_args.push(target.port.to_string());
+    }
+    if !target.identity_file.is_empty() {
+        ssh_args.push("-i".into());
+        ssh_args.push(expand_tilde(&target.identity_file));
+    }
+    if !target.proxy_jump.is_empty() {
+        ssh_args.push("-J".into());
+        ssh_args.push(target.proxy_jump.clone());
+    }
+    ssh_args.push(dest);
+
+    // Prefer Windows Terminal (`wt.exe`), fall back to PowerShell / cmd
+    if std::process::Command::new("wt.exe")
+        .arg("new-tab")
+        .args(&ssh_args)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let joined = ssh_args.join(" ");
+    std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "NodeDeck SSH", "cmd.exe", "/K", &joined])
+        .spawn()
+        .context("launch Windows terminal")?;
+    Ok(())
+}
+
+pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
+    let target_arg = format!("ssh-remote+{alias}");
+    let path = if remote_path.trim().is_empty() {
+        "/home"
+    } else {
+        remote_path.trim()
+    };
+    let mut cmd = std::process::Command::new("cmd.exe");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(["/C", "code", "--remote", &target_arg, path])
+        .spawn()
+        .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
+    Ok(())
+}
+
+pub fn open_url_in_browser(url: &str) {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.args(["/C", "start", "", url]).spawn();
+}
+
+pub fn open_explorer_path(path: &str) {
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+// ---- SSH Port Forward Supervisor (-L / -R / -D) ----
+
+#[derive(Default, Clone)]
+pub struct PortForwardSupervisor {
+    children: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+impl PortForwardSupervisor {
+    pub fn active_ids(&self) -> Vec<String> {
+        let mut guard = self.children.lock().unwrap();
+        guard.retain(|_, pid| is_pid_alive(*pid));
+        guard.keys().cloned().collect()
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        let mut guard = self.children.lock().unwrap();
+        if let Some(&pid) = guard.get(id) {
+            if is_pid_alive(pid) {
+                return true;
+            }
+            guard.remove(id);
+        }
+        false
+    }
+
+    pub fn start(&self, rule: &PortForwardRule, target: &SshTarget) -> Result<()> {
+        self.stop(&rule.id);
+        let mut cmd = std::process::Command::new(ssh_binary());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args([
+            "-N",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=20",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=/dev/null",
+        ]);
+        if !target.password.is_empty() {
+            if let Ok(exe) = std::env::current_exe() {
+                cmd.env("SSH_ASKPASS", exe);
+                cmd.env("SSH_ASKPASS_REQUIRE", "force");
+                cmd.env("DISPLAY", "nodedeck:0");
+                cmd.env("NODEDECK_ASKPASS_SECRET", &target.password);
+            }
+        } else {
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
+        if target.port > 0 && target.port != 22 {
+            cmd.args(["-p", &target.port.to_string()]);
+        }
+        if !target.identity_file.is_empty() {
+            cmd.args(["-i", &expand_tilde(&target.identity_file)]);
+        }
+        if !target.proxy_jump.is_empty() {
+            cmd.args(["-J", &target.proxy_jump]);
+        }
+
+        let rhost = if rule.remote_host.is_empty() { "127.0.0.1" } else { &rule.remote_host };
+        match rule.direction.as_str() {
+            "remote" => {
+                cmd.args(["-R", &format!("{}:{rhost}:{}", rule.remote_port, rule.local_port)]);
+            }
+            "socks" => {
+                cmd.args(["-D", &format!("127.0.0.1:{}", rule.local_port)]);
+            }
+            _ => {
+                cmd.args(["-L", &format!("127.0.0.1:{}:{rhost}:{}", rule.local_port, rule.remote_port)]);
+            }
+        }
+        cmd.arg(ssh_destination(target))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let child = cmd.spawn().context("start SSH port forward")?;
+        let pid = child.id();
+        self.children.lock().unwrap().insert(rule.id.clone(), pid);
+        Ok(())
+    }
+
+    pub fn stop(&self, id: &str) {
+        if let Some(pid) = self.children.lock().unwrap().remove(id) {
+            kill_pid(pid);
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let pids: Vec<u32> = self.children.lock().unwrap().drain().map(|(_, p)| p).collect();
+        for pid in pids {
+            kill_pid(pid);
+        }
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+// ---- Native Win32 Clipboard Helpers (for Bidirectional Clipboard Sync) ----
+
+#[cfg(target_os = "windows")]
+pub fn get_windows_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if h.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(h) as *const u16;
+        let res = if !ptr.is_null() {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 65536 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            GlobalUnlock(h);
+            Some(s)
+        } else {
+            None
+        };
+        CloseClipboard();
+        res
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_windows_clipboard_text(text: &str) {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !h.is_null() {
+            let ptr = GlobalLock(h) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                GlobalUnlock(h);
+                SetClipboardData(CF_UNICODETEXT, h);
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_windows_clipboard_text() -> Option<String> { None }
+#[cfg(not(target_os = "windows"))]
+pub fn set_windows_clipboard_text(_text: &str) {}

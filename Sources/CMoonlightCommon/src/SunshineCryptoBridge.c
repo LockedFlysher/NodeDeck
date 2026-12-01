@@ -67,18 +67,33 @@ int nd_generate_client_identity(
 
     int ok3 = 1;
     if (p12_path && p12_path[0] != '\0') {
+        // Use AES-256-CBC (compatible with OpenSSL 3.x without legacy provider and Apple SecPKCS12Import on macOS/iOS)
         PKCS12 *p12 = PKCS12_create(
             p12_password ? p12_password : "",
             "NodeDeck Moonlight Client",
             pkey,
             x509,
             NULL,
-            NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
-            NID_pbe_WithSHA1And40BitRC2_CBC,
+            NID_aes_256_cbc,
+            NID_aes_256_cbc,
             2048,
             1,
             0
         );
+        if (!p12) {
+            p12 = PKCS12_create(
+                p12_password ? p12_password : "",
+                "NodeDeck Moonlight Client",
+                pkey,
+                x509,
+                NULL,
+                0,
+                0,
+                2048,
+                1,
+                0
+            );
+        }
         if (!p12) {
             ok3 = 0;
         } else {

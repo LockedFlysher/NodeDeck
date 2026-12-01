@@ -1,0 +1,1241 @@
+import Combine
+import Foundation
+import SwiftUI
+import UIKit
+
+@MainActor
+final class AppStore: ObservableObject {
+    @Published var hosts: [HostRecord] = []
+    @Published var selectedHostId: String?
+    @Published var sidebarFilter: SidebarFilter = .all
+    @Published var probes: [String: HostProbeSnapshot] = [:]
+    @Published var hostProfiles: [LinuxHostProfile] = []
+    @Published var portForwards: [SSHPortForwardConfig] = []
+    @Published var activeForwardIds: Set<UUID> = []
+    @Published var feedbackMessage: String?
+    @Published var feedbackIsError: Bool = false
+    @Published var account: AccountSession = AccountSession()
+    @Published var accountDevices: [ControlPlaneDevice] = []
+    @Published var isSyncingAccount = false
+    @Published var accountStatusMessage: String?
+    @Published var accountErrorMessage: String?
+    @Published var activeStream: ActiveStreamTarget?
+    @Published var isPreparingStream = false
+    @Published var streamPrepStatus: String?
+    @Published var refreshIntervalSeconds: Int = 30 {
+        didSet {
+            UserDefaults.standard.set(refreshIntervalSeconds, forKey: "nodedeck.ios.refreshInterval")
+            restartMetricsAutoRefresh()
+        }
+    }
+    @Published var swapCmdToCtrl: Bool = true {
+        didSet {
+            UserDefaults.standard.set(swapCmdToCtrl, forKey: "nodedeck.ios.swapCmdToCtrl")
+        }
+    }
+    @Published var defaultInputMode: StreamInputMode = .trackpad {
+        didSet {
+            UserDefaults.standard.set(defaultInputMode.rawValue, forKey: "nodedeck.ios.inputMode")
+        }
+    }
+
+    let mesh = MeshManager()
+
+    private let controlPlane = ControlPlaneClient()
+    private var heartbeatTask: Task<Void, Never>?
+    private var autoRefreshTask: Task<Void, Never>?
+    private var feedbackDismissTask: Task<Void, Never>?
+    private var certRegisteredForToken: String?
+    private var sshKeyRegisteredForToken: String?
+    private var meshTriggeredHostIds = Set<String>()
+    private var cancellables = Set<AnyCancellable>()
+
+    private static var hostsFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("ios-hosts.json")
+    }
+
+    private static var profilesFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("host-profiles.json")
+    }
+
+    private static var forwardsFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("port-forwards.json")
+    }
+
+    private static var accountFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("account.json")
+    }
+
+    private static var deviceIdFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("device-id.txt")
+    }
+
+    init() {
+        if let rawMode = UserDefaults.standard.string(forKey: "nodedeck.ios.inputMode"),
+           let mode = StreamInputMode(rawValue: rawMode) {
+            self.defaultInputMode = mode
+        }
+        if UserDefaults.standard.object(forKey: "nodedeck.ios.refreshInterval") != nil {
+            self.refreshIntervalSeconds = UserDefaults.standard.integer(forKey: "nodedeck.ios.refreshInterval")
+        }
+        if UserDefaults.standard.object(forKey: "nodedeck.ios.swapCmdToCtrl") != nil {
+            self.swapCmdToCtrl = UserDefaults.standard.bool(forKey: "nodedeck.ios.swapCmdToCtrl")
+        }
+        loadPersistedState()
+        if selectedHostId == nil {
+            selectedHostId = sortedHosts.first?.id
+        }
+
+        mesh.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        // Automatically re-probe hosts as soon as EasyTier peer routes come online
+        mesh.$peers
+            .receive(on: RunLoop.main)
+            .sink { [weak self] peers in
+                guard let self else { return }
+                if peers.isEmpty {
+                    self.meshTriggeredHostIds.removeAll()
+                    return
+                }
+                let peerIPs = Set(peers.map(\.virtualIP).filter { !$0.isEmpty })
+                let peerNames = Set(peers.map { $0.hostname.lowercased() }.filter { !$0.isEmpty })
+                for host in self.hosts {
+                    let matched = (!host.virtualIP.isEmpty && peerIPs.contains(host.virtualIP))
+                        || peerNames.contains(host.alias.lowercased())
+                    guard matched else { continue }
+                    let current = self.probes[host.id]
+                    let needsRefresh = current == nil
+                        || (current?.state != .probing && current?.sunshineReachable == false)
+                    if needsRefresh && self.meshTriggeredHostIds.insert(host.id).inserted {
+                        Task { await self.probeHost(host) }
+                    }
+                }
+            }
+            .store(in: &cancellables)
+
+        startBackgroundLoop()
+        restartMetricsAutoRefresh()
+    }
+
+    deinit {
+        heartbeatTask?.cancel()
+        autoRefreshTask?.cancel()
+        feedbackDismissTask?.cancel()
+    }
+
+    var onlineCount: Int {
+        hosts.filter { isHostOnline($0) }.count
+    }
+
+    var gpuHostCount: Int {
+        hosts.filter { !(probes[$0.id]?.metrics?.gpus.isEmpty ?? true) }.count
+    }
+
+    func showFeedback(_ message: String, isError: Bool = false) {
+        feedbackMessage = message
+        feedbackIsError = isError
+        feedbackDismissTask?.cancel()
+        feedbackDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.feedbackMessage = nil
+        }
+    }
+
+    func dismissFeedback() {
+        feedbackDismissTask?.cancel()
+        feedbackMessage = nil
+    }
+
+    var sortedHosts: [HostRecord] {
+        hosts.sorted { a, b in
+            if a.isPinned != b.isPinned { return a.isPinned }
+            let aOnline = isHostOnline(a)
+            let bOnline = isHostOnline(b)
+            if aOnline != bOnline { return aOnline }
+            return a.alias.localizedCaseInsensitiveCompare(b.alias) == .orderedAscending
+        }
+    }
+
+    var selectedHost: HostRecord? {
+        guard let id = selectedHostId else { return nil }
+        return hosts.first(where: { $0.id == id })
+    }
+
+    func isHostOnline(_ host: HostRecord) -> Bool {
+        if case .online = probes[host.id]?.state {
+            return true
+        }
+        if mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias) != nil {
+            return true
+        }
+        return host.controlPlaneOnline
+    }
+
+    func localSshPublicKey() -> String {
+        (try? SSHClient.shared.ensureKeyPair(deviceName: localDeviceName()).publicKey) ?? ""
+    }
+
+    // MARK: - Persistence
+
+    private func loadPersistedState() {
+        if let data = try? Data(contentsOf: Self.hostsFileURL),
+           let decoded = try? JSONDecoder().decode([HostRecord].self, from: data) {
+            self.hosts = decoded
+        }
+        if let data = try? Data(contentsOf: Self.profilesFileURL),
+           let decoded = try? JSONDecoder().decode([LinuxHostProfile].self, from: data) {
+            self.hostProfiles = decoded
+        }
+        if let data = try? Data(contentsOf: Self.forwardsFileURL),
+           let decoded = try? JSONDecoder().decode([SSHPortForwardConfig].self, from: data) {
+            self.portForwards = decoded
+        }
+        if let data = try? Data(contentsOf: Self.accountFileURL),
+           let decoded = try? JSONDecoder().decode(AccountSession.self, from: data) {
+            self.account = decoded
+        }
+    }
+
+    func saveHostProfiles() {
+        try? FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(hostProfiles) {
+            try? data.write(to: Self.profilesFileURL, options: .atomic)
+        }
+    }
+
+    func savePortForwards() {
+        try? FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(portForwards) {
+            try? data.write(to: Self.forwardsFileURL, options: .atomic)
+        }
+    }
+
+    func saveHosts() {
+        do {
+            try FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(hosts)
+            try data.write(to: Self.hostsFileURL, options: .atomic)
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    private func saveAccount() {
+        do {
+            try FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(account)
+            try data.write(to: Self.accountFileURL, options: .atomic)
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    func localDeviceId() -> String {
+        if !account.deviceId.isEmpty {
+            return account.deviceId
+        }
+        if let saved = try? String(contentsOf: Self.deviceIdFileURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
+        }
+        let generated = "ios-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        try? FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+        try? generated.write(to: Self.deviceIdFileURL, atomically: true, encoding: .utf8)
+        return generated
+    }
+
+    func localDeviceName() -> String {
+        let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "iPad" : name
+    }
+
+    // MARK: - Host CRUD
+
+    func upsertHost(_ host: HostRecord) {
+        if let idx = hosts.firstIndex(where: { $0.id == host.id }) {
+            hosts[idx] = host
+        } else {
+            hosts.append(host)
+            selectedHostId = host.id
+        }
+        saveHosts()
+        Task {
+            if account.isLoggedIn {
+                await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+            }
+            await probeHost(host)
+        }
+    }
+
+    func updateHost(id: String, mutate: (inout HostRecord) -> Void) {
+        guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&hosts[idx])
+        saveHosts()
+    }
+
+    func deleteHost(id: String) {
+        hosts.removeAll(where: { $0.id == id })
+        probes.removeValue(forKey: id)
+        if selectedHostId == id {
+            selectedHostId = sortedHosts.first?.id
+        }
+        saveHosts()
+    }
+
+    func togglePin(id: String) {
+        updateHost(id: id) { $0.isPinned.toggle() }
+    }
+
+    // MARK: - Dual Probing (SSH TCP + Metrics AND Sunshine HTTP/HTTPS across LAN + Built-in Mesh)
+
+    func probeAllHosts() async {
+        let snapshot = hosts
+        await withTaskGroup(of: Void.self) { group in
+            for host in snapshot {
+                group.addTask {
+                    await self.probeHost(host)
+                }
+            }
+        }
+    }
+
+    func probeHost(_ host: HostRecord, allowPortRediscovery: Bool = true) async {
+        struct ProbeRoute: Sendable {
+            let address: String
+            let httpPort: Int
+            let httpsPortOverride: Int?
+            let sshPort: Int
+            let isMeshTunnel: Bool
+            let routeHint: String
+        }
+
+        var routes: [ProbeRoute] = []
+        let lanSet = Set(host.lanIPs)
+        let effectiveSshPort = host.sshPort > 0 ? host.sshPort : 22
+        let meshEp = mesh.probeEndpoints[host.id]
+
+        for addr in host.candidateAddresses {
+            if !host.virtualIP.isEmpty && addr == host.virtualIP {
+                // In No-TUN mode, virtualIP is only reachable via our 127.0.0.1 EasyTier forward.
+                // Skipping direct 10.99.0.x probing avoids a 5-10s timeout on every probe.
+                if meshEp != nil {
+                    continue
+                }
+                routes.append(ProbeRoute(
+                    address: addr,
+                    httpPort: host.httpPort,
+                    httpsPortOverride: host.httpsPort,
+                    sshPort: effectiveSshPort,
+                    isMeshTunnel: false,
+                    routeHint: "Mesh VPN"
+                ))
+            } else {
+                let tag = (lanSet.contains(addr) || addr.hasPrefix("192.168.") || addr.hasPrefix("10.") || addr.hasPrefix("172."))
+                    ? "LAN"
+                    : "Direct"
+                routes.append(ProbeRoute(
+                    address: addr,
+                    httpPort: host.httpPort,
+                    httpsPortOverride: host.httpsPort,
+                    sshPort: effectiveSshPort,
+                    isMeshTunnel: false,
+                    routeHint: tag
+                ))
+            }
+        }
+
+        if let ep = meshEp {
+            let peerBadge = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)?.shortBadge ?? "Mesh"
+            // Append Mesh tunnel AFTER direct LAN routes so LAN direct is always preferred when reachable
+            routes.append(ProbeRoute(
+                address: "127.0.0.1",
+                httpPort: ep.localHttpPort,
+                httpsPortOverride: ep.localHttpsPort,
+                sshPort: ep.localSshPort,
+                isMeshTunnel: true,
+                routeHint: peerBadge
+            ))
+        }
+
+        guard !routes.isEmpty else {
+            probes[host.id] = HostProbeSnapshot(
+                state: .offline(L("No host address configured", "未配置主机地址")),
+                lastUpdated: Date()
+            )
+            return
+        }
+
+        var current = probes[host.id] ?? HostProbeSnapshot()
+        current.state = .probing
+        probes[host.id] = current
+
+        // 1. Probe Sunshine across all candidate routes (fast 1.5s LAN timeout so Mesh fallback never stalls)
+        struct SunshineHit: Sendable {
+            let route: ProbeRoute
+            let info: SunshineServerInfo
+            let rttMs: Int
+        }
+        async let sunshineHitTask: SunshineHit? = withTaskGroup(of: SunshineHit?.self) { group in
+            for r in routes {
+                group.addTask {
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    do {
+                        let info = try await SunshineClient.shared.fetchServerInfo(
+                            address: r.address,
+                            httpPort: r.httpPort,
+                            httpsPortOverride: r.httpsPortOverride,
+                            timeout: r.isMeshTunnel ? 4.0 : 1.5
+                        )
+                        let rtt = max(1, Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded()))
+                        return SunshineHit(route: r, info: info, rttMs: rtt)
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+            var meshFallback: SunshineHit? = nil
+            for await hit in group {
+                guard let hit else { continue }
+                // Direct LAN hit always wins immediately (zero proxy hop, lowest streaming latency)
+                if !hit.route.isMeshTunnel {
+                    group.cancelAll()
+                    return hit
+                }
+                if meshFallback == nil {
+                    meshFallback = hit
+                }
+            }
+            return meshFallback
+        }
+
+        // 2. Probe SSH TCP port across all candidate routes in parallel
+        struct SshHit: Sendable {
+            let route: ProbeRoute
+            let rttMs: Int
+        }
+        async let sshHitTask: SshHit? = withTaskGroup(of: SshHit?.self) { group in
+            for r in routes {
+                group.addTask {
+                    let ms: Int32 = r.isMeshTunnel ? 3000 : 1200
+                    if let rtt = await SSHClient.shared.tcpProbe(host: r.address, port: r.sshPort, timeoutMs: ms) {
+                        return SshHit(route: r, rttMs: rtt)
+                    }
+                    return nil
+                }
+            }
+            var meshFallback: SshHit? = nil
+            for await hit in group {
+                guard let hit else { continue }
+                if !hit.route.isMeshTunnel {
+                    group.cancelAll()
+                    return hit
+                }
+                if meshFallback == nil {
+                    meshFallback = hit
+                }
+            }
+            return meshFallback
+        }
+
+        let sunshineHit = await sunshineHitTask
+        let sshHit = await sshHitTask
+        let meshPeer = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
+
+        let anyOnline = (sunshineHit != nil) || (sshHit != nil) || (meshPeer != nil)
+        guard anyOnline else {
+            let offlineReason: String
+            if case .connecting = mesh.state {
+                offlineReason = L("EasyTier Mesh connecting…", "EasyTier 组网连接中…")
+            } else if case .error(let err) = mesh.state {
+                offlineReason = L("Mesh error: \(err)", "组网错误：\(err)")
+            } else {
+                offlineReason = L("Unreachable on LAN / Mesh", "局域网与组网均不可达")
+            }
+
+            probes[host.id] = HostProbeSnapshot(
+                state: .offline(offlineReason),
+                activeAddress: nil,
+                sshActiveAddress: nil,
+                sshActivePort: nil,
+                sshReachable: false,
+                sunshineReachable: false,
+                isMeshTunnel: false,
+                probeHttpPort: mesh.probeEndpoints[host.id]?.localHttpPort,
+                probeHttpsPort: mesh.probeEndpoints[host.id]?.localHttpsPort,
+                routeTag: "",
+                serverInfo: nil,
+                apps: [],
+                metrics: nil,
+                probeRttMs: nil,
+                lastUpdated: Date()
+            )
+            return
+        }
+
+        let primaryRoute = sunshineHit?.route ?? sshHit?.route
+        let isMesh = primaryRoute?.isMeshTunnel ?? (meshPeer != nil)
+        let routeTag: String = {
+            if isMesh, let mp = meshPeer { return mp.shortBadge }
+            if let r = primaryRoute { return r.routeHint }
+            return meshPeer?.shortBadge ?? "Mesh"
+        }()
+
+        let rttMs: Int? = sunshineHit?.rttMs
+            ?? sshHit?.rttMs
+            ?? meshPeer.flatMap { $0.latencyMs > 0 ? Int($0.latencyMs.rounded()) : nil }
+
+        // Fetch Sunshine app list if paired (or account-enabled)
+        var apps: [SunshineApp] = []
+        if let sHit = sunshineHit, (sHit.info.pairStatus || (!sHit.info.pairVerified && (host.isPaired || host.sunshineEnabled))) {
+            let httpsPort = sHit.route.httpsPortOverride ?? sHit.info.httpsPort
+            apps = (try? await SunshineClient.shared.fetchAppList(address: sHit.route.address, httpsPort: httpsPort)) ?? []
+        }
+
+        // Collect lightweight SSH metrics + actual running Sunshine process/port if SSH is reachable
+        var metrics: HostMetricsSnapshot? = probes[host.id]?.metrics
+        if let ssh = sshHit, !host.sshUser.isEmpty {
+            if let fresh = await SSHClient.shared.collectMetrics(
+                host: ssh.route.address,
+                port: ssh.route.sshPort,
+                username: host.sshUser,
+                password: host.sshPassword ?? "",
+                privateKeyName: host.privateKeyName,
+                keyPassphrase: host.privateKeyPassphrase ?? ""
+            ) {
+                metrics = fresh
+            }
+        }
+
+        // If Sunshine probe missed because remote Sunshine runs on a custom port, update port & re-probe automatically
+        if sunshineHit == nil,
+           allowPortRediscovery,
+           metrics?.sunshineRunning == true,
+           let detectedPort = metrics?.sunshineDetectedPort,
+           detectedPort > 0,
+           detectedPort != host.httpPort {
+            updateHost(id: host.id) { record in
+                record.httpPort = detectedPort
+                record.httpsPort = max(1, detectedPort - 5)
+                record.hasCustomPort = true
+            }
+            if account.isLoggedIn {
+                await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+            }
+            if let updated = hosts.first(where: { $0.id == host.id }) {
+                await probeHost(updated, allowPortRediscovery: false)
+                return
+            }
+        }
+
+        probes[host.id] = HostProbeSnapshot(
+            state: .online,
+            activeAddress: sunshineHit?.route.address ?? sshHit?.route.address ?? (isMesh ? "127.0.0.1" : host.primaryDisplayAddress),
+            sshActiveAddress: sshHit?.route.address ?? (mesh.probeEndpoints[host.id] != nil ? "127.0.0.1" : host.primaryDisplayAddress),
+            sshActivePort: sshHit?.route.sshPort ?? mesh.probeEndpoints[host.id]?.localSshPort ?? effectiveSshPort,
+            sshReachable: sshHit != nil,
+            sunshineReachable: sunshineHit != nil,
+            isMeshTunnel: isMesh,
+            probeHttpPort: sunshineHit?.route.httpPort ?? mesh.probeEndpoints[host.id]?.localHttpPort,
+            probeHttpsPort: sunshineHit?.route.httpsPortOverride ?? sunshineHit?.info.httpsPort ?? mesh.probeEndpoints[host.id]?.localHttpsPort,
+            routeTag: routeTag,
+            serverInfo: sunshineHit?.info,
+            apps: apps,
+            metrics: metrics,
+            probeRttMs: rttMs,
+            lastUpdated: Date()
+        )
+
+        if let sHit = sunshineHit {
+            updateHost(id: host.id) { record in
+                if sHit.info.pairVerified || sHit.info.pairStatus {
+                    record.isPaired = sHit.info.pairStatus
+                } else if !apps.isEmpty {
+                    record.isPaired = true
+                }
+                if !sHit.route.isMeshTunnel {
+                    record.httpsPort = sHit.info.httpsPort
+                }
+                if !sHit.info.hostname.isEmpty {
+                    record.serverName = sHit.info.hostname
+                }
+            }
+        }
+    }
+
+    // MARK: - Pairing (macOS 1:1 Parity: Account 1-Tap Activation + Zero-PIN SSH Injection)
+
+    func pairViaAccountActivation(for host: HostRecord) async throws -> String {
+        guard account.isLoggedIn else {
+            throw ControlPlaneError.serverError(L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
+        }
+        await uploadClientCertIfNeeded(force: true)
+        await uploadSshPublicKeyIfNeeded(force: true)
+        let msg = try await activateRemoteHost(host)
+        return msg
+    }
+
+    func pairViaSSH(
+        for host: HostRecord,
+        sshHost: String,
+        sshPort: Int,
+        sshUser: String,
+        sshPassword: String,
+        sudoPassword: String,
+        saveSshCredentials: Bool
+    ) async throws -> Int {
+        let result = try await SSHClient.shared.pairSunshineViaSSH(
+            sshHost: sshHost,
+            sshPort: sshPort,
+            sshUser: sshUser,
+            sshPassword: sshPassword,
+            sudoPassword: sudoPassword,
+            privateKeyName: host.privateKeyName,
+            keyPassphrase: host.privateKeyPassphrase ?? "",
+            fallbackHttpPort: host.httpPort,
+            deviceName: localDeviceName()
+        )
+
+        let detectedPort = result.detectedPort
+        let portChanged = detectedPort != host.httpPort
+        updateHost(id: host.id) { record in
+            record.isPaired = true
+            record.httpPort = detectedPort
+            record.httpsPort = max(1, detectedPort - 5)
+            if detectedPort != 47989 {
+                record.hasCustomPort = true
+            }
+            record.sshUser = sshUser
+            if saveSshCredentials && !sshPassword.isEmpty {
+                record.sshPassword = sshPassword
+            }
+        }
+
+        if portChanged && account.isLoggedIn {
+            await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+        }
+
+        // Wait briefly for Sunshine to finish restarting and re-probe
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        if let updated = hosts.first(where: { $0.id == host.id }) {
+            await probeHost(updated)
+        }
+        return detectedPort
+    }
+
+    func unpairHost(id: String) {
+        updateHost(id: id) { $0.isPaired = false }
+        showFeedback(L("Host unpaired.", "已取消配对。"))
+    }
+
+    func importSSHConfig(_ raw: String) -> Int {
+        let parsed = SSHClient.parseSSHConfig(raw)
+        var added = 0
+        for item in parsed {
+            if let idx = hosts.firstIndex(where: { $0.alias.caseInsensitiveCompare(item.alias) == .orderedSame }) {
+                hosts[idx].address = item.address
+                if !item.sshUser.isEmpty { hosts[idx].sshUser = item.sshUser }
+                hosts[idx].sshPort = item.sshPort
+                hosts[idx].proxyJump = item.proxyJump
+                hosts[idx].alternateAliases = item.alternateAliases
+            } else {
+                hosts.append(item)
+            }
+            added += 1
+        }
+        if added > 0 {
+            saveHosts()
+            if selectedHostId == nil { selectedHostId = sortedHosts.first?.id }
+            Task { await probeAllHosts() }
+            showFeedback(L("Imported \(added) SSH host(s).", "已导入 \(added) 台 SSH 主机。"))
+        }
+        return added
+    }
+
+    func resolvedSSHConnection(for host: HostRecord) -> (host: String, port: Int, user: String, password: String, keyName: String?, keyPassphrase: String) {
+        let probe = probes[host.id]
+        let addr: String
+        let port: Int
+        if let a = probe?.sshActiveAddress, !a.isEmpty, let p = probe?.sshActivePort, p > 0 {
+            addr = a
+            port = p
+        } else if let ep = mesh.probeEndpoints[host.id] {
+            addr = "127.0.0.1"
+            port = ep.localSshPort
+        } else {
+            addr = host.primaryDisplayAddress
+            port = host.sshPort > 0 ? host.sshPort : 22
+        }
+        return (addr, port, host.sshUser, host.sshPassword ?? "", host.privateKeyName, host.privateKeyPassphrase ?? "")
+    }
+
+    // MARK: - Linux Multi-User Host Profiles (1:1 macOS Parity)
+
+    func hostProfile(for host: HostRecord) -> LinuxHostProfile {
+        if let existing = hostProfiles.first(where: { $0.hostAlias.caseInsensitiveCompare(host.alias) == .orderedSame }) {
+            return existing
+        }
+        return LinuxHostProfile(
+            hostAlias: host.alias,
+            mode: .physicalDesktop,
+            display: ":99",
+            basePort: host.httpPort,
+            encoder: "auto",
+            captureMethod: "auto",
+            cudaDeviceIndex: "",
+            drmRenderNode: "auto",
+            virtualAudioSink: false,
+            clipboardSync: true,
+            autoReconcileOnStart: true
+        )
+    }
+
+    func fetchRemoteHostEncoderStatus(for host: HostRecord) async throws -> RemoteHostEncoderStatus {
+        let conn = resolvedSSHConnection(for: host)
+        guard !conn.user.isEmpty else {
+            throw SSHError.authOrTransportFailed(L("Please configure an SSH username for this host first.", "请先为该主机配置 SSH 用户名。"))
+        }
+        return try await SSHClient.shared.fetchRemoteHostEncoderStatus(
+            sshHost: conn.host,
+            sshPort: conn.port,
+            sshUser: conn.user,
+            sshPassword: conn.password,
+            privateKeyName: conn.keyName,
+            keyPassphrase: conn.keyPassphrase
+        )
+    }
+
+    func saveAndReconcileHostProfile(_ profile: LinuxHostProfile, for host: HostRecord, force: Bool = true) async -> String? {
+        if let idx = hostProfiles.firstIndex(where: { $0.hostAlias.caseInsensitiveCompare(profile.hostAlias) == .orderedSame }) {
+            hostProfiles[idx] = profile
+        } else {
+            hostProfiles.append(profile)
+        }
+        saveHostProfiles()
+
+        let portChanged = host.httpPort != profile.basePort
+        if portChanged {
+            updateHost(id: host.id) { record in
+                record.httpPort = profile.basePort
+                record.httpsPort = max(1, profile.basePort - 5)
+                record.hasCustomPort = (profile.basePort != 47989)
+            }
+            if account.isLoggedIn {
+                await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+            }
+        }
+
+        let conn = resolvedSSHConnection(for: host)
+        guard !conn.user.isEmpty else {
+            return L("Please configure an SSH username for this host first.", "请先为该主机配置 SSH 用户名。")
+        }
+
+        do {
+            let outcome = try await SSHClient.shared.reconcileHostProfile(
+                profile: profile,
+                sshHost: conn.host,
+                sshPort: conn.port,
+                sshUser: conn.user,
+                sshPassword: conn.password,
+                privateKeyName: conn.keyName,
+                keyPassphrase: conn.keyPassphrase,
+                force: force
+            )
+            switch outcome {
+            case .upToDate:
+                showFeedback(L("\(host.alias) host config is already up to date.", "\(host.alias) 远端配置已是最新。"))
+            case .updated(let restarted, let activeEncoder, let encoderWarning):
+                if let activeEncoder, !activeEncoder.isEmpty {
+                    showFeedback(L("\(host.alias) ready · Active encoder: \(activeEncoder)", "\(host.alias) 已生效 · 当前编码器：\(activeEncoder)"))
+                } else if encoderWarning != nil {
+                    showFeedback(L("\(host.alias) restarted, but encoder initialization failed. Try Software or Auto.", "\(host.alias) 已重启但编码器初始化失败，建议切换为软编或自动。"), isError: true)
+                } else {
+                    showFeedback(restarted
+                        ? L("Synced \(host.alias) encoder & profile and restarted host.", "已同步 \(host.alias) 编码器与主机配置并重启被控端。")
+                        : L("Wrote \(host.alias) host.conf configuration.", "已写入 \(host.alias) 的 host.conf 配置。"))
+                }
+            }
+            if let updated = hosts.first(where: { $0.id == host.id }) {
+                Task { await probeHost(updated) }
+            }
+            return nil
+        } catch {
+            return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    // MARK: - SSH Port Forwards (1:1 macOS Parity)
+
+    func portForwards(for host: HostRecord) -> [SSHPortForwardConfig] {
+        portForwards.filter { $0.hostId == host.id }
+    }
+
+    func upsertPortForward(_ cfg: SSHPortForwardConfig) {
+        if let idx = portForwards.firstIndex(where: { $0.id == cfg.id }) {
+            portForwards[idx] = cfg
+        } else {
+            portForwards.append(cfg)
+        }
+        savePortForwards()
+    }
+
+    func deletePortForward(_ cfg: SSHPortForwardConfig) {
+        SSHClient.shared.stopPortForward(id: cfg.id)
+        activeForwardIds.remove(cfg.id)
+        portForwards.removeAll { $0.id == cfg.id }
+        savePortForwards()
+    }
+
+    func togglePortForward(_ cfg: SSHPortForwardConfig, for host: HostRecord) async {
+        if SSHClient.shared.isForwardActive(id: cfg.id) {
+            SSHClient.shared.stopPortForward(id: cfg.id)
+            activeForwardIds.remove(cfg.id)
+            showFeedback(L("Stopped port forward :\(cfg.localPort)", "已停止端口转发 :\(cfg.localPort)"))
+            return
+        }
+        let conn = resolvedSSHConnection(for: host)
+        guard !conn.user.isEmpty else {
+            showFeedback(L("Configure SSH username first.", "请先配置 SSH 用户名。"), isError: true)
+            return
+        }
+        do {
+            try await SSHClient.shared.startPortForward(
+                config: cfg,
+                sshHost: conn.host,
+                sshPort: conn.port,
+                username: conn.user,
+                password: conn.password,
+                privateKeyName: conn.keyName,
+                keyPassphrase: conn.keyPassphrase
+            )
+            activeForwardIds = SSHClient.shared.activeForwardIds()
+            showFeedback(L("Forwarding 127.0.0.1:\(cfg.localPort) → \(cfg.remoteHost):\(cfg.remotePort)", "已开启转发 127.0.0.1:\(cfg.localPort) → \(cfg.remoteHost):\(cfg.remotePort)"))
+        } catch {
+            activeForwardIds = SSHClient.shared.activeForwardIds()
+            showFeedback((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, isError: true)
+        }
+    }
+
+    // MARK: - Stream Launch
+
+    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false) {
+        Task {
+            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+        }
+    }
+
+    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false) async {
+        guard !isPreparingStream else { return }
+        let probe = probes[host.id]
+
+        // Prefer Direct LAN whenever reachable to avoid EasyTier userspace UDP proxy overhead
+        var chosenAddress: String = ""
+        var useMeshTunnel = false
+        var routeLabel = "Direct"
+
+        if let active = probe?.activeAddress, !active.isEmpty, probe?.isMeshTunnel == false, probe?.sunshineReachable == true, active != "127.0.0.1" {
+            chosenAddress = active
+            useMeshTunnel = false
+            routeLabel = probe?.routeTag.isEmpty == false ? probe!.routeTag : "LAN"
+        } else {
+            // Fast 700ms LAN check before falling back to EasyTier Mesh tunnel
+            let lanCandidates = host.candidateAddresses.filter { $0 != host.virtualIP && $0 != "127.0.0.1" }
+            if !lanCandidates.isEmpty {
+                let directLan: String? = await withTaskGroup(of: String?.self) { group in
+                    for ip in lanCandidates {
+                        group.addTask {
+                            if (try? await SunshineClient.shared.fetchServerInfo(address: ip, httpPort: host.httpPort, timeout: 0.7, checkPairStatus: false)) != nil {
+                                return ip
+                            }
+                            return nil
+                        }
+                    }
+                    for await hit in group {
+                        if let hit {
+                            group.cancelAll()
+                            return hit
+                        }
+                    }
+                    return nil
+                }
+                if let directLan {
+                    chosenAddress = directLan
+                    useMeshTunnel = false
+                    routeLabel = "LAN"
+                }
+            }
+        }
+
+        if chosenAddress.isEmpty {
+            if !host.virtualIP.isEmpty && account.isLoggedIn {
+                isPreparingStream = true
+                streamPrepStatus = L("Preparing Mesh tunnel to \(host.alias)…", "正在建立组网串流通道…")
+                let ok = await mesh.ensureStreamTunnel(account: account, hosts: hosts, targetHost: host)
+                isPreparingStream = false
+                streamPrepStatus = nil
+                guard ok else { return }
+                chosenAddress = "127.0.0.1"
+                useMeshTunnel = true
+                routeLabel = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)?.shortBadge ?? "Mesh"
+            } else {
+                let addr = probe?.activeAddress ?? host.primaryDisplayAddress
+                guard !addr.isEmpty else { return }
+                chosenAddress = addr
+                useMeshTunnel = false
+                routeLabel = "Direct"
+            }
+        }
+
+        let dims = host.resolution.dimensions
+        let fps = host.refreshRate.fps
+        var bitrate = host.autoBitrate
+            ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: fps)
+            : host.customBitrateKbps
+        if useMeshTunnel && host.autoBitrate {
+            // Keep auto-bitrate balanced over userspace Mesh UDP forwarding to prevent queue bloat
+            bitrate = min(bitrate, 24_000)
+        }
+        let chosenApp = appTitle ?? host.preferredAppTitle
+        let sshConn = resolvedSSHConnection(for: host)
+        let profile = hostProfile(for: host)
+        let prefDisplay = (profile.mode == .isolatedVirtualDesktop) ? profile.display : nil
+
+        activeStream = ActiveStreamTarget(
+            host: host,
+            address: chosenAddress,
+            httpPort: host.httpPort,
+            appTitle: chosenApp,
+            width: dims.width,
+            height: dims.height,
+            fps: fps,
+            bitrateKbps: bitrate,
+            codec: host.codec,
+            inputMode: defaultInputMode,
+            isMeshTunnel: useMeshTunnel,
+            routeLabel: routeLabel,
+            enablePrivacyScreen: enablePrivacyScreen,
+            sshHost: sshConn.host,
+            sshPort: sshConn.port,
+            sshUser: sshConn.user,
+            sshPassword: sshConn.password,
+            privateKeyName: sshConn.keyName,
+            privateKeyPassphrase: sshConn.keyPassphrase,
+            preferredDisplay: prefDisplay
+        )
+    }
+
+    private func restartMetricsAutoRefresh() {
+        autoRefreshTask?.cancel()
+        autoRefreshTask = nil
+        let interval = refreshIntervalSeconds
+        guard interval > 0 else { return }
+        autoRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                if Task.isCancelled { break }
+                guard let self, self.activeStream == nil, !self.hosts.isEmpty else { continue }
+                await self.probeAllHosts()
+            }
+        }
+    }
+
+    // MARK: - Account & Control Plane + Auto Mesh Sync
+
+    private func startBackgroundLoop() {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            guard let self else { return }
+            if self.account.isLoggedIn {
+                await self.syncAccountNow(silent: true)
+            }
+            await self.probeAllHosts()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                if Task.isCancelled { break }
+                if self.activeStream != nil { continue }
+                if self.account.isLoggedIn {
+                    await self.syncAccountNow(silent: true)
+                }
+            }
+        }
+    }
+
+    func handleSceneDidBecomeActive() {
+        guard account.isLoggedIn, activeStream == nil else { return }
+        Task {
+            await mesh.refreshLivePeers()
+            if !mesh.engineRunning {
+                await reconnectMesh()
+            } else {
+                await probeAllHosts()
+            }
+        }
+    }
+
+    func login(serverUrl: String, username: String, password: String) async throws {
+        isSyncingAccount = true
+        accountErrorMessage = nil
+        defer { isSyncingAccount = false }
+
+        let devId = localDeviceId()
+        let devName = localDeviceName()
+        let resp = try await controlPlane.login(
+            serverUrl: serverUrl,
+            username: username,
+            password: password,
+            deviceId: devId,
+            deviceName: devName
+        )
+        applyControlPlaneResponse(resp, serverUrl: serverUrl, fallbackToken: resp.token ?? "")
+        await uploadClientCertIfNeeded(force: true)
+        await uploadSshPublicKeyIfNeeded(force: true)
+        await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await mesh.refreshLivePeers()
+        await probeAllHosts()
+    }
+
+    func register(serverUrl: String, username: String, password: String, inviteCode: String) async throws {
+        isSyncingAccount = true
+        accountErrorMessage = nil
+        defer { isSyncingAccount = false }
+
+        let devId = localDeviceId()
+        let devName = localDeviceName()
+        let resp = try await controlPlane.register(
+            serverUrl: serverUrl,
+            username: username,
+            password: password,
+            inviteCode: inviteCode,
+            deviceId: devId,
+            deviceName: devName
+        )
+        applyControlPlaneResponse(resp, serverUrl: serverUrl, fallbackToken: resp.token ?? "")
+        await uploadClientCertIfNeeded(force: true)
+        await uploadSshPublicKeyIfNeeded(force: true)
+        await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await mesh.refreshLivePeers()
+        await probeAllHosts()
+    }
+
+    func syncAccountNow(silent: Bool = false) async {
+        guard account.isLoggedIn else { return }
+        if !silent {
+            isSyncingAccount = true
+            accountErrorMessage = nil
+        }
+        defer {
+            if !silent { isSyncingAccount = false }
+        }
+
+        do {
+            let resp = try await controlPlane.heartbeat(
+                serverUrl: account.serverUrl,
+                token: account.token,
+                deviceName: localDeviceName()
+            )
+            applyControlPlaneResponse(resp, serverUrl: account.serverUrl, fallbackToken: account.token)
+            await uploadClientCertIfNeeded(force: false)
+            await uploadSshPublicKeyIfNeeded(force: false)
+            await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+            if !silent {
+                accountStatusMessage = L("Synced \(resp.devices.count) devices", "已同步 \(resp.devices.count) 台设备")
+            }
+        } catch {
+            if !silent {
+                accountErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func reconnectMesh() async {
+        mesh.stop()
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await mesh.refreshLivePeers()
+        await probeAllHosts()
+    }
+
+    func logout() async {
+        mesh.stop()
+        let serverUrl = account.serverUrl
+        let token = account.token
+        if !token.isEmpty {
+            await controlPlane.logout(serverUrl: serverUrl, token: token)
+        }
+        account = AccountSession(serverUrl: serverUrl)
+        accountDevices = []
+        certRegisteredForToken = nil
+        sshKeyRegisteredForToken = nil
+        accountStatusMessage = nil
+        accountErrorMessage = nil
+        saveAccount()
+        hosts.removeAll(where: { $0.source == .synced })
+        if let sel = selectedHostId, !hosts.contains(where: { $0.id == sel }) {
+            selectedHostId = sortedHosts.first?.id
+        }
+        saveHosts()
+    }
+
+    func activateRemoteHost(_ host: HostRecord) async throws -> String {
+        guard account.isLoggedIn else {
+            throw ControlPlaneError.serverError(L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
+        }
+        let act = try await controlPlane.activateDevice(
+            serverUrl: account.serverUrl,
+            token: account.token,
+            targetDeviceId: host.deviceId ?? "",
+            targetName: host.alias,
+            targetIp: host.virtualIP,
+            action: "activate_host"
+        )
+        for _ in 0..<12 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if let status = try? await controlPlane.getCommandStatus(
+                serverUrl: account.serverUrl,
+                token: account.token,
+                commandId: act.commandId
+            ) {
+                if status.status == "done" || status.status == "completed" || status.status == "ok" {
+                    if let hp = status.sunshineHttpPort {
+                        updateHost(id: host.id) {
+                            $0.httpPort = hp
+                            $0.httpsPort = status.sunshineHttpsPort ?? max(1, hp - 5)
+                            $0.sunshineEnabled = true
+                            $0.isPaired = true
+                        }
+                        await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
+                    }
+                    if let updated = hosts.first(where: { $0.id == host.id }) {
+                        await probeHost(updated)
+                    }
+                    return L("Remote host activated & paired!", "远端被控端已激活并完成配对！")
+                } else if status.status == "failed" || status.status == "error" {
+                    throw ControlPlaneError.serverError(status.error ?? "Activation failed")
+                }
+            }
+        }
+        await probeHost(host)
+        return L("Activation command sent.", "已下发远程唤醒指令。")
+    }
+
+    private func uploadClientCertIfNeeded(force: Bool) async {
+        guard account.isLoggedIn else { return }
+        if !force && certRegisteredForToken == account.token { return }
+        do {
+            let (certPEM, uniqueId) = try SunshineClient.shared.getClientIdentitySummary()
+            try await controlPlane.registerClientCert(
+                serverUrl: account.serverUrl,
+                token: account.token,
+                deviceName: localDeviceName(),
+                uniqueId: uniqueId,
+                certPem: certPEM
+            )
+            certRegisteredForToken = account.token
+        } catch {
+            // Retry on next heartbeat
+        }
+    }
+
+    private func uploadSshPublicKeyIfNeeded(force: Bool) async {
+        guard account.isLoggedIn else { return }
+        if !force && sshKeyRegisteredForToken == account.token { return }
+        do {
+            let (_, _, pubKey) = try SSHClient.shared.ensureKeyPair(deviceName: localDeviceName())
+            try await controlPlane.registerSshPublicKey(
+                serverUrl: account.serverUrl,
+                token: account.token,
+                deviceName: localDeviceName(),
+                publicKey: pubKey
+            )
+            sshKeyRegisteredForToken = account.token
+        } catch {
+            // Retry on next heartbeat
+        }
+    }
+
+    private func applyControlPlaneResponse(_ resp: ControlPlaneStateResponse, serverUrl: String, fallbackToken: String) {
+        let token = (resp.token?.isEmpty == false) ? resp.token! : fallbackToken
+        account = AccountSession(
+            serverUrl: serverUrl,
+            username: resp.user.username,
+            token: token,
+            deviceId: resp.device.deviceId,
+            deviceName: resp.device.deviceName,
+            virtualIp: resp.device.virtualIp,
+            virtualCidr: resp.device.virtualCidr,
+            mesh: resp.mesh
+        )
+        accountDevices = resp.devices
+        saveAccount()
+
+        let myId = resp.device.deviceId
+        let peerDevices = resp.devices.filter { $0.deviceId != myId }
+        let peerIds = Set(peerDevices.map(\.deviceId))
+
+        hosts.removeAll { $0.source == .synced && ($0.deviceId.map { !peerIds.contains($0) } ?? true) }
+
+        for dev in peerDevices {
+            let syncedId = "cp-\(dev.deviceId)"
+            let preferredAddr = dev.lanIps.first ?? dev.virtualIp
+            if let idx = hosts.firstIndex(where: { $0.id == syncedId || $0.deviceId == dev.deviceId }) {
+                hosts[idx].alias = dev.deviceName
+                hosts[idx].virtualIP = dev.virtualIp
+                hosts[idx].lanIPs = dev.lanIps
+                if hosts[idx].address.isEmpty || hosts[idx].source == .synced {
+                    hosts[idx].address = preferredAddr
+                }
+                if hosts[idx].hasCustomPort != true {
+                    hosts[idx].httpPort = dev.sunshineHttpPort
+                    hosts[idx].httpsPort = dev.sunshineHttpsPort
+                }
+                if !dev.sshUser.isEmpty {
+                    hosts[idx].sshUser = dev.sshUser
+                }
+                hosts[idx].sshPort = dev.sshPort > 0 ? dev.sshPort : 22
+                hosts[idx].platform = dev.platform
+                hosts[idx].controlPlaneOnline = dev.online
+                hosts[idx].sunshineEnabled = dev.sunshineEnabled
+                if dev.sunshineEnabled && !hosts[idx].isPaired && probes[hosts[idx].id]?.serverInfo?.pairVerified != true {
+                    hosts[idx].isPaired = true
+                }
+            } else {
+                let record = HostRecord(
+                    id: syncedId,
+                    alias: dev.deviceName,
+                    address: preferredAddr,
+                    virtualIP: dev.virtualIp,
+                    lanIPs: dev.lanIps,
+                    httpPort: dev.sunshineHttpPort,
+                    httpsPort: dev.sunshineHttpsPort,
+                    sshUser: dev.sshUser,
+                    sshPort: dev.sshPort > 0 ? dev.sshPort : 22,
+                    platform: dev.platform,
+                    source: .synced,
+                    deviceId: dev.deviceId,
+                    isPinned: false,
+                    isPaired: dev.sunshineEnabled,
+                    serverName: dev.deviceName,
+                    controlPlaneOnline: dev.online,
+                    sunshineEnabled: dev.sunshineEnabled
+                )
+                hosts.append(record)
+            }
+        }
+        if selectedHostId == nil {
+            selectedHostId = sortedHosts.first?.id
+        }
+        saveHosts()
+    }
+}

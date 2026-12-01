@@ -12,6 +12,8 @@ pub mod linux;
 pub mod macos;
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 #[derive(Debug, Clone)]
 pub struct PlatformPaths {
@@ -61,7 +63,16 @@ pub fn default_platform_paths() -> PlatformPaths {
     {
         android::default_paths()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::default_paths()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows"
+    )))]
     {
         PlatformPaths {
             state_dir: dirs::config_dir()

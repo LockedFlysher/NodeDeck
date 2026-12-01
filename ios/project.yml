@@ -1,0 +1,88 @@
+name: NodeDeckiOS
+options:
+  bundleIdPrefix: com.nodedeck
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+    DEVELOPMENT_TEAM: ""
+    PRODUCT_NAME: NodeDeck
+    MARKETING_VERSION: "2.2.0"
+    CURRENT_PROJECT_VERSION: "220"
+
+targets:
+  NodeDeck:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: NodeDeckiOS
+      - path: NativeBridge
+      - path: ../Sources/CMoonlightCommon
+        compilerFlags:
+          - -DHAS_FCNTL=1
+          - -DHAS_IOCTL=1
+          - -DHAS_POLL=1
+          - -DHAS_GETNAMEINFO=1
+          - -DHAS_GETADDRINFO=1
+          - -DHAS_INET_PTON=1
+          - -DHAS_INET_NTOP=1
+          - -DHAS_MSGHDR_FLAGS=1
+          - -DHAS_SOCKLEN_T=1
+          - -D__APPLE_USE_RFC_3542=1
+          - -DNDEBUG=1
+          - -Wno-deprecated-declarations
+          - -Wno-unused-parameter
+          - -Wno-shorten-64-to-32
+          - -Wno-implicit-function-declaration
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nodedeck.ios
+        INFOPLIST_FILE: NodeDeckiOS/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: NativeBridge/NodeDeckiOS-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/NativeBridge"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/include"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/src"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/enet/include"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/nanors"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/nanors/deps"
+          - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/nanors/deps/obl"
+          - "$(PROJECT_DIR)/../.build/ios-deps/arm64/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../.build/ios-deps/arm64/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lcrypto"
+          - "-lopus"
+          - "-lssh2"
+          - "-lz"
+          - "-lnodedeck_easytier_ios"
+          - "-lresolv"
+          - "-lc++"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: GameController.framework
+      - sdk: Network.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: VideoToolbox.framework

@@ -125,6 +125,7 @@ fn default_device_name() -> String {
 
 fn current_ssh_user() -> String {
     std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".to_string())
 }
@@ -433,8 +434,13 @@ async fn main() -> Result<()> {
                     active_mode.as_str(),
                     sess.mesh.seed_uri
                 );
-                let mut child = Command::new(&et_bin)
-                    .args(["-c", &toml_path.to_string_lossy()])
+                let mut et_cmd = Command::new(&et_bin);
+                et_cmd.args(["-c", &toml_path.to_string_lossy()]);
+                #[cfg(target_os = "windows")]
+                {
+                    et_cmd.creation_flags(0x0800_0000);
+                }
+                let mut child = et_cmd
                     .spawn()
                     .context("failed to spawn easytier-core")?;
 
@@ -567,6 +573,13 @@ async fn handle_certs_keys_and_commands(
         if let Ok(true) = sync_client_certs_to_state(&state_file, &sess.client_certs) {
             #[cfg(target_os = "linux")]
             let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
+            #[cfg(target_os = "windows")]
+            {
+                let (sun_on, _, _) = detect_local_sunshine(state_dir);
+                if sun_on {
+                    let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, true);
+                }
+            }
         }
     }
     let (_, sun_http, sun_https) = detect_local_sunshine(state_dir);
@@ -574,6 +587,8 @@ async fn handle_certs_keys_and_commands(
         if cmd.action == "activate_host" || cmd.action == "sync_certs" {
             #[cfg(target_os = "linux")]
             let _ = nodedeck_core::platform::linux::reload_user_sunshine(cmd.action == "activate_host");
+            #[cfg(target_os = "windows")]
+            let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, cmd.action == "activate_host");
             let _ = cp
                 .ack_command(
                     &sess.server_url,

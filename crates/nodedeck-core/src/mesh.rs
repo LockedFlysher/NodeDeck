@@ -478,18 +478,28 @@ pub fn match_peer_transport<'a>(
 }
 
 pub fn fetch_live_peer_transports(cli_path: &Path) -> Vec<MeshPeerTransport> {
-    let Ok(peer_out) = Command::new(cli_path)
-        .args(["-o", "json", "peer"])
-        .output()
-    else {
+    let mut peer_cmd = Command::new(cli_path);
+    peer_cmd.args(["-o", "json", "peer"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        peer_cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(peer_out) = peer_cmd.output() else {
         return Vec::new();
     };
     if !peer_out.status.success() {
         return Vec::new();
     }
     let peer_json = String::from_utf8_lossy(&peer_out.stdout);
-    let route_json = Command::new(cli_path)
-        .args(["-o", "json", "route"])
+    let mut route_cmd = Command::new(cli_path);
+    route_cmd.args(["-o", "json", "route"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        route_cmd.creation_flags(0x0800_0000);
+    }
+    let route_json = route_cmd
         .output()
         .ok()
         .filter(|o| o.status.success())

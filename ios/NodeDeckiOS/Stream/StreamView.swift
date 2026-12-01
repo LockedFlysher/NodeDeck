@@ -1,0 +1,584 @@
+import SwiftUI
+import UIKit
+
+struct StreamView: View {
+    let target: ActiveStreamTarget
+    let onDismiss: () -> Void
+
+    @EnvironmentObject var store: AppStore
+    @StateObject private var session = MoonlightStreamSession()
+    @State private var isPanelOpen = false
+    @State private var showShortcutBar = false
+    @State private var showSoftwareKeyboard = false
+    @State private var showDisconnectConfirm = false
+
+    // Edge-docked draggable floating orb state (aligned with macOS)
+    @State private var dockedRight = true
+    @State private var orbYRatio: CGFloat = 0.28
+    @State private var dragOffset: CGSize = .zero
+    private let orbSize: CGFloat = 46
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                StreamSurfaceRepresentable(
+                    displayLayer: session.displayLayer,
+                    videoWidth: session.actualVideoWidth,
+                    videoHeight: session.actualVideoHeight,
+                    inputMode: session.inputMode,
+                    swapCmdToCtrl: session.swapCmdToCtrl,
+                    relativeMouseEnabled: session.relativeMouseEnabled,
+                    isStreaming: session.state == .streaming,
+                    showShortcutBar: showShortcutBar,
+                    showSoftwareKeyboard: $showSoftwareKeyboard
+                )
+                .ignoresSafeArea()
+
+                // Connection / Disconnection center overlay
+                if case .connecting(let message) = session.state {
+                    statusOverlay(isError: false, title: session.streamTitle, message: message)
+                } else if case .disconnected(let message) = session.state {
+                    statusOverlay(
+                        isError: true,
+                        title: L("Disconnected", "已断开连接"),
+                        message: message ?? L("Stream ended.", "串流已结束。")
+                    )
+                }
+
+                // Top-center live transport / telemetry pill + bottom shortcut bar
+                VStack(spacing: 0) {
+                    if case .streaming = session.state {
+                        let isPortrait = (geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom) > geo.size.width
+                        HStack(spacing: 8) {
+                            Spacer()
+                            if session.showPerformanceHUD {
+                                perfMetricsPill
+                                    .onTapGesture { session.showPerformanceHUD = false }
+                            } else {
+                                compactTransportPill
+                                    .onTapGesture { session.showPerformanceHUD = true }
+                            }
+                            if isPortrait {
+                                Button {
+                                    showSoftwareKeyboard.toggle()
+                                } label: {
+                                    Image(systemName: showSoftwareKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(showSoftwareKeyboard ? AppTheme.accent : .white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+                                        .overlay(Capsule().stroke(.white.opacity(showSoftwareKeyboard ? 0.45 : 0.14), lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.spring(duration: 0.25)) { showShortcutBar.toggle() }
+                                } label: {
+                                    Image(systemName: "command")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(showShortcutBar ? AppTheme.accent : .white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+                                        .overlay(Capsule().stroke(.white.opacity(showShortcutBar ? 0.45 : 0.14), lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Spacer()
+                        }
+                        .padding(.top, 10)
+                        .padding(.horizontal, 14)
+                    }
+
+                    Spacer()
+
+                    if showShortcutBar {
+                        quickShortcutBar
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 10)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+
+                // Edge-docked draggable floating orb
+                floatingEdgeOrb(in: geo.size)
+            }
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            session.swapCmdToCtrl = store.swapCmdToCtrl
+            session.start(target: target)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            session.stop(quitRemoteApp: false)
+        }
+        .onChange(of: session.swapCmdToCtrl) { _, newVal in
+            store.swapCmdToCtrl = newVal
+        }
+        .confirmationDialog(
+            L("End Stream Session", "结束串流"),
+            isPresented: $showDisconnectConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(L("Disconnect", "仅断开")) {
+                session.stop(quitRemoteApp: false)
+                onDismiss()
+            }
+            Button(L("Disconnect & Quit App", "断开并结束远端应用"), role: .destructive) {
+                session.stop(quitRemoteApp: true)
+                onDismiss()
+            }
+            Button(L("Cancel", "取消"), role: .cancel) {}
+        }
+    }
+
+    // MARK: - Top Transport & Telemetry Pills
+
+    private var statusColor: Color {
+        switch session.state {
+        case .streaming: return AppTheme.online
+        case .connecting: return AppTheme.warning
+        case .disconnected, .idle: return AppTheme.offline
+        }
+    }
+
+    private var compactTransportPill: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(session.routeLabel == "LAN" || session.routeLabel.contains("P2P") ? AppTheme.online : AppTheme.warning)
+                .frame(width: 7, height: 7)
+            Text(session.routeLabel)
+                .fontWeight(.semibold)
+            if session.stats.networkRttMs > 0 {
+                Text("\(session.stats.networkRttMs)ms")
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+        .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial.opacity(0.8), in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.5))
+    }
+
+    private var perfMetricsPill: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(AppTheme.online)
+                .frame(width: 7, height: 7)
+            Text(session.routeLabel)
+                .fontWeight(.semibold)
+                .foregroundStyle(session.routeLabel == "LAN" || session.routeLabel.contains("P2P") ? AppTheme.online : .cyan)
+            Text("·").foregroundStyle(.white.opacity(0.45))
+            Text("\(session.stats.fps) FPS").fontWeight(.semibold)
+            Text("·").foregroundStyle(.white.opacity(0.45))
+            Text(String(format: "%.1f Mbps", session.stats.bitrateMbps))
+            if session.stats.networkRttMs > 0 {
+                Text("·").foregroundStyle(.white.opacity(0.45))
+                Text("\(session.stats.networkRttMs) ms")
+            }
+            if session.stats.hostLatencyMs > 0 {
+                Text("·").foregroundStyle(.white.opacity(0.45))
+                Text(String(format: "Host %.1fms", session.stats.hostLatencyMs))
+            }
+        }
+        .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.5))
+    }
+
+    // MARK: - Edge-Docked Floating Orb & Control Panel (1:1 macOS Parity)
+
+    private func floatingEdgeOrb(in size: CGSize) -> some View {
+        let isExpanded = isPanelOpen || dragOffset != .zero
+        let clampedY = min(max(52, size.height * orbYRatio + dragOffset.height), max(52, size.height - 52))
+        let baseX: CGFloat = dockedRight
+            ? (isExpanded ? size.width - (orbSize / 2 + 12) : size.width - 10)
+            : (isExpanded ? (orbSize / 2 + 12) : 10)
+
+        let orb = Button {
+            isPanelOpen.toggle()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Circle().stroke(Color.white.opacity(isExpanded ? 0.35 : 0.22), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
+
+                VStack(spacing: 2) {
+                    Image(systemName: isPanelOpen ? "xmark" : "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 5.5, height: 5.5)
+                }
+            }
+            .frame(width: orbSize, height: orbSize)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    dragOffset = value.translation
+                }
+                .onEnded { value in
+                    let finalX = baseX + value.translation.width
+                    let finalY = clampedY
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        dockedRight = finalX >= size.width / 2
+                        orbYRatio = min(max(0.08, finalY / max(1, size.height)), 0.92)
+                        dragOffset = .zero
+                    }
+                }
+        )
+        .popover(isPresented: $isPanelOpen, arrowEdge: dockedRight ? .trailing : .leading) {
+            floatingControlPanel
+                .presentationCompactAdaptation(.popover)
+        }
+
+        return orb
+            .offset(
+                x: (baseX + dragOffset.width) - size.width / 2,
+                y: clampedY - size.height / 2
+            )
+    }
+
+    private var floatingControlPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Circle().fill(statusColor).frame(width: 8, height: 8)
+                    Text(session.streamTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button { isPanelOpen = false } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // 8-Cell Telemetry Grid + Pin HUD
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(L("Telemetry", "性能监测"), systemImage: "gauge.with.dots.needle.67percent")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Toggle(L("Pin HUD", "常驻浮窗"), isOn: $session.showPerformanceHUD)
+                            .labelsHidden()
+                            .scaleEffect(0.8)
+                    }
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        statCell("FPS", "\(session.stats.fps) / \(session.targetFPS)")
+                        statCell(L("Bitrate", "码率"), String(format: "%.1f Mbps", session.stats.bitrateMbps))
+                        statCell(L("Resolution", "分辨率"), session.stats.resolution)
+                        statCell(L("Codec", "编码"), session.stats.codec)
+                        statCell(L("Network RTT", "网络 RTT"), session.stats.networkRttMs > 0 ? "\(session.stats.networkRttMs) ms (±\(session.stats.networkJitterMs))" : "—")
+                        statCell(L("Route", "传输路径"), session.routeLabel)
+                        statCell(L("Host Encode", "主机编码"), session.stats.hostLatencyMs > 0 ? String(format: "%.1f ms", session.stats.hostLatencyMs) : "—")
+                        statCell(L("Renderer", "渲染状态"), session.stats.rendererStatus)
+                    }
+                }
+                .padding(10)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                // Input & Display Quick Controls
+                HStack(spacing: 8) {
+                    Button {
+                        session.inputMode = (session.inputMode == .trackpad) ? .directTouch : .trackpad
+                    } label: {
+                        Label(
+                            session.inputMode == .trackpad ? L("Trackpad", "触控板") : L("Direct Touch", "直接点击"),
+                            systemImage: session.inputMode == .trackpad ? "hand.draw" : "hand.point.up.left"
+                        )
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        isPanelOpen = false
+                        showSoftwareKeyboard.toggle()
+                    } label: {
+                        Label(L("Keyboard", "键盘"), systemImage: "keyboard")
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.spring(duration: 0.25)) { showShortcutBar.toggle() }
+                    } label: {
+                        Label(L("Shortcut Bar", "快捷键栏"), systemImage: "command")
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(showShortcutBar ? AppTheme.accent : Color.secondary.opacity(0.35))
+
+                    if session.canSyncClipboard {
+                        Button {
+                            session.togglePrivacyScreen()
+                        } label: {
+                            Label(
+                                session.isPrivacyScreenEnabled ? L("Privacy On", "隐私屏已开") : L("Privacy Screen", "隐私屏"),
+                                systemImage: session.isPrivacyScreenEnabled ? "eye.slash.fill" : "eye.slash"
+                            )
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(session.isPrivacyScreenEnabled ? AppTheme.warning : Color.secondary.opacity(0.35))
+                        .disabled(session.state != .streaming || session.isTogglingPrivacyScreen)
+                    }
+                }
+
+                Toggle(L("Map ⌘ Command to Linux Ctrl", "⌘ 键映射为 Linux Ctrl"), isOn: $session.swapCmdToCtrl)
+                    .font(.caption)
+
+                Toggle(L("Relative Mouse Lock", "相对鼠标锁定"), isOn: $session.relativeMouseEnabled)
+                    .font(.caption)
+
+                // Bidirectional Clipboard Sync
+                if session.canSyncClipboard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label(L("Clipboard Sync", "剪贴板同步"), systemImage: "doc.on.clipboard")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Toggle(L("Auto", "自动"), isOn: $session.clipboardAutoSync)
+                                .labelsHidden()
+                                .scaleEffect(0.8)
+                        }
+                        HStack(spacing: 8) {
+                            Button(L("Push →", "发到远端 →")) {
+                                session.pushLocalClipboardToRemote()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
+
+                            Button(L("← Pull", "← 拉到本机")) {
+                                session.pullRemoteClipboardToLocal()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
+                        }
+                        if let msg = session.clipboardStatusMessage {
+                            Text(msg)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                // Resolution & Refresh Rate Switcher
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("Resolution", "切换分辨率"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(StreamResolutionPreset.allCases) { preset in
+                                let dims = preset.dimensions
+                                let active = session.targetWidth == dims.width && session.targetHeight == dims.height
+                                Button(preset.rawValue) {
+                                    session.switchResolution(preset)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? AppTheme.accent : .secondary)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    Text(L("Refresh Rate", "刷新率"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(StreamRefreshRate.allCases) { rate in
+                                let active = session.targetFPS == rate.fps
+                                Button(rate.label) {
+                                    session.switchRefreshRate(rate)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? AppTheme.accent : .secondary)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Button("Ctrl+Alt+Del") {
+                        session.sendCtrlAltDel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button(L("Reconnect", "重连")) {
+                        session.reconnect()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button(L("Disconnect", "断开")) {
+                        isPanelOpen = false
+                        showDisconnectConfirm = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 330, height: 520)
+    }
+
+    private func statCell(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    // MARK: - Quick Shortcut Bar
+
+    private var quickShortcutBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                shortcutChip("Esc") { LimelightLifecycle.shared.tapKey(vk: 0x1B) }
+                shortcutChip("Tab") { LimelightLifecycle.shared.tapKey(vk: 0x09) }
+                shortcutChip("Win") { LimelightLifecycle.shared.tapKey(vk: 0x5B, extended: true) }
+                shortcutChip("Ctrl+C") { LimelightLifecycle.shared.tapKey(vk: 0x43, modifiers: Int8(MODIFIER_CTRL)) }
+                shortcutChip("Ctrl+V") { LimelightLifecycle.shared.tapKey(vk: 0x56, modifiers: Int8(MODIFIER_CTRL)) }
+                shortcutChip("Ctrl+Z") { LimelightLifecycle.shared.tapKey(vk: 0x5A, modifiers: Int8(MODIFIER_CTRL)) }
+                shortcutChip("Alt+Tab") { LimelightLifecycle.shared.tapKey(vk: 0x09, modifiers: Int8(MODIFIER_ALT)) }
+                shortcutChip("Ctrl+Alt+Del") { session.sendCtrlAltDel() }
+                Divider().frame(height: 18).overlay(.white.opacity(0.25))
+                shortcutChip("←") { LimelightLifecycle.shared.tapKey(vk: 0x25, extended: true) }
+                shortcutChip("↑") { LimelightLifecycle.shared.tapKey(vk: 0x26, extended: true) }
+                shortcutChip("↓") { LimelightLifecycle.shared.tapKey(vk: 0x28, extended: true) }
+                shortcutChip("→") { LimelightLifecycle.shared.tapKey(vk: 0x27, extended: true) }
+                Divider().frame(height: 18).overlay(.white.opacity(0.25))
+                shortcutChip(L("Right Click", "右键")) {
+                    LimelightLifecycle.shared.sendMouseButton(button: Int32(BUTTON_RIGHT), pressed: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                        LimelightLifecycle.shared.sendMouseButton(button: Int32(BUTTON_RIGHT), pressed: false)
+                    }
+                }
+                shortcutChip("F11") { LimelightLifecycle.shared.tapKey(vk: 0x7A) }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(.ultraThinMaterial.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.15), lineWidth: 0.5))
+    }
+
+    private func shortcutChip(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    // MARK: - Status Overlay
+
+    private func statusOverlay(isError: Bool, title: String, message: String) -> some View {
+        VStack(spacing: 14) {
+            if isError {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 36))
+                    .foregroundStyle(AppTheme.warning)
+            } else {
+                ProgressView()
+                    .scaleEffect(1.25)
+                    .tint(AppTheme.accent)
+            }
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.78))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+
+            if isError {
+                let lower = message.lowercased()
+                if lower.contains("encoder") || lower.contains("capture") || lower.contains("display") || lower.contains("declined") {
+                    Text(L("Check that the remote display is awake, or open Encoder settings to switch to Software (libx264) / VA-API.", "请确认远端屏幕未休眠；双显卡 Linux 主机请返回点击「编码器」切换为软编或 VA-API 后重试。"))
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.warning)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                }
+            }
+
+            HStack(spacing: 12) {
+                if isError {
+                    Button {
+                        session.reconnect()
+                    } label: {
+                        Label(L("Retry", "重试"), systemImage: "arrow.clockwise")
+                            .fontWeight(.semibold)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                }
+                Button(role: .cancel) {
+                    session.stop(quitRemoteApp: false)
+                    onDismiss()
+                } label: {
+                    Text(L("Close", "关闭"))
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .padding(.top, 4)
+        }
+        .padding(24)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 1))
+        .padding()
+    }
+}

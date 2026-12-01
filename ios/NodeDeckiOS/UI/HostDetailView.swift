@@ -1,0 +1,1075 @@
+import SwiftUI
+import UIKit
+
+private enum HostDetailTab: String, CaseIterable, Identifiable {
+    case overview
+    case desktopAndNetwork
+    case tools
+
+    var id: String { rawValue }
+}
+
+struct HostDetailView: View {
+    @EnvironmentObject var store: AppStore
+    @ObservedObject private var i18n = LocalizationStore.shared
+
+    let host: HostRecord
+
+    @State private var selectedTab: HostDetailTab = .overview
+    @State private var slurmFilter: String = "idle"
+    @State private var showingEditSheet = false
+    @State private var showingPairSheet = false
+    @State private var showingProfileSheet = false
+    @State private var showingTerminal = false
+    @State private var showingSFTP = false
+    @State private var showingAddForward = false
+    @State private var editingForward: SSHPortForwardConfig?
+    @State private var isWakingRemote = false
+
+    private var probe: HostProbeSnapshot? {
+        store.probes[host.id]
+    }
+
+    private var isReachable: Bool {
+        if case .online = probe?.state { return true }
+        return false
+    }
+
+    private var isPaired: Bool {
+        if let info = probe?.serverInfo, info.pairVerified {
+            return info.pairStatus
+        }
+        return host.isPaired || host.sunshineEnabled
+    }
+
+    private var isSunshineActive: Bool {
+        probe?.sunshineReachable == true
+            || probe?.metrics?.sunshineRunning == true
+            || host.sunshineEnabled
+    }
+
+    private var canConnectDesktop: Bool {
+        isPaired && isSunshineActive
+    }
+
+    private var activeAddress: String {
+        if probe?.isMeshTunnel == true {
+            return host.virtualIP.isEmpty ? host.primaryDisplayAddress : host.virtualIP
+        }
+        return probe?.activeAddress ?? host.primaryDisplayAddress
+    }
+
+    private var pairConnectAddress: String {
+        probe?.activeAddress ?? (store.mesh.probeEndpoints[host.id] != nil ? "127.0.0.1" : host.primaryDisplayAddress)
+    }
+
+    private var pairHttpPort: Int {
+        if let p = probe?.probeHttpPort, probe?.isMeshTunnel == true { return p }
+        if pairConnectAddress == "127.0.0.1", let ep = store.mesh.probeEndpoints[host.id] { return ep.localHttpPort }
+        return host.httpPort
+    }
+
+    private var pairHttpsPortOverride: Int? {
+        if let p = probe?.probeHttpsPort, probe?.isMeshTunnel == true { return p }
+        if pairConnectAddress == "127.0.0.1", let ep = store.mesh.probeEndpoints[host.id] { return ep.localHttpsPort }
+        return nil
+    }
+
+    private var sshConnectAddress: String {
+        store.resolvedSSHConnection(for: host).host
+    }
+
+    private var sshConnectPort: Int {
+        store.resolvedSSHConnection(for: host).port
+    }
+
+    private var hostForwards: [SSHPortForwardConfig] {
+        store.portForwards(for: host)
+    }
+
+    private var activeForwardsCount: Int {
+        hostForwards.filter { store.activeForwardIds.contains($0.id) }.count
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                heroCard
+                tabPickerBar
+
+                if let msg = store.feedbackMessage {
+                    feedbackBanner(msg, isError: store.feedbackIsError)
+                }
+
+                switch selectedTab {
+                case .overview:
+                    overviewTabContent
+                case .desktopAndNetwork:
+                    desktopAndNetworkTabContent
+                case .tools:
+                    toolsTabContent
+                }
+            }
+            .padding()
+        }
+        .background(AppTheme.groupedBackground)
+        .navigationTitle(host.alias)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    store.togglePin(id: host.id)
+                } label: {
+                    Image(systemName: host.isPinned ? "pin.fill" : "pin")
+                        .foregroundStyle(host.isPinned ? AppTheme.warning : .primary)
+                }
+                Button {
+                    Task { await store.probeHost(host) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                Menu {
+                    Button {
+                        UIPasteboard.general.string = host.sshCommandString
+                        store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
+                    } label: {
+                        Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        showingProfileSheet = true
+                    } label: {
+                        Label(L("Host Isolation Settings", "多用户主机配置"), systemImage: "server.rack")
+                    }
+                    Button {
+                        showingPairSheet = true
+                    } label: {
+                        Label(L("Pair / Re-pair Host", "配对 / 重新配对"), systemImage: "key.horizontal")
+                    }
+                    if host.isPaired {
+                        Button(role: .destructive) {
+                            store.unpairHost(id: host.id)
+                        } label: {
+                            Label(L("Unpair Host", "取消配对"), systemImage: "xmark.shield")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        showingEditSheet = true
+                    } label: {
+                        Label(L("Edit Host", "编辑主机"), systemImage: "pencil")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $showingEditSheet) {
+            HostEditorSheet(existingHost: host)
+        }
+        .sheet(isPresented: $showingPairSheet) {
+            SunshinePairSheet(
+                host: host,
+                displayAddress: activeAddress,
+                sshConnectAddress: sshConnectAddress,
+                sshConnectPort: sshConnectPort,
+                pinConnectAddress: pairConnectAddress,
+                pinHttpPort: pairHttpPort,
+                pinHttpsPortOverride: pairHttpsPortOverride
+            )
+        }
+        .sheet(isPresented: $showingProfileSheet) {
+            HostProfileSheet(host: host, initialProfile: store.hostProfile(for: host))
+        }
+        .sheet(isPresented: $showingTerminal) {
+            TerminalSheet(host: host)
+        }
+        .sheet(isPresented: $showingSFTP) {
+            SFTPBrowserView(host: host)
+        }
+        .sheet(isPresented: $showingAddForward) {
+            PortForwardSheet(host: host, existing: nil)
+        }
+        .sheet(item: $editingForward) { fwd in
+            PortForwardSheet(host: host, existing: fwd)
+        }
+        .task(id: host.id) {
+            if store.probes[host.id] == nil {
+                await store.probeHost(host)
+            }
+        }
+    }
+
+    // MARK: - Hero Status & Quick Actions
+
+    private var heroCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.avatarColor(for: host.alias).opacity(0.18))
+                        .frame(width: 54, height: 54)
+                    Image(systemName: AppTheme.platformSymbol(host.platform))
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(AppTheme.avatarColor(for: host.alias))
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(host.alias)
+                            .font(.title3.weight(.bold))
+                        statusBadge
+                    }
+                    Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress):\(host.httpPort)")
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let rtt = probe?.probeRttMs, let route = probe?.routeTag, !route.isEmpty {
+                        let sshTag = (probe?.sshReachable == true) ? "SSH ✓" : "SSH --"
+                        let sunTag: String = {
+                            if probe?.sunshineReachable == true {
+                                return isPaired ? L("Paired", "已配对") : L("Unpaired", "未配对")
+                            }
+                            if case .probing = probe?.state { return L("Probing…", "探测中…") }
+                            if isSunshineActive { return L("Ready", "已就绪") }
+                            return L("Desktop Stopped", "桌面服务未运行")
+                        }()
+                        Text("\(route) · \(rtt)ms · \(sshTag) · \(sunTag)")
+                            .font(.caption)
+                            .foregroundStyle(canConnectDesktop ? AppTheme.online : AppTheme.warning)
+                    } else if case .offline(let reason) = probe?.state {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.offline)
+                    }
+                }
+                Spacer()
+            }
+
+            if let prep = store.streamPrepStatus, store.isPreparingStream {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text(prep)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.accent)
+                }
+            }
+
+            // Primary Actions Row (matches macOS: Remote Desktop + Terminal + SFTP + Wake)
+            HStack(spacing: 8) {
+                Button {
+                    if canConnectDesktop {
+                        store.startStream(for: host)
+                    } else {
+                        showingPairSheet = true
+                    }
+                } label: {
+                    Label(
+                        canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair Host", "配对主机"),
+                        systemImage: canConnectDesktop ? "play.display" : "lock.shield"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
+                .disabled(activeAddress.isEmpty || store.isPreparingStream)
+
+                Button {
+                    showingTerminal = true
+                } label: {
+                    Label(L("Terminal", "终端"), systemImage: "terminal")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showingSFTP = true
+                } label: {
+                    Label(L("Files", "文件"), systemImage: "folder")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showingProfileSheet = true
+                } label: {
+                    Label(L("Encoder", "编码器"), systemImage: "cpu")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+
+                if host.source == .synced && store.account.isLoggedIn {
+                    Button {
+                        Task { await wakeHost() }
+                    } label: {
+                        if isWakingRemote {
+                            ProgressView().padding(.vertical, 6)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isWakingRemote)
+                }
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private var statusBadge: some View {
+        let (label, color): (String, Color) = {
+            switch probe?.state {
+            case .online: return (L("Online", "在线"), AppTheme.online)
+            case .probing: return (L("Probing", "探测中"), AppTheme.warning)
+            case .offline: return (L("Offline", "离线"), AppTheme.offline)
+            default: return (host.controlPlaneOnline ? L("Cloud Online", "云端在线") : L("Idle", "未探测"), .secondary)
+            }
+        }()
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    // MARK: - 3-Tab Picker Bar (1:1 macOS)
+
+    private var tabPickerBar: some View {
+        Picker("", selection: $selectedTab) {
+            Text(L("Overview", "概览")).tag(HostDetailTab.overview)
+            Text(activeForwardsCount > 0
+                ? L("Desktop & Net (\(activeForwardsCount))", "远程与网络 (\(activeForwardsCount))")
+                : L("Desktop & Net", "远程与网络")
+            ).tag(HostDetailTab.desktopAndNetwork)
+            Text(L("Tools", "运维工具")).tag(HostDetailTab.tools)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private func feedbackBanner(_ message: String, isError: Bool) -> some View {
+        let color = isError ? AppTheme.offline : AppTheme.online
+        return HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(color)
+            Text(message)
+                .font(.caption.weight(.medium))
+                .lineLimit(2)
+            Spacer()
+            Button {
+                store.dismissFeedback()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - Tab 1: Overview (1:1 macOS Metrics + GPU + Slurm + Processes + Info)
+
+    @ViewBuilder
+    private var overviewTabContent: some View {
+        if let m = probe?.metrics {
+            resourceMetricsGrid(m)
+            if !m.gpus.isEmpty {
+                gpuSectionCard(m.gpus)
+            }
+            if let slurm = m.slurm {
+                slurmSectionCard(slurm)
+            }
+            if !m.processes.isEmpty {
+                processesSectionCard(m.processes)
+            }
+            systemAndConnectionCard(m)
+        } else {
+            noMetricsCard
+            networkDetailsCard
+        }
+    }
+
+    private func resourceMetricsGrid(_ m: HostMetricsSnapshot) -> some View {
+        let cpuFrac = min(max((m.cpuPercent ?? 0) / 100.0, 0), 1)
+        let loadFrac = m.cpuCores > 0 ? min(m.load1 / Double(m.cpuCores), 1) : 0
+
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+            metricTile(
+                title: "CPU",
+                value: m.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--",
+                subtitle: "\(m.cpuCores) cores · load \(DisplayFormat.number(m.load1))",
+                fraction: cpuFrac,
+                color: .blue,
+                symbol: "cpu"
+            )
+            metricTile(
+                title: L("Memory", "内存"),
+                value: DisplayFormat.percent(m.memoryFraction),
+                subtitle: "\(DisplayFormat.bytes(m.memUsedBytes)) / \(DisplayFormat.bytes(m.memTotalBytes))",
+                fraction: m.memoryFraction,
+                color: .purple,
+                symbol: "memorychip"
+            )
+            metricTile(
+                title: L("Disk (/)", "磁盘 (/)"),
+                value: DisplayFormat.percent(m.diskFraction),
+                subtitle: "\(DisplayFormat.bytes(m.diskAvailableBytes)) free of \(DisplayFormat.bytes(m.diskTotalBytes))",
+                fraction: m.diskFraction,
+                color: .teal,
+                symbol: "internaldrive"
+            )
+            metricTile(
+                title: L("Load", "系统负载"),
+                value: DisplayFormat.number(m.load1),
+                subtitle: "5m \(DisplayFormat.number(m.load5)) · 15m \(DisplayFormat.number(m.load15))",
+                fraction: loadFrac,
+                color: .orange,
+                symbol: "waveform.path.ecg"
+            )
+        }
+    }
+
+    private func metricTile(title: String, value: String, subtitle: String, fraction: Double, color: Color, symbol: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            Text(value)
+                .font(.title2.weight(.bold).monospacedDigit())
+            ProgressView(value: fraction)
+                .tint(fraction > 0.85 ? AppTheme.offline : color)
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private func gpuSectionCard(_ gpus: [GPUInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L("GPU Accelerators", "GPU 加速卡"), systemImage: "cpu.fill")
+                    .font(.headline)
+                Spacer()
+                Text("\(gpus.count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(Array(gpus.enumerated()), id: \.element.id) { idx, gpu in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(gpu.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer()
+                        if gpu.isSleeping {
+                            Text(L("Sleeping", "休眠"))
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.15), in: Capsule())
+                        } else if let util = gpu.utilization {
+                            Text(String(format: "%.0f%%", util))
+                                .font(.subheadline.monospacedDigit().weight(.bold))
+                                .foregroundStyle(util > 80 ? AppTheme.warning : AppTheme.online)
+                        }
+                    }
+
+                    if let memFrac = gpu.memoryFraction, let used = gpu.memoryUsedMB, let total = gpu.memoryTotalMB {
+                        ProgressView(value: memFrac)
+                            .tint(gpu.isAMD ? .red : .green)
+                        HStack {
+                            Text(String(format: "VRAM %.0f / %.0f MB", used, total))
+                            Spacer()
+                            if let temp = gpu.temperatureC {
+                                Text(String(format: "%.0f°C", temp))
+                            }
+                            if let pwr = gpu.powerW {
+                                Text(String(format: "%.0fW", pwr))
+                            }
+                        }
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                if idx < gpus.count - 1 {
+                    Divider()
+                }
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private func slurmSectionCard(_ slurm: SlurmInfo) -> some View {
+        let visibleNodes: [SlurmNode] = {
+            let base: [SlurmNode]
+            switch slurmFilter {
+            case "idle": base = slurm.nodes.filter { $0.category == .idle }
+            case "allocated": base = slurm.nodes.filter { $0.category == .allocated }
+            case "mixed": base = slurm.nodes.filter { $0.category == .mixed }
+            default: base = slurm.nodes
+            }
+            return base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Slurm Cluster", systemImage: "server.rack")
+                    .font(.headline)
+                Spacer()
+                Text("\(slurm.idleNodeCount)/\(slurm.nodes.count) idle")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(AppTheme.online)
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
+                slurmMiniTile("Idle", "\(slurm.idleNodeCount)", AppTheme.online)
+                slurmMiniTile("Full", "\(slurm.allocatedNodeCount)", AppTheme.offline)
+                slurmMiniTile("Mixed", "\(slurm.mixedNodeCount)", AppTheme.warning)
+                slurmMiniTile("Idle CPUs", "\(slurm.idleCPUs)/\(slurm.totalCPUs)", AppTheme.info)
+            }
+
+            Picker("", selection: $slurmFilter) {
+                Text("Idle \(slurm.idleNodeCount)").tag("idle")
+                Text("Full \(slurm.allocatedNodeCount)").tag("allocated")
+                Text("Partial \(slurm.mixedNodeCount)").tag("mixed")
+                Text("All \(slurm.nodes.count)").tag("all")
+            }
+            .pickerStyle(.segmented)
+
+            if visibleNodes.isEmpty {
+                Text(L("No nodes match this filter", "当前筛选下无节点"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            } else {
+                ForEach(visibleNodes.prefix(30)) { node in
+                    HStack(spacing: 8) {
+                        Text(node.name)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(node.category.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(node.category == .idle ? AppTheme.online : (node.category == .mixed ? AppTheme.warning : AppTheme.offline))
+                        Text("\(node.idleCPUs)/\(node.totalCPUs)C")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        if let gpu = node.gpuDescription {
+                            Text(gpu)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(AppTheme.accent)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private func slurmMiniTile(_ title: String, _ value: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.weight(.bold).monospacedDigit()).foregroundStyle(color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(AppTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func processesSectionCard(_ procs: [RemoteProcess]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(L("Top Processes", "高负载进程"), systemImage: "list.bullet.rectangle")
+                    .font(.headline)
+                Spacer()
+                Text(L("By CPU", "按 CPU 排序"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(Array(procs.enumerated()), id: \.element.id) { idx, proc in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(proc.name)
+                        .font(.caption.monospaced())
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(String(format: "%.1f%%", proc.cpuPercent))
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(proc.cpuPercent > 50 ? AppTheme.warning : .primary)
+                        .frame(width: 54, alignment: .trailing)
+                    Text(String(format: "%.1f%%", proc.memoryPercent))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 50, alignment: .trailing)
+                }
+                if idx < procs.count - 1 { Divider() }
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private func systemAndConnectionCard(_ m: HostMetricsSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(L("System & Network", "系统与网络信息"), systemImage: "info.circle")
+                .font(.headline)
+
+            if !m.hostname.isEmpty { infoRow(L("Hostname", "主机名"), m.hostname) }
+            if !m.osSummary.isEmpty { infoRow("OS", m.osSummary) }
+            if !m.kernel.isEmpty { infoRow(L("Kernel", "内核"), m.kernel) }
+            if !m.architecture.isEmpty { infoRow(L("Arch", "架构"), m.architecture) }
+            if !m.cpuModel.isEmpty { infoRow(L("Processor", "处理器"), m.cpuModel) }
+            if m.uptimeSeconds > 0 { infoRow(L("Uptime", "运行时间"), DisplayFormat.uptime(m.uptimeSeconds)) }
+            if m.swapTotalBytes > 0 {
+                infoRow("Swap", "\(DisplayFormat.bytes(m.swapUsedBytes)) / \(DisplayFormat.bytes(m.swapTotalBytes))")
+            }
+            Divider()
+            infoRow(L("Active Address", "当前连接地址"), activeAddress.isEmpty ? "--" : activeAddress)
+            if !host.lanIPs.isEmpty { infoRow(L("LAN IPs", "局域网 IP"), host.lanIPs.joined(separator: ", ")) }
+            if !host.virtualIP.isEmpty { infoRow(L("Mesh Virtual IP", "组网虚拟 IP"), host.virtualIP) }
+            infoRow(L("Sunshine Ports", "Sunshine 端口"), "\(host.httpPort) / \(host.httpsPort)")
+            if let ver = probe?.serverInfo?.appVersion { infoRow(L("Protocol", "协议版本"), ver) }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private var noMetricsCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "gauge.with.dots.needle.0percent")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(host.sshUser.isEmpty
+                ? L("Configure SSH username to view CPU, GPU, Slurm & process metrics.", "填写 SSH 用户名并配对后，可查看 CPU、多卡 GPU、Slurm 与进程监控。")
+                : L("No telemetry collected yet. Tap Refresh or check SSH credentials.", "暂无监控数据，请点击右上角刷新或检查 SSH 凭据。"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button(L("Refresh", "刷新")) {
+                    Task { await store.probeHost(host) }
+                }
+                .buttonStyle(.bordered)
+                if host.sshUser.isEmpty {
+                    Button(L("Edit SSH", "配置 SSH")) {
+                        showingEditSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(20)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    // MARK: - Tab 2: Desktop & Network (Remote Desktop + Apps + Port Forwards)
+
+    @ViewBuilder
+    private var desktopAndNetworkTabContent: some View {
+        streamQualityCard
+        appsSectionCard
+        portForwardSectionCard
+        networkDetailsCard
+    }
+
+    private var streamQualityCard: some View {
+        let dims = host.resolution.dimensions
+        let effectiveBitrate = host.autoBitrate
+            ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: host.refreshRate.fps)
+            : host.customBitrateKbps
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(L("Remote Desktop", "远程桌面"), systemImage: "sparkles.tv")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    showingProfileSheet = true
+                } label: {
+                    let curEnc = store.hostProfile(for: host).encoder.uppercased()
+                    Label(L("Encoder: \(curEnc)", "编码器: \(curEnc)"), systemImage: "cpu")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    store.startStream(for: host)
+                } label: {
+                    Label(L("Stream Desktop", "连接桌面"), systemImage: "play.display")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .disabled(!canConnectDesktop || store.isPreparingStream)
+
+                Button {
+                    store.startStream(for: host, enablePrivacyScreen: true)
+                } label: {
+                    Label(L("Privacy Mode", "隐私屏连接"), systemImage: "eye.slash")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .disabled(!canConnectDesktop || host.sshUser.isEmpty || store.isPreparingStream)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Resolution", "分辨率"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Picker(L("Resolution", "分辨率"), selection: Binding(
+                    get: { host.resolution },
+                    set: { val in store.updateHost(id: host.id) { $0.resolution = val } }
+                )) {
+                    ForEach(StreamResolutionPreset.allCases) { preset in
+                        Text(preset.rawValue).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Refresh Rate", "刷新率"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Picker(L("FPS", "帧率"), selection: Binding(
+                    get: { host.refreshRate },
+                    set: { val in store.updateHost(id: host.id) { $0.refreshRate = val } }
+                )) {
+                    ForEach(StreamRefreshRate.allCases) { rate in
+                        Text(rate.label).tag(rate)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Codec", "编码"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Picker(L("Codec", "编码"), selection: Binding(
+                    get: { host.codec },
+                    set: { val in store.updateHost(id: host.id) { $0.codec = val } }
+                )) {
+                    ForEach(StreamCodecPreference.allCases) { c in
+                        Text(c.rawValue).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Toggle(L("Auto Bitrate", "自动码率"), isOn: Binding(
+                        get: { host.autoBitrate },
+                        set: { val in store.updateHost(id: host.id) { $0.autoBitrate = val } }
+                    ))
+                    .font(.subheadline)
+                    Spacer()
+                    Text("\(effectiveBitrate / 1000) Mbps")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(AppTheme.accent)
+                }
+                if !host.autoBitrate {
+                    Slider(
+                        value: Binding(
+                            get: { Double(host.customBitrateKbps) / 1000.0 },
+                            set: { mbps in store.updateHost(id: host.id) { $0.customBitrateKbps = Int(mbps.rounded()) * 1000 } }
+                        ),
+                        in: 4...120,
+                        step: 2
+                    )
+                    .tint(AppTheme.accent)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text(L("Default Touch Input", "默认触控模式"))
+                    .font(.subheadline)
+                Spacer()
+                Picker("", selection: $store.defaultInputMode) {
+                    Text(L("Trackpad", "触控板")).tag(StreamInputMode.trackpad)
+                    Text(L("Direct Touch", "直接点击")).tag(StreamInputMode.directTouch)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 240)
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private var appsSectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L("Remote Applications", "远端应用"), systemImage: "square.grid.2x2")
+                    .font(.headline)
+                Spacer()
+                if let info = probe?.serverInfo, info.currentGame != 0 {
+                    Text(L("Session Active", "运行中"))
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AppTheme.online.opacity(0.16), in: Capsule())
+                        .foregroundStyle(AppTheme.online)
+                }
+            }
+
+            if let apps = probe?.apps, !apps.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                    ForEach(apps) { app in
+                        Button {
+                            store.updateHost(id: host.id) { $0.preferredAppTitle = app.title }
+                            store.startStream(for: host, appTitle: app.title)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: app.title.localizedCaseInsensitiveContains("desktop") ? "macwindow" : "app.fill")
+                                    .foregroundStyle(AppTheme.accent)
+                                Text(app.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "play.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(12)
+                            .background(AppTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else if isReachable && !isPaired {
+                Text(L("Pair this device with the host first to load its app list.", "请先完成配对，随后即可加载远端应用列表。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(L("Tap Refresh to load available apps on this host.", "点击右上角刷新探测此主机上的可用应用。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private var portForwardSectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L("SSH Port Forwards", "SSH 端口转发"), systemImage: "arrow.left.arrow.right.square")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    showingAddForward = true
+                } label: {
+                    Label(L("Add", "添加"), systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if hostForwards.isEmpty {
+                Text(L("Forward remote Jupyter, TensorBoard, or web services to 127.0.0.1 over SSH.", "通过 SSH 将远端 Jupyter、TensorBoard 或 Web 服务转发至本机 127.0.0.1 访问。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(hostForwards.enumerated()), id: \.element.id) { idx, fwd in
+                    let running = store.activeForwardIds.contains(fwd.id)
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(running ? AppTheme.online : Color.secondary.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(fwd.label)
+                                .font(.subheadline.weight(.medium))
+                            Text("127.0.0.1:\(fwd.localPort) → \(fwd.remoteHost):\(fwd.remotePort)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if running, let url = fwd.localURL {
+                            Link(destination: url) {
+                                Image(systemName: "safari")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Button(running ? L("Stop", "停止") : L("Start", "开启")) {
+                            Task { await store.togglePortForward(fwd, for: host) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(running ? AppTheme.offline : AppTheme.accent)
+                        .controlSize(.small)
+
+                        Menu {
+                            Button(L("Edit", "编辑")) { editingForward = fwd }
+                            Button(L("Delete", "删除"), role: .destructive) { store.deletePortForward(fwd) }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .padding(6)
+                        }
+                    }
+                    if idx < hostForwards.count - 1 { Divider() }
+                }
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    // MARK: - Tab 3: Tools & Workspace
+
+    private var toolsTabContent: some View {
+        VStack(spacing: 12) {
+            toolActionCard(
+                icon: "terminal.fill",
+                color: AppTheme.accent,
+                title: L("Interactive SSH Terminal", "交互式 SSH 终端"),
+                subtitle: L("Open a live PTY shell session directly to \(host.alias).", "直连 \(host.alias) 的交互式终端会话。")
+            ) { showingTerminal = true }
+
+            toolActionCard(
+                icon: "folder.fill",
+                color: .blue,
+                title: L("SFTP File Browser", "SFTP 文件浏览与传输"),
+                subtitle: L("Browse remote directories, upload, and download files.", "浏览远端目录、上传或下载文件。")
+            ) { showingSFTP = true }
+
+            toolActionCard(
+                icon: "server.rack",
+                color: .purple,
+                title: L("Multi-User Host Isolation Profile", "Linux 多用户主机隔离配置"),
+                subtitle: L("Configure virtual display (:99), base port, GPU, and encoder.", "配置独立虚拟屏 (:99)、多用户端口、GPU 与编码器。")
+            ) { showingProfileSheet = true }
+
+            toolActionCard(
+                icon: "key.horizontal.fill",
+                color: AppTheme.warning,
+                title: L("Desktop Pairing & Certificates", "远程桌面配对与证书"),
+                subtitle: L("Account activation, SSH certificate injection, or 4-digit PIN.", "账号一键配对、SSH 证书注入或 PIN 码配对。")
+            ) { showingPairSheet = true }
+        }
+    }
+
+    private func toolActionCard(icon: String, color: Color, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(color.opacity(0.16))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: icon)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(color)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Network Details Card
+
+    private var networkDetailsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(L("Network & Endpoints", "网络与端口"), systemImage: "network")
+                .font(.headline)
+
+            infoRow(L("Active Address", "当前连接地址"), activeAddress.isEmpty ? "--" : activeAddress)
+            if !host.lanIPs.isEmpty { infoRow(L("LAN IPs", "局域网 IP"), host.lanIPs.joined(separator: ", ")) }
+            if !host.virtualIP.isEmpty { infoRow(L("Mesh Virtual IP", "组网虚拟 IP"), host.virtualIP) }
+            infoRow(L("Sunshine HTTP / HTTPS", "Sunshine 端口"), "\(host.httpPort) / \(host.httpsPort)")
+            if let ver = probe?.serverInfo?.appVersion { infoRow(L("Host Protocol", "协议版本"), ver) }
+            if let url = host.webUIURL(using: activeAddress) {
+                Link(destination: url) {
+                    Label(L("Open Sunshine WebUI", "打开 Sunshine 网页后台"), systemImage: "safari")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(16)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+    }
+
+    private func infoRow(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func wakeHost() async {
+        isWakingRemote = true
+        defer { isWakingRemote = false }
+        do {
+            let msg = try await store.activateRemoteHost(host)
+            store.showFeedback(msg)
+        } catch {
+            store.showFeedback(error.localizedDescription, isError: true)
+        }
+    }
+}

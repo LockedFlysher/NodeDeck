@@ -1,0 +1,1503 @@
+import AVFoundation
+import CoreMedia
+import Foundation
+import SwiftUI
+import UIKit
+import VideoToolbox
+
+// MARK: - Singleton Active Session Bridge & Serialized Limelight Lifecycle
+
+private final class ActiveMoonlightBridge: @unchecked Sendable {
+    static let shared = ActiveMoonlightBridge()
+    let lock = NSLock()
+    weak var session: MoonlightStreamSession?
+    weak var pipeline: MoonlightMediaPipeline?
+    var generation: UInt64 = 0
+}
+
+final class LimelightLifecycle: @unchecked Sendable {
+    static let shared = LimelightLifecycle()
+
+    private let lifecycleQueue = DispatchQueue(label: "com.nodedeck.ios.limelight.lifecycle", qos: .userInitiated)
+    private let keySequenceQueue = DispatchQueue(label: "com.nodedeck.ios.limelight.keys", qos: .userInteractive)
+    private let inputLock = NSLock()
+    private var inputAllowed = false
+    private var hasActiveConnection = false
+
+    private let generationLock = NSLock()
+    private var currentGeneration: UInt64 = 0
+
+    func nextGeneration() -> UInt64 {
+        generationLock.withLock {
+            currentGeneration &+= 1
+            return currentGeneration
+        }
+    }
+
+    func isCurrent(generation: UInt64) -> Bool {
+        generationLock.withLock { currentGeneration == generation }
+    }
+
+    func setInputAllowed(_ allowed: Bool) {
+        inputLock.withLock { inputAllowed = allowed }
+    }
+
+    func interruptAndDisableInput() {
+        setInputAllowed(false)
+        LiInterruptConnection()
+    }
+
+    func sendInput(_ body: () -> Void) {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        guard inputAllowed else { return }
+        body()
+    }
+
+    func releaseAllRemoteModifiers() {
+        let modifierVKs: [(vk: UInt16, extended: Bool)] = [
+            (0xA0, false), (0xA1, true),
+            (0xA2, false), (0xA3, true),
+            (0xA4, false), (0xA5, true),
+            (0x5B, true),  (0x5C, true)
+        ]
+        sendInput {
+            for item in modifierVKs {
+                let encodedKey = Int16(bitPattern: 0x8000 | (item.vk & 0xFF))
+                let mods: Int8 = item.extended ? Int8(MODIFIER_EXTENDED) : 0
+                LiSendKeyboardEvent2(encodedKey, Int8(KEY_ACTION_UP), mods, 0)
+            }
+            LiSendMouseButtonEvent(Int8(BUTTON_ACTION_RELEASE), Int32(BUTTON_LEFT))
+            LiSendMouseButtonEvent(Int8(BUTTON_ACTION_RELEASE), Int32(BUTTON_RIGHT))
+            LiSendMouseButtonEvent(Int8(BUTTON_ACTION_RELEASE), Int32(BUTTON_MIDDLE))
+        }
+    }
+
+    func stopConnection() async {
+        interruptAndDisableInput()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lifecycleQueue.async {
+                self.setInputAllowed(false)
+                if self.hasActiveConnection {
+                    LiStopConnection()
+                    self.hasActiveConnection = false
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    func startConnection(
+        generation: UInt64,
+        beforeStart: @escaping @Sendable () -> Void,
+        startBlock: @escaping @Sendable () -> Int32
+    ) async -> Int32? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int32?, Never>) in
+            lifecycleQueue.async {
+                self.setInputAllowed(false)
+                if self.hasActiveConnection {
+                    LiStopConnection()
+                    self.hasActiveConnection = false
+                }
+                guard self.isCurrent(generation: generation) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                beforeStart()
+                self.hasActiveConnection = true
+                let rc = startBlock()
+                if rc == 0 {
+                    if self.isCurrent(generation: generation) {
+                        self.setInputAllowed(true)
+                        self.releaseAllRemoteModifiers()
+                        continuation.resume(returning: 0)
+                    } else {
+                        self.setInputAllowed(false)
+                        LiStopConnection()
+                        self.hasActiveConnection = false
+                        continuation.resume(returning: nil)
+                    }
+                } else {
+                    self.setInputAllowed(false)
+                    self.hasActiveConnection = false
+                    continuation.resume(returning: rc)
+                }
+            }
+        }
+    }
+
+    // MARK: - Input Helpers
+
+    func sendRelativeMouseMove(dx: Int16, dy: Int16) {
+        guard dx != 0 || dy != 0 else { return }
+        sendInput {
+            LiSendMouseMoveEvent(dx, dy)
+        }
+    }
+
+    func sendAbsoluteMousePosition(x: Int16, y: Int16, refWidth: Int16, refHeight: Int16) {
+        guard refWidth > 0 && refHeight > 0 else { return }
+        sendInput {
+            LiSendMousePositionEvent(x, y, refWidth, refHeight)
+        }
+    }
+
+    func sendMouseButton(button: Int32, pressed: Bool) {
+        sendInput {
+            LiSendMouseButtonEvent(Int8(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE), button)
+        }
+    }
+
+    func sendScroll(deltaY: Int16) {
+        guard deltaY != 0 else { return }
+        sendInput {
+            LiSendHighResScrollEvent(deltaY)
+        }
+    }
+
+    func sendHorizontalScroll(deltaX: Int16) {
+        guard deltaX != 0 else { return }
+        sendInput {
+            LiSendHighResHScrollEvent(deltaX)
+        }
+    }
+
+    func sendKey(vk: UInt16, down: Bool, modifiers: Int8 = 0, extended: Bool = false) {
+        let encodedKey = Int16(bitPattern: 0x8000 | (vk & 0xFF))
+        let flags: Int8 = extended ? (modifiers | Int8(MODIFIER_EXTENDED)) : modifiers
+        sendInput {
+            LiSendKeyboardEvent2(encodedKey, Int8(down ? KEY_ACTION_DOWN : KEY_ACTION_UP), flags, 0)
+        }
+    }
+
+    func tapKey(vk: UInt16, modifiers: Int8 = 0, extended: Bool = false) {
+        sendKey(vk: vk, down: true, modifiers: modifiers, extended: extended)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+            self.sendKey(vk: vk, down: false, modifiers: modifiers, extended: extended)
+        }
+    }
+
+    func sendUTF8Text(_ text: String) {
+        guard !text.isEmpty else { return }
+        let bytes = Array(text.utf8)
+        sendInput {
+            bytes.withUnsafeBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return }
+                base.withMemoryRebound(to: CChar.self, capacity: bytes.count) { cPtr in
+                    LiSendUtf8TextEvent(cPtr, UInt32(bytes.count))
+                }
+            }
+        }
+    }
+
+    /// Sends typed text using genuine Win32 VK keystrokes for all ASCII characters
+    /// (working reliably on Linux X11/Wayland, Windows, and macOS hosts without
+    /// triggering broken Linux Ctrl+Shift+U Unicode injection), falling back to
+    /// `LiSendUtf8TextEvent` only for non-ASCII characters (e.g. CJK / emoji).
+    func sendTypedText(_ text: String) {
+        guard !text.isEmpty else { return }
+        keySequenceQueue.async {
+            var nonAsciiBuffer = ""
+            func flushNonAscii() {
+                guard !nonAsciiBuffer.isEmpty else { return }
+                self.sendUTF8Text(nonAsciiBuffer)
+                nonAsciiBuffer.removeAll(keepingCapacity: true)
+            }
+
+            for ch in text {
+                if let mapped = Self.asciiToWin32VK(ch) {
+                    flushNonAscii()
+                    if mapped.shifted {
+                        self.sendKey(vk: 0xA0, down: true, modifiers: Int8(MODIFIER_SHIFT), extended: false)
+                        usleep(6_000)
+                        self.sendKey(vk: mapped.vk, down: true, modifiers: Int8(MODIFIER_SHIFT), extended: false)
+                        usleep(10_000)
+                        self.sendKey(vk: mapped.vk, down: false, modifiers: Int8(MODIFIER_SHIFT), extended: false)
+                        usleep(6_000)
+                        self.sendKey(vk: 0xA0, down: false, modifiers: 0, extended: false)
+                        usleep(6_000)
+                    } else {
+                        self.sendKey(vk: mapped.vk, down: true, modifiers: 0, extended: false)
+                        usleep(10_000)
+                        self.sendKey(vk: mapped.vk, down: false, modifiers: 0, extended: false)
+                        usleep(6_000)
+                    }
+                } else {
+                    nonAsciiBuffer.append(ch)
+                }
+            }
+            flushNonAscii()
+        }
+    }
+
+    private static func asciiToWin32VK(_ ch: Character) -> (vk: UInt16, shifted: Bool)? {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1, scalar.isASCII else {
+            return nil
+        }
+        let v = scalar.value
+        if v >= 0x61 && v <= 0x7A { // a-z
+            return (UInt16(0x41 + (v - 0x61)), false)
+        }
+        if v >= 0x41 && v <= 0x5A { // A-Z
+            return (UInt16(v), true)
+        }
+        if v >= 0x30 && v <= 0x39 { // 0-9
+            return (UInt16(v), false)
+        }
+        switch ch {
+        case " ": return (0x20, false)
+        case "\n", "\r": return (0x0D, false)
+        case "\t": return (0x09, false)
+        case "-": return (0xBD, false)
+        case "=": return (0xBB, false)
+        case "[": return (0xDB, false)
+        case "]": return (0xDD, false)
+        case "\\": return (0xDC, false)
+        case ";": return (0xBA, false)
+        case "'": return (0xDE, false)
+        case "`": return (0xC0, false)
+        case ",": return (0xBC, false)
+        case ".": return (0xBE, false)
+        case "/": return (0xBF, false)
+        case "!": return (0x31, true)
+        case "@": return (0x32, true)
+        case "#": return (0x33, true)
+        case "$": return (0x34, true)
+        case "%": return (0x35, true)
+        case "^": return (0x36, true)
+        case "&": return (0x37, true)
+        case "*": return (0x38, true)
+        case "(": return (0x39, true)
+        case ")": return (0x30, true)
+        case "_": return (0xBD, true)
+        case "+": return (0xBB, true)
+        case "{": return (0xDB, true)
+        case "}": return (0xDD, true)
+        case "|": return (0xDC, true)
+        case ":": return (0xBA, true)
+        case "\"": return (0xDE, true)
+        case "~": return (0xC0, true)
+        case "<": return (0xBC, true)
+        case ">": return (0xBE, true)
+        case "?": return (0xBF, true)
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Media Pipeline (VideoToolbox + AVSampleBufferDisplayLayer + libopus + AVAudioEngine)
+
+private final class MoonlightMediaPipeline: @unchecked Sendable {
+    let displayLayer = AVSampleBufferDisplayLayer()
+
+    private let renderLock = NSLock()
+    private var formatDescription: CMVideoFormatDescription?
+    private var videoFormat: Int32 = 0
+    private var vpsData: Data?
+    private var spsData: Data?
+    private var ppsData: Data?
+    private var hasSubmittedKeyframe = false
+    private var consecutiveBackpressureFrames = 0
+    private var frameCounter = 0
+    private var bytesCounter = 0
+    private var lastHostLatencySumMs: Double = 0
+    private var lastHostLatencyCount = 0
+    private var lastFPSCheck: CFTimeInterval = CACurrentMediaTime()
+    private var lastRendererStatus = "Ready"
+
+    private var opusDecoder: NDOpusDecoder?
+    private var audioEngine: AVAudioEngine?
+    private var audioPlayerNode: AVAudioPlayerNode?
+    private var audioChannels = 2
+    private var audioSampleRate = 48000
+    private var audioSamplesPerFrame = 240
+    private var pcmScratch: [Float] = []
+    private var pendingAudioBuffers = 0
+
+    private var lastReportedVideoWidth: Int = 0
+    private var lastReportedVideoHeight: Int = 0
+
+    var onStatsUpdate: (@Sendable (StreamPerformanceStats) -> Void)?
+    var onVideoDimensionsChanged: (@Sendable (Int, Int) -> Void)?
+
+    init() {
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+    }
+
+    func resetVideoState() {
+        renderLock.lock()
+        formatDescription = nil
+        vpsData = nil
+        spsData = nil
+        ppsData = nil
+        hasSubmittedKeyframe = false
+        consecutiveBackpressureFrames = 0
+        frameCounter = 0
+        bytesCounter = 0
+        lastRendererStatus = "Ready"
+        renderLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
+    }
+
+    func handleVideoSetup(videoFormat: Int32, width: Int32, height: Int32) -> Int32 {
+        renderLock.lock()
+        self.videoFormat = videoFormat
+        self.formatDescription = nil
+        self.vpsData = nil
+        self.spsData = nil
+        self.ppsData = nil
+        self.hasSubmittedKeyframe = false
+        self.frameCounter = 0
+        self.bytesCounter = 0
+        self.lastFPSCheck = CACurrentMediaTime()
+        let isHEVC = (videoFormat & Int32(VIDEO_FORMAT_MASK_H265)) != 0
+        let codec = isHEVC ? "HEVC (HW)" : "H.264 (HW)"
+        let resolution = "\(width)×\(height)"
+        let aspect = (width > 0 && height > 0) ? (Double(width) / Double(height)) : (16.0 / 9.0)
+        self.lastReportedVideoWidth = Int(width)
+        self.lastReportedVideoHeight = Int(height)
+        renderLock.unlock()
+
+        if width > 0 && height > 0 {
+            onVideoDimensionsChanged?(Int(width), Int(height))
+        }
+
+        onStatsUpdate?(StreamPerformanceStats(
+            codec: codec,
+            resolution: resolution,
+            videoAspectRatio: aspect,
+            fps: 0,
+            bitrateMbps: 0,
+            hostLatencyMs: 0,
+            networkRttMs: 0,
+            networkJitterMs: 0,
+            rendererStatus: "Initialized"
+        ))
+        return 0
+    }
+
+    func handleSubmitDecodeUnit(_ duPtr: PDECODE_UNIT?) -> Int32 {
+        autoreleasepool {
+            handleSubmitDecodeUnitBody(duPtr)
+        }
+    }
+
+    private func handleSubmitDecodeUnitBody(_ duPtr: PDECODE_UNIT?) -> Int32 {
+        guard let du = duPtr?.pointee else { return Int32(DR_OK) }
+
+        renderLock.lock()
+        let isHEVC = (videoFormat & Int32(VIDEO_FORMAT_MASK_H265)) != 0
+        let isIDR = (du.frameType == Int32(FRAME_TYPE_IDR))
+        var rawPicData = Data(capacity: Int(du.fullLength))
+        var paramsUpdated = false
+
+        var entryPtr = du.bufferList
+        while let entry = entryPtr?.pointee {
+            if let rawBuf = entry.data, entry.length > 0 {
+                let bytes = Data(bytes: rawBuf, count: Int(entry.length))
+                switch entry.bufferType {
+                case Int32(BUFFER_TYPE_VPS):
+                    vpsData = Self.stripAnnexBStartCode(bytes)
+                    paramsUpdated = true
+                case Int32(BUFFER_TYPE_SPS):
+                    spsData = Self.stripAnnexBStartCode(bytes)
+                    paramsUpdated = true
+                case Int32(BUFFER_TYPE_PPS):
+                    ppsData = Self.stripAnnexBStartCode(bytes)
+                    paramsUpdated = true
+                default:
+                    rawPicData.append(bytes)
+                }
+            }
+            entryPtr = entry.next
+        }
+
+        var avccData = Data(capacity: rawPicData.count + 64)
+        if !rawPicData.isEmpty {
+            Self.appendAnnexBAsAVCC(rawPicData, to: &avccData)
+        }
+
+        var dimsChangedTo: (Int, Int)? = nil
+        if paramsUpdated || formatDescription == nil {
+            if isHEVC, let vps = vpsData, let sps = spsData, let pps = ppsData {
+                formatDescription = Self.createHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
+            } else if !isHEVC, let sps = spsData, let pps = ppsData {
+                formatDescription = Self.createH264FormatDescription(sps: sps, pps: pps)
+            }
+            if let desc = formatDescription {
+                let pres = CMVideoFormatDescriptionGetPresentationDimensions(desc, usePixelAspectRatio: true, useCleanAperture: true)
+                let pw = Int(pres.width.rounded())
+                let ph = Int(pres.height.rounded())
+                if pw > 0 && ph > 0 && (pw != lastReportedVideoWidth || ph != lastReportedVideoHeight) {
+                    lastReportedVideoWidth = pw
+                    lastReportedVideoHeight = ph
+                    dimsChangedTo = (pw, ph)
+                }
+            }
+        }
+        if let changed = dimsChangedTo {
+            onVideoDimensionsChanged?(changed.0, changed.1)
+        }
+
+        guard let fmtDesc = formatDescription, !avccData.isEmpty else {
+            renderLock.unlock()
+            return isIDR ? Int32(DR_NEED_IDR) : Int32(DR_OK)
+        }
+
+        if !isIDR && !hasSubmittedKeyframe {
+            renderLock.unlock()
+            return Int32(DR_NEED_IDR)
+        }
+        if isIDR {
+            hasSubmittedKeyframe = true
+        }
+
+        frameCounter += 1
+        bytesCounter += Int(du.fullLength)
+        if du.frameHostProcessingLatency > 0 {
+            lastHostLatencySumMs += Double(du.frameHostProcessingLatency) / 10.0
+            lastHostLatencyCount += 1
+        }
+
+        let enqueueResult = enqueueAVCCFrame(avccData, formatDescription: fmtDesc, isIDR: isIDR)
+        if !enqueueResult.ok {
+            hasSubmittedKeyframe = false
+        }
+        lastRendererStatus = enqueueResult.statusText
+
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastFPSCheck
+        if elapsed >= 1.0 {
+            let measuredFPS = Int(round(Double(frameCounter) / elapsed))
+            let mbps = (Double(bytesCounter) * 8.0) / (elapsed * 1_000_000.0)
+            let avgHostMs = lastHostLatencyCount > 0 ? (lastHostLatencySumMs / Double(lastHostLatencyCount)) : 0
+            let codec = isHEVC ? "HEVC (HW)" : "H.264 (HW)"
+            let dims = CMVideoFormatDescriptionGetDimensions(fmtDesc)
+            let res = "\(dims.width)×\(dims.height)"
+            let aspect = (dims.width > 0 && dims.height > 0) ? (Double(dims.width) / Double(dims.height)) : (16.0 / 9.0)
+            let statusStr = lastRendererStatus
+            var rttVal: UInt32 = 0
+            var rttVar: UInt32 = 0
+            _ = LiGetEstimatedRttInfo(&rttVal, &rttVar)
+
+            frameCounter = 0
+            bytesCounter = 0
+            lastHostLatencySumMs = 0
+            lastHostLatencyCount = 0
+            lastFPSCheck = now
+            renderLock.unlock()
+
+            onStatsUpdate?(StreamPerformanceStats(
+                codec: codec,
+                resolution: res,
+                videoAspectRatio: aspect,
+                fps: measuredFPS,
+                bitrateMbps: mbps,
+                hostLatencyMs: avgHostMs,
+                networkRttMs: Int(rttVal),
+                networkJitterMs: Int(rttVar),
+                rendererStatus: statusStr
+            ))
+            return enqueueResult.ok ? Int32(DR_OK) : Int32(DR_NEED_IDR)
+        }
+
+        renderLock.unlock()
+        return enqueueResult.ok ? Int32(DR_OK) : Int32(DR_NEED_IDR)
+    }
+
+    private func enqueueAVCCFrame(
+        _ data: Data,
+        formatDescription: CMVideoFormatDescription,
+        isIDR: Bool
+    ) -> (ok: Bool, statusText: String) {
+        let count = data.count
+        var blockBuffer: CMBlockBuffer?
+        let status1 = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status1 == kCMBlockBufferNoErr, let block = blockBuffer else {
+            return (false, "BlockBuf err \(status1)")
+        }
+
+        let status2 = data.withUnsafeBytes { rawPtr in
+            CMBlockBufferReplaceDataBytes(
+                with: rawPtr.baseAddress!,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: count
+            )
+        }
+        guard status2 == kCMBlockBufferNoErr else {
+            return (false, "Copy err \(status2)")
+        }
+
+        var sampleSize = count
+        var sampleBuffer: CMSampleBuffer?
+        let status3 = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: formatDescription,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status3 == noErr, let sb = sampleBuffer else {
+            return (false, "SampleBuf err \(status3)")
+        }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            if !isIDR {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+        }
+
+        let renderer = displayLayer.sampleBufferRenderer
+        if renderer.status == .failed {
+            let errDesc = renderer.error?.localizedDescription ?? "Renderer failed"
+            renderer.flush()
+            consecutiveBackpressureFrames = 0
+            return (false, "Recovered: \(errDesc)")
+        }
+        if !renderer.isReadyForMoreMediaData {
+            consecutiveBackpressureFrames += 1
+            if isIDR {
+                renderer.flush()
+                consecutiveBackpressureFrames = 0
+            } else if consecutiveBackpressureFrames >= 4 {
+                renderer.flush()
+                consecutiveBackpressureFrames = 0
+                return (false, "Flushed backpressure")
+            }
+        } else {
+            consecutiveBackpressureFrames = 0
+        }
+        renderer.enqueue(sb)
+        if renderer.status == .failed {
+            let errDesc = renderer.error?.localizedDescription ?? "Enqueue failed"
+            renderer.flush()
+            consecutiveBackpressureFrames = 0
+            return (false, "Failed: \(errDesc)")
+        }
+        return (true, "Rendering")
+    }
+
+    private static func stripAnnexBStartCode(_ data: Data) -> Data {
+        if data.count >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 {
+            return data.subdata(in: 4..<data.count)
+        }
+        if data.count >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
+            return data.subdata(in: 3..<data.count)
+        }
+        return data
+    }
+
+    private static func appendAnnexBAsAVCC(_ data: Data, to output: inout Data) {
+        let bytes = [UInt8](data)
+        let n = bytes.count
+        var i = 0
+        var naluStart = -1
+
+        func emitNALU(start: Int, end: Int) {
+            let length = end - start
+            guard length > 0 else { return }
+            var bigLen = UInt32(length).bigEndian
+            withUnsafeBytes(of: &bigLen) { output.append(contentsOf: $0) }
+            output.append(contentsOf: bytes[start..<end])
+        }
+
+        while i < n {
+            if i + 3 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
+                i += 4
+                naluStart = i
+            } else if i + 2 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
+                i += 3
+                naluStart = i
+            } else {
+                i += 1
+            }
+        }
+        if naluStart >= 0 && naluStart < n {
+            emitNALU(start: naluStart, end: n)
+        } else if naluStart == -1 && n > 0 {
+            emitNALU(start: 0, end: n)
+        }
+    }
+
+    private static func createH264FormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
+        var desc: CMVideoFormatDescription?
+        let status = sps.withUnsafeBytes { spsPtr in
+            pps.withUnsafeBytes { ppsPtr in
+                let ptrs: [UnsafePointer<UInt8>] = [
+                    spsPtr.bindMemory(to: UInt8.self).baseAddress!,
+                    ppsPtr.bindMemory(to: UInt8.self).baseAddress!
+                ]
+                let sizes: [Int] = [sps.count, pps.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: ptrs,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+        }
+        return status == noErr ? desc : nil
+    }
+
+    private static func createHEVCFormatDescription(vps: Data, sps: Data, pps: Data) -> CMVideoFormatDescription? {
+        var desc: CMVideoFormatDescription?
+        let status = vps.withUnsafeBytes { vpsPtr in
+            sps.withUnsafeBytes { spsPtr in
+                pps.withUnsafeBytes { ppsPtr in
+                    let ptrs: [UnsafePointer<UInt8>] = [
+                        vpsPtr.bindMemory(to: UInt8.self).baseAddress!,
+                        spsPtr.bindMemory(to: UInt8.self).baseAddress!,
+                        ppsPtr.bindMemory(to: UInt8.self).baseAddress!
+                    ]
+                    let sizes: [Int] = [vps.count, sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: ptrs,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &desc
+                    )
+                }
+            }
+        }
+        return status == noErr ? desc : nil
+    }
+
+    // MARK: - Audio Decode Path (libopus + AVAudioEngine)
+
+    func handleAudioInit(_ opusConfigPtr: POPUS_MULTISTREAM_CONFIGURATION?) -> Int32 {
+        guard let cfg = opusConfigPtr?.pointee else { return -1 }
+
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try audioSession.setPreferredIOBufferDuration(0.005)
+            try audioSession.setActive(true)
+        } catch {
+            // Continue even if audio session tuning fails
+        }
+
+        var mapping = [UInt8](repeating: 0, count: 8)
+        withUnsafeBytes(of: cfg.mapping) { src in
+            for i in 0..<min(8, src.count) { mapping[i] = src[i] }
+        }
+
+        let decoder = mapping.withUnsafeBufferPointer { mapPtr in
+            nd_opus_create(
+                cfg.sampleRate,
+                cfg.channelCount,
+                cfg.streams,
+                cfg.coupledStreams,
+                mapPtr.baseAddress
+            )
+        }
+        guard let decoder else { return -2 }
+
+        let channels = Int(cfg.channelCount)
+        let sampleRate = Int(cfg.sampleRate)
+        let samplesPerFrame = Int(cfg.samplesPerFrame)
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        if let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(sampleRate),
+            channels: AVAudioChannelCount(channels),
+            interleaved: false
+        ) {
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            try? engine.start()
+            player.play()
+        }
+
+        renderLock.lock()
+        self.opusDecoder = decoder
+        self.audioEngine = engine
+        self.audioPlayerNode = player
+        self.audioChannels = channels
+        self.audioSampleRate = sampleRate
+        self.audioSamplesPerFrame = samplesPerFrame
+        self.pcmScratch = [Float](repeating: 0, count: samplesPerFrame * channels * 2)
+        renderLock.unlock()
+
+        return 0
+    }
+
+    func handleAudioDecodeAndPlay(_ sampleData: UnsafeMutablePointer<CChar>?, length: Int32) {
+        autoreleasepool {
+            guard let sampleData, length > 0 else { return }
+            renderLock.lock()
+            guard let decoder = opusDecoder, let player = audioPlayerNode else {
+                renderLock.unlock()
+                return
+            }
+            // Cap queued audio buffers (~20ms) so bursty packets never build audio lag
+            if pendingAudioBuffers >= 4 {
+                renderLock.unlock()
+                return
+            }
+            let channels = audioChannels
+            let sampleRate = audioSampleRate
+            let maxFrames = audioSamplesPerFrame
+            let decodedFrames: Int32 = pcmScratch.withUnsafeMutableBufferPointer { outPtr in
+                sampleData.withMemoryRebound(to: UInt8.self, capacity: Int(length)) { inPtr in
+                    nd_opus_decode_float(decoder, inPtr, length, outPtr.baseAddress, Int32(maxFrames))
+                }
+            }
+            guard decodedFrames > 0,
+                  let format = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: Double(sampleRate),
+                      channels: AVAudioChannelCount(channels),
+                      interleaved: false
+                  ),
+                  let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(decodedFrames))
+            else {
+                renderLock.unlock()
+                return
+            }
+
+            pcmBuffer.frameLength = AVAudioFrameCount(decodedFrames)
+            if let chData = pcmBuffer.floatChannelData {
+                let frames = Int(decodedFrames)
+                for f in 0..<frames {
+                    for ch in 0..<channels {
+                        chData[ch][f] = pcmScratch[f * channels + ch]
+                    }
+                }
+            }
+            pendingAudioBuffers += 1
+            renderLock.unlock()
+            player.scheduleBuffer(pcmBuffer) { [weak self] in
+                guard let self else { return }
+                self.renderLock.lock()
+                self.pendingAudioBuffers = max(0, self.pendingAudioBuffers - 1)
+                self.renderLock.unlock()
+            }
+        }
+    }
+
+    func cleanupAudio() {
+        renderLock.lock()
+        let dec = opusDecoder
+        let eng = audioEngine
+        let ply = audioPlayerNode
+        opusDecoder = nil
+        audioEngine = nil
+        audioPlayerNode = nil
+        pendingAudioBuffers = 0
+        renderLock.unlock()
+
+        ply?.stop()
+        eng?.stop()
+        if let dec {
+            nd_opus_destroy(dec)
+        }
+    }
+}
+
+// MARK: - Stream Session Controller
+
+@MainActor
+final class MoonlightStreamSession: ObservableObject {
+    enum ConnectionState: Equatable {
+        case idle
+        case connecting(String)
+        case streaming
+        case disconnected(String?)
+    }
+
+    @Published var state: ConnectionState = .idle
+    @Published var streamTitle: String = ""
+    @Published var stats = StreamPerformanceStats()
+    @Published var targetWidth: Int = 1920
+    @Published var targetHeight: Int = 1080
+    @Published var actualVideoWidth: Int = 1920
+    @Published var actualVideoHeight: Int = 1080
+    @Published var targetFPS: Int = 60
+    @Published var targetBitrateKbps: Int = 20_000
+    @Published var targetCodec: StreamCodecPreference = .auto
+    @Published var inputMode: StreamInputMode = .trackpad
+    @Published var isMuted: Bool = false
+    @Published var swapCmdToCtrl: Bool = true
+    @Published var relativeMouseEnabled: Bool = false
+    @Published var showPerformanceHUD: Bool = true
+    @Published var isPrivacyScreenEnabled: Bool = false
+    @Published var isTogglingPrivacyScreen: Bool = false
+    @Published var clipboardAutoSync: Bool = true {
+        didSet { updateClipboardAutoSyncTask() }
+    }
+    @Published var clipboardStatusMessage: String?
+
+    private let pipeline = MoonlightMediaPipeline()
+    var displayLayer: AVSampleBufferDisplayLayer { pipeline.displayLayer }
+
+    private var activeLaunchSession: SunshineLaunchSession?
+    private var currentHostAlias: String = ""
+    private var currentAddress: String = ""
+    private var currentHTTPPort: Int = 47989
+    private var currentAppTitle: String = "Desktop"
+    private var currentIsMeshTunnel: Bool = false
+    private var sshHost: String = ""
+    private var sshPort: Int = 22
+    private var sshUser: String = ""
+    private var sshPassword: String = ""
+    private var sshPrivateKeyName: String?
+    private var sshKeyPassphrase: String = ""
+    private var preferredDisplay: String = ""
+    @Published var routeLabel: String = "Direct"
+    private var launchTask: Task<Void, Never>?
+    private var clipboardPollTask: Task<Void, Never>?
+    private var isClipboardSyncInFlight = false
+    private var lastSyncedChangeCount: Int = -1
+    private var lastSyncedText: String = ""
+    private var lastRemoteText: String = ""
+    private var hasInitializedRemoteClipboardBaseline = false
+    private var activeGeneration: UInt64 = 0
+    private var isStopping = false
+
+    var canSyncClipboard: Bool {
+        !sshHost.isEmpty && !sshUser.isEmpty
+    }
+
+    init() {
+        pipeline.onStatsUpdate = { [weak self] newStats in
+            Task { @MainActor in
+                guard let self else { return }
+                var s = newStats
+                s.transportRoute = self.routeLabel
+                self.stats = s
+            }
+        }
+        pipeline.onVideoDimensionsChanged = { [weak self] w, h in
+            Task { @MainActor in
+                guard let self, w > 0, h > 0 else { return }
+                self.actualVideoWidth = w
+                self.actualVideoHeight = h
+            }
+        }
+    }
+
+    func start(target: ActiveStreamTarget) {
+        inputMode = target.inputMode
+        currentIsMeshTunnel = target.isMeshTunnel
+        routeLabel = target.routeLabel
+        sshHost = target.sshHost
+        sshPort = target.sshPort
+        sshUser = target.sshUser
+        sshPassword = target.sshPassword
+        sshPrivateKeyName = target.privateKeyName
+        sshKeyPassphrase = target.privateKeyPassphrase ?? ""
+        preferredDisplay = target.preferredDisplay ?? ""
+        isPrivacyScreenEnabled = false
+        hasInitializedRemoteClipboardBaseline = false
+        lastSyncedChangeCount = UIPasteboard.general.changeCount
+
+        start(
+            hostAlias: target.host.alias,
+            address: target.address,
+            httpPort: target.httpPort,
+            preferredAppTitle: target.appTitle,
+            width: target.width,
+            height: target.height,
+            fps: target.fps,
+            bitrateKbps: target.bitrateKbps,
+            codec: target.codec
+        )
+
+        if target.enablePrivacyScreen && canSyncClipboard {
+            Task { await setPrivacyScreen(enabled: true) }
+        }
+        updateClipboardAutoSyncTask()
+    }
+
+    func start(
+        hostAlias: String,
+        address: String,
+        httpPort: Int,
+        preferredAppTitle: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        codec: StreamCodecPreference
+    ) {
+        stop(quitRemoteApp: false)
+        let myGen = LimelightLifecycle.shared.nextGeneration()
+        activeGeneration = myGen
+        isStopping = false
+
+        currentHostAlias = hostAlias
+        currentAddress = address
+        currentHTTPPort = httpPort
+        currentAppTitle = preferredAppTitle
+        targetWidth = width
+        targetHeight = height
+        actualVideoWidth = width
+        actualVideoHeight = height
+        targetFPS = fps
+        targetBitrateKbps = bitrateKbps
+        targetCodec = codec
+
+        streamTitle = "\(hostAlias) · \(preferredAppTitle)"
+        stats = StreamPerformanceStats(
+            codec: "Connecting…",
+            resolution: "\(width)×\(height)",
+            videoAspectRatio: Double(width) / Double(max(1, height)),
+            fps: 0,
+            rendererStatus: "Negotiating"
+        )
+        state = .connecting(L("Negotiating with Sunshine (\(address):\(httpPort))…", "正在与 Sunshine (\(address):\(httpPort)) 协商…"))
+
+        launchTask = Task { [weak self] in
+            guard let self else { return }
+            await LimelightLifecycle.shared.stopConnection()
+            guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+
+            do {
+                let launched = try await SunshineClient.shared.launchStream(
+                    address: address,
+                    httpPort: httpPort,
+                    preferredAppTitle: preferredAppTitle,
+                    width: width,
+                    height: height,
+                    fps: fps
+                )
+                guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+
+                self.activeLaunchSession = launched
+                self.streamTitle = "\(hostAlias) · \(launched.appTitle)"
+                self.state = .connecting(L("Starting Moonlight stream (\(width)×\(height) @ \(fps)Hz)…", "正在启动硬件串流 (\(width)×\(height) @ \(fps)Hz)…"))
+
+                let started = try await self.startLimelightConnection(
+                    generation: myGen,
+                    session: launched,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    bitrateKbps: bitrateKbps,
+                    codec: codec
+                )
+                guard started, !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+            } catch {
+                guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.state = .disconnected(msg)
+            }
+        }
+    }
+
+    func reconnect() {
+        guard !currentAddress.isEmpty else { return }
+        start(
+            hostAlias: currentHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: targetWidth,
+            height: targetHeight,
+            fps: targetFPS,
+            bitrateKbps: targetBitrateKbps,
+            codec: targetCodec
+        )
+    }
+
+    func switchResolution(_ preset: StreamResolutionPreset) {
+        let d = preset.dimensions
+        let bitrate = StreamQualityMath.recommendedBitrateKbps(width: d.width, height: d.height, fps: targetFPS)
+        start(
+            hostAlias: currentHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: d.width,
+            height: d.height,
+            fps: targetFPS,
+            bitrateKbps: bitrate,
+            codec: targetCodec
+        )
+    }
+
+    func switchRefreshRate(_ rate: StreamRefreshRate) {
+        let bitrate = StreamQualityMath.recommendedBitrateKbps(width: targetWidth, height: targetHeight, fps: rate.fps)
+        start(
+            hostAlias: currentHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: targetWidth,
+            height: targetHeight,
+            fps: rate.fps,
+            bitrateKbps: bitrate,
+            codec: targetCodec
+        )
+    }
+
+    func stop(quitRemoteApp: Bool) {
+        guard !isStopping else { return }
+        isStopping = true
+        _ = LimelightLifecycle.shared.nextGeneration()
+        LimelightLifecycle.shared.interruptAndDisableInput()
+        launchTask?.cancel()
+        launchTask = nil
+        clipboardPollTask?.cancel()
+        clipboardPollTask = nil
+
+        if isPrivacyScreenEnabled && canSyncClipboard {
+            let h = sshHost, p = sshPort, u = sshUser, pw = sshPassword, k = sshPrivateKeyName, kp = sshKeyPassphrase
+            isPrivacyScreenEnabled = false
+            Task.detached(priority: .utility) {
+                _ = await SSHClient.shared.setPrivacyScreen(
+                    enabled: false, host: h, port: p, username: u, password: pw, privateKeyName: k, keyPassphrase: kp
+                )
+            }
+        }
+
+        let launched = activeLaunchSession
+        activeLaunchSession = nil
+
+        ActiveMoonlightBridge.shared.lock.withLock {
+            if ActiveMoonlightBridge.shared.session === self {
+                ActiveMoonlightBridge.shared.session = nil
+                ActiveMoonlightBridge.shared.pipeline = nil
+            }
+        }
+
+        Task.detached(priority: .userInitiated) {
+            await LimelightLifecycle.shared.stopConnection()
+            if quitRemoteApp, let launched {
+                await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
+            }
+        }
+
+        pipeline.cleanupAudio()
+        pipeline.resetVideoState()
+        state = .disconnected(nil)
+        isStopping = false
+    }
+
+    func handleRemoteTermination(errorCode: Int32) {
+        let gen = activeGeneration
+        guard LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        LimelightLifecycle.shared.setInputAllowed(false)
+        let msg: String?
+        switch errorCode {
+        case 0:
+            msg = nil
+        case -100:
+            msg = L("No video traffic received (UDP 47998 blocked or unreachable, error -100).", "未收到视频流数据包（UDP 47998 未通，错误码 -100）。")
+        case -101:
+            msg = L("Unable to assemble video frames (UDP packet loss or remote encoder stall, error -101).", "未能收到完整视频帧（网络丢包或远端编码器异常，错误码 -101）。")
+        default:
+            msg = L("Stream terminated (error \(errorCode)).", "串流已中断（错误码 \(errorCode)）。")
+        }
+        state = .disconnected(msg)
+        Task.detached(priority: .userInitiated) {
+            await LimelightLifecycle.shared.stopConnection()
+        }
+    }
+
+    func sendCtrlAltDel() {
+        let mods = Int8(MODIFIER_CTRL | MODIFIER_ALT)
+        LimelightLifecycle.shared.sendInput {
+            LiSendKeyboardEvent(0x2E, Int8(KEY_ACTION_DOWN), mods)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            LimelightLifecycle.shared.sendInput {
+                LiSendKeyboardEvent(0x2E, Int8(KEY_ACTION_UP), mods)
+            }
+        }
+    }
+
+    // MARK: - Privacy Screen & Bidirectional Clipboard Sync
+
+    func togglePrivacyScreen() {
+        Task { await setPrivacyScreen(enabled: !isPrivacyScreenEnabled) }
+    }
+
+    func setPrivacyScreen(enabled: Bool) async {
+        guard canSyncClipboard, !isTogglingPrivacyScreen else { return }
+        isTogglingPrivacyScreen = true
+        defer { isTogglingPrivacyScreen = false }
+        let ok = await SSHClient.shared.setPrivacyScreen(
+            enabled: enabled,
+            host: sshHost,
+            port: sshPort,
+            username: sshUser,
+            password: sshPassword,
+            privateKeyName: sshPrivateKeyName,
+            keyPassphrase: sshKeyPassphrase
+        )
+        if ok {
+            isPrivacyScreenEnabled = enabled
+        }
+    }
+
+    func pushLocalClipboardToRemote() {
+        guard canSyncClipboard else {
+            clipboardStatusMessage = L("SSH not configured", "未配置 SSH")
+            return
+        }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            clipboardStatusMessage = L("Local clipboard is empty", "本机剪贴板无文本")
+            return
+        }
+        clipboardStatusMessage = L("Pushing…", "发送中…")
+        Task {
+            do {
+                try await SSHClient.shared.pushClipboard(
+                    text: text,
+                    host: sshHost,
+                    port: sshPort,
+                    username: sshUser,
+                    password: sshPassword,
+                    privateKeyName: sshPrivateKeyName,
+                    keyPassphrase: sshKeyPassphrase,
+                    preferredDisplay: preferredDisplay
+                )
+                lastSyncedText = text
+                lastRemoteText = text
+                lastSyncedChangeCount = UIPasteboard.general.changeCount
+                clipboardStatusMessage = L("Pushed (\(text.count) chars)", "已发送 (\(text.count) 字)")
+            } catch {
+                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
+    func pullRemoteClipboardToLocal() {
+        guard canSyncClipboard else {
+            clipboardStatusMessage = L("SSH not configured", "未配置 SSH")
+            return
+        }
+        clipboardStatusMessage = L("Pulling…", "拉取中…")
+        Task {
+            do {
+                let text = try await SSHClient.shared.pullClipboard(
+                    host: sshHost,
+                    port: sshPort,
+                    username: sshUser,
+                    password: sshPassword,
+                    privateKeyName: sshPrivateKeyName,
+                    keyPassphrase: sshKeyPassphrase,
+                    preferredDisplay: preferredDisplay
+                )
+                guard !text.isEmpty else {
+                    clipboardStatusMessage = L("Remote clipboard empty", "远端剪贴板为空")
+                    return
+                }
+                UIPasteboard.general.string = text
+                lastSyncedChangeCount = UIPasteboard.general.changeCount
+                lastSyncedText = text
+                lastRemoteText = text
+                hasInitializedRemoteClipboardBaseline = true
+                clipboardStatusMessage = L("Pulled (\(text.count) chars)", "已拉取 (\(text.count) 字)")
+            } catch {
+                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func updateClipboardAutoSyncTask() {
+        clipboardPollTask?.cancel()
+        clipboardPollTask = nil
+        guard clipboardAutoSync, canSyncClipboard else { return }
+        clipboardPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { break }
+                guard let self, self.state == .streaming, !self.isClipboardSyncInFlight else { continue }
+                let count = UIPasteboard.general.changeCount
+                if count != self.lastSyncedChangeCount {
+                    self.lastSyncedChangeCount = count
+                    if let txt = UIPasteboard.general.string, !txt.isEmpty, txt != self.lastSyncedText, txt.utf8.count <= SSHClient.maxClipboardBytes {
+                        self.isClipboardSyncInFlight = true
+                        do {
+                            try await SSHClient.shared.pushClipboard(
+                                text: txt,
+                                host: self.sshHost,
+                                port: self.sshPort,
+                                username: self.sshUser,
+                                password: self.sshPassword,
+                                privateKeyName: self.sshPrivateKeyName,
+                                keyPassphrase: self.sshKeyPassphrase,
+                                preferredDisplay: self.preferredDisplay
+                            )
+                            self.lastSyncedText = txt
+                            self.lastRemoteText = txt
+                            self.clipboardStatusMessage = L("Synced to host", "已自动同步到远端")
+                        } catch {}
+                        self.isClipboardSyncInFlight = false
+                        continue
+                    }
+                }
+                self.isClipboardSyncInFlight = true
+                if let remoteText = try? await SSHClient.shared.pullClipboard(
+                    host: self.sshHost,
+                    port: self.sshPort,
+                    username: self.sshUser,
+                    password: self.sshPassword,
+                    privateKeyName: self.sshPrivateKeyName,
+                    keyPassphrase: self.sshKeyPassphrase,
+                    preferredDisplay: self.preferredDisplay
+                ), !remoteText.isEmpty, remoteText.utf8.count <= SSHClient.maxClipboardBytes {
+                    if !self.hasInitializedRemoteClipboardBaseline {
+                        self.hasInitializedRemoteClipboardBaseline = true
+                        self.lastRemoteText = remoteText
+                    } else if remoteText != self.lastRemoteText && remoteText != self.lastSyncedText {
+                        UIPasteboard.general.string = remoteText
+                        self.lastSyncedChangeCount = UIPasteboard.general.changeCount
+                        self.lastSyncedText = remoteText
+                        self.lastRemoteText = remoteText
+                        self.clipboardStatusMessage = L("Synced from host", "已从远端同步剪贴板")
+                    }
+                }
+                self.isClipboardSyncInFlight = false
+            }
+        }
+    }
+
+    // MARK: - Limelight Connection Setup
+
+    private func startLimelightConnection(
+        generation: UInt64,
+        session: SunshineLaunchSession,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        codec: StreamCodecPreference
+    ) async throws -> Bool {
+        let pipelineRef = pipeline
+        let videoFormats: Int32 = {
+            switch codec {
+            case .auto: return Int32(VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264)
+            case .hevc: return Int32(VIDEO_FORMAT_H265)
+            case .h264: return Int32(VIDEO_FORMAT_H264)
+            }
+        }()
+
+        let isMesh = currentIsMeshTunnel || session.address == "127.0.0.1"
+        let packetSize: Int32 = isMesh ? 1024 : 1392
+        let remoteFlag: Int32 = isMesh ? Int32(STREAM_CFG_REMOTE) : Int32(STREAM_CFG_LOCAL)
+
+        let rc = await LimelightLifecycle.shared.startConnection(
+            generation: generation,
+            beforeStart: { [weak self] in
+                ActiveMoonlightBridge.shared.lock.withLock {
+                    ActiveMoonlightBridge.shared.session = self
+                    ActiveMoonlightBridge.shared.pipeline = pipelineRef
+                    ActiveMoonlightBridge.shared.generation = generation
+                }
+            },
+            startBlock: {
+                var serverInfo = SERVER_INFORMATION()
+                LiInitializeServerInformation(&serverInfo)
+
+                var streamConfig = STREAM_CONFIGURATION()
+                LiInitializeStreamConfiguration(&streamConfig)
+                streamConfig.width = Int32(width)
+                streamConfig.height = Int32(height)
+                streamConfig.fps = Int32(fps)
+                streamConfig.clientRefreshRateX100 = Int32(fps * 100)
+                streamConfig.bitrate = Int32(bitrateKbps)
+                streamConfig.packetSize = packetSize
+                streamConfig.streamingRemotely = remoteFlag
+                streamConfig.audioConfiguration = 0x000302CA // Stereo 48kHz Opus
+                streamConfig.supportedVideoFormats = videoFormats
+                streamConfig.colorSpace = COLORSPACE_REC_709
+                streamConfig.colorRange = COLOR_RANGE_LIMITED
+
+                withUnsafeMutableBytes(of: &streamConfig.remoteInputAesKey) { dst in
+                    session.rikey.withUnsafeBytes { src in
+                        let count = min(dst.count, src.count)
+                        dst.copyMemory(from: UnsafeRawBufferPointer(start: src.baseAddress, count: count))
+                    }
+                }
+
+                var bigKeyId = UInt32(bitPattern: session.rikeyId).bigEndian
+                withUnsafeMutableBytes(of: &streamConfig.remoteInputAesIv) { dst in
+                    withUnsafeBytes(of: &bigKeyId) { src in
+                        dst.copyMemory(from: UnsafeRawBufferPointer(start: src.baseAddress, count: 4))
+                    }
+                }
+
+                var drCallbacks = DECODER_RENDERER_CALLBACKS()
+                LiInitializeVideoCallbacks(&drCallbacks)
+                drCallbacks.setup = iosMoonlightVideoSetup
+                drCallbacks.cleanup = iosMoonlightVideoCleanup
+                drCallbacks.submitDecodeUnit = iosMoonlightSubmitDecodeUnit
+                drCallbacks.capabilities = Int32(CAPABILITY_DIRECT_SUBMIT)
+
+                var arCallbacks = AUDIO_RENDERER_CALLBACKS()
+                LiInitializeAudioCallbacks(&arCallbacks)
+                arCallbacks.`init` = iosMoonlightAudioInit
+                arCallbacks.cleanup = iosMoonlightAudioCleanup
+                arCallbacks.decodeAndPlaySample = iosMoonlightAudioDecodeAndPlay
+                arCallbacks.capabilities = Int32(CAPABILITY_DIRECT_SUBMIT)
+
+                var clCallbacks = CONNECTION_LISTENER_CALLBACKS()
+                LiInitializeConnectionCallbacks(&clCallbacks)
+                clCallbacks.stageStarting = iosMoonlightStageStarting
+                clCallbacks.stageFailed = iosMoonlightStageFailed
+                clCallbacks.connectionStarted = iosMoonlightConnectionStarted
+                clCallbacks.connectionTerminated = iosMoonlightConnectionTerminated
+
+                return session.address.withCString { addrCStr in
+                    session.appVersion.withCString { appVerCStr in
+                        session.gfeVersion.withCString { gfeVerCStr in
+                            session.rtspSessionURL.withCString { rtspCStr in
+                                serverInfo.address = addrCStr
+                                serverInfo.serverInfoAppVersion = appVerCStr
+                                serverInfo.serverInfoGfeVersion = gfeVerCStr
+                                serverInfo.rtspSessionUrl = rtspCStr
+                                serverInfo.serverCodecModeSupport = Int32(session.serverCodecModeSupport)
+
+                                return LiStartConnection(
+                                    &serverInfo,
+                                    &streamConfig,
+                                    &clCallbacks,
+                                    &drCallbacks,
+                                    &arCallbacks,
+                                    nil,
+                                    0,
+                                    nil,
+                                    0
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        guard let rc else { return false }
+        guard rc == 0 else {
+            throw SunshineError.launchFailed("LiStartConnection failed (code \(rc)).")
+        }
+        return true
+    }
+}
+
+// MARK: - C Callback Bridges
+
+private func iosMoonlightVideoSetup(
+    _ videoFormat: Int32,
+    _ width: Int32,
+    _ height: Int32,
+    _ redrawRate: Int32,
+    _ context: UnsafeMutableRawPointer?,
+    _ drFlags: Int32
+) -> Int32 {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    return pipe?.handleVideoSetup(videoFormat: videoFormat, width: width, height: height) ?? 0
+}
+
+private func iosMoonlightVideoCleanup() {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    pipe?.resetVideoState()
+}
+
+private func iosMoonlightSubmitDecodeUnit(_ decodeUnit: PDECODE_UNIT?) -> Int32 {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    return pipe?.handleSubmitDecodeUnit(decodeUnit) ?? Int32(DR_OK)
+}
+
+private func iosMoonlightAudioInit(
+    _ audioConfiguration: Int32,
+    _ opusConfig: POPUS_MULTISTREAM_CONFIGURATION?,
+    _ context: UnsafeMutableRawPointer?,
+    _ arFlags: Int32
+) -> Int32 {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    return pipe?.handleAudioInit(opusConfig) ?? 0
+}
+
+private func iosMoonlightAudioCleanup() {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    pipe?.cleanupAudio()
+}
+
+private func iosMoonlightAudioDecodeAndPlay(_ sampleData: UnsafeMutablePointer<CChar>?, _ sampleLength: Int32) {
+    let pipe = ActiveMoonlightBridge.shared.lock.withLock { ActiveMoonlightBridge.shared.pipeline }
+    pipe?.handleAudioDecodeAndPlay(sampleData, length: sampleLength)
+}
+
+private func iosMoonlightStageStarting(_ stage: Int32) {
+    let stageName = LiGetStageName(stage).map { String(cString: $0) } ?? "Stage \(stage)"
+    let (sess, gen) = ActiveMoonlightBridge.shared.lock.withLock {
+        (ActiveMoonlightBridge.shared.session, ActiveMoonlightBridge.shared.generation)
+    }
+    Task { @MainActor in
+        guard let sess, LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        sess.state = .connecting("\(stageName)…")
+    }
+}
+
+private func iosMoonlightStageFailed(_ stage: Int32, _ errorCode: Int32) {
+    let stageName = LiGetStageName(stage).map { String(cString: $0) } ?? "Stage \(stage)"
+    let (sess, gen) = ActiveMoonlightBridge.shared.lock.withLock {
+        (ActiveMoonlightBridge.shared.session, ActiveMoonlightBridge.shared.generation)
+    }
+    Task { @MainActor in
+        guard let sess, LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        sess.state = .disconnected("\(stageName) failed (\(errorCode))")
+    }
+}
+
+private func iosMoonlightConnectionStarted() {
+    let (sess, gen) = ActiveMoonlightBridge.shared.lock.withLock {
+        (ActiveMoonlightBridge.shared.session, ActiveMoonlightBridge.shared.generation)
+    }
+    Task { @MainActor in
+        guard let sess, LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        sess.state = .streaming
+    }
+}
+
+private func iosMoonlightConnectionTerminated(_ errorCode: Int32) {
+    let (sess, gen) = ActiveMoonlightBridge.shared.lock.withLock {
+        (ActiveMoonlightBridge.shared.session, ActiveMoonlightBridge.shared.generation)
+    }
+    Task { @MainActor in
+        guard let sess, LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        sess.handleRemoteTermination(errorCode: errorCode)
+    }
+}

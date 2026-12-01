@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#define SDL_MAIN_HANDLED
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#endif
+
 #include <SDL2/SDL.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -11,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include "Limelight.h"
 #include "nodedeck_hud_font.h"
@@ -82,6 +93,7 @@ static char g_route_label[64] = "Direct";
 static RouteKind g_route_kind = ROUTE_DIRECT;
 static char g_target_host[128] = "";
 static char g_target_alias[128] = "";
+static char g_route_file[512] = "";
 static int g_target_fps = 60;
 static int g_measured_fps = 0;
 static double g_measured_mbps = 0.0;
@@ -146,6 +158,30 @@ static void set_live_route(const char *label, RouteKind kind) {
 
 static int route_poll_thread(void *userdata) {
     (void)userdata;
+#ifdef _WIN32
+    while (g_running) {
+        if (g_route_file[0]) {
+            FILE *fp = fopen(g_route_file, "r");
+            if (fp) {
+                char line[128] = {0};
+                if (fgets(line, sizeof(line), fp)) {
+                    size_t l = strlen(line);
+                    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) {
+                        line[--l] = '\0';
+                    }
+                    if (l > 0) {
+                        set_live_route(line, classify_route_kind(line));
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        for (int i = 0; i < 20 && g_running; i++) {
+            SDL_Delay(100);
+        }
+    }
+    return 0;
+#else
     const char *py_probe =
         "python3 -c '"
         "import json,os,re,shutil,subprocess,sys;"
@@ -192,6 +228,7 @@ static int route_poll_thread(void *userdata) {
         }
     }
     return 0;
+#endif
 }
 
 static SDL_Color route_accent_color(RouteKind kind) {
@@ -538,6 +575,24 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
 
     bool hw_ok = false;
     if (strcmp(g_hwaccel_pref, "none") != 0 && strcmp(g_hwaccel_pref, "sw") != 0) {
+#ifdef _WIN32
+        if (strcmp(g_hwaccel_pref, "d3d11va") == 0) {
+            hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_D3D11VA, "D3D11VA");
+        } else if (strcmp(g_hwaccel_pref, "dxva2") == 0) {
+            hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_DXVA2, "DXVA2");
+        } else if (strcmp(g_hwaccel_pref, "cuda") == 0) {
+            hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_CUDA, "CUDA");
+        } else {
+            /* auto on Windows: D3D11VA (Intel/AMD/NVIDIA) -> DXVA2 -> CUDA/NVDEC */
+            hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_D3D11VA, "D3D11VA");
+            if (!hw_ok) {
+                hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_DXVA2, "DXVA2");
+            }
+            if (!hw_ok) {
+                hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_CUDA, "CUDA");
+            }
+        }
+#else
         if (strcmp(g_hwaccel_pref, "vaapi") == 0) {
             hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_VAAPI, "VAAPI");
         } else if (strcmp(g_hwaccel_pref, "cuda") == 0) {
@@ -549,6 +604,7 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
                 hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_CUDA, "CUDA");
             }
         }
+#endif
     }
 
     if (!hw_ok) {
@@ -1001,30 +1057,46 @@ int main(int argc, char **argv) {
     const char *rikey_hex = NULL;
     const char *route_label = NULL;
     const char *alias_arg = NULL;
+    const char *codec_pref = "auto";
     uint32_t rikeyid = 1;
     int width = 1920, height = 1080, fps = 60, bitrate = 20000, codec_support = 0;
 
-    for (int i = 1; i + 1 < argc; i += 2) {
-        if (strcmp(argv[i], "--host") == 0) host = argv[i + 1];
-        else if (strcmp(argv[i], "--alias") == 0) alias_arg = argv[i + 1];
-        else if (strcmp(argv[i], "--appver") == 0) appver = argv[i + 1];
-        else if (strcmp(argv[i], "--gfever") == 0) gfever = argv[i + 1];
-        else if (strcmp(argv[i], "--rtsp") == 0) rtsp = argv[i + 1];
-        else if (strcmp(argv[i], "--rikey") == 0) rikey_hex = argv[i + 1];
-        else if (strcmp(argv[i], "--rikeyid") == 0) rikeyid = (uint32_t)strtoul(argv[i + 1], NULL, 10);
-        else if (strcmp(argv[i], "--width") == 0) width = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "--height") == 0) height = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "--fps") == 0) fps = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "--bitrate") == 0) bitrate = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "--codec-support") == 0) codec_support = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "--hwaccel") == 0) snprintf(g_hwaccel_pref, sizeof(g_hwaccel_pref), "%s", argv[i + 1]);
-        else if (strcmp(argv[i], "--route") == 0) route_label = argv[i + 1];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("NodeDeck Native Hardware Streamer (SDL2 + FFmpeg + Moonlight)\n");
+            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --route LABEL --route-file PATH]\n");
+            return 0;
+        }
+        if (i + 1 >= argc) break;
+        if (strcmp(argv[i], "--host") == 0) { host = argv[++i]; }
+        else if (strcmp(argv[i], "--alias") == 0) { alias_arg = argv[++i]; }
+        else if (strcmp(argv[i], "--appver") == 0) { appver = argv[++i]; }
+        else if (strcmp(argv[i], "--gfever") == 0) { gfever = argv[++i]; }
+        else if (strcmp(argv[i], "--rtsp") == 0) { rtsp = argv[++i]; }
+        else if (strcmp(argv[i], "--rikey") == 0) { rikey_hex = argv[++i]; }
+        else if (strcmp(argv[i], "--rikeyid") == 0) { rikeyid = (uint32_t)strtoul(argv[++i], NULL, 10); }
+        else if (strcmp(argv[i], "--width") == 0) { width = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--height") == 0) { height = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--fps") == 0) { fps = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--bitrate") == 0) { bitrate = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--codec-support") == 0) { codec_support = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--codec") == 0) { codec_pref = argv[++i]; }
+        else if (strcmp(argv[i], "--hwaccel") == 0) { snprintf(g_hwaccel_pref, sizeof(g_hwaccel_pref), "%s", argv[++i]); }
+        else if (strcmp(argv[i], "--route") == 0) { route_label = argv[++i]; }
+        else if (strcmp(argv[i], "--route-file") == 0) { snprintf(g_route_file, sizeof(g_route_file), "%s", argv[++i]); }
     }
 
     if (!host || !rtsp || !rikey_hex) {
-        fprintf(stderr, "Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--hwaccel auto|vaapi|cuda|none]\n");
+        fprintf(stderr, "Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--hwaccel auto|d3d11va|vaapi|cuda|none]\n");
         return 1;
     }
+
+#ifdef _WIN32
+    WSADATA wsa_data;
+    WSAStartup(MAKEWORD(2, 2), &wsa_data);
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
+#endif
 
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
@@ -1075,9 +1147,17 @@ int main(int argc, char **argv) {
     streamConfig.packetSize = 1392;
     streamConfig.streamingRemotely = STREAM_CFG_AUTO;
     streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-    streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
-    if (avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
-        streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
+    if (strcmp(codec_pref, "h264") == 0) {
+        streamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
+    } else if (strcmp(codec_pref, "hevc") == 0 || strcmp(codec_pref, "h265") == 0) {
+        streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265;
+    } else if (strcmp(codec_pref, "av1") == 0 && avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
+        streamConfig.supportedVideoFormats = VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
+    } else {
+        streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
+        if (avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
+            streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
+        }
     }
     streamConfig.colorSpace = COLORSPACE_REC_709;
     streamConfig.colorRange = COLOR_RANGE_LIMITED;
@@ -1308,5 +1388,8 @@ int main(int argc, char **argv) {
     if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
     if (g_route_mutex) SDL_DestroyMutex(g_route_mutex);
     SDL_Quit();
+#ifdef _WIN32
+    WSACleanup();
+#endif
     return 0;
 }

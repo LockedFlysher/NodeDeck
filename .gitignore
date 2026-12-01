@@ -5,10 +5,13 @@ dist/
 artifacts/*.zip
 artifacts/*.deb
 artifacts/*.apk
+artifacts/*.ipa
+artifacts/nodedeck-mesh-daemon-*
 android/.gradle/
 android/local.properties
 android/**/build/
 android/**/.cxx/
 
 # Rust workspace build artifacts
-/target/
+target/
+**/target/
