@@ -108,7 +108,42 @@ if [[ -f "$ROOT/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
     chmod 0755 "$APP_PATH/Contents/Helpers/nodedeck-mesh-daemon"
 fi
 
-codesign --force --deep --sign - "$APP_PATH"
+# Pick a stable code-signing identity so macOS TCC (Screen Recording / Accessibility / Keychain)
+# recognizes future upgrades as the same app instead of invalidating cdhash on every build.
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    VALID_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for pat in "Developer ID Application:" "Apple Development:" "NodeDeck Local Signing"; do
+        MATCH="$(printf '%s\n' "$VALID_IDS" | awk -F'"' -v p="$pat" 'index($2, p) > 0 { print $2; exit }')"
+        if [[ -n "$MATCH" ]]; then
+            SIGN_IDENTITY="$MATCH"
+            break
+        fi
+    done
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "==> Signing NodeDeck.app with stable identity: $SIGN_IDENTITY (TCC permissions preserved across upgrades)"
+    if [[ -d "$APP_PATH/Contents/MacOS/host-lib" ]]; then
+        for lib in "$APP_PATH/Contents/MacOS/host-lib"/*.dylib(N); do
+            codesign --force --sign "$SIGN_IDENTITY" "$lib"
+        done
+    fi
+    if [[ -x "$APP_PATH/Contents/MacOS/nodedeck-host" ]]; then
+        codesign --force --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/MacOS/nodedeck-host"
+    fi
+    if [[ -d "$APP_PATH/Contents/Helpers" ]]; then
+        for helper in "$APP_PATH/Contents/Helpers"/*(N); do
+            [[ -f "$helper" ]] && codesign --force --sign "$SIGN_IDENTITY" "$helper"
+        done
+    fi
+    codesign --force --sign "$SIGN_IDENTITY" "$APP_PATH"
+else
+    echo "==> WARNING: No persistent code signing certificate found; falling back to ad-hoc signing."
+    echo "    Run 'zsh scripts/setup-macos-signing.sh' once so macOS never asks to re-authorize after upgrades."
+    codesign --force --deep --sign - "$APP_PATH"
+fi
+codesign -dr - "$APP_PATH" 2>&1 | head -n 2 || true
 
 ARTIFACT_DIR="$ROOT/artifacts"
 if [[ "$UNIVERSAL" == "1" ]]; then
