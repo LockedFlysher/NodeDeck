@@ -216,6 +216,9 @@ public enum RemoteMetricsCollector {
                     )
                 }
             }
+            if platform == .windows {
+                return await collectWindows(host: host, timeout: timeout)
+            }
             return await collect(host: host, timeout: timeout)
         }()
 
@@ -316,6 +319,12 @@ public enum RemoteMetricsCollector {
             }
 
             evictMuxSocket(for: host.alias)
+            let errCombined = result.stderr + "\n" + result.stdout
+            if errCombined.localizedCaseInsensitiveContains("is not recognized") ||
+                errCombined.localizedCaseInsensitiveContains("cannot find the path") ||
+                errCombined.localizedCaseInsensitiveContains("not found") && errCombined.localizedCaseInsensitiveContains("/bin/sh") {
+                return await collectWindows(host: host, timeout: timeout)
+            }
             let error = meaningfulError(from: result.stderr)
             return HostProbeResult(
                 metrics: nil,
@@ -324,6 +333,124 @@ public enum RemoteMetricsCollector {
             )
         }.value
     }
+
+    public static func collectWindows(
+        host: SSHHost,
+        timeout: TimeInterval = 16
+    ) async -> HostProbeResult {
+        await Task.detached(priority: .utility) {
+            ensureControlDirectory()
+            let startedAt = Date()
+            let result = ProcessRunner.run(
+                executable: "/usr/bin/ssh",
+                arguments: [
+                    "-T",
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", "ControlMaster=auto",
+                    "-o", "ControlPath=\(controlPathTemplate)",
+                    "-o", "ControlPersist=60",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "ConnectionAttempts=1",
+                    "-o", "ServerAliveInterval=4",
+                    "-o", "ServerAliveCountMax=1",
+                    "-o", "ClearAllForwardings=yes",
+                    "-o", "LogLevel=ERROR",
+                    host.alias,
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command", "-"
+                ],
+                input: windowsMetricsScript,
+                timeout: timeout
+            )
+            let totalElapsedMs = Date().timeIntervalSince(startedAt) * 1_000
+            if result.timedOut {
+                evictMuxSocket(for: host.alias)
+                return HostProbeResult(metrics: nil, latencyMilliseconds: totalElapsedMs, errorMessage: "Connection timed out")
+            }
+            if let metrics = RemoteMetricsParser.parse(result.stdout) {
+                let warmTcpRtt: Double? = (host.proxyJump == nil)
+                    ? measureTcpRttMs(host: host.hostName, port: host.port)
+                    : nil
+                let effectiveRTT = warmTcpRtt ?? max(1, totalElapsedMs)
+                return HostProbeResult(
+                    metrics: metrics,
+                    latencyMilliseconds: effectiveRTT,
+                    errorMessage: nil,
+                    isReachable: true,
+                    sshReachable: true,
+                    detectedPlatform: .windows
+                )
+            }
+            evictMuxSocket(for: host.alias)
+            let error = meaningfulError(from: result.stderr)
+            return HostProbeResult(
+                metrics: nil,
+                latencyMilliseconds: totalElapsedMs,
+                errorMessage: error ?? "Windows SSH metrics collection failed"
+            )
+        }.value
+    }
+
+    static let windowsMetricsScript = #"""
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Output 'NODEDECK_BEGIN'
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+Write-Output ("HOSTNAME=" + $env:COMPUTERNAME)
+Write-Output ("OS=" + ($os.Caption -replace 'Microsoft ', '').Trim())
+Write-Output ("KERNEL=Windows " + $os.Version)
+Write-Output ("ARCH=" + $env:PROCESSOR_ARCHITECTURE)
+Write-Output ("USER=" + $env:USERNAME)
+Write-Output ("HOME_DIR=" + $env:USERPROFILE)
+foreach ($cand in @('Documents','Desktop','Downloads','Projects','code')) {
+  $p = Join-Path $env:USERPROFILE $cand
+  if (Test-Path $p) { Write-Output ("CANDIDATE_DIR=" + $p) }
+}
+Write-Output ("CPU_MODEL=" + ($cpu.Name).Trim())
+Write-Output ("CPU_CORES=" + [Environment]::ProcessorCount)
+$loadPct = if ($null -ne $cpu.LoadPercentage) { [double]$cpu.LoadPercentage } else { 0.0 }
+Write-Output ("CPU_USAGE=" + [math]::Round($loadPct, 1))
+Write-Output ("LOAD1=" + [math]::Round(($loadPct / 100.0) * [Environment]::ProcessorCount, 2))
+Write-Output "LOAD5=0"
+Write-Output "LOAD15=0"
+$upSec = if ($os.LastBootUpTime) { [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds } else { 0 }
+Write-Output ("UPTIME_SECONDS=" + $upSec)
+$memTot = [uint64]$os.TotalVisibleMemorySize * 1024
+$memFree = [uint64]$os.FreePhysicalMemory * 1024
+Write-Output ("MEM_TOTAL=" + $memTot)
+Write-Output ("MEM_AVAILABLE=" + $memFree)
+Write-Output "SWAP_TOTAL=0"
+Write-Output "SWAP_FREE=0"
+if ($disk) {
+  $dt = [uint64]$disk.Size
+  $df = [uint64]$disk.FreeSpace
+  $du = if ($dt -ge $df) { $dt - $df } else { 0 }
+  Write-Output ("DISK_TOTAL=" + $dt)
+  Write-Output ("DISK_USED=" + $du)
+  Write-Output ("DISK_AVAILABLE=" + $df)
+}
+$nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($nv) {
+  & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | ForEach-Object {
+    if ($_.Trim() -ne '') { Write-Output ("GPU=" + $_.Trim() + ", active") }
+  }
+} else {
+  Get-CimInstance Win32_VideoController | ForEach-Object {
+    if ($_.Name) {
+      $vram = if ($_.AdapterRAM -gt 0) { [math]::Round($_.AdapterRAM / 1MB) } else { 'N/A' }
+      Write-Output ("GPU=" + $_.Name.Trim() + ", N/A, N/A, " + $vram + ", N/A, N/A, active")
+    }
+  }
+}
+$memTotalBytes = if ($memTot -gt 0) { [double]$memTot } else { 1.0 }
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
+  $mPct = [math]::Round(([double]$_.WorkingSet64 * 100.0) / $memTotalBytes, 1)
+  $cmd = ($_.ProcessName -replace '\|', ' ')
+  Write-Output ("PROC=" + $cmd + "|0.0|" + $mPct)
+}
+Write-Output 'NODEDECK_END'
+"""#
 
     private static func meaningfulError(from stderr: String) -> String? {
         let lines = stderr

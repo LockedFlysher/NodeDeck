@@ -501,19 +501,121 @@ for ln in ps_all.splitlines():
 print(json.dumps(out))
 "#;
 
+const WINDOWS_FULL_METRICS_PS: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+$upSec = if ($os.LastBootUpTime) { [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds } else { 0 }
+$d = [int]($upSec / 86400); $h = [int](($upSec % 86400) / 3600); $m = [int](($upSec % 3600) / 60)
+$upTxt = if ($d -gt 0) { "${d}d ${h}h ${m}m" } else { "${h}h ${m}m" }
+$memTotMb = [math]::Round([double]$os.TotalVisibleMemorySize / 1024.0, 1)
+$memFreeMb = [math]::Round([double]$os.FreePhysicalMemory / 1024.0, 1)
+$memUsedMb = [math]::Max(0.0, [math]::Round($memTotMb - $memFreeMb, 1))
+$dtGb = if ($disk -and $disk.Size -gt 0) { [math]::Round([double]$disk.Size / 1GB, 1) } else { 0.0 }
+$dfGb = if ($disk) { [math]::Round([double]$disk.FreeSpace / 1GB, 1) } else { 0.0 }
+$duGb = [math]::Max(0.0, [math]::Round($dtGb - $dfGb, 1))
+$dpct = if ($dtGb -gt 0) { [math]::Round(($duGb * 100.0) / $dtGb, 1) } else { 0.0 }
+$loadPct = if ($null -ne $cpu.LoadPercentage) { [double]$cpu.LoadPercentage } else { 0.0 }
+$gpus = @()
+$nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($nv) {
+  & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | ForEach-Object {
+    $p = $_.Split(',')
+    if ($p.Count -ge 6) {
+      $gpus += @{
+        name = $p[0].Trim()
+        utilization_pct = [double]($p[1].Trim() -replace '[^0-9.]','')
+        vram_used_mb = [double]($p[2].Trim() -replace '[^0-9.]','')
+        vram_total_mb = [double]($p[3].Trim() -replace '[^0-9.]','')
+        temperature_c = if ($p[4].Trim() -match '^[0-9.]+$') { [double]$p[4].Trim() } else { $null }
+        power_w = if ($p[5].Trim() -match '^[0-9.]+$') { [double]$p[5].Trim() } else { $null }
+        sleeping = $false
+      }
+    }
+  }
+} else {
+  Get-CimInstance Win32_VideoController | ForEach-Object {
+    if ($_.Name) {
+      $gpus += @{
+        name = $_.Name.Trim()
+        utilization_pct = 0.0
+        vram_used_mb = 0.0
+        vram_total_mb = if ($_.AdapterRAM -gt 0) { [math]::Round([double]$_.AdapterRAM / 1MB, 1) } else { 0.0 }
+        temperature_c = $null
+        power_w = $null
+        sleeping = $false
+      }
+    }
+  }
+}
+$memTotBytes = [math]::Max(1.0, [double]$os.TotalVisibleMemorySize * 1024.0)
+$procs = @()
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 6 | ForEach-Object {
+  $procs += @{
+    command = $_.ProcessName
+    cpu_pct = 0.0
+    mem_pct = [math]::Round(([double]$_.WorkingSet64 * 100.0) / $memTotBytes, 1)
+  }
+}
+$sunRun = $null -ne (Get-Process -Name sunshine -ErrorAction SilentlyContinue)
+$obj = @{
+  os_name = (($os.Caption -replace 'Microsoft ', '').Trim())
+  kernel = ("Windows " + $os.Version)
+  arch = $env:PROCESSOR_ARCHITECTURE
+  uptime_text = $upTxt
+  cpu_model = ($cpu.Name).Trim()
+  cpu_cores = [Environment]::ProcessorCount
+  cpu_pct = [math]::Round($loadPct, 1)
+  load_1m = [math]::Round(($loadPct / 100.0) * [Environment]::ProcessorCount, 2)
+  load_5m = 0.0
+  load_15m = 0.0
+  mem_used_mb = $memUsedMb
+  mem_total_mb = $memTotMb
+  swap_used_mb = 0.0
+  swap_total_mb = 0.0
+  disk_used_gb = $duGb
+  disk_total_gb = $dtGb
+  disk_pct = $dpct
+  gpus = $gpus
+  slurm_nodes = @()
+  top_processes = $procs
+  sunshine_running = $sunRun
+  sunshine_port = 47989
+}
+$obj | ConvertTo-Json -Compress -Depth 5
+"#;
+
 pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(FULL_METRICS_PY.as_bytes());
     let cmd = format!(
         "python3 -c \"import base64; exec(base64.b64decode('{encoded}').decode())\""
     );
     let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 10).await?;
-    if code != 0 || stdout.trim().is_empty() {
-        bail!("SSH metrics failed (code {code}): {}", stderr.trim());
+    if code == 0 && !stdout.trim().is_empty() {
+        let last_line = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or(&stdout);
+        if let Ok(metrics) = serde_json::from_str::<FullHostMetrics>(last_line) {
+            return Ok(metrics);
+        }
     }
-    let last_line = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or(&stdout);
-    let metrics: FullHostMetrics = serde_json::from_str(last_line)
-        .with_context(|| format!("parse remote metrics JSON: {last_line}"))?;
-    Ok(metrics)
+    // Windows OpenSSH fallback via PowerShell (when remote host doesn't have python3)
+    let (ps_code, ps_out, ps_err) = run_ssh_command(
+        target,
+        "powershell -NoProfile -NonInteractive -Command -",
+        Some(WINDOWS_FULL_METRICS_PS.as_bytes()),
+        12,
+    )
+    .await?;
+    if ps_code == 0 && !ps_out.trim().is_empty() {
+        let last_line = ps_out.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or(&ps_out);
+        if let Ok(metrics) = serde_json::from_str::<FullHostMetrics>(last_line) {
+            return Ok(metrics);
+        }
+    }
+    bail!(
+        "SSH metrics failed (code {code}): {}",
+        if !stderr.trim().is_empty() { stderr.trim() } else { ps_err.trim() }
+    );
 }
 
 pub async fn pair_pinless_via_ssh(

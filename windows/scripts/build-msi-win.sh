@@ -162,7 +162,7 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
     <InstallExecuteSequence>
       <Custom Action="SetTaskkillExe" After="CostFinalize" />
       <Custom Action="StopRunningNodeDeckImmediate" After="SetTaskkillExe" />
-      <Custom Action="StopRunningNodeDeckDeferred" Before="RemoveFiles" />
+      <Custom Action="StopRunningNodeDeckDeferred" After="InstallInitialize" />
       <RemoveExistingProducts After="InstallFinalize" />
     </InstallExecuteSequence>
 

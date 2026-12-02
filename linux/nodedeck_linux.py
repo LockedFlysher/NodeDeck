@@ -924,6 +924,40 @@ def measure_tcp_rtt_ms(host: str, port: int, timeout: float = 2.5) -> int | None
         return None
 
 
+WINDOWS_METRICS_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Output 'ND_BEGIN'
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+Write-Output ("OS=" + (($os.Caption -replace 'Microsoft ', '').Trim()))
+Write-Output ("KERNEL=Windows " + $os.Version)
+Write-Output ("CORES=" + [Environment]::ProcessorCount)
+$loadPct = if ($null -ne $cpu.LoadPercentage) { [double]$cpu.LoadPercentage } else { 0.0 }
+Write-Output ("CPU=" + [math]::Round($loadPct, 1))
+$memTot = [int]([double]$os.TotalVisibleMemorySize / 1024.0)
+$memFree = [int]([double]$os.FreePhysicalMemory / 1024.0)
+Write-Output ("MEM_USED_MB=" + [math]::Max(0, $memTot - $memFree))
+Write-Output ("MEM_TOTAL_MB=" + [math]::Max(1, $memTot))
+$dtGb = if ($disk -and $disk.Size -gt 0) { [math]::Round([double]$disk.Size / 1GB, 1) } else { 1.0 }
+$dfGb = if ($disk) { [math]::Round([double]$disk.FreeSpace / 1GB, 1) } else { 0.0 }
+Write-Output ("DISK_USED_GB=" + [math]::Max(0.0, [math]::Round($dtGb - $dfGb, 1)))
+Write-Output ("DISK_TOTAL_GB=" + $dtGb)
+$nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($nv) {
+  & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | ForEach-Object {
+    if ($_.Trim() -ne '') { Write-Output ("GPU=" + $_.Trim()) }
+  }
+}
+$memTotBytes = [math]::Max(1.0, [double]$os.TotalVisibleMemorySize * 1024.0)
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
+  $mPct = [math]::Round(([double]$_.WorkingSet64 * 100.0) / $memTotBytes, 1)
+  Write-Output ("PROC=" + ($_.ProcessName -replace '\|', ' ') + "|0.0|" + $mPct)
+}
+Write-Output 'ND_END'
+"""
+
+
 def collect_remote_metrics(alias: str, host_name: str = "", port: int = 22, has_proxy: bool = False):
     tcp_rtt = None if has_proxy else measure_tcp_rtt_ms(host_name, port)
     t0 = time.monotonic()
@@ -935,10 +969,27 @@ def collect_remote_metrics(alias: str, host_name: str = "", port: int = 22, has_
         timeout=12,
     )
     elapsed_ms = tcp_rtt if tcp_rtt is not None else max(1, int((time.monotonic() - t0) * 1000) - 200)
-    if res.returncode != 0:
-        err = res.stderr.decode(errors="ignore").strip() or f"SSH exit {res.returncode}"
-        return {"error": err}
     text = res.stdout.decode(errors="ignore")
+    if res.returncode != 0 or "ND_BEGIN" not in text or "ND_END" not in text:
+        err_lo = (res.stderr.decode(errors="ignore") + "\n" + text).lower()
+        if "is not recognized" in err_lo or "cannot find the path" in err_lo or "/bin/sh" in err_lo:
+            res_ps = subprocess.run(
+                ssh_mux_base_args(alias, connect_timeout=5) + ["powershell", "-NoProfile", "-NonInteractive", "-Command", "-"],
+                input=WINDOWS_METRICS_PS.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=14,
+            )
+            ps_txt = res_ps.stdout.decode(errors="ignore")
+            if res_ps.returncode == 0 and "ND_BEGIN" in ps_txt and "ND_END" in ps_txt:
+                res = res_ps
+                text = ps_txt
+            else:
+                err = res_ps.stderr.decode(errors="ignore").strip() or res.stderr.decode(errors="ignore").strip() or f"SSH exit {res.returncode}"
+                return {"error": err}
+        else:
+            err = res.stderr.decode(errors="ignore").strip() or f"SSH exit {res.returncode}"
+            return {"error": err}
     if "ND_BEGIN" not in text or "ND_END" not in text:
         return {"error": "Invalid metrics payload"}
     kv = {}

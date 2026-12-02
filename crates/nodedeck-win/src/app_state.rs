@@ -172,6 +172,18 @@ pub struct LocalHostStatus {
     pub encoder: String,
     pub port: u16,
     pub paired_clients_count: usize,
+    #[serde(default)]
+    pub ssh_installed: bool,
+    #[serde(default)]
+    pub ssh_running: bool,
+    #[serde(default)]
+    pub ssh_keys_synced: usize,
+    #[serde(default)]
+    pub mesh_running: bool,
+    #[serde(default)]
+    pub full_ready: bool,
+    #[serde(default)]
+    pub ssh_user: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -703,6 +715,21 @@ impl AppState {
             })
             .unwrap_or(0);
 
+        let ssh_installed = Path::new(r"C:\Windows\System32\OpenSSH\sshd.exe").exists()
+            || Path::new(r"C:\Program Files\OpenSSH\sshd.exe").exists();
+        let ssh_running = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], 22)),
+            Duration::from_millis(160),
+        )
+        .is_ok();
+        let ssh_keys_synced = count_synced_windows_ssh_keys();
+        let mesh_running = self.is_mesh_daemon_running()
+            || !self.mesh_peers.lock().unwrap().is_empty();
+        let ssh_user = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_default();
+        let full_ready = running && ssh_running;
+
         LocalHostStatus {
             available: bin.is_some(),
             binary_path: bin.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -711,7 +738,238 @@ impl AppState {
             encoder,
             port,
             paired_clients_count,
+            ssh_installed,
+            ssh_running,
+            ssh_keys_synced,
+            mesh_running,
+            full_ready,
+            ssh_user,
         }
+    }
+
+    /// 1-click Full Windows Capabilities Activation:
+    /// Elevates once via UAC to install/enable OpenSSH Server (TCP 22), sync all
+    /// same-account SSH public keys (including strict ACLs on administrators_authorized_keys),
+    /// open Windows Firewall rules for SSH + Sunshine + EasyTier, start built-in Sunshine host,
+    /// ensure EasyTier Mesh daemon is running, and sync updated status with Control Plane.
+    pub async fn activate_full_windows_capabilities(&self) -> Result<serde_json::Value> {
+        // 1. Ensure local Ed25519 SSH keypair & register with Control Plane if logged in
+        let local_pub = ensure_local_windows_ssh_key();
+        let acct_snap = self.account.lock().unwrap().clone();
+        if let Some(acct) = acct_snap {
+            if !acct.token.is_empty() {
+                if let Some(ref pub_key) = local_pub {
+                    let _ = self
+                        .cp
+                        .register_ssh_public_key(
+                            &acct.server_url,
+                            &acct.token,
+                            &acct.device.device_name,
+                            pub_key,
+                        )
+                        .await;
+                }
+                let _ = self.sync_account_now().await;
+            }
+        }
+
+        // 2. Collect deduplicated authorized SSH public keys (account keys + local key)
+        let mut key_lines: Vec<String> = Vec::new();
+        let mut push_key = |k: &str| {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() && !key_lines.iter().any(|x| x == trimmed) {
+                key_lines.push(trimmed.to_string());
+            }
+        };
+        if let Some(ref pub_key) = local_pub {
+            push_key(pub_key);
+        }
+        if let Some(acct) = self.account.lock().unwrap().clone() {
+            for k in &acct.ssh_public_keys {
+                push_key(&k.public_key);
+            }
+        }
+
+        let keys_stage = self.state_dir.join("authorized_keys_stage.txt");
+        let ps1_path = self.state_dir.join("activate-full-host.ps1");
+        let res_path = self.state_dir.join("activate-full-result.json");
+        let _ = fs::remove_file(&res_path);
+        fs::write(&keys_stage, key_lines.join("\n") + if key_lines.is_empty() { "" } else { "\n" })?;
+
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let ps_script = format!(
+            r#"$ErrorActionPreference = 'Continue'
+$keysStage = '{keys_stage}'
+$userProfile = '{user_profile}'
+$resPath = '{res_path}'
+$steps = @()
+$errors = @()
+
+# 1. Install & start Windows OpenSSH Server
+$sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+if (-not $sshdSvc) {{
+    try {{
+        Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
+        $steps += 'Installed OpenSSH.Server capability'
+    }} catch {{
+        $errors += ("OpenSSH install: " + $_.Exception.Message)
+    }}
+    $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+}}
+
+if ($sshdSvc) {{
+    try {{
+        Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+        $cfgPath = 'C:\ProgramData\ssh\sshd_config'
+        if (Test-Path $cfgPath) {{
+            $cfg = Get-Content -Raw $cfgPath
+            $cfg = $cfg -replace '(?m)^#\s*PubkeyAuthentication\s+.*', 'PubkeyAuthentication yes'
+            if ($cfg -notmatch '(?m)^PubkeyAuthentication\s+yes') {{
+                $cfg += "`r`nPubkeyAuthentication yes`r`n"
+            }}
+            [System.IO.File]::WriteAllText($cfgPath, $cfg, (New-Object System.Text.UTF8Encoding($false)))
+        }}
+        if ($sshdSvc.Status -ne 'Running') {{
+            Start-Service -Name sshd -ErrorAction Stop
+        }} else {{
+            Restart-Service -Name sshd -ErrorAction SilentlyContinue
+        }}
+        $steps += 'Started OpenSSH Server (sshd) on TCP 22'
+    }} catch {{
+        $errors += ("sshd start: " + $_.Exception.Message)
+    }}
+}} else {{
+    $errors += 'OpenSSH Server service (sshd) not found after install attempt'
+}}
+
+# 2. Sync same-account SSH public keys to BOTH user authorized_keys AND administrators_authorized_keys (with strict ACL)
+if (Test-Path $keysStage) {{
+    $newKeys = @(Get-Content $keysStage | Where-Object {{ $_.Trim() -ne '' }})
+    if ($newKeys.Count -gt 0) {{
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $targets = @('C:\ProgramData\ssh\administrators_authorized_keys')
+        if ($userProfile -ne '') {{
+            $targets += (Join-Path $userProfile '.ssh\authorized_keys')
+        }}
+        foreach ($t in $targets) {{
+            try {{
+                $dir = Split-Path -Parent $t
+                if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
+                $merged = New-Object System.Collections.Generic.List[string]
+                if (Test-Path $t) {{
+                    foreach ($line in (Get-Content $t -ErrorAction SilentlyContinue)) {{
+                        $tr = $line.Trim()
+                        if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
+                    }}
+                }}
+                foreach ($k in $newKeys) {{
+                    $tr = $k.Trim()
+                    if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
+                }}
+                [System.IO.File]::WriteAllText($t, (($merged -join "`n") + "`n"), $utf8NoBom)
+                if ($t -like '*administrators_authorized_keys') {{
+                    icacls $t /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+                }}
+            }} catch {{
+                $errors += ("SSH key sync (" + $t + "): " + $_.Exception.Message)
+            }}
+        }}
+        $steps += ("Synced " + $newKeys.Count + " SSH public key(s)")
+    }}
+}}
+
+# 3. Open Windows Firewall rules for OpenSSH, Sunshine Remote Desktop, and EasyTier Mesh
+$fwRules = @(
+    @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports='22' }},
+    @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports='47984,47989,48010' }},
+    @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports='47998-48000,48010' }},
+    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports='11010' }}
+)
+foreach ($r in $fwRules) {{
+    try {{
+        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {{
+            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Ports -Profile Any | Out-Null
+        }}
+    }} catch {{}}
+}}
+$steps += 'Configured Windows Firewall rules (SSH 22 + Remote Desktop + EasyTier)'
+
+$sshdNow = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status -eq 'Running'
+$out = @{{
+    ok = $sshdNow
+    ssh_running = $sshdNow
+    steps = $steps
+    errors = $errors
+}} | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($resPath, $out, (New-Object System.Text.UTF8Encoding($false)))
+"#,
+            keys_stage = keys_stage.to_string_lossy().replace('\'', "''"),
+            user_profile = user_profile.replace('\'', "''"),
+            res_path = res_path.to_string_lossy().replace('\'', "''"),
+        );
+        fs::write(&ps1_path, ps_script)?;
+
+        // 3. Run elevated PowerShell script and wait cleanly for completion
+        let ps1_clone = ps1_path.clone();
+        let elevated_ok = tokio::task::spawn_blocking(move || -> Result<()> {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                if is_process_elevated() {
+                    let st = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                        .arg(&ps1_clone)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                        .context("run activate-full-host.ps1")?;
+                    if !st.success() {
+                        bail!("Provisioning script exited with status {}", st);
+                    }
+                } else {
+                    let escaped = ps1_clone.to_string_lossy().replace('\'', "''");
+                    let launcher = format!(
+                        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}'); if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
+                    );
+                    let st = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                        .context("launch elevated activate-full-host.ps1")?;
+                    if !st.success() {
+                        bail!("UAC authorization was cancelled or failed (exit {}).", st);
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = ps1_clone;
+                bail!("Windows full activation is only supported on Windows.")
+            }
+        })
+        .await??;
+        let _ = elevated_ok;
+
+        // 4. Start local built-in Sunshine Remote Desktop host & Mesh daemon
+        let mut host_err: Option<String> = None;
+        if !self.inspect_local_host().running {
+            if let Err(e) = self.start_local_host(false) {
+                host_err = Some(e.to_string());
+            }
+        }
+        self.ensure_mesh_daemon_running();
+        let _ = self.sync_account_now().await;
+
+        let script_json: serde_json::Value = fs::read_to_string(&res_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let lh = self.inspect_local_host();
+        Ok(serde_json::json!({
+            "local_host": lh,
+            "script": script_json,
+            "host_error": host_err,
+        }))
     }
 
     pub fn save_local_host_config(&self, encoder: &str, port: u16, restart_if_running: bool) -> Result<LocalHostStatus> {
@@ -1521,4 +1779,49 @@ async fn icmp_ping_ms(addr: &str) -> Option<f64> {
     .await
     .ok()
     .flatten()
+}
+
+fn ensure_local_windows_ssh_key() -> Option<String> {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let ssh_dir = PathBuf::from(&home).join(".ssh");
+    let _ = fs::create_dir_all(&ssh_dir);
+    let priv_key = ssh_dir.join("id_ed25519");
+    let pub_key = ssh_dir.join("id_ed25519.pub");
+    if !pub_key.exists() {
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&priv_key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.status();
+    }
+    fs::read_to_string(&pub_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn count_synced_windows_ssh_keys() -> usize {
+    let mut keys = std::collections::HashSet::new();
+    let mut paths: Vec<PathBuf> = vec![PathBuf::from(r"C:\ProgramData\ssh\administrators_authorized_keys")];
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        paths.push(PathBuf::from(home).join(".ssh").join("authorized_keys"));
+    }
+    for p in paths {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for line in raw.lines() {
+                let tr = line.trim();
+                if !tr.is_empty() && !tr.starts_with('#') {
+                    keys.insert(tr.to_string());
+                }
+            }
+        }
+    }
+    keys.len()
 }

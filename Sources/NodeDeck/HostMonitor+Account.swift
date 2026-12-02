@@ -248,18 +248,34 @@ extension HostMonitor {
                 continue
             }
 
-            let sshExists = existingHosts.contains { h in
+            let matchedHost = existingHosts.first { h in
                 let aliasHit = h.allAliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
                 let ipHit = h.hostName.caseInsensitiveCompare(dev.virtualIp) == .orderedSame
                 return aliasHit || ipHit
             }
-            if !sshExists {
+            if matchedHost == nil {
                 let draft = SSHHostDraft(
                     alias: alias,
                     hostName: dev.virtualIp,
                     user: dev.sshUser.isEmpty ? NSUserName() : dev.sshUser,
                     port: String(dev.sshPort > 0 ? dev.sshPort : 22),
                     identityFile: hasDefaultId ? "~/.ssh/id_ed25519" : ""
+                )
+                if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
+                    sshConfigChanged = true
+                }
+            } else if let existing = matchedHost,
+                      !dev.sshUser.isEmpty,
+                      existing.user.caseInsensitiveCompare(dev.sshUser) != .orderedSame,
+                      existing.user == NSUserName() {
+                // Keep synced SSH username up to date (e.g. Windows username reported after activation)
+                let draft = SSHHostDraft(
+                    alias: existing.alias,
+                    hostName: existing.hostName,
+                    user: dev.sshUser,
+                    port: String(existing.port),
+                    identityFile: existing.identityFile ?? (hasDefaultId ? "~/.ssh/id_ed25519" : ""),
+                    proxyJump: existing.proxyJump ?? ""
                 )
                 if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
                     sshConfigChanged = true

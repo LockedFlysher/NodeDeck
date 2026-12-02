@@ -322,6 +322,11 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
         }
 
+        ("POST", "/api/local_host/activate_full") => {
+            let detail = state.activate_full_windows_capabilities().await?;
+            Ok(json!({ "ok": true, "detail": detail, "state": state.snapshot() }))
+        }
+
         ("POST", "/api/settings") => {
             {
                 let mut s = state.settings.lock().unwrap();
