@@ -138,6 +138,7 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/LockedFlysher/NodeDeck" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="REINSTALLMODE" Value="amus" />
 
     <!-- Gracefully terminate running NodeDeck processes prior to overwrite / uninstall -->
     <CustomAction
@@ -161,8 +162,8 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
     <InstallExecuteSequence>
       <Custom Action="SetTaskkillExe" After="CostFinalize" />
       <Custom Action="StopRunningNodeDeckImmediate" After="SetTaskkillExe" />
-      <RemoveExistingProducts After="InstallInitialize" />
       <Custom Action="StopRunningNodeDeckDeferred" Before="RemoveFiles" />
+      <RemoveExistingProducts After="InstallFinalize" />
     </InstallExecuteSequence>
 
     <Directory Id="TARGETDIR" Name="SourceDir">

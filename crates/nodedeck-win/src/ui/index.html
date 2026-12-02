@@ -814,10 +814,13 @@ function renderSidebar() {
 
   listEl.innerHTML = items.map(h => {
     const p = S.probes[h.id];
-    const online = !!(p && p.online);
+    const caps = getHostCaps(h, p);
+    const online = caps.isSelf || !!(p && p.online);
     const addr = p?.active_address || h.virtual_ip || h.hostname || h.lan_ip || '';
-    const rb = p?.route_badge || (h.virtual_ip ? 'Mesh' : 'Direct');
-    const lat = p?.latency_ms != null && online ? `${Math.round(p.latency_ms)} ms` : (p && !online ? 'Offline' : '--');
+    const rb = caps.isSelf ? 'Local' : (p?.route_badge || (h.virtual_ip ? 'Mesh' : 'Direct'));
+    const lat = caps.isSelf
+      ? (lang()==='zh' ? '本机' : 'Local')
+      : (p?.latency_ms != null && online ? `${Math.round(p.latency_ms)} ms` : (p && !online ? 'Offline' : '--'));
     let utilHtml = '';
     if (p?.metrics) {
       if (p.metrics.gpus && p.metrics.gpus.length > 0) {
@@ -826,6 +829,12 @@ function renderSidebar() {
       } else {
         utilHtml = `<div class="host-row-util">CPU ${Math.round(p.metrics.cpu_pct || 0)}%</div>`;
       }
+    } else if (online && !caps.isSelf) {
+      if (p?.sunshine_reachable) {
+        utilHtml = `<div class="host-row-util" style="color:var(--accent)">${lang()==='zh'?'桌面就绪':'Desktop'}</div>`;
+      } else if (caps.platformLabel) {
+        utilHtml = `<div class="host-row-util">${esc(caps.platformLabel)}</div>`;
+      }
     }
     return `<div class="host-row ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
       ${hostAvatarHtml(h, 'sm')}
@@ -833,6 +842,7 @@ function renderSidebar() {
         <div class="host-row-top">
           ${h.pinned ? `<span style="color:var(--accent);display:inline-flex">${ICO.pin}</span>` : ''}
           <span class="host-row-alias">${esc(h.alias)}</span>
+          ${caps.isSelf ? `<span class="capsule compact online" style="font-size:9px;padding:0 5px;">${lang()==='zh'?'本设备':'This Device'}</span>` : ''}
           <span class="dot ${online ? 'on' : (p ? 'off' : 'idle')}"></span>
         </div>
         <div class="host-row-bot">
@@ -851,11 +861,41 @@ function renderSidebar() {
     el.onclick = () => {
       selectedHostId = el.dataset.id;
       sftpState = { hostId: selectedHostId, cwd: '~', entries: [], loading: false };
+      const hObj = S.hosts.find(x => x.id === selectedHostId);
+      const pObj = S.probes[selectedHostId] || {};
+      if (hObj) {
+        const c = getHostCaps(hObj, pObj);
+        if (c.platform === 'windows' && !c.sshReachable && !c.isSelf) activeTab = 'remote';
+        else if (!c.supportsSSH && activeTab === 'ops') activeTab = 'remote';
+      }
       renderSidebar();
       renderMain();
       if (!S.probes[selectedHostId]) probeSelected();
     };
   });
+}
+
+function getHostCaps(host, p) {
+  const acctDev = S?.account?.device || {};
+  const isSelf = !!(p?.is_current_device)
+    || (!!acctDev.device_id && host.device_id === acctDev.device_id)
+    || (!!acctDev.virtual_ip && !!host.virtual_ip && host.virtual_ip.toLowerCase() === acctDev.virtual_ip.toLowerCase());
+  const rawPlat = (host.platform || p?.metrics?.os_name || '').toLowerCase();
+  let platform = 'unknown';
+  if (isSelf) platform = 'windows';
+  else if (rawPlat.includes('win')) platform = 'windows';
+  else if (rawPlat.includes('mac') || rawPlat.includes('darwin')) platform = 'macos';
+  else if (rawPlat.includes('ios') || rawPlat.includes('ipad') || rawPlat.includes('iphone')) platform = 'ios';
+  else if (rawPlat.includes('android')) platform = 'android';
+  else if (rawPlat.includes('linux') || rawPlat.includes('ubuntu') || rawPlat.includes('debian')) platform = 'linux';
+  const isMobile = platform === 'ios' || platform === 'android';
+  const sshReachable = !!(p?.ssh_reachable || p?.metrics);
+  const supportsRemoteDesktop = !isSelf && !isMobile;
+  const supportsSSH = !isSelf && !isMobile && (platform !== 'windows' || sshReachable);
+  const platformLabel = {
+    windows: 'Windows', macos: 'macOS', linux: 'Linux', ios: 'iOS / iPadOS', android: 'Android', unknown: ''
+  }[platform] || '';
+  return { isSelf, platform, platformLabel, isMobile, sshReachable, supportsRemoteDesktop, supportsSSH };
 }
 
 function renderMain() {
@@ -877,12 +917,34 @@ function renderMain() {
 
   const p = S.probes[host.id] || {};
   const m = p.metrics;
+  const caps = getHostCaps(host, p);
+  const isOnline = caps.isSelf || !!p.online;
   const fwds = S.port_forwards.filter(f => f.host_id === host.id);
   const activeFwdCnt = fwds.filter(f => S.active_forward_ids.includes(f.id)).length;
-  const netBadge = activeFwdCnt + (p.sunshine_paired ? 1 : 0);
-  const rb = p.route_badge || (host.virtual_ip ? 'Mesh' : 'Direct');
+  const netBadge = (caps.supportsSSH ? activeFwdCnt : 0) + (p.sunshine_paired ? 1 : 0);
+  const rb = caps.isSelf ? 'Local' : (p.route_badge || (host.virtual_ip ? 'Mesh' : 'Direct'));
   const activeAddr = p.active_address || host.virtual_ip || host.hostname || host.lan_ip || '';
-  const loginTarget = `${host.ssh_user ? host.ssh_user + '@' : ''}${activeAddr}${host.ssh_port && host.ssh_port !== 22 ? ':' + host.ssh_port : ''}`;
+  const loginTarget = (caps.isSelf || !caps.supportsSSH)
+    ? activeAddr
+    : `${host.ssh_user ? host.ssh_user + '@' : ''}${activeAddr}${host.ssh_port && host.ssh_port !== 22 ? ':' + host.ssh_port : ''}`;
+
+  if (!caps.supportsSSH && activeTab === 'ops') {
+    activeTab = 'remote';
+  }
+
+  let primaryBtns = '';
+  if (caps.isSelf) {
+    primaryBtns = `<button class="btn prominent" onclick="openLocalHostModal()">${ICO.sliders} ${lang()==='zh'?'本机被控端设置':'Local Host Settings'}</button>`;
+  } else if (caps.isMobile) {
+    primaryBtns = '';
+  } else if (!caps.supportsSSH) {
+    primaryBtns = `<button class="btn prominent" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+      ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+  } else {
+    primaryBtns = `<button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
+      <button class="btn" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+      ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+  }
 
   let html = `<div class="detail-wrap">
     <!-- Hero Header (1:1 HostDetailView.swift) -->
@@ -892,16 +954,17 @@ function renderMain() {
         <div class="host-id-meta">
           <div class="host-alias-row">
             <h1 class="host-alias-h1">${esc(host.alias)}</h1>
+            ${caps.isSelf ? `<span class="capsule online" style="font-size:11px;">${lang()==='zh'?'本设备':'This Device'}</span>` : (caps.platformLabel ? `<span class="capsule" style="font-size:11px;">${esc(caps.platformLabel)}</span>` : '')}
           </div>
           <div class="host-target-row">${ICO.network} <span>${esc(loginTarget)}</span></div>
           <div class="host-pills-row">
-            <span class="capsule ${p.online ? 'online' : 'offline'}">
-              <span class="dot md ${p.online ? 'on' : 'off'}"></span>
-              ${p.online ? 'Online' : 'Offline'}
+            <span class="capsule ${isOnline ? 'online' : 'offline'}">
+              <span class="dot md ${isOnline ? 'on' : 'off'}"></span>
+              ${isOnline ? 'Online' : 'Offline'}
             </span>
             <span class="capsule mono ${routeCapsuleClass(rb)}">${esc(rb)}</span>
-            ${p.latency_ms != null && p.online ? `<span class="rtt-chip">${ICO.bolt} ${Math.round(p.latency_ms)} ms</span>` : ''}
-            ${p.sunshine_reachable
+            ${!caps.isSelf && p.latency_ms != null && isOnline ? `<span class="rtt-chip">${ICO.bolt} ${Math.round(p.latency_ms)} ms</span>` : ''}
+            ${!caps.isSelf && !caps.isMobile && p.sunshine_reachable
               ? `<span class="capsule ${p.sunshine_paired ? 'online' : 'relay'}">${p.sunshine_paired ? t('paired') : t('unpaired')}</span>`
               : ''}
           </div>
@@ -909,28 +972,29 @@ function renderMain() {
       </div>
 
       <div class="action-bar">
-        <button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
-        <button class="btn" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
-        ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}
+        ${primaryBtns}
         <button class="btn icon-only ${host.pinned ? 'pinned' : ''}" onclick="togglePinHost('${esc(host.id)}')" title="Pin">${ICO.pin}</button>
-        <button class="btn icon-only ${busyActions['probe'] ? 'spinning' : ''}" ${busyActions['probe']?'disabled':''} onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>
+        ${!caps.isSelf ? `<button class="btn icon-only ${busyActions['probe'] ? 'spinning' : ''}" ${busyActions['probe']?'disabled':''} onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>` : ''}
         <button class="btn icon-only" onclick="openHostEditor('${esc(host.id)}')" title="Edit">${ICO.edit}</button>
       </div>
-    </div>
+    </div>`;
 
-    <!-- Framed 3-Tab Segmented Pill Bar (1:1 HostDetailView.swift) -->
+  if (!caps.isSelf && !caps.isMobile) {
+    html += `
+    <!-- Capability-Aware Segmented Pill Bar (1:1 HostDetailView.swift) -->
     <div class="tab-bar">
       <button class="tab-pill ${activeTab === 'overview' ? 'active' : ''}" onclick="switchTab('overview')">
         ${ICO.gauge} ${t('tabOverview')}
       </button>
       <button class="tab-pill ${activeTab === 'remote' ? 'active' : ''}" onclick="switchTab('remote')">
-        ${ICO.playDisplay} ${t('tabRemote')}
+        ${ICO.playDisplay} ${caps.supportsSSH ? t('tabRemote') : t('remoteDesktop')}
         ${netBadge > 0 ? `<span class="tab-badge">${netBadge}</span>` : ''}
       </button>
-      <button class="tab-pill ${activeTab === 'ops' ? 'active' : ''}" onclick="switchTab('ops')">
+      ${caps.supportsSSH ? `<button class="tab-pill ${activeTab === 'ops' ? 'active' : ''}" onclick="switchTab('ops')">
         ${ICO.folder} ${t('tabOps')}
-      </button>
+      </button>` : ''}
     </div>`;
+  }
 
   if (bannerState) {
     const cls = bannerState.kind === 'err' ? 'err' : (bannerState.kind === 'info' ? 'info' : '');
@@ -940,10 +1004,30 @@ function renderMain() {
     </div>`;
   }
 
-  if (activeTab === 'overview') {
-    html += renderOverviewTab(host, p, m);
+  if (caps.isSelf) {
+    const lh = S.local_host || {};
+    html += `<div class="card card-pad">
+      <div style="font-size:15px;font-weight:600;margin-bottom:6px;">${lang()==='zh'?'当前设备（本机 Windows）':'Current Device (This Windows PC)'}</div>
+      <div class="muted" style="font-size:12.5px;line-height:1.55;margin-bottom:14px;">${lang()==='zh'?'无需向自身发起远程桌面或 SSH 连接，可在此直接管理本机被控端与组网状态。':'No need to connect remotely to yourself. Manage Local Host & Mesh status here.'}</div>
+      <div style="display:flex;gap:24px;flex-wrap:wrap;align-items:center;">
+        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'组网 IP':'Mesh IP'}</div><div class="mono" style="font-size:13px;margin-top:2px;">${esc(activeAddr || '—')}</div></div>
+        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'本机被控端':'Local Host'}</div><div style="font-size:13px;font-weight:600;margin-top:2px;color:${lh.running?'var(--online)':'var(--muted)'}">${lh.running ? (lang()==='zh'?'运行中':'Running') : (lang()==='zh'?'未启动':'Stopped')}</div></div>
+        <div style="margin-left:auto;"><button class="btn prominent" onclick="openLocalHostModal()">${lang()==='zh'?'管理本机被控端':'Manage Local Host'}</button></div>
+      </div>
+    </div>`;
+  } else if (caps.isMobile) {
+    html += `<div class="card card-pad">
+      <div style="font-size:15px;font-weight:600;margin-bottom:6px;">${lang()==='zh'?`移动客户端设备（${caps.platformLabel}）`:`Mobile Client Peer (${caps.platformLabel})`}</div>
+      <div class="muted" style="font-size:12.5px;line-height:1.55;margin-bottom:12px;">${lang()==='zh'?'该设备仅作为移动控制端加入组网，不提供远程桌面被控端或 SSH 服务。':'This mobile device joins your mesh as a client only and does not expose Remote Desktop host or SSH services.'}</div>
+      <div style="display:flex;gap:24px;flex-wrap:wrap;">
+        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'网络地址':'Address'}</div><div class="mono" style="font-size:13px;margin-top:2px;">${esc(activeAddr || '—')}</div></div>
+        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'连通状态':'Reachability'}</div><div style="font-size:13px;font-weight:600;margin-top:2px;color:${isOnline?'var(--online)':'var(--muted)'}">${isOnline ? (lang()==='zh'?'组网可达':'Reachable on Mesh') : (lang()==='zh'?'离线':'Offline')}</div></div>
+      </div>
+    </div>`;
+  } else if (activeTab === 'overview') {
+    html += renderOverviewTab(host, p, m, caps);
   } else if (activeTab === 'remote') {
-    html += renderRemoteTab(host, p, fwds);
+    html += renderRemoteTab(host, p, fwds, caps);
   } else {
     html += renderWorkspaceTab(host, p);
   }
@@ -952,8 +1036,31 @@ function renderMain() {
   pane.innerHTML = html;
 }
 
-function renderOverviewTab(host, p, m) {
+function renderOverviewTab(host, p, m, caps) {
+  caps = caps || getHostCaps(host, p);
   if (!m) {
+    if (p.online) {
+      const via = p.sunshine_reachable
+        ? (lang()==='zh' ? '远程桌面端口可达' : 'Desktop Port OK')
+        : (p.mesh_reachable ? (lang()==='zh' ? 'EasyTier 组网在线' : 'Mesh Peer Online') : (lang()==='zh' ? 'ICMP Ping 可达' : 'Ping Reachable'));
+      return `<div class="card card-pad">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <div style="font-size:14.5px;font-weight:600;color:var(--online);margin-bottom:3px;">${lang()==='zh'?'设备在线 · 已识别可用能力':'Device Online · Available Capabilities'}</div>
+            <div class="muted" style="font-size:12.5px;line-height:1.5;">${caps.platform==='windows'
+              ? (lang()==='zh'?'Windows 设备未开启 SSH 服务不影响使用，可直接连接远程桌面。':'Windows SSH is optional; Remote Desktop works directly over LAN or Mesh.')
+              : (lang()==='zh'?'网络已连通，当前未采集到 SSH 系统指标，但远程桌面仍可直接使用。':'Host is reachable on the network; Remote Desktop can be used directly without SSH.')}</div>
+          </div>
+          <button class="btn prominent" onclick="switchTab('remote')">${ICO.playDisplay} ${lang()==='zh'?'打开远程桌面':'Open Remote Desktop'}</button>
+        </div>
+        <div style="display:flex;gap:24px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:10px;font-size:12.5px;">
+          <div><span class="muted">${lang()==='zh'?'目标系统':'Platform'}: </span><strong>${esc(caps.platformLabel || 'Desktop')}</strong></div>
+          <div><span class="muted">${lang()==='zh'?'网络连通':'Network'}: </span><strong style="color:var(--online)">${esc(via)}</strong></div>
+          <div><span class="muted">${lang()==='zh'?'远程桌面':'Remote Desktop'}: </span><strong>${p.sunshine_reachable ? (lang()==='zh'?'就绪':'Ready') : (lang()==='zh'?'可唤醒/配对':'Wake / Pair')}</strong></div>
+          <div><span class="muted">SSH: </span><span class="muted">${lang()==='zh'?'未开启':'Unavailable'}</span></div>
+        </div>
+      </div>` + renderInfoPanels(host, p, null);
+    }
     return `<div class="card card-pad">
       <div style="font-weight:600;margin-bottom:6px;">${t('resUsage')}</div>
       <div class="muted" style="font-size:12.5px;line-height:1.55;">${t('noMetrics')}</div>
@@ -1137,7 +1244,8 @@ function renderInfoPanels(host, p, m) {
 }
 
 // Tab 2: Desktop & Network (1:1 RemoteDesktopSectionView.swift + PortForwardSectionView.swift)
-function renderRemoteTab(host, p, fwds) {
+function renderRemoteTab(host, p, fwds, caps) {
+  caps = caps || getHostCaps(host, p);
   const apps = p.sunshine_apps || [];
   const addr = p.active_address || host.virtual_ip || host.hostname;
   const estMbps = host.auto_bitrate ? recommendedMbps(host.resolution, host.fps) : Math.round((host.custom_bitrate_kbps || 20000) / 1000);
@@ -1234,7 +1342,7 @@ function renderRemoteTab(host, p, fwds) {
       </div>
     </div>
 
-    <!-- Port Forwards Section (1:1 PortForwardSectionView.swift) -->
+    ${caps.supportsSSH ? `<!-- Port Forwards Section (1:1 PortForwardSectionView.swift) -->
     <div class="section-block">
       <div class="section-hdr">
         <div class="section-title-group">
@@ -1266,7 +1374,7 @@ function renderRemoteTab(host, p, fwds) {
               </div>`;
             }).join('')}
       </div>
-    </div>`;
+    </div>` : ''}`;
 }
 
 // Tab 3: Workspace (VS Code + SMB + SFTP)

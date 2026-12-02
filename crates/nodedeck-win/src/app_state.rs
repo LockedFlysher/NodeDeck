@@ -142,6 +142,14 @@ impl HostRecord {
 pub struct HostProbeSnapshot {
     pub host_id: String,
     pub online: bool,
+    #[serde(default)]
+    pub is_current_device: bool,
+    #[serde(default)]
+    pub ssh_reachable: bool,
+    #[serde(default)]
+    pub mesh_reachable: bool,
+    #[serde(default)]
+    pub ping_reachable: bool,
     pub active_address: String,
     pub route_badge: String,
     pub is_p2p: bool,
@@ -782,7 +790,30 @@ impl AppState {
         let _ = sync_client_certs_to_state(&state_file, &acct.client_certs);
     }
 
-    // ---- Host Probe (Sunshine + SSH Metrics + Live Mesh Transport) ----
+    // ---- Self-Device Detection & Capability-Aware Host Probe ----
+
+    pub fn is_self_host(&self, host: &HostRecord) -> bool {
+        let acct = self.account.lock().unwrap().clone();
+        if let Some(ref a) = acct {
+            if !a.device.device_id.is_empty() && host.device_id == a.device.device_id {
+                return true;
+            }
+            if !a.device.virtual_ip.is_empty()
+                && !host.virtual_ip.is_empty()
+                && host.virtual_ip.eq_ignore_ascii_case(&a.device.virtual_ip)
+            {
+                return true;
+            }
+        }
+        let primary = host.primary_address().trim().to_ascii_lowercase();
+        if host.proxy_jump.is_empty()
+            && (host.ssh_port == 0 || host.ssh_port == 22)
+            && (primary == "127.0.0.1" || primary == "localhost" || primary == "::1")
+        {
+            return true;
+        }
+        false
+    }
 
     pub async fn probe_host(&self, host_id: &str) -> Result<HostProbeSnapshot> {
         let host = self
@@ -794,6 +825,35 @@ impl AppState {
             .cloned()
             .ok_or_else(|| anyhow!("Host not found"))?;
 
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        if self.is_self_host(&host) {
+            let snap = HostProbeSnapshot {
+                host_id: host_id.to_string(),
+                online: true,
+                is_current_device: true,
+                ssh_reachable: false,
+                mesh_reachable: true,
+                ping_reachable: true,
+                active_address: host.primary_address(),
+                route_badge: "Local".to_string(),
+                is_p2p: true,
+                latency_ms: Some(0.1),
+                sunshine_reachable: self.inspect_local_host().running,
+                sunshine_paired: false,
+                sunshine_pair_verified: false,
+                sunshine_apps: Vec::new(),
+                metrics: None,
+                last_checked_epoch: now_epoch,
+                last_error: String::new(),
+            };
+            self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
+            return Ok(snap);
+        }
+
         let prev = self.probes.lock().unwrap().get(host_id).cloned();
         let peers = self.mesh_peers.lock().unwrap().clone();
         let matched_peer = match_peer_transport(
@@ -801,6 +861,7 @@ impl AppState {
             &host.virtual_ip,
             Some(host.alias.as_str()),
         );
+        let mesh_reachable = matched_peer.is_some();
 
         let mut active_addr = host.primary_address();
         let mut route_badge = matched_peer
@@ -808,6 +869,41 @@ impl AppState {
             .unwrap_or_else(|| "Direct".to_string());
         let mut is_p2p = matched_peer.map(|p| p.is_p2p).unwrap_or(true);
         let mut latency_ms = matched_peer.and_then(|p| p.latency_ms);
+
+        let plat_low = host.platform.trim().to_ascii_lowercase();
+        let is_mobile = plat_low == "ios" || plat_low == "android" || plat_low == "ipad";
+        if is_mobile {
+            let ping_ms = if !mesh_reachable && !active_addr.is_empty() {
+                icmp_ping_ms(&active_addr).await
+            } else {
+                None
+            };
+            let online = mesh_reachable || ping_ms.is_some();
+            if latency_ms.is_none() {
+                latency_ms = ping_ms;
+            }
+            let snap = HostProbeSnapshot {
+                host_id: host_id.to_string(),
+                online,
+                is_current_device: false,
+                ssh_reachable: false,
+                mesh_reachable,
+                ping_reachable: ping_ms.is_some(),
+                active_address: active_addr,
+                route_badge,
+                is_p2p,
+                latency_ms,
+                sunshine_reachable: false,
+                sunshine_paired: false,
+                sunshine_pair_verified: false,
+                sunshine_apps: Vec::new(),
+                metrics: None,
+                last_checked_epoch: now_epoch,
+                last_error: if online { String::new() } else { "Mobile device unreachable".to_string() },
+            };
+            self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
+            return Ok(snap);
+        }
 
         // Prefer reachable direct LAN address if Sunshine answers fast (<800ms)
         let mut sun_info = None;
@@ -827,31 +923,46 @@ impl AppState {
         let mut last_error = String::new();
         let ssh_target = host.ssh_target(Some(&active_addr));
         if !ssh_target.host.is_empty() {
-            match ssh_ops::collect_full_metrics(&ssh_target).await {
-                Ok(m) => {
-                    // If SSH detected Sunshine on a non-default port and we didn't reach it yet, re-probe that port!
-                    if sun_info.is_none() && m.sunshine_running && m.sunshine_port > 0 && m.sunshine_port != host.http_port {
-                        if let Ok(info) = sunshine::fetch_server_info(&self.identity, &active_addr, m.sunshine_port, 2, true).await {
-                            sun_info = Some(info);
-                            let mut hs = self.hosts.lock().unwrap();
-                            if let Some(rec) = hs.iter_mut().find(|x| x.id == host_id) {
-                                rec.http_port = m.sunshine_port;
-                                rec.https_port = m.sunshine_port.saturating_sub(5).max(1);
-                                rec.has_custom_port = true;
+            // Fast TCP preflight on direct connections so Windows targets without sshd don't stall
+            let ssh_port_open = if !ssh_target.proxy_jump.is_empty() {
+                true
+            } else {
+                let wait_ms = if plat_low.contains("win") { 900 } else { 1800 };
+                fast_tcp_probe(&ssh_target.host, ssh_target.port, wait_ms).await
+            };
+            if ssh_port_open {
+                match ssh_ops::collect_full_metrics(&ssh_target).await {
+                    Ok(m) => {
+                        if sun_info.is_none() && m.sunshine_running && m.sunshine_port > 0 && m.sunshine_port != host.http_port {
+                            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &active_addr, m.sunshine_port, 2, true).await {
+                                sun_info = Some(info);
+                                let mut hs = self.hosts.lock().unwrap();
+                                if let Some(rec) = hs.iter_mut().find(|x| x.id == host_id) {
+                                    rec.http_port = m.sunshine_port;
+                                    rec.https_port = m.sunshine_port.saturating_sub(5).max(1);
+                                    rec.has_custom_port = true;
+                                }
+                                drop(hs);
+                                self.save_hosts();
                             }
-                            drop(hs);
-                            self.save_hosts();
                         }
+                        ssh_metrics = Some(m);
                     }
-                    ssh_metrics = Some(m);
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
                 }
-                Err(e) => {
-                    last_error = e.to_string();
-                }
+            } else {
+                last_error = if plat_low.contains("win") {
+                    "Windows SSH not enabled".to_string()
+                } else {
+                    format!("SSH port {} unreachable", ssh_target.port)
+                };
             }
         }
 
         let sunshine_reachable = sun_info.is_some();
+        let ssh_reachable = ssh_metrics.is_some();
         let (sunshine_paired, sunshine_pair_verified) = if let Some(ref si) = sun_info {
             if si.pair_verified {
                 (si.pair_status, true)
@@ -874,17 +985,29 @@ impl AppState {
             Vec::new()
         };
 
-        let online = sunshine_reachable || ssh_metrics.is_some() || matched_peer.is_some();
+        // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer confirmed reachability
+        let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !active_addr.is_empty() {
+            icmp_ping_ms(&active_addr).await
+        } else {
+            None
+        };
+        let ping_reachable = ping_ms.is_some();
+
+        let online = sunshine_reachable || ssh_reachable || mesh_reachable || ping_reachable;
         if online {
             last_error.clear();
         }
-        if latency_ms.is_none() && online {
-            latency_ms = Some(1.0);
+        if latency_ms.is_none() {
+            latency_ms = ping_ms.or(if online { Some(1.0) } else { None });
         }
 
         let snap = HostProbeSnapshot {
             host_id: host_id.to_string(),
             online,
+            is_current_device: false,
+            ssh_reachable,
+            mesh_reachable,
+            ping_reachable,
             active_address: active_addr,
             route_badge,
             is_p2p,
@@ -894,10 +1017,7 @@ impl AppState {
             sunshine_pair_verified,
             sunshine_apps,
             metrics: ssh_metrics,
-            last_checked_epoch: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
+            last_checked_epoch: now_epoch,
             last_error,
         };
         self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
@@ -1344,4 +1464,61 @@ fn launch_elevated_hidden(exe: &Path, params: &str, work_dir: &Path) -> bool {
         )
     };
     (ret as isize) > 32
+}
+
+async fn fast_tcp_probe(host: &str, port: u16, timeout_ms: u64) -> bool {
+    let target = format!("{}:{}", host.trim(), if port > 0 { port } else { 22 });
+    tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        tokio::net::TcpStream::connect(&target),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+async fn icmp_ping_ms(addr: &str) -> Option<f64> {
+    let target = addr.trim().to_string();
+    if target.is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("ping");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.args(["-n", "1", "-w", "1000", &target]);
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            cmd.args(["-c", "1", "-W", "1", &target]);
+        }
+        let started = std::time::Instant::now();
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for tok in text.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("time=").or_else(|| low.strip_prefix("time<")) {
+                let num = rest.trim_end_matches("ms");
+                if let Ok(v) = num.parse::<f64>() {
+                    return Some(v.max(0.5));
+                }
+            }
+            if let Some(rest) = tok.strip_prefix("时间=").or_else(|| tok.strip_prefix("时间<")) {
+                let num = rest.trim_end_matches("ms");
+                if let Ok(v) = num.parse::<f64>() {
+                    return Some(v.max(0.5));
+                }
+            }
+        }
+        Some(elapsed.clamp(0.5, 999.0))
+    })
+    .await
+    .ok()
+    .flatten()
 }

@@ -2867,42 +2867,172 @@ class NodeDeckWindow(Gtk.Window):
         if self.selected_host["alias"] not in self.metrics_cache:
             self.refresh_metrics_async(self.selected_host["alias"])
 
+    def _local_ipv4s(self) -> set[str]:
+        ips = set()
+        try:
+            out = subprocess.check_output(["hostname", "-I"], text=True, timeout=1.5)
+            for tok in out.split():
+                if "." in tok and not tok.startswith("127."):
+                    ips.add(tok.strip())
+        except Exception:
+            pass
+        return ips
+
+    def _account_device_for_host(self, h: dict) -> dict | None:
+        acct = load_account_session() or {}
+        devs = acct.get("devices") or []
+        alias = str(h.get("alias") or "").strip().lower()
+        ip = str(h.get("hostname") or "").strip().lower()
+        for d in devs:
+            dip = str(d.get("virtual_ip") or "").strip().lower()
+            dname = str(d.get("device_name") or "").strip().lower()
+            if (dip and ip and dip == ip) or (dname and alias and dname == alias):
+                return d
+        return None
+
+    def _resolve_host_caps(self, h: dict, m: dict | None = None) -> dict:
+        acct = load_account_session() or {}
+        my_dev = acct.get("device") or {}
+        my_ip = str(my_dev.get("virtual_ip") or "").strip().lower()
+        my_id = str(my_dev.get("device_id") or "").strip()
+        host_ip = str(h.get("hostname") or "").strip().lower()
+        port = int(h.get("port") or 22)
+        has_proxy = bool(h.get("proxyjump"))
+        acct_dev = self._account_device_for_host(h)
+
+        is_self = False
+        if my_ip and host_ip == my_ip:
+            is_self = True
+        elif acct_dev and my_id and acct_dev.get("device_id") == my_id:
+            is_self = True
+        elif not has_proxy and host_ip in self._local_ipv4s():
+            is_self = True
+        elif not has_proxy and port == 22 and host_ip in ("127.0.0.1", "localhost", "::1"):
+            is_self = True
+
+        raw_plat = ""
+        if is_self:
+            raw_plat = "linux"
+        elif acct_dev and acct_dev.get("platform"):
+            raw_plat = str(acct_dev.get("platform")).lower()
+        elif m and m.get("OS"):
+            raw_plat = str(m.get("OS")).lower()
+
+        if "win" in raw_plat:
+            plat = "windows"
+        elif "mac" in raw_plat or "darwin" in raw_plat:
+            plat = "macos"
+        elif "ios" in raw_plat or "ipad" in raw_plat or "iphone" in raw_plat:
+            plat = "ios"
+        elif "android" in raw_plat:
+            plat = "android"
+        elif raw_plat:
+            plat = "linux"
+        else:
+            plat = "unknown"
+
+        is_mobile = plat in ("ios", "android")
+        ssh_ok = bool(m and m.get("_ssh_ok"))
+        sun_ok = bool(m and m.get("_sunshine_ok"))
+        supports_ssh = (not is_self) and (not is_mobile) and (plat != "windows" or ssh_ok)
+        plat_label = {
+            "windows": "Windows",
+            "macos": "macOS",
+            "linux": "Linux",
+            "ios": "iOS / iPadOS",
+            "android": "Android",
+            "unknown": "",
+        }.get(plat, "")
+        return {
+            "is_self": is_self,
+            "platform": plat,
+            "platform_label": plat_label,
+            "is_mobile": is_mobile,
+            "ssh_ok": ssh_ok,
+            "sunshine_ok": sun_ok,
+            "supports_ssh": supports_ssh,
+            "supports_remote": (not is_self) and (not is_mobile),
+        }
+
     def refresh_metrics_async(self, alias: str):
         self.status_label.set_text(self.t(f"正在探测 {alias} 实时指标…", f"Probing live metrics for {alias}…"))
         host_obj = next((h for h in self.hosts if h.get("alias") == alias), {})
-
         saved_sun = self.sunshine_hosts.get(alias)
+        caps = self._resolve_host_caps(host_obj)
+        mesh_info = match_easytier_transport(self.mesh_transports, str(host_obj.get("hostname") or ""), alias)
+
+        def _icmp_ping_ms(addr: str) -> float | None:
+            if not addr:
+                return None
+            try:
+                p = subprocess.run(["ping", "-c", "1", "-W", "1", addr], capture_output=True, text=True, timeout=2.0)
+                if p.returncode != 0:
+                    return None
+                mm = re.search(r"time=([0-9]+(?:\.[0-9]+)?)\s*ms", p.stdout)
+                return max(0.5, float(mm.group(1))) if mm else 1.0
+            except Exception:
+                return None
 
         def worker():
-            try:
-                data = collect_remote_metrics(
-                    alias,
-                    host_name=str(host_obj.get("hostname") or alias),
-                    port=int(host_obj.get("port") or 22),
-                    has_proxy=bool(host_obj.get("proxyjump")),
-                )
-            except Exception as exc:
-                data = {"error": str(exc)}
-            # Mode A: if SSH is disabled/unconfigured on the target PC, still show Online when nodedeck-host is reachable
-            if "error" in data:
-                sun_addr = str((saved_sun or {}).get("address") or host_obj.get("hostname") or "")
-                sun_port = int((saved_sun or {}).get("httpPort") or 47989)
-                if sun_addr:
-                    sun_rtt = measure_tcp_rtt_ms(sun_addr, sun_port, timeout=2.0)
-                    if sun_rtt is not None:
-                        data = {
-                            "OS": "Remote Desktop Host (No SSH)",
-                            "KERNEL": "Account-Paired",
-                            "CORES": "--",
-                            "CPU": "0",
-                            "MEM_USED_MB": "0",
-                            "MEM_TOTAL_MB": "1",
-                            "DISK_USED_GB": "0",
-                            "DISK_TOTAL_GB": "1",
-                            "GPUS": [],
-                            "PROCS": [],
-                            "RTT_MS": sun_rtt,
-                        }
+            if caps["is_self"]:
+                data = {"_is_self": True, "_ssh_ok": False, "_sunshine_ok": False, "_mesh_ok": True, "_ping_ok": True, "RTT_MS": 0.1}
+                self.metrics_cache[alias] = data
+                GLib.idle_add(self._on_metrics_ready, alias, data)
+                return
+
+            host_addr = str(host_obj.get("hostname") or alias)
+            mesh_ok = mesh_info is not None
+            mesh_lat = mesh_info.get("latency_ms") if isinstance(mesh_info, dict) else None
+
+            if caps["is_mobile"]:
+                ping_ms = None if mesh_ok else _icmp_ping_ms(host_addr)
+                if mesh_ok or ping_ms is not None:
+                    data = {"_is_mobile": True, "_ssh_ok": False, "_sunshine_ok": False, "_mesh_ok": mesh_ok, "_ping_ok": ping_ms is not None, "RTT_MS": round(mesh_lat or ping_ms or 1.0, 1)}
+                else:
+                    data = {"error": "Mobile device unreachable on LAN / Mesh"}
+                self.metrics_cache[alias] = data
+                GLib.idle_add(self._on_metrics_ready, alias, data)
+                return
+
+            # 1. Probe Sunshine / Remote Desktop port
+            sun_addr = str((saved_sun or {}).get("address") or host_addr)
+            sun_port = int((saved_sun or {}).get("httpPort") or 47989)
+            sun_rtt = measure_tcp_rtt_ms(sun_addr, sun_port, timeout=1.5) if sun_addr else None
+
+            # 2. Fast TCP preflight before SSH so Windows PCs without sshd never stall
+            ssh_port = int(host_obj.get("port") or 22)
+            has_proxy = bool(host_obj.get("proxyjump"))
+            ssh_open = True if has_proxy else (
+                measure_tcp_rtt_ms(host_addr, ssh_port, timeout=0.9 if caps["platform"] == "windows" else 1.8) is not None
+            )
+            if ssh_open:
+                try:
+                    data = collect_remote_metrics(alias, host_name=host_addr, port=ssh_port, has_proxy=has_proxy)
+                except Exception as exc:
+                    data = {"error": str(exc)}
+            else:
+                data = {"error": "Windows SSH not enabled" if caps["platform"] == "windows" else f"SSH port {ssh_port} unreachable"}
+
+            ssh_ok = "error" not in data
+            if ssh_ok:
+                data["_ssh_ok"] = True
+                data["_sunshine_ok"] = sun_rtt is not None
+                data["_mesh_ok"] = mesh_ok
+                data["_ping_ok"] = False
+            else:
+                ping_ms = None
+                if sun_rtt is None and not mesh_ok and not has_proxy:
+                    ping_ms = _icmp_ping_ms(host_addr)
+                if sun_rtt is not None or mesh_ok or ping_ms is not None:
+                    best_rtt = sun_rtt if sun_rtt is not None else (mesh_lat if mesh_lat else (ping_ms or 1.0))
+                    data = {
+                        "_ssh_ok": False,
+                        "_sunshine_ok": sun_rtt is not None,
+                        "_mesh_ok": mesh_ok,
+                        "_ping_ok": ping_ms is not None,
+                        "_ssh_error": data.get("error", ""),
+                        "RTT_MS": round(float(best_rtt), 1),
+                    }
             self.metrics_cache[alias] = data
             GLib.idle_add(self._on_metrics_ready, alias, data)
 
@@ -2956,18 +3086,27 @@ class NodeDeckWindow(Gtk.Window):
         alias = h["alias"]
         m = self.metrics_cache.get(alias)
         saved = self.sunshine_hosts.get(alias)
+        caps = self._resolve_host_caps(h, m)
+        is_online = caps["is_self"] or (m is not None and "error" not in m)
 
         # === 1. HERO HEADER (1:1 macOS HostDetailView.hostHeader) ===
         hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         hero.pack_start(_make_avatar(alias, large=True), False, False, 0)
 
         ident = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         lbl_alias = Gtk.Label()
         lbl_alias.set_markup(f'<span size="xx-large" weight="bold">{GLib.markup_escape_text(alias)}</span>')
         lbl_alias.set_xalign(0)
-        ident.pack_start(lbl_alias, False, False, 0)
+        title_row.pack_start(lbl_alias, False, False, 0)
+        if caps["is_self"]:
+            title_row.pack_start(_make_badge(self.t("本设备", "This Device"), "nd-badge-online"), False, False, 0)
+        elif caps["platform_label"]:
+            title_row.pack_start(_make_badge(caps["platform_label"], "nd-badge-neutral"), False, False, 0)
+        ident.pack_start(title_row, False, False, 0)
 
-        lbl_target = Gtk.Label(label=f'{h["user"]}@{h["hostname"]}:{h["port"]}')
+        target_txt = str(h["hostname"]) if (caps["is_self"] or not caps["supports_ssh"]) else f'{h["user"]}@{h["hostname"]}:{h["port"]}'
+        lbl_target = Gtk.Label(label=target_txt)
         lbl_target.get_style_context().add_class("nd-dim")
         lbl_target.get_style_context().add_class("nd-mono")
         lbl_target.set_xalign(0)
@@ -2975,14 +3114,18 @@ class NodeDeckWindow(Gtk.Window):
         ident.pack_start(lbl_target, False, False, 0)
 
         badges_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        if not m:
+        if caps["is_self"]:
+            badges_row.pack_start(_make_badge(self.t("● 本机在线", "● Local"), "nd-badge-online"), False, False, 0)
+        elif not m:
             badges_row.pack_start(_make_badge(self.t("● 探测中", "● Probing"), "nd-badge-checking"), False, False, 0)
         elif "error" in m:
             badges_row.pack_start(_make_badge(self.t("● 离线", "● Offline"), "nd-badge-offline"), False, False, 0)
         else:
             badges_row.pack_start(_make_badge(self.t("● 在线", "● Online"), "nd-badge-online"), False, False, 0)
         mesh_info = match_easytier_transport(self.mesh_transports, h["hostname"], alias)
-        if mesh_info:
+        if caps["is_self"]:
+            badges_row.pack_start(_make_badge("Local", "nd-badge-lan"), False, False, 0)
+        elif mesh_info:
             sig_text, sig_cls, sig_tip = self._format_signal_badge(mesh_info)
             m_lbl = _make_badge(sig_text, sig_cls)
             m_lbl.set_tooltip_text(sig_tip)
@@ -2991,55 +3134,109 @@ class NodeDeckWindow(Gtk.Window):
             badges_row.pack_start(_make_badge("Mesh / LAN", "nd-badge-lan"), False, False, 0)
         else:
             badges_row.pack_start(_make_badge("WAN", "nd-badge-wan"), False, False, 0)
-        if m and "error" not in m:
+        if (not caps["is_self"]) and is_online and m:
             badges_row.pack_start(_make_badge(f'⚡ {m.get("RTT_MS", "?")} ms', "nd-badge-neutral"), False, False, 0)
-        if saved:
+        if saved and caps["supports_remote"]:
             badges_row.pack_start(_make_badge("Remote", "nd-badge-remote"), False, False, 0)
         ident.pack_start(badges_row, False, False, 0)
         hero.pack_start(ident, True, True, 0)
 
-        # Primary CTA Buttons
+        # Capability-Aware Primary CTA Buttons
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         actions.set_valign(Gtk.Align.CENTER)
 
-        btn_term = Gtk.Button(label=self.t("▸ 打开终端", "▸ Terminal"))
-        btn_term.get_style_context().add_class("nd-btn-primary")
-        btn_term.connect("clicked", lambda *_: subprocess.Popen(["x-terminal-emulator", "-e", "ssh", alias]))
-        actions.pack_start(btn_term, False, False, 0)
+        if caps["is_self"] or caps["is_mobile"]:
+            pass
+        elif not caps["supports_ssh"]:
+            if saved:
+                btn_stream = Gtk.Button(label=self.t("▶ 连接远程桌面", "▶ Remote Desktop"))
+                btn_stream.get_style_context().add_class("nd-btn-primary")
+                btn_stream.connect("clicked", lambda *_: self.launch_stream(saved))
+                actions.pack_start(btn_stream, False, False, 0)
+            else:
+                btn_pair = Gtk.Button(label=self.t("▶ 远程桌面配对", "▶ Pair Desktop"))
+                btn_pair.get_style_context().add_class("nd-btn-primary")
+                btn_pair.connect("clicked", lambda *_: self._switch_detail_tab(1))
+                actions.pack_start(btn_pair, False, False, 0)
+        else:
+            btn_term = Gtk.Button(label=self.t("▸ 打开终端", "▸ Terminal"))
+            btn_term.get_style_context().add_class("nd-btn-primary")
+            btn_term.connect("clicked", lambda *_: subprocess.Popen(["x-terminal-emulator", "-e", "ssh", alias]))
+            actions.pack_start(btn_term, False, False, 0)
 
-        if saved:
-            btn_stream = Gtk.Button(label=self.t("▶ 远程桌面", "▶ Remote Desktop"))
-            btn_stream.get_style_context().add_class("nd-btn-primary")
-            btn_stream.connect("clicked", lambda *_: self.launch_stream(saved))
-            actions.pack_start(btn_stream, False, False, 0)
+            if saved:
+                btn_stream = Gtk.Button(label=self.t("▶ 远程桌面", "▶ Remote Desktop"))
+                btn_stream.get_style_context().add_class("nd-btn-primary")
+                btn_stream.connect("clicked", lambda *_: self.launch_stream(saved))
+                actions.pack_start(btn_stream, False, False, 0)
 
-        btn_vscode = Gtk.Button(label="VS Code")
-        btn_vscode.get_style_context().add_class("nd-btn-secondary")
-        btn_vscode.connect("clicked", lambda *_: self.open_vscode_remote(h))
-        actions.pack_start(btn_vscode, False, False, 0)
+            btn_vscode = Gtk.Button(label="VS Code")
+            btn_vscode.get_style_context().add_class("nd-btn-secondary")
+            btn_vscode.connect("clicked", lambda *_: self.open_vscode_remote(h))
+            actions.pack_start(btn_vscode, False, False, 0)
 
-        btn_refresh_one = Gtk.Button(label="↻")
-        btn_refresh_one.get_style_context().add_class("nd-btn-secondary")
-        btn_refresh_one.set_tooltip_text(self.t("刷新本节点状态", "Refresh Host"))
-        btn_refresh_one.connect("clicked", lambda *_: self.refresh_metrics_async(alias))
-        actions.pack_start(btn_refresh_one, False, False, 0)
+        if not caps["is_self"]:
+            btn_refresh_one = Gtk.Button(label="↻")
+            btn_refresh_one.get_style_context().add_class("nd-btn-secondary")
+            btn_refresh_one.set_tooltip_text(self.t("刷新本节点状态", "Refresh Host"))
+            btn_refresh_one.connect("clicked", lambda *_: self.refresh_metrics_async(alias))
+            actions.pack_start(btn_refresh_one, False, False, 0)
 
         hero.pack_end(actions, False, False, 0)
         self.detail_box.pack_start(hero, False, False, 0)
 
-        # === 2. SEGMENTED PILL TAB BAR (1:1 macOS HostDetailView.tabPickerBar) ===
+        if caps["is_self"]:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.get_style_context().add_class("nd-card")
+            t1 = Gtk.Label()
+            t1.set_markup(f'<span size="large" weight="bold">{GLib.markup_escape_text(self.t("当前设备（本机 Linux）", "Current Device (This Linux Host)"))}</span>')
+            t1.set_xalign(0)
+            t2 = Gtk.Label(label=self.t("无需向自身发起远程桌面或 SSH 连接，可在左下角管理本机被控端与组网状态。", "No need to connect remotely to yourself. Manage Local Host & Mesh status from the sidebar."))
+            t2.get_style_context().add_class("nd-dim")
+            t2.set_xalign(0)
+            t2.set_line_wrap(True)
+            card.pack_start(t1, False, False, 0)
+            card.pack_start(t2, False, False, 0)
+            self.detail_box.pack_start(card, False, False, 0)
+            self.detail_box.show_all()
+            return
+
+        if caps["is_mobile"]:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.get_style_context().add_class("nd-card")
+            t1 = Gtk.Label()
+            plat_lbl = caps["platform_label"]
+            t1.set_markup(f'<span size="large" weight="bold">{GLib.markup_escape_text(self.t(f"移动客户端设备（{plat_lbl}）", f"Mobile Client Peer ({plat_lbl})"))}</span>')
+            t1.set_xalign(0)
+            t2 = Gtk.Label(label=self.t("该设备仅作为移动控制端加入组网，不提供远程桌面被控端或 SSH 服务。", "This mobile device joins your mesh as a client only and does not expose Remote Desktop host or SSH services."))
+            t2.get_style_context().add_class("nd-dim")
+            t2.set_xalign(0)
+            t2.set_line_wrap(True)
+            card.pack_start(t1, False, False, 0)
+            card.pack_start(t2, False, False, 0)
+            self.detail_box.pack_start(card, False, False, 0)
+            self.detail_box.show_all()
+            return
+
+        # === 2. CAPABILITY-AWARE SEGMENTED PILL TAB BAR ===
         host_fwds = [f for f in self.forwards if f["hostAlias"] == alias]
         active_fwds = sum(1 for f in host_fwds if f["id"] in self.forward_procs and self.forward_procs[f["id"]].poll() is None)
-        net_badge = active_fwds + (1 if saved else 0)
-        net_title = self.t("远程与网络", "Desktop & Network") + (f" ({net_badge})" if net_badge > 0 else "")
+        net_badge = (active_fwds if caps["supports_ssh"] else 0) + (1 if saved else 0)
+        net_title = (self.t("远程与网络", "Desktop & Network") if caps["supports_ssh"] else self.t("远程桌面", "Remote Desktop")) + (f" ({net_badge})" if net_badge > 0 else "")
+
+        if not caps["supports_ssh"] and self.active_tab_index == 2:
+            self.active_tab_index = 1
+
+        tab_specs = [
+            (0, self.t("概览", "Overview")),
+            (1, net_title),
+        ]
+        if caps["supports_ssh"]:
+            tab_specs.append((2, self.t("工作区与工具", "Workspace & Tools")))
 
         tab_tray = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         tab_tray.get_style_context().add_class("nd-segmented-tray")
-        for idx, lbl in [
-            (0, self.t("概览", "Overview")),
-            (1, net_title),
-            (2, self.t("工作区与工具", "Workspace & Tools")),
-        ]:
+        for idx, lbl in tab_specs:
             tb = Gtk.Button(label=lbl)
             tb.get_style_context().add_class("nd-tab-btn")
             if self.active_tab_index == idx:
@@ -3050,13 +3247,13 @@ class NodeDeckWindow(Gtk.Window):
         tab_wrap.pack_start(tab_tray, False, False, 0)
         self.detail_box.pack_start(tab_wrap, False, False, 0)
 
-        # === 3. OFFLINE / AUTH ERROR BANNER (1:1 macOS offlineBanner) ===
+        # === 3. OFFLINE / AUTH ERROR BANNER (ONLY WHEN TRULY OFFLINE) ===
         if m and "error" in m:
             alert = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             alert.get_style_context().add_class("nd-alert-card")
             alert_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             at1 = Gtk.Label()
-            at1.set_markup(f'<span foreground="#ff7b80" weight="bold">{GLib.markup_escape_text(self.t("SSH 连接失败或需要授权公钥", "SSH Connection Failed / Authorization Needed"))}</span>')
+            at1.set_markup(f'<span foreground="#ff7b80" weight="bold">{GLib.markup_escape_text(self.t("无法连接到设备", "Unable to Connect"))}</span>')
             at1.set_xalign(0)
             at2 = Gtk.Label(label=str(m["error"]))
             at2.get_style_context().add_class("nd-dim")
@@ -3066,28 +3263,30 @@ class NodeDeckWindow(Gtk.Window):
             alert_txt.pack_start(at2, False, False, 0)
             alert.pack_start(alert_txt, True, True, 0)
 
-            btn_auth = Gtk.Button(label=self.t("🔑 输入密码配置免密", "🔑 Authorize Key"))
-            btn_auth.get_style_context().add_class("nd-btn-primary")
-            btn_auth.set_valign(Gtk.Align.CENTER)
-            btn_auth.connect("clicked", lambda *_: self.on_authorize_host_password(h))
-            alert.pack_end(btn_auth, False, False, 0)
+            if caps["supports_ssh"]:
+                btn_auth = Gtk.Button(label=self.t("🔑 输入密码配置免密", "🔑 Authorize Key"))
+                btn_auth.get_style_context().add_class("nd-btn-primary")
+                btn_auth.set_valign(Gtk.Align.CENTER)
+                btn_auth.connect("clicked", lambda *_: self.on_authorize_host_password(h))
+                alert.pack_end(btn_auth, False, False, 0)
             self.detail_box.pack_start(alert, False, False, 0)
 
         # === 4. TAB CONTENT ===
         if self.active_tab_index == 0:
-            self._render_overview_tab(h, m)
+            self._render_overview_tab(h, m, caps)
         elif self.active_tab_index == 1:
-            self._render_network_tab(h, saved, host_fwds)
+            self._render_network_tab(h, saved, host_fwds if caps["supports_ssh"] else [])
         else:
             self._render_workspace_tab(h)
 
         self.detail_box.show_all()
 
-    def _render_overview_tab(self, h: dict, m: dict | None):
+    def _render_overview_tab(self, h: dict, m: dict | None, caps: dict | None = None):
+        caps = caps or self._resolve_host_caps(h, m)
         if not m:
             ph = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             ph.get_style_context().add_class("nd-card")
-            lbl = Gtk.Label(label=self.t("正在通过 SSH 采集实时系统与 GPU 指标…", "Probing live system & GPU metrics over SSH…"))
+            lbl = Gtk.Label(label=self.t("正在探测设备连通性与可用能力…", "Probing device reachability & capabilities…"))
             lbl.get_style_context().add_class("nd-dim")
             lbl.set_xalign(0)
             ph.pack_start(lbl, False, False, 0)
@@ -3095,6 +3294,39 @@ class NodeDeckWindow(Gtk.Window):
             return
 
         if "error" in m:
+            return
+
+        if not m.get("_ssh_ok"):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            card.get_style_context().add_class("nd-card")
+            t1 = Gtk.Label()
+            t1.set_markup(f'<span foreground="#46d687" size="large" weight="bold">{GLib.markup_escape_text(self.t("设备在线 · 已识别可用能力", "Device Online · Available Capabilities"))}</span>')
+            t1.set_xalign(0)
+            desc = (
+                self.t("Windows 设备未开启 SSH 服务不影响使用，可直接通过远程桌面连接。", "Windows SSH is optional; Remote Desktop works directly over LAN or Mesh.")
+                if caps["platform"] == "windows"
+                else self.t("网络已连通，但当前主机未开启或未授权 SSH；远程桌面仍可直接使用。", "Host is reachable on the network; Remote Desktop can be used directly without SSH.")
+            )
+            t2 = Gtk.Label(label=desc)
+            t2.get_style_context().add_class("nd-dim")
+            t2.set_xalign(0)
+            t2.set_line_wrap(True)
+            via = (
+                self.t("远程桌面端口可达", "Desktop Port OK")
+                if m.get("_sunshine_ok")
+                else (self.t("EasyTier 组网在线", "Mesh Peer Online") if m.get("_mesh_ok") else self.t("ICMP Ping 可达", "Ping Reachable"))
+            )
+            t3 = Gtk.Label(label=f'{self.t("目标系统", "Platform")}: {caps["platform_label"] or "Desktop"}  ·  {self.t("连通方式", "Via")}: {via}  ·  RTT {m.get("RTT_MS", "?")} ms')
+            t3.set_xalign(0)
+            btn_rd = Gtk.Button(label=self.t("▶ 前往远程桌面", "▶ Open Remote Desktop"))
+            btn_rd.get_style_context().add_class("nd-btn-primary")
+            btn_rd.set_halign(Gtk.Align.START)
+            btn_rd.connect("clicked", lambda *_: self._switch_detail_tab(1))
+            card.pack_start(t1, False, False, 0)
+            card.pack_start(t2, False, False, 0)
+            card.pack_start(t3, False, False, 0)
+            card.pack_start(btn_rd, False, False, 0)
+            self.detail_box.pack_start(card, False, False, 0)
             return
 
         # 3-Column KPI Grid (CPU / Memory / Disk)

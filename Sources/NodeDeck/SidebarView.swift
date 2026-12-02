@@ -216,8 +216,22 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func hostContextMenu(for host: SSHHost) -> some View {
-        Button(l10n.t("在终端中打开", "Open in Terminal")) {
-            store.openSSHInTerminal(for: host)
+        let snap = store.snapshots[host.alias]
+        if snap?.isCurrentDevice == true {
+            Button(l10n.t("本机被控端设置…", "Local Host Settings…")) {
+                store.isShowingLocalHostSheet = true
+            }
+        } else {
+            if snap?.supportsRemoteDesktop ?? true {
+                Button(l10n.t("连接远程桌面", "Connect Remote Desktop")) {
+                    store.launchMoonlightDesktop(for: host)
+                }
+            }
+            if snap?.supportsSSH ?? true {
+                Button(l10n.t("在终端中打开", "Open in Terminal")) {
+                    store.openSSHInTerminal(for: host)
+                }
+            }
         }
 
         let wsItems = store.vscodeItems(for: host)
@@ -463,6 +477,17 @@ private struct HostRow: View {
                     Text(snapshot.host.alias)
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
+                    if snapshot.isCurrentDevice {
+                        Text(AppLocalization.shared.t("本设备", "This Device"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(AppTheme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(AppTheme.accent.opacity(0.16))
+                            )
+                    }
                     StatusDot(state: snapshot.state, size: 6)
                     if mountedCount > 0 {
                         HStack(spacing: 2) {
@@ -502,7 +527,11 @@ private struct HostRow: View {
             Spacer(minLength: 4)
 
             VStack(alignment: .trailing, spacing: 3) {
-                if snapshot.state == .checking {
+                if snapshot.isCurrentDevice {
+                    Text(AppLocalization.shared.t("本机", "Local"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(AppTheme.accent)
+                } else if snapshot.state == .checking {
                     ProgressView()
                         .controlSize(.mini)
                 } else if snapshot.state == .online {
@@ -528,6 +557,16 @@ private struct HostRow: View {
                                 .font(.system(size: 9.5).monospacedDigit())
                                 .foregroundStyle(.tertiary)
                         }
+                    }
+                } else if snapshot.state == .online && !snapshot.isCurrentDevice {
+                    if snapshot.sunshineReachable {
+                        Text(AppLocalization.shared.t("桌面就绪", "Desktop"))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(AppTheme.accent)
+                    } else if snapshot.platform != .unknown {
+                        Text(snapshot.platform.displayName)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
                     }
                 }
             }

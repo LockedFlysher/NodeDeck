@@ -79,6 +79,190 @@ public enum RemoteMetricsCollector {
         return max(1.0, Date().timeIntervalSince(startedAt) * 1000.0)
     }
 
+    public static func localInterfaceIPv4Addresses() -> Set<String> {
+        var result: Set<String> = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return result }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            if let sa = current.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(
+                    sa,
+                    socklen_t(sa.pointee.sa_len),
+                    &hostBuf,
+                    socklen_t(hostBuf.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                ) == 0 {
+                    let ip = String(cString: hostBuf)
+                    if !ip.isEmpty && !ip.hasPrefix("127.") {
+                        result.insert(ip)
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return result
+    }
+
+    public static func measureIcmpPingMs(host: String, timeoutSec: TimeInterval = 2.0) -> Double? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let waitMs = max(500, Int(timeoutSec * 1000))
+        let res = ProcessRunner.run(
+            executable: "/sbin/ping",
+            arguments: ["-c", "1", "-W", "\(waitMs)", trimmed],
+            timeout: max(1.5, timeoutSec + 0.6)
+        )
+        guard !res.timedOut, res.status == 0 else { return nil }
+        // Parse macOS ping output: "time=12.345 ms"
+        if let range = res.stdout.range(of: #"time=([0-9]+(?:\.[0-9]+)?)\s*ms"#, options: .regularExpression) {
+            let match = String(res.stdout[range])
+            let numStr = match
+                .replacingOccurrences(of: "time=", with: "")
+                .replacingOccurrences(of: "ms", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let v = Double(numStr) {
+                return max(0.5, v)
+            }
+        }
+        return 1.0
+    }
+
+    /// Capability-aware multi-signal host probe:
+    /// Never collapses Online/Offline to SSH alone — a device is Online if ANY of
+    /// self-device, Sunshine HTTP, SSH, EasyTier Mesh peer, or ICMP ping succeeds.
+    public static func probeHost(
+        host: SSHHost,
+        platform: DevicePlatform = .unknown,
+        sunshineAddress: String? = nil,
+        sunshineHttpPort: Int = 47989,
+        meshOnline: Bool = false,
+        meshLatencyMs: Double? = nil,
+        isCurrentDevice: Bool = false,
+        timeout: TimeInterval = 12
+    ) async -> HostProbeResult {
+        if isCurrentDevice {
+            return HostProbeResult(
+                metrics: nil,
+                latencyMilliseconds: 0.1,
+                errorMessage: nil,
+                isReachable: true,
+                sshReachable: false,
+                sunshineReachable: false,
+                meshReachable: meshOnline,
+                pingReachable: true,
+                detectedPlatform: .macos
+            )
+        }
+
+        // Mobile peers (iOS / Android) are client-only: never probe SSH or Sunshine
+        if platform.isMobile {
+            let pingMs: Double? = meshOnline ? nil : await Task.detached(priority: .utility) {
+                measureIcmpPingMs(host: host.hostName, timeoutSec: 1.5)
+            }.value
+            let reachable = meshOnline || (pingMs != nil)
+            return HostProbeResult(
+                metrics: nil,
+                latencyMilliseconds: meshLatencyMs ?? pingMs,
+                errorMessage: reachable ? nil : "Mobile device unreachable on LAN / Mesh",
+                isReachable: reachable,
+                sshReachable: false,
+                sunshineReachable: false,
+                meshReachable: meshOnline,
+                pingReachable: pingMs != nil,
+                detectedPlatform: platform
+            )
+        }
+
+        let targetAddr = (sunshineAddress?.isEmpty == false ? sunshineAddress! : host.hostName)
+        let targetHttpPort = sunshineHttpPort > 0 ? sunshineHttpPort : 47989
+
+        // 1. Parallel Sunshine HTTP probe (fast TCP gate first so unreachable hosts fail in <1.5s)
+        async let sunshineProbeTask: (info: SunshineServerInfo?, rttMs: Double?) = {
+            guard !targetAddr.isEmpty else { return (nil, nil) }
+            let tcpRtt = await Task.detached(priority: .utility) {
+                measureTcpRttMs(host: targetAddr, port: targetHttpPort, timeoutMs: 1500)
+            }.value
+            guard let tcpRtt else { return (nil, nil) }
+            do {
+                let info = try await SunshineClient.shared.fetchServerInfo(address: targetAddr, httpPort: targetHttpPort)
+                return (info, tcpRtt)
+            } catch {
+                // Port responded on TCP even if HTTPS/XML failed — still proves Sunshine host port is alive
+                return (nil, tcpRtt)
+            }
+        }()
+
+        // 2. Parallel SSH probe (fast TCP preflight when no ProxyJump so Windows without sshd returns in ~2ms!)
+        async let sshProbeTask: HostProbeResult = {
+            if host.proxyJump == nil {
+                let tcpWait: Int32 = (platform == .windows) ? 900 : 1800
+                let tcpRtt = await Task.detached(priority: .utility) {
+                    measureTcpRttMs(host: host.hostName, port: host.port, timeoutMs: tcpWait)
+                }.value
+                if tcpRtt == nil {
+                    return HostProbeResult(
+                        metrics: nil,
+                        latencyMilliseconds: nil,
+                        errorMessage: platform == .windows
+                            ? "Windows SSH not enabled"
+                            : "SSH port \(host.port) unreachable",
+                        isReachable: false,
+                        sshReachable: false
+                    )
+                }
+            }
+            return await collect(host: host, timeout: timeout)
+        }()
+
+        let sunHit = await sunshineProbeTask
+        let sshRes = await sshProbeTask
+
+        let sunshineReachable = (sunHit.info != nil) || (sunHit.rttMs != nil)
+        let sshReachable = sshRes.metrics != nil
+
+        // 3. ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer confirmed reachability
+        var pingMs: Double? = nil
+        if !sunshineReachable && !sshReachable && !meshOnline && host.proxyJump == nil {
+            pingMs = await Task.detached(priority: .utility) {
+                measureIcmpPingMs(host: host.hostName, timeoutSec: 1.8)
+            }.value
+        }
+
+        let isReachable = sshReachable || sunshineReachable || meshOnline || (pingMs != nil)
+        let bestLatency = sshRes.metrics != nil
+            ? sshRes.latencyMilliseconds
+            : (sunHit.rttMs ?? meshLatencyMs ?? pingMs ?? sshRes.latencyMilliseconds)
+
+        let detectedPlatform: DevicePlatform? = {
+            if let m = sshRes.metrics {
+                let inferred = DevicePlatform(rawPlatform: nil, osName: m.osName)
+                if inferred != .unknown { return inferred }
+            }
+            return platform != .unknown ? platform : nil
+        }()
+
+        return HostProbeResult(
+            metrics: sshRes.metrics,
+            latencyMilliseconds: bestLatency,
+            errorMessage: isReachable ? sshRes.errorMessage : (sshRes.errorMessage ?? "Host unreachable on LAN / Mesh"),
+            isReachable: isReachable,
+            sshReachable: sshReachable,
+            sunshineReachable: sunshineReachable,
+            meshReachable: meshOnline,
+            pingReachable: pingMs != nil,
+            detectedPlatform: detectedPlatform,
+            sunshineServerName: sunHit.info?.hostname,
+            sunshinePaired: sunHit.info?.pairStatus,
+            sunshineHttpPort: sunHit.info != nil ? targetHttpPort : nil,
+            sunshineHttpsPort: sunHit.info?.httpsPort
+        )
+    }
+
     public static func collect(
         host: SSHHost,
         timeout: TimeInterval = 16

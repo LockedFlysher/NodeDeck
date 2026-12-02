@@ -36,42 +36,69 @@ struct HostDetailView: View {
         mountedItems.count + vscodeItems.filter(\.isOpenInWindow).count
     }
 
+    private var visibleTabs: [HostDetailTab] {
+        if snapshot.isCurrentDevice || snapshot.platform.isMobile {
+            return []
+        }
+        var tabs: [HostDetailTab] = [.overview, .desktopAndNetwork]
+        if snapshot.supportsWorkspace {
+            tabs.append(.workspace)
+        }
+        return tabs
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hostHeader
 
-                tabPickerBar
+                if !visibleTabs.isEmpty {
+                    tabPickerBar
+                }
 
                 if let feedback = store.feedback {
                     feedbackBanner(feedback)
                 }
 
-                if snapshot.state == .offline {
-                    offlineBanner
-                }
-
-                switch selectedTab {
-                case .overview:
-                    if let metrics = snapshot.metrics {
-                        metricsSection(metrics)
-                        gpuSection(metrics)
-                        slurmSection(metrics)
-                        processSection(metrics)
-                        informationSection(metrics)
-                    } else if snapshot.state == .checking {
-                        connectingPlaceholder
-                    } else {
-                        noMetricsPlaceholder
+                if snapshot.isCurrentDevice {
+                    localDeviceOverviewCard
+                } else if snapshot.platform.isMobile {
+                    mobilePeerOverviewCard
+                } else {
+                    if snapshot.state == .offline {
+                        offlineBanner
                     }
 
-                case .desktopAndNetwork:
-                    RemoteDesktopSectionView(snapshot: snapshot)
-                    PortForwardSectionView(snapshot: snapshot)
+                    switch selectedTab {
+                    case .overview:
+                        if let metrics = snapshot.metrics {
+                            metricsSection(metrics)
+                            gpuSection(metrics)
+                            slurmSection(metrics)
+                            processSection(metrics)
+                            informationSection(metrics)
+                        } else if snapshot.state == .checking {
+                            connectingPlaceholder
+                        } else if snapshot.state == .online {
+                            onlineCapabilitiesCard
+                        } else {
+                            noMetricsPlaceholder
+                        }
 
-                case .workspace:
-                    VSCodeSectionView(snapshot: snapshot)
-                    MountSectionView(snapshot: snapshot)
+                    case .desktopAndNetwork:
+                        RemoteDesktopSectionView(snapshot: snapshot)
+                        if snapshot.supportsPortForward {
+                            PortForwardSectionView(snapshot: snapshot)
+                        }
+
+                    case .workspace:
+                        if snapshot.supportsWorkspace {
+                            VSCodeSectionView(snapshot: snapshot)
+                            MountSectionView(snapshot: snapshot)
+                        } else {
+                            onlineCapabilitiesCard
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 24)
@@ -81,28 +108,47 @@ struct HostDetailView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .id(snapshot.id)
+        .onAppear {
+            if !snapshot.isCurrentDevice && !snapshot.platform.isMobile && snapshot.platform == .windows && !snapshot.sshReachable {
+                selectedTab = .desktopAndNetwork
+            }
+        }
+        .onChange(of: snapshot.supportsWorkspace) { _, supports in
+            if !supports && selectedTab == .workspace {
+                selectedTab = .desktopAndNetwork
+            }
+        }
     }
 
     private var tabPickerBar: some View {
         HStack(spacing: 6) {
-            tabPill(
-                tab: .overview,
-                icon: "gauge.with.dots.needle.33percent",
-                title: l10n.t("概览", "Overview"),
-                badge: nil
-            )
-            tabPill(
-                tab: .desktopAndNetwork,
-                icon: "play.display",
-                title: l10n.t("远程与网络", "Desktop & Network"),
-                badge: activeNetworkCount > 0 ? activeNetworkCount : nil
-            )
-            tabPill(
-                tab: .workspace,
-                icon: "folder.badge.gearshape",
-                title: l10n.t("工作区", "Workspace"),
-                badge: workspaceBadgeCount > 0 ? workspaceBadgeCount : nil
-            )
+            ForEach(visibleTabs) { tab in
+                switch tab {
+                case .overview:
+                    tabPill(
+                        tab: .overview,
+                        icon: "gauge.with.dots.needle.33percent",
+                        title: l10n.t("概览", "Overview"),
+                        badge: nil
+                    )
+                case .desktopAndNetwork:
+                    tabPill(
+                        tab: .desktopAndNetwork,
+                        icon: "play.display",
+                        title: snapshot.supportsPortForward
+                            ? l10n.t("远程与网络", "Desktop & Network")
+                            : l10n.t("远程桌面", "Remote Desktop"),
+                        badge: activeNetworkCount > 0 ? activeNetworkCount : nil
+                    )
+                case .workspace:
+                    tabPill(
+                        tab: .workspace,
+                        icon: "folder.badge.gearshape",
+                        title: l10n.t("工作区", "Workspace"),
+                        badge: workspaceBadgeCount > 0 ? workspaceBadgeCount : nil
+                    )
+                }
+            }
             Spacer()
         }
         .padding(4)
@@ -195,6 +241,24 @@ struct HostDetailView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
+                    if snapshot.isCurrentDevice {
+                        Text(l10n.t("本设备", "This Device"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(AppTheme.accent.opacity(0.16)))
+                            .overlay(Capsule(style: .continuous).stroke(AppTheme.accent.opacity(0.35), lineWidth: 1))
+                    } else if snapshot.platform != .unknown {
+                        Label(snapshot.platform.displayName, systemImage: snapshot.platform.symbolName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                            .overlay(Capsule(style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
+                    }
+
                     if !snapshot.host.alternateAliases.isEmpty {
                         Text(snapshot.host.alternateAliases.joined(separator: ", "))
                             .font(.system(size: 11, design: .monospaced))
@@ -218,7 +282,7 @@ struct HostDetailView: View {
                     Image(systemName: "network")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(snapshot.host.loginTarget)
+                    Text((snapshot.isCurrentDevice || !snapshot.supportsSSH) ? snapshot.host.hostName : snapshot.host.loginTarget)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -277,52 +341,82 @@ struct HostDetailView: View {
 
     @ViewBuilder
     private var primaryActionButtons: some View {
-        Button {
-            store.openSSHInTerminal(for: snapshot.host)
-        } label: {
-            Label(l10n.t("打开终端", "Terminal"), systemImage: "terminal")
-                .lineLimit(1)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(AppTheme.accent)
-        .fixedSize(horizontal: true, vertical: false)
-        .help("\(snapshot.host.terminalCommand) (⌘↩)")
-
-        if let native = store.sunshineConfig(for: snapshot.host) {
+        if snapshot.isCurrentDevice {
             Button {
-                store.launchNativeMoonlightStream(
-                    hostAlias: snapshot.host.alias,
-                    address: native.address,
-                    httpPort: native.httpPort
-                )
+                store.isShowingLocalHostSheet = true
             } label: {
-                Label(l10n.t("远程桌面", "Remote Desktop"), systemImage: "play.display")
+                Label(l10n.t("本机被控端设置", "Local Host Settings"), systemImage: "desktopcomputer")
                     .lineLimit(1)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
-            .help(l10n.t(
-                "启动内置硬件加速远程桌面 (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)",
-                "Stream native hardware-accelerated desktop (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)"
-            ))
-        } else {
+        } else if snapshot.platform.isMobile {
+            EmptyView()
+        } else if !snapshot.supportsSSH {
+            // Windows / Remote-Desktop-first host without SSH: make Remote Desktop the primary prominent CTA
             Button {
-                TerminalLauncher.copyCommand(for: snapshot.host)
-                didCopyCommand = true
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_300_000_000)
-                    didCopyCommand = false
-                }
+                store.launchMoonlightDesktop(for: snapshot.host)
             } label: {
                 Label(
-                    didCopyCommand ? l10n.t("已复制", "Copied") : l10n.t("复制 SSH", "Copy SSH"),
-                    systemImage: didCopyCommand ? "checkmark" : "doc.on.doc"
+                    store.sunshineConfig(for: snapshot.host) != nil
+                        ? l10n.t("连接远程桌面", "Remote Desktop")
+                        : l10n.t("配对远程桌面", "Pair Desktop"),
+                    systemImage: "play.display"
                 )
                 .lineLimit(1)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
-            .help(l10n.t("复制 SSH 连接命令 (⇧⌘C)", "Copy SSH command (⇧⌘C)"))
+        } else {
+            Button {
+                store.openSSHInTerminal(for: snapshot.host)
+            } label: {
+                Label(l10n.t("打开终端", "Terminal"), systemImage: "terminal")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("\(snapshot.host.terminalCommand) (⌘↩)")
+
+            if let native = store.sunshineConfig(for: snapshot.host) {
+                Button {
+                    store.launchNativeMoonlightStream(
+                        hostAlias: snapshot.host.alias,
+                        address: native.address,
+                        httpPort: native.httpPort
+                    )
+                } label: {
+                    Label(l10n.t("远程桌面", "Remote Desktop"), systemImage: "play.display")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(l10n.t(
+                    "启动内置硬件加速远程桌面 (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)",
+                    "Stream native hardware-accelerated desktop (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)"
+                ))
+            } else {
+                Button {
+                    TerminalLauncher.copyCommand(for: snapshot.host)
+                    didCopyCommand = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_300_000_000)
+                        didCopyCommand = false
+                    }
+                } label: {
+                    Label(
+                        didCopyCommand ? l10n.t("已复制", "Copied") : l10n.t("复制 SSH", "Copy SSH"),
+                        systemImage: didCopyCommand ? "checkmark" : "doc.on.doc"
+                    )
+                    .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(l10n.t("复制 SSH 连接命令 (⇧⌘C)", "Copy SSH command (⇧⌘C)"))
+            }
         }
     }
 
@@ -407,6 +501,149 @@ struct HostDetailView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(color.opacity(0.22), lineWidth: 1)
         )
+    }
+
+    private var localDeviceOverviewCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(AppTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.t("当前设备（本机）", "Current Device (This Mac)"))
+                        .font(.headline)
+                    Text(l10n.t("无需向自身发起远程桌面或 SSH 连接，可在此管理本机被控端与组网状态。", "No need to connect remotely to yourself. Manage Local Host & Mesh status below."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Divider()
+
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("系统平台", "Platform")).font(.caption).foregroundStyle(.secondary)
+                    Text("macOS").font(.callout.weight(.medium))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("组网 IP", "Mesh IP")).font(.caption).foregroundStyle(.secondary)
+                    Text(store.accountSession.virtualIp.isEmpty ? snapshot.host.hostName : store.accountSession.virtualIp)
+                        .font(.system(size: 13, design: .monospaced))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("本机被控端", "Local Host")).font(.caption).foregroundStyle(.secondary)
+                    Text(store.localSunshineHostState == .running ? l10n.t("运行中", "Running") : l10n.t("未启动", "Stopped"))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(store.localSunshineHostState == .running ? AppTheme.statusColor(.online) : .secondary)
+                }
+                Spacer()
+                Button(store.localSunshineHostState == .running ? l10n.t("停止被控端", "Stop Host") : l10n.t("启动被控端", "Start Host")) {
+                    store.toggleLocalSunshineHost()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
+    }
+
+    private var mobilePeerOverviewCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: snapshot.platform.symbolName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(AppTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.t("移动客户端设备（\(snapshot.platform.displayName)）", "Mobile Client Peer (\(snapshot.platform.displayName))"))
+                        .font(.headline)
+                    Text(l10n.t("该设备仅作为移动控制端加入组网，不提供远程桌面被控端或 SSH 服务。", "This mobile device joins your mesh as a client only and does not expose Remote Desktop host or SSH services."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            Divider()
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("网络地址", "Address")).font(.caption).foregroundStyle(.secondary)
+                    Text(snapshot.host.hostName).font(.system(size: 13, design: .monospaced))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("连通状态", "Reachability")).font(.caption).foregroundStyle(.secondary)
+                    Text(snapshot.state == .online ? l10n.t("组网可达", "Reachable on Mesh") : l10n.t("离线", "Offline"))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(snapshot.state == .online ? AppTheme.statusColor(.online) : .secondary)
+                }
+                Spacer()
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
+    }
+
+    private var onlineCapabilitiesCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: snapshot.platform.symbolName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(AppTheme.statusColor(.online))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.t("设备在线 · 已识别可用能力", "Device Online · Available Capabilities"))
+                        .font(.headline)
+                    Text(
+                        snapshot.platform == .windows
+                            ? l10n.t("Windows 设备未开启 SSH 服务不影响使用，可直接通过内置远程桌面连接。", "Windows SSH is optional and disabled; Remote Desktop works directly over LAN or Mesh.")
+                            : l10n.t("网络已连通，但当前主机未开启或未授权 SSH 指标采集；远程桌面仍可直接使用。", "Host is reachable on the network, while SSH telemetry is unavailable. Remote Desktop can still be used directly.")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    selectedTab = .desktopAndNetwork
+                } label: {
+                    Label(l10n.t("打开远程桌面", "Open Remote Desktop"), systemImage: "play.display")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+            }
+
+            Divider()
+
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("目标系统", "Platform")).font(.caption).foregroundStyle(.secondary)
+                    Text(snapshot.platform.displayName).font(.callout.weight(.medium))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("网络连通", "Network")).font(.caption).foregroundStyle(.secondary)
+                    let via: String = snapshot.sunshineReachable
+                        ? l10n.t("远程桌面端口可达", "Desktop Port OK")
+                        : (snapshot.meshReachable ? l10n.t("EasyTier 组网在线", "Mesh Peer Online") : l10n.t("ICMP Ping 可达", "Ping Reachable"))
+                    Text(via).font(.callout.weight(.medium)).foregroundStyle(AppTheme.statusColor(.online))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("远程桌面", "Remote Desktop")).font(.caption).foregroundStyle(.secondary)
+                    Text(snapshot.sunshineReachable ? l10n.t("就绪", "Ready") : l10n.t("可远程唤醒 / 配对", "Wake / Pair"))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(snapshot.sunshineReachable ? AppTheme.accent : .secondary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SSH").font(.caption).foregroundStyle(.secondary)
+                    Text(l10n.t("未开启", "Unavailable"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
     }
 
     private var offlineBanner: some View {

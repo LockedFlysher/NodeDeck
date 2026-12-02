@@ -718,6 +718,80 @@ final class HostMonitor: ObservableObject {
         }
     }
 
+    // MARK: - Device Identity & Capabilities
+
+    func accountDevice(for host: SSHHost) -> ControlPlaneDevice? {
+        accountDevices.first { dev in
+            (!dev.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame) ||
+            host.allAliases.contains { $0.caseInsensitiveCompare(dev.deviceName) == .orderedSame }
+        }
+    }
+
+    func isCurrentDevice(_ host: SSHHost) -> Bool {
+        let localIPs = RemoteMetricsCollector.localInterfaceIPv4Addresses()
+        let lowerHost = host.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if !accountSession.virtualIp.isEmpty,
+           lowerHost == accountSession.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            return true
+        }
+        if let dev = accountDevice(for: host),
+           !accountSession.deviceId.isEmpty,
+           dev.deviceId == accountSession.deviceId {
+            return true
+        }
+        if host.proxyJump == nil && localIPs.contains(lowerHost) {
+            return true
+        }
+        if host.proxyJump == nil && host.port == 22 &&
+            (lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1") {
+            return true
+        }
+        if !accountSession.deviceName.isEmpty,
+           host.allAliases.contains(where: { $0.caseInsensitiveCompare(accountSession.deviceName) == .orderedSame }),
+           (lowerHost.isEmpty || localIPs.contains(lowerHost) || lowerHost == accountSession.virtualIp.lowercased()) {
+            return true
+        }
+        return false
+    }
+
+    func resolvedPlatform(for host: SSHHost) -> DevicePlatform {
+        if isCurrentDevice(host) {
+            return .macos
+        }
+        if let dev = accountDevice(for: host) {
+            let p = DevicePlatform(rawPlatform: dev.platform)
+            if p != .unknown { return p }
+        }
+        if let m = snapshots[host.alias]?.metrics {
+            let p = DevicePlatform(rawPlatform: nil, osName: m.osName)
+            if p != .unknown { return p }
+        }
+        if let prev = snapshots[host.alias]?.platform, prev != .unknown {
+            return prev
+        }
+        return .unknown
+    }
+
+    func refreshSnapshotIdentities() {
+        for host in hosts {
+            if var snap = snapshots[host.alias] {
+                let isSelf = isCurrentDevice(host)
+                let plat = resolvedPlatform(for: host)
+                if snap.isCurrentDevice != isSelf || snap.platform != plat {
+                    snap.isCurrentDevice = isSelf
+                    snap.platform = plat
+                    if isSelf {
+                        snap.state = .online
+                        snap.latencyMilliseconds = 0.1
+                        snap.message = nil
+                    }
+                    snapshots[host.alias] = snap
+                }
+            }
+        }
+    }
+
     // MARK: - SSH Discovery & Streaming Refresh
 
     func reloadConfiguration() {
@@ -743,13 +817,22 @@ final class HostMonitor: ObservableObject {
                 var nextSnapshots: [String: HostSnapshot] = [:]
                 for host in discovered {
                     let previous = oldSnapshots[host.alias]
+                    let isSelf = isCurrentDevice(host)
+                    let plat = resolvedPlatform(for: host)
                     nextSnapshots[host.alias] = HostSnapshot(
                         host: host,
-                        state: previous?.state ?? .idle,
+                        state: isSelf ? .online : (previous?.state ?? .idle),
                         metrics: previous?.metrics,
-                        latencyMilliseconds: previous?.latencyMilliseconds,
+                        latencyMilliseconds: isSelf ? 0.1 : previous?.latencyMilliseconds,
                         lastUpdated: previous?.lastUpdated,
-                        message: previous?.message
+                        message: isSelf ? nil : previous?.message,
+                        isCurrentDevice: isSelf,
+                        platform: plat,
+                        sshReachable: previous?.sshReachable ?? false,
+                        sunshineReachable: previous?.sunshineReachable ?? false,
+                        meshReachable: previous?.meshReachable ?? false,
+                        pingReachable: isSelf || (previous?.pingReachable ?? false),
+                        sshErrorMessage: isSelf ? nil : previous?.sshErrorMessage
                     )
                 }
 
@@ -782,7 +865,10 @@ final class HostMonitor: ObservableObject {
 
         for host in hostsToProbe {
             if var snapshot = snapshots[host.alias] {
-                snapshot.state = .checking
+                let isSelf = isCurrentDevice(host)
+                snapshot.isCurrentDevice = isSelf
+                snapshot.platform = resolvedPlatform(for: host)
+                snapshot.state = isSelf ? .online : .checking
                 snapshots[host.alias] = snapshot
             }
         }
@@ -792,10 +878,50 @@ final class HostMonitor: ObservableObject {
             await refreshVSCodeWorkspaces()
             await refreshMeshPeerTransports()
 
+            // Snapshot context values on MainActor before dispatching parallel probes
+            struct ProbeJob: Sendable {
+                let host: SSHHost
+                let platform: DevicePlatform
+                let sunshineAddress: String?
+                let sunshineHttpPort: Int
+                let meshOnline: Bool
+                let meshLatencyMs: Double?
+                let isCurrentDevice: Bool
+            }
+
+            let jobs: [ProbeJob] = hostsToProbe.map { host in
+                let isSelf = self.isCurrentDevice(host)
+                let plat = self.resolvedPlatform(for: host)
+                let sunCfg = self.sunshineConfig(for: host)
+                let acctDev = self.accountDevice(for: host)
+                let mesh = self.meshTransport(for: host)
+                let sunPort = sunCfg?.httpPort ?? (acctDev?.sunshineHttpPort ?? 47989)
+                let sunAddr = sunCfg?.address ?? (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
+                let meshLat: Double? = mesh.flatMap { ($0.latencyMs ?? 0) > 0 ? $0.latencyMs : nil }
+                return ProbeJob(
+                    host: host,
+                    platform: plat,
+                    sunshineAddress: sunAddr,
+                    sunshineHttpPort: sunPort > 0 ? sunPort : 47989,
+                    meshOnline: mesh != nil,
+                    meshLatencyMs: meshLat,
+                    isCurrentDevice: isSelf
+                )
+            }
+
             await withTaskGroup(of: (String, HostProbeResult).self) { group in
-                for host in hostsToProbe {
+                for job in jobs {
                     group.addTask {
-                        (host.alias, await RemoteMetricsCollector.collect(host: host))
+                        let res = await RemoteMetricsCollector.probeHost(
+                            host: job.host,
+                            platform: job.platform,
+                            sunshineAddress: job.sunshineAddress,
+                            sunshineHttpPort: job.sunshineHttpPort,
+                            meshOnline: job.meshOnline,
+                            meshLatencyMs: job.meshLatencyMs,
+                            isCurrentDevice: job.isCurrentDevice
+                        )
+                        return (job.host.alias, res)
                     }
                 }
 
@@ -804,7 +930,7 @@ final class HostMonitor: ObservableObject {
                     guard var snapshot = snapshots[alias] else { continue }
                     apply(result, to: &snapshot)
                     snapshots[alias] = snapshot
-                    if snapshot.state == .online {
+                    if snapshot.state == .online && snapshot.sshReachable && !snapshot.isCurrentDevice {
                         let onlineHost = snapshot.host
                         Task {
                             await self.autoMountOnlineHostsIfNeeded()
@@ -825,14 +951,43 @@ final class HostMonitor: ObservableObject {
         guard !refreshingAliases.contains(alias) else { return }
         guard var snapshot = snapshots[alias] else { return }
 
+        let host = snapshot.host
+        let isSelf = isCurrentDevice(host)
+        let plat = resolvedPlatform(for: host)
+        snapshot.isCurrentDevice = isSelf
+        snapshot.platform = plat
+
+        if isSelf {
+            snapshot.state = .online
+            snapshot.latencyMilliseconds = 0.1
+            snapshot.message = nil
+            snapshots[alias] = snapshot
+            return
+        }
+
         refreshingAliases.insert(alias)
         snapshot.state = .checking
         snapshots[alias] = snapshot
-        let host = snapshot.host
 
         Task {
             await refreshMountStatus()
-            let result = await RemoteMetricsCollector.collect(host: host)
+            await refreshMeshPeerTransports()
+            let sunCfg = self.sunshineConfig(for: host)
+            let acctDev = self.accountDevice(for: host)
+            let mesh = self.meshTransport(for: host)
+            let sunPort = sunCfg?.httpPort ?? (acctDev?.sunshineHttpPort ?? 47989)
+            let sunAddr = sunCfg?.address ?? (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
+            let meshLat: Double? = mesh.flatMap { ($0.latencyMs ?? 0) > 0 ? $0.latencyMs : nil }
+
+            let result = await RemoteMetricsCollector.probeHost(
+                host: host,
+                platform: plat,
+                sunshineAddress: sunAddr,
+                sunshineHttpPort: sunPort > 0 ? sunPort : 47989,
+                meshOnline: mesh != nil,
+                meshLatencyMs: meshLat,
+                isCurrentDevice: false
+            )
             refreshingAliases.remove(alias)
 
             guard var updated = snapshots[alias] else { return }
@@ -842,15 +997,52 @@ final class HostMonitor: ObservableObject {
     }
 
     private func apply(_ result: HostProbeResult, to snapshot: inout HostSnapshot) {
+        snapshot.isCurrentDevice = isCurrentDevice(snapshot.host)
+        if let det = result.detectedPlatform, det != .unknown {
+            snapshot.platform = det
+        } else {
+            let resolved = resolvedPlatform(for: snapshot.host)
+            if resolved != .unknown {
+                snapshot.platform = resolved
+            }
+        }
+        snapshot.sshReachable = result.sshReachable
+        snapshot.sunshineReachable = result.sunshineReachable
+        snapshot.meshReachable = result.meshReachable
+        snapshot.pingReachable = result.pingReachable
         snapshot.latencyMilliseconds = result.latencyMilliseconds
-        if let metrics = result.metrics {
+
+        if snapshot.isCurrentDevice || result.isReachable {
             snapshot.state = .online
-            snapshot.metrics = metrics
-            snapshot.lastUpdated = metrics.capturedAt
+            if let metrics = result.metrics {
+                snapshot.metrics = metrics
+                snapshot.lastUpdated = metrics.capturedAt
+                snapshot.sshErrorMessage = nil
+            } else {
+                snapshot.lastUpdated = Date()
+                snapshot.sshErrorMessage = result.errorMessage
+            }
             snapshot.message = nil
+
+            // Auto-register discovered paired Sunshine endpoint (e.g. Windows PC on LAN/Mesh without SSH)
+            if result.sunshineReachable,
+               result.sunshinePaired == true,
+               sunshineConfig(for: snapshot.host) == nil {
+                let cfg = SunshineHostConfig(
+                    hostAlias: snapshot.host.alias,
+                    address: snapshot.host.hostName,
+                    httpPort: result.sunshineHttpPort ?? 47989,
+                    httpsPort: result.sunshineHttpsPort ?? 47984,
+                    serverName: result.sunshineServerName ?? snapshot.host.alias,
+                    isPaired: true
+                )
+                sunshineHostConfigs.append(cfg)
+                try? SunshineClient.saveHosts(sunshineHostConfigs)
+            }
         } else {
             snapshot.state = .offline
             snapshot.message = result.errorMessage
+            snapshot.sshErrorMessage = result.errorMessage
         }
     }
 

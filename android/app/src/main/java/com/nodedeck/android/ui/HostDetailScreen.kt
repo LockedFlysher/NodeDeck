@@ -115,7 +115,13 @@ fun HostDetailScreen(
     }
     val hostForwards = portForwards.filter { it.hostAlias.equals(host.alias, ignoreCase = true) }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    val isSelf = viewModel.isSelfHost(host)
+    val platform = viewModel.resolvedPlatform(host)
+    val isMobile = platform == "ios" || platform == "android"
+    val isWindows = platform.contains("win")
+    val supportsSsh = !isSelf && !isMobile && (!isWindows || snapshot.metrics != null)
+
+    var selectedTab by remember(host.id) { mutableIntStateOf(if (isWindows && !supportsSsh) 1 else 0) }
     var showPairDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showAddForwardDialog by remember { mutableStateOf(false) }
@@ -186,43 +192,50 @@ fun HostDetailScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    text = {
-                        Text(
-                            text = AppLocalization.t("总览", "Overview", lang),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+            if (!supportsSsh && selectedTab == 2) {
+                selectedTab = 1
+            }
+            if (!isSelf && !isMobile) {
+                TabRow(selectedTabIndex = selectedTab) {
+                    Tab(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        text = {
+                            Text(
+                                text = AppLocalization.t("总览", "Overview", lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                    Tab(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        text = {
+                            Text(
+                                text = if (supportsSsh) AppLocalization.t("远控与网络", "Remote", lang) else AppLocalization.t("远程桌面", "Remote Desktop", lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                    if (supportsSsh) {
+                        Tab(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            text = {
+                                Text(
+                                    text = AppLocalization.t("终端与文件", "Files", lang),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         )
                     }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    text = {
-                        Text(
-                            text = AppLocalization.t("远控与网络", "Remote", lang),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    text = {
-                        Text(
-                            text = AppLocalization.t("终端与文件", "Files", lang),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                )
+                }
             }
 
             when (selectedTab) {

@@ -393,6 +393,69 @@ public enum HostConnectionState: String, Sendable {
     case offline
 }
 
+public enum DevicePlatform: String, Codable, CaseIterable, Hashable, Sendable {
+    case macos
+    case windows
+    case linux
+    case ios
+    case android
+    case unknown
+
+    public init(rawPlatform: String?, osName: String? = nil) {
+        let p = (rawPlatform ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p.contains("win") { self = .windows; return }
+        if p.contains("mac") || p.contains("darwin") || p.contains("osx") { self = .macos; return }
+        if p.contains("ios") || p.contains("ipad") || p.contains("iphone") { self = .ios; return }
+        if p.contains("android") { self = .android; return }
+        if p.contains("linux") || p.contains("ubuntu") || p.contains("debian") || p.contains("fedora") || p.contains("arch") {
+            self = .linux
+            return
+        }
+        let o = (osName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if o.contains("win") { self = .windows; return }
+        if o.contains("mac") || o.contains("darwin") { self = .macos; return }
+        if o.contains("ios") || o.contains("ipad") { self = .ios; return }
+        if o.contains("android") { self = .android; return }
+        if !o.isEmpty { self = .linux; return }
+        self = .unknown
+    }
+
+    public var isDesktop: Bool {
+        switch self {
+        case .macos, .windows, .linux, .unknown:
+            return true
+        case .ios, .android:
+            return false
+        }
+    }
+
+    public var isMobile: Bool {
+        self == .ios || self == .android
+    }
+
+    public var displayName: String {
+        switch self {
+        case .macos: return "macOS"
+        case .windows: return "Windows"
+        case .linux: return "Linux"
+        case .ios: return "iOS / iPadOS"
+        case .android: return "Android"
+        case .unknown: return "Host"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .macos: return "laptopcomputer"
+        case .windows: return "pc"
+        case .linux: return "server.rack"
+        case .ios: return "ipad.and.iphone"
+        case .android: return "smartphone"
+        case .unknown: return "desktopcomputer"
+        }
+    }
+}
+
 public struct HostSnapshot: Identifiable, Sendable {
     public let host: SSHHost
     public var state: HostConnectionState
@@ -400,8 +463,35 @@ public struct HostSnapshot: Identifiable, Sendable {
     public var latencyMilliseconds: Double?
     public var lastUpdated: Date?
     public var message: String?
+    public var isCurrentDevice: Bool
+    public var platform: DevicePlatform
+    public var sshReachable: Bool
+    public var sunshineReachable: Bool
+    public var meshReachable: Bool
+    public var pingReachable: Bool
+    public var sshErrorMessage: String?
 
     public var id: String { host.alias }
+
+    public var supportsRemoteDesktop: Bool {
+        !isCurrentDevice && platform.isDesktop
+    }
+
+    public var supportsSSH: Bool {
+        guard !isCurrentDevice, !platform.isMobile else { return false }
+        if platform == .windows {
+            return sshReachable || metrics != nil
+        }
+        return true
+    }
+
+    public var supportsWorkspace: Bool {
+        supportsSSH
+    }
+
+    public var supportsPortForward: Bool {
+        supportsSSH
+    }
 
     public init(
         host: SSHHost,
@@ -409,7 +499,14 @@ public struct HostSnapshot: Identifiable, Sendable {
         metrics: HostMetrics? = nil,
         latencyMilliseconds: Double? = nil,
         lastUpdated: Date? = nil,
-        message: String? = nil
+        message: String? = nil,
+        isCurrentDevice: Bool = false,
+        platform: DevicePlatform = .unknown,
+        sshReachable: Bool = false,
+        sunshineReachable: Bool = false,
+        meshReachable: Bool = false,
+        pingReachable: Bool = false,
+        sshErrorMessage: String? = nil
     ) {
         self.host = host
         self.state = state
@@ -417,6 +514,13 @@ public struct HostSnapshot: Identifiable, Sendable {
         self.latencyMilliseconds = latencyMilliseconds
         self.lastUpdated = lastUpdated
         self.message = message
+        self.isCurrentDevice = isCurrentDevice
+        self.platform = platform
+        self.sshReachable = sshReachable
+        self.sunshineReachable = sunshineReachable
+        self.meshReachable = meshReachable
+        self.pingReachable = pingReachable
+        self.sshErrorMessage = sshErrorMessage
     }
 }
 
@@ -424,15 +528,46 @@ public struct HostProbeResult: Sendable {
     public let metrics: HostMetrics?
     public let latencyMilliseconds: Double?
     public let errorMessage: String?
+    public let isReachable: Bool
+    public let sshReachable: Bool
+    public let sunshineReachable: Bool
+    public let meshReachable: Bool
+    public let pingReachable: Bool
+    public let detectedPlatform: DevicePlatform?
+    public let sunshineServerName: String?
+    public let sunshinePaired: Bool?
+    public let sunshineHttpPort: Int?
+    public let sunshineHttpsPort: Int?
 
     public init(
         metrics: HostMetrics?,
         latencyMilliseconds: Double?,
-        errorMessage: String?
+        errorMessage: String?,
+        isReachable: Bool? = nil,
+        sshReachable: Bool? = nil,
+        sunshineReachable: Bool = false,
+        meshReachable: Bool = false,
+        pingReachable: Bool = false,
+        detectedPlatform: DevicePlatform? = nil,
+        sunshineServerName: String? = nil,
+        sunshinePaired: Bool? = nil,
+        sunshineHttpPort: Int? = nil,
+        sunshineHttpsPort: Int? = nil
     ) {
+        let sshOk = sshReachable ?? (metrics != nil)
         self.metrics = metrics
         self.latencyMilliseconds = latencyMilliseconds
         self.errorMessage = errorMessage
+        self.sshReachable = sshOk
+        self.sunshineReachable = sunshineReachable
+        self.meshReachable = meshReachable
+        self.pingReachable = pingReachable
+        self.isReachable = isReachable ?? (sshOk || sunshineReachable || meshReachable || pingReachable)
+        self.detectedPlatform = detectedPlatform
+        self.sunshineServerName = sunshineServerName
+        self.sunshinePaired = sunshinePaired
+        self.sunshineHttpPort = sunshineHttpPort
+        self.sunshineHttpsPort = sunshineHttpsPort
     }
 }
 

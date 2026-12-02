@@ -91,26 +91,95 @@ struct HostDetailView: View {
         hostForwards.filter { store.activeForwardIds.contains($0.id) }.count
     }
 
+    private var normalizedPlatform: String {
+        host.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var isCurrentDevice: Bool {
+        if !store.account.deviceId.isEmpty, host.id == store.account.deviceId { return true }
+        if !store.account.virtualIp.isEmpty, !host.virtualIP.isEmpty,
+           host.virtualIP.caseInsensitiveCompare(store.account.virtualIp) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
+    private var isMobileTarget: Bool {
+        normalizedPlatform == "ios" || normalizedPlatform == "android" || normalizedPlatform == "ipad"
+    }
+
+    private var isWindowsTarget: Bool {
+        normalizedPlatform.contains("win")
+    }
+
+    private var supportsSSH: Bool {
+        guard !isCurrentDevice, !isMobileTarget else { return false }
+        if isWindowsTarget {
+            return probe?.sshReachable == true || probe?.metrics != nil
+        }
+        return true
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 heroCard
-                tabPickerBar
+                if !isCurrentDevice && !isMobileTarget {
+                    tabPickerBar
+                }
 
                 if let msg = store.feedbackMessage {
                     feedbackBanner(msg, isError: store.feedbackIsError)
                 }
 
-                switch selectedTab {
-                case .overview:
-                    overviewTabContent
-                case .desktopAndNetwork:
-                    desktopAndNetworkTabContent
-                case .tools:
-                    toolsTabContent
+                if isCurrentDevice {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L("Current Device (This iPad / iPhone)", "当前设备（本机）"))
+                            .font(.headline)
+                        Text(L("No need to connect remotely to yourself.", "无需向自身发起远程桌面或 SSH 连接。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                } else if isMobileTarget {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L("Mobile Client Peer", "移动客户端设备"))
+                            .font(.headline)
+                        Text(L("This mobile device joins your mesh as a client only and does not expose Remote Desktop host or SSH services.", "该设备仅作为移动控制端加入组网，不提供远程桌面被控端或 SSH 服务。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                } else {
+                    switch selectedTab {
+                    case .overview:
+                        overviewTabContent
+                    case .desktopAndNetwork:
+                        desktopAndNetworkTabContent
+                    case .tools:
+                        if supportsSSH {
+                            toolsTabContent
+                        } else {
+                            desktopAndNetworkTabContent
+                        }
+                    }
                 }
             }
             .padding()
+        }
+        .onAppear {
+            if isWindowsTarget && !supportsSSH {
+                selectedTab = .desktopAndNetwork
+            }
+        }
+        .onChange(of: supportsSSH) { _, ok in
+            if !ok && selectedTab == .tools {
+                selectedTab = .desktopAndNetwork
+            }
         }
         .background(AppTheme.groupedBackground)
         .navigationTitle(host.alias)
@@ -254,67 +323,71 @@ struct HostDetailView: View {
                 }
             }
 
-            // Primary Actions Row (matches macOS: Remote Desktop + Terminal + SFTP + Wake)
-            HStack(spacing: 8) {
-                Button {
-                    if canConnectDesktop {
-                        store.startStream(for: host)
-                    } else {
-                        showingPairSheet = true
-                    }
-                } label: {
-                    Label(
-                        canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair Host", "配对主机"),
-                        systemImage: canConnectDesktop ? "play.display" : "lock.shield"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
-                .disabled(activeAddress.isEmpty || store.isPreparingStream)
-
-                Button {
-                    showingTerminal = true
-                } label: {
-                    Label(L("Terminal", "终端"), systemImage: "terminal")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    showingSFTP = true
-                } label: {
-                    Label(L("Files", "文件"), systemImage: "folder")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    showingProfileSheet = true
-                } label: {
-                    Label(L("Encoder", "编码器"), systemImage: "cpu")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-
-                if host.source == .synced && store.account.isLoggedIn {
+            // Capability-Aware Primary Actions Row
+            if !isCurrentDevice && !isMobileTarget {
+                HStack(spacing: 8) {
                     Button {
-                        Task { await wakeHost() }
-                    } label: {
-                        if isWakingRemote {
-                            ProgressView().padding(.vertical, 6)
+                        if canConnectDesktop {
+                            store.startStream(for: host)
                         } else {
-                            Image(systemName: "bolt.fill")
+                            showingPairSheet = true
+                        }
+                    } label: {
+                        Label(
+                            canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair Host", "配对主机"),
+                            systemImage: canConnectDesktop ? "play.display" : "lock.shield"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
+                    .disabled(activeAddress.isEmpty || store.isPreparingStream)
+
+                    if supportsSSH {
+                        Button {
+                            showingTerminal = true
+                        } label: {
+                            Label(L("Terminal", "终端"), systemImage: "terminal")
+                                .font(.subheadline.weight(.semibold))
                                 .padding(.vertical, 6)
                         }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            showingSFTP = true
+                        } label: {
+                            Label(L("Files", "文件"), systemImage: "folder")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            showingProfileSheet = true
+                        } label: {
+                            Label(L("Encoder", "编码器"), systemImage: "cpu")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isWakingRemote)
+
+                    if host.source == .synced && store.account.isLoggedIn {
+                        Button {
+                            Task { await wakeHost() }
+                        } label: {
+                            if isWakingRemote {
+                                ProgressView().padding(.vertical, 6)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                                    .padding(.vertical, 6)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isWakingRemote)
+                    }
                 }
             }
         }
@@ -345,11 +418,13 @@ struct HostDetailView: View {
     private var tabPickerBar: some View {
         Picker("", selection: $selectedTab) {
             Text(L("Overview", "概览")).tag(HostDetailTab.overview)
-            Text(activeForwardsCount > 0
+            Text(supportsSSH && activeForwardsCount > 0
                 ? L("Desktop & Net (\(activeForwardsCount))", "远程与网络 (\(activeForwardsCount))")
-                : L("Desktop & Net", "远程与网络")
+                : (supportsSSH ? L("Desktop & Net", "远程与网络") : L("Remote Desktop", "远程桌面"))
             ).tag(HostDetailTab.desktopAndNetwork)
-            Text(L("Tools", "运维工具")).tag(HostDetailTab.tools)
+            if supportsSSH {
+                Text(L("Tools", "运维工具")).tag(HostDetailTab.tools)
+            }
         }
         .pickerStyle(.segmented)
     }

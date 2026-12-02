@@ -240,9 +240,13 @@ extension HostMonitor {
             .appendingPathComponent(".ssh/id_ed25519").path
         let hasDefaultId = FileManager.default.fileExists(atPath: defaultIdFile)
 
-        for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both") && !dev.virtualIp.isEmpty {
+        let desktopPlatforms: Set<String> = ["linux", "macos", "darwin", "windows"]
+        for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased())) && !dev.virtualIp.isEmpty {
             let alias = dev.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !alias.isEmpty else { continue }
+            if !session.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(session.virtualIp) == .orderedSame {
+                continue
+            }
 
             let sshExists = existingHosts.contains { h in
                 let aliasHit = h.allAliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
@@ -285,6 +289,8 @@ extension HostMonitor {
         }
         if sshConfigChanged {
             reloadConfiguration()
+        } else {
+            refreshSnapshotIdentities()
         }
     }
 }

@@ -518,9 +518,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun isSelfHost(host: SSHHost): Boolean {
+        val sess = _accountSession.value
+        val lower = host.hostName.trim().lowercase()
+        if (sess.virtualIp.isNotBlank() && lower == sess.virtualIp.trim().lowercase()) return true
+        if (host.proxyJumpAlias.isBlank() && host.port == 22 && (lower == "127.0.0.1" || lower == "localhost" || lower == "::1")) {
+            return true
+        }
+        return false
+    }
+
+    fun resolvedPlatform(host: SSHHost): String {
+        if (isSelfHost(host)) return "android"
+        val dev = _accountDevices.value.firstOrNull {
+            (it.virtualIp.isNotBlank() && it.virtualIp.equals(host.hostName, ignoreCase = true)) ||
+                it.deviceName.equals(host.alias, ignoreCase = true)
+        }
+        if (dev != null && dev.platform.isNotBlank()) return dev.platform.lowercase()
+        val osName = _snapshots.value[host.id]?.metrics?.os.orEmpty().lowercase()
+        return when {
+            osName.contains("win") -> "windows"
+            osName.contains("mac") || osName.contains("darwin") -> "macos"
+            osName.isNotBlank() -> "linux"
+            else -> "unknown"
+        }
+    }
+
     private suspend fun probeHostSnapshot(host: SSHHost, cur: HostSnapshot): HostSnapshot {
-        val (metrics, rtt, err) = refreshSemaphore.withPermit {
-            sshManager.collectMetrics(host, _hosts.value)
+        if (isSelfHost(host)) {
+            return cur.copy(
+                host = host,
+                state = HostConnectionState.ONLINE,
+                latencyMs = 0.1,
+                errorMessage = null,
+                lastUpdatedMs = System.currentTimeMillis()
+            )
+        }
+
+        val platform = resolvedPlatform(host)
+        val meshPeer = MeshRuntimeController.snapshot.value.peers.firstOrNull {
+            it.virtualIpv4.equals(host.hostName, ignoreCase = true) ||
+                it.hostname.equals(host.alias, ignoreCase = true)
+        }
+        val knownCfg = sunshineForHost(host)
+        val probeAddr = knownCfg?.address?.ifBlank { host.hostName } ?: host.hostName
+        val probePort = knownCfg?.httpPort ?: 47989
+
+        // Mobile peers are client-only: never probe SSH or Sunshine
+        if (platform == "ios" || platform == "android") {
+            val reachable = meshPeer != null || runCatching {
+                withContext(Dispatchers.IO) { java.net.InetAddress.getByName(probeAddr).isReachable(1200) }
+            }.getOrDefault(false)
+            return cur.copy(
+                host = host,
+                state = if (reachable) HostConnectionState.ONLINE else HostConnectionState.OFFLINE,
+                latencyMs = meshPeer?.latencyMs?.takeIf { it > 0.0 } ?: cur.latencyMs,
+                errorMessage = if (reachable) null else "Mobile device unreachable",
+                lastUpdatedMs = System.currentTimeMillis()
+            )
+        }
+
+        // Fast TCP preflight on direct connections so Windows hosts without OpenSSH don't stall JSch
+        val sshPortOpen = host.proxyJumpAlias.isNotBlank() || runCatching {
+            withContext(Dispatchers.IO) {
+                java.net.Socket().use { s ->
+                    s.connect(java.net.InetSocketAddress(host.hostName, host.port), if (platform.contains("win")) 900 else 1800)
+                }
+                true
+            }
+        }.getOrDefault(false)
+
+        val (metrics, rtt, err) = if (sshPortOpen) {
+            refreshSemaphore.withPermit {
+                sshManager.collectMetrics(host, _hosts.value)
+            }
+        } else {
+            Triple(null, 0.0, if (platform.contains("win")) "Windows SSH not enabled" else "SSH port ${host.port} unreachable")
         }
         val displayRtt = resolveBestLatencyMs(host, rtt)
         if (metrics != null) {
@@ -534,10 +607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // Mode A fallback: a PC joined via NodeDeck Account may not run sshd, yet still be online for remote desktop.
-        val knownCfg = sunshineForHost(host)
-        val probeAddr = knownCfg?.address?.ifBlank { host.hostName } ?: host.hostName
-        val probePort = knownCfg?.httpPort ?: 47989
+        // Mode A fallback: Sunshine HTTP/HTTPS reachability (works without SSH)
         val startNs = System.nanoTime()
         val serverInfo = runCatching {
             sunshineClient.fetchServerInfo(probeAddr, probePort)
@@ -561,7 +631,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 host = host,
                 state = HostConnectionState.ONLINE,
                 latencyMs = bestMs,
-                errorMessage = err,
+                errorMessage = null,
+                lastUpdatedMs = System.currentTimeMillis()
+            )
+        }
+
+        // Multi-signal network reachability fallback: EasyTier Mesh peer or ICMP/TCP ping
+        val pingOk = meshPeer != null || runCatching {
+            withContext(Dispatchers.IO) { java.net.InetAddress.getByName(probeAddr).isReachable(1200) }
+        }.getOrDefault(false)
+        if (pingOk) {
+            val meshLat = meshPeer?.latencyMs?.takeIf { it > 0.0 } ?: 1.0
+            return cur.copy(
+                host = host,
+                state = HostConnectionState.ONLINE,
+                latencyMs = meshLat,
+                errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()
             )
         }
