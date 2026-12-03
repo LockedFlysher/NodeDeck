@@ -29,6 +29,7 @@
 		497E1DCE1C739F0521D9656F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D623D6C7EA1E5CCC5AE0F06F /* Assets.xcassets */; };
 		553A4113228317E910CDBE02 /* HostEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14DAF5EB508B873B83EB45C0 /* HostEditorSheet.swift */; };
 		55607F2EF07D5DCFBBDEC364 /* SSHClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07C4CD014783EEE71AE5C757 /* SSHClient.swift */; };
+		5613D6F0E9EF8D4A4E5A43D1 /* PeerFileClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2053E750EE7AA0866B47EE40 /* PeerFileClient.swift */; };
 		569377580EB432F497CE276C /* packet.c in Sources */ = {isa = PBXBuildFile; fileRef = 1A4781CFADCDE94A3C0ABC3A /* packet.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		578190A2CC79A924204F7038 /* RtpAudioQueue.c in Sources */ = {isa = PBXBuildFile; fileRef = 5640CE4CEEF327AE7E8AC8A7 /* RtpAudioQueue.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		5B78DD17155CBD7E03A4C799 /* callbacks.c in Sources */ = {isa = PBXBuildFile; fileRef = 043AA160EAED11EFE1201B5F /* callbacks.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
@@ -94,6 +95,7 @@
 		1C9871FF4E0058F4D453D444 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 		1CACE16A86AF4D3A43D3A037 /* SunshinePairingCrypto.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = SunshinePairingCrypto.c; sourceTree = "<group>"; };
 		1FB7C0A3BC120B851A7C2EBA /* AccountSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSheet.swift; sourceTree = "<group>"; };
+		2053E750EE7AA0866B47EE40 /* PeerFileClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerFileClient.swift; sourceTree = "<group>"; };
 		21065F5F4325FFC9FCC9E1D3 /* SSHBridge.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = SSHBridge.c; sourceTree = "<group>"; };
 		2192C940E520E10CF73F4349 /* SdpGenerator.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = SdpGenerator.c; sourceTree = "<group>"; };
 		22534EBE20A0371F2A124115 /* PlatformSockets.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PlatformSockets.h; sourceTree = "<group>"; };
@@ -473,6 +475,7 @@
 				C081B766718758AF7528113A /* ControlPlaneClient.swift */,
 				9C8335ECB02FBDE17E82E6BB /* MeshManager.swift */,
 				2C21816B35B0B68525640028 /* Models.swift */,
+				2053E750EE7AA0866B47EE40 /* PeerFileClient.swift */,
 				07C4CD014783EEE71AE5C757 /* SSHClient.swift */,
 				78B47B3EBA8F0F4A4DCFCED4 /* SunshineClient.swift */,
 			);
@@ -574,6 +577,7 @@
 				8D252E279018C9EC0BB90789 /* Models.swift in Sources */,
 				DD7E2A76210D83BAD68ACB0C /* MoonlightStreamEngine.swift in Sources */,
 				F9AF2459CEA90D57BE505F08 /* NodeDeckiOSApp.swift in Sources */,
+				5613D6F0E9EF8D4A4E5A43D1 /* PeerFileClient.swift in Sources */,
 				A6557409DCB62DE8F4DFAC57 /* Platform.c in Sources */,
 				A2B81C0FCEAE103AE2E95419 /* PlatformCrypto.c in Sources */,
 				8B0E7ADDAB84E036A841752E /* PlatformSockets.c in Sources */,

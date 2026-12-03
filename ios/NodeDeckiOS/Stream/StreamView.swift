@@ -47,50 +47,38 @@ struct StreamView: View {
                     )
                 }
 
-                // Top-center live transport / telemetry pill + bottom shortcut bar
+                // Clean forehead: optional pinned HUD (off by default), transient latency-first toast, and bottom shortcut bar
                 VStack(spacing: 0) {
                     if case .streaming = session.state {
-                        let isPortrait = (geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom) > geo.size.width
-                        HStack(spacing: 8) {
-                            Spacer()
-                            if session.showPerformanceHUD {
+                        if session.showPerformanceHUD {
+                            HStack {
+                                Spacer()
                                 perfMetricsPill
                                     .onTapGesture { session.showPerformanceHUD = false }
-                            } else {
-                                compactTransportPill
-                                    .onTapGesture { session.showPerformanceHUD = true }
+                                Spacer()
                             }
-                            if isPortrait {
-                                Button {
-                                    showSoftwareKeyboard.toggle()
-                                } label: {
-                                    Image(systemName: showSoftwareKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(showSoftwareKeyboard ? AppTheme.accent : .white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
-                                        .overlay(Capsule().stroke(.white.opacity(showSoftwareKeyboard ? 0.45 : 0.14), lineWidth: 0.5))
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    withAnimation(.spring(duration: 0.25)) { showShortcutBar.toggle() }
-                                } label: {
-                                    Image(systemName: "command")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(showShortcutBar ? AppTheme.accent : .white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
-                                        .overlay(Capsule().stroke(.white.opacity(showShortcutBar ? 0.45 : 0.14), lineWidth: 0.5))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            Spacer()
+                            .padding(.top, 10)
+                            .padding(.horizontal, 14)
                         }
-                        .padding(.top, 10)
-                        .padding(.horizontal, 14)
+
+                        if let notice = session.adaptiveQualityNotice {
+                            HStack(spacing: 6) {
+                                Image(systemName: "bolt.horizontal.circle.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(AppTheme.warning)
+                                Text(notice)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.95))
+                                    .lineLimit(2)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial.opacity(0.92), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
+                            .padding(.top, 10)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                     }
 
                     Spacer()
@@ -98,10 +86,11 @@ struct StreamView: View {
                     if showShortcutBar {
                         quickShortcutBar
                             .padding(.horizontal, 12)
-                            .padding(.bottom, 10)
+                            .padding(.bottom, 8)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .animation(.easeOut(duration: 0.22), value: session.adaptiveQualityNotice)
 
                 // Edge-docked draggable floating orb
                 floatingEdgeOrb(in: geo.size)
@@ -146,26 +135,6 @@ struct StreamView: View {
         case .connecting: return AppTheme.warning
         case .disconnected, .idle: return AppTheme.offline
         }
-    }
-
-    private var compactTransportPill: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(session.routeLabel == "LAN" || session.routeLabel.contains("P2P") ? AppTheme.online : AppTheme.warning)
-                .frame(width: 7, height: 7)
-            Text(session.routeLabel)
-                .fontWeight(.semibold)
-            if session.stats.networkRttMs > 0 {
-                Text("\(session.stats.networkRttMs)ms")
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-        }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial.opacity(0.8), in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.5))
     }
 
     private var perfMetricsPill: some View {
@@ -348,6 +317,9 @@ struct StreamView: View {
                         .disabled(session.state != .streaming || session.isTogglingPrivacyScreen)
                     }
                 }
+
+                Toggle(L("Latency-First Auto Quality", "延迟优先 · 自动降画质防卡死"), isOn: $session.autoQualityAdaptEnabled)
+                    .font(.caption)
 
                 Toggle(L("Map ⌘ Command to Linux Ctrl", "⌘ 键映射为 Linux Ctrl"), isOn: $session.swapCmdToCtrl)
                     .font(.caption)

@@ -120,6 +120,11 @@ struct HostDetailView: View {
         return true
     }
 
+    private var supportsFileTransfer: Bool {
+        guard !isCurrentDevice, !isMobileTarget else { return false }
+        return supportsSSH || probe?.fileAgentReachable == true
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -191,11 +196,6 @@ struct HostDetailView: View {
                 } label: {
                     Image(systemName: host.isPinned ? "pin.fill" : "pin")
                         .foregroundStyle(host.isPinned ? AppTheme.warning : .primary)
-                }
-                Button {
-                    Task { await store.probeHost(host) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
                 }
                 Menu {
                     Button {
@@ -293,7 +293,10 @@ struct HostDetailView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if let rtt = probe?.probeRttMs, let route = probe?.routeTag, !route.isEmpty {
-                        let sshTag = (probe?.sshReachable == true) ? "SSH ✓" : "SSH --"
+                        let transferTag: String = {
+                            if probe?.fileAgentReachable == true { return L("Mesh Files ✓", "文件直传 ✓") }
+                            return (probe?.sshReachable == true) ? "SSH ✓" : "SSH --"
+                        }()
                         let sunTag: String = {
                             if probe?.sunshineReachable == true {
                                 return isPaired ? L("Paired", "已配对") : L("Unpaired", "未配对")
@@ -302,7 +305,7 @@ struct HostDetailView: View {
                             if isSunshineActive { return L("Ready", "已就绪") }
                             return L("Desktop Stopped", "桌面服务未运行")
                         }()
-                        Text("\(route) · \(rtt)ms · \(sshTag) · \(sunTag)")
+                        Text("\(route) · \(rtt)ms · \(transferTag) · \(sunTag)")
                             .font(.caption)
                             .foregroundStyle(canConnectDesktop ? AppTheme.online : AppTheme.warning)
                     } else if case .offline(let reason) = probe?.state {
@@ -354,7 +357,9 @@ struct HostDetailView: View {
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.bordered)
+                    }
 
+                    if supportsFileTransfer {
                         Button {
                             showingSFTP = true
                         } label: {
@@ -363,7 +368,9 @@ struct HostDetailView: View {
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.bordered)
+                    }
 
+                    if supportsSSH {
                         Button {
                             showingProfileSheet = true
                         } label: {
@@ -743,22 +750,16 @@ struct HostDetailView: View {
                 .foregroundStyle(.secondary)
             Text(host.sshUser.isEmpty
                 ? L("Configure SSH username to view CPU, GPU, Slurm & process metrics.", "填写 SSH 用户名并配对后，可查看 CPU、多卡 GPU、Slurm 与进程监控。")
-                : L("No telemetry collected yet. Tap Refresh or check SSH credentials.", "暂无监控数据，请点击右上角刷新或检查 SSH 凭据。"))
+                : L("Background monitoring is active. Telemetry will appear automatically once SSH responds.", "后台实时监测运行中，SSH 就绪后将自动同步主机监控数据。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            HStack(spacing: 10) {
-                Button(L("Refresh", "刷新")) {
-                    Task { await store.probeHost(host) }
+            if host.sshUser.isEmpty {
+                Button(L("Edit SSH", "配置 SSH")) {
+                    showingEditSheet = true
                 }
-                .buttonStyle(.bordered)
-                if host.sshUser.isEmpty {
-                    Button(L("Edit SSH", "配置 SSH")) {
-                        showingEditSheet = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
             }
         }
         .frame(maxWidth: .infinity)
@@ -889,6 +890,20 @@ struct HostDetailView: View {
                     )
                     .tint(AppTheme.accent)
                 }
+
+                Toggle(isOn: Binding(
+                    get: { host.latencyFirst },
+                    set: { val in store.updateHost(id: host.id) { $0.latencyFirst = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Latency-First Auto Quality", "延迟优先 · 自动降画质防卡顿"))
+                            .font(.subheadline)
+                        Text(L("Automatically step down resolution, FPS & bitrate over congested or relay routes.", "在公网或中继波动时自动匹配码率与画质，优先保证跟手不卡死。"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 4)
             }
 
             Divider()
@@ -956,7 +971,7 @@ struct HostDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text(L("Tap Refresh to load available apps on this host.", "点击右上角刷新探测此主机上的可用应用。"))
+                Text(L("Waiting for host apps to sync automatically in background.", "后台正在自动同步此主机的可用应用列表。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

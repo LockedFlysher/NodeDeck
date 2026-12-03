@@ -22,9 +22,14 @@ final class AppStore: ObservableObject {
     @Published var activeStream: ActiveStreamTarget?
     @Published var isPreparingStream = false
     @Published var streamPrepStatus: String?
-    @Published var refreshIntervalSeconds: Int = 30 {
+    @Published var refreshIntervalSeconds: Int = 12 {
         didSet {
-            UserDefaults.standard.set(refreshIntervalSeconds, forKey: "nodedeck.ios.refreshInterval")
+            let clamped = max(8, refreshIntervalSeconds)
+            if clamped != refreshIntervalSeconds {
+                refreshIntervalSeconds = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "nodedeck.ios.refreshInterval")
             restartMetricsAutoRefresh()
         }
     }
@@ -48,6 +53,12 @@ final class AppStore: ObservableObject {
     private var certRegisteredForToken: String?
     private var sshKeyRegisteredForToken: String?
     private var meshTriggeredHostIds = Set<String>()
+    private var inFlightProbeIds = Set<String>()
+    private var consecutiveOfflineMisses: [String: Int] = [:]
+    private var consecutiveSshMisses: [String: Int] = [:]
+    private var consecutiveFileAgentMisses: [String: Int] = [:]
+    private var consecutiveSunshineMisses: [String: Int] = [:]
+    private var pendingConfirmTasks: [String: Task<Void, Never>] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     private static var hostsFileURL: URL {
@@ -76,7 +87,9 @@ final class AppStore: ObservableObject {
             self.defaultInputMode = mode
         }
         if UserDefaults.standard.object(forKey: "nodedeck.ios.refreshInterval") != nil {
-            self.refreshIntervalSeconds = UserDefaults.standard.integer(forKey: "nodedeck.ios.refreshInterval")
+            let saved = UserDefaults.standard.integer(forKey: "nodedeck.ios.refreshInterval")
+            // Migrate legacy manual (0) or slow (30/60) defaults to responsive 12s silent monitoring
+            self.refreshIntervalSeconds = (saved >= 8 && saved <= 20) ? saved : 12
         }
         if UserDefaults.standard.object(forKey: "nodedeck.ios.swapCmdToCtrl") != nil {
             self.swapCmdToCtrl = UserDefaults.standard.bool(forKey: "nodedeck.ios.swapCmdToCtrl")
@@ -126,6 +139,7 @@ final class AppStore: ObservableObject {
         heartbeatTask?.cancel()
         autoRefreshTask?.cancel()
         feedbackDismissTask?.cancel()
+        for t in pendingConfirmTasks.values { t.cancel() }
     }
 
     var onlineCount: Int {
@@ -155,11 +169,31 @@ final class AppStore: ObservableObject {
     var sortedHosts: [HostRecord] {
         hosts.sorted { a, b in
             if a.isPinned != b.isPinned { return a.isPinned }
-            let aOnline = isHostOnline(a)
-            let bOnline = isHostOnline(b)
-            if aOnline != bOnline { return aOnline }
             return a.alias.localizedCaseInsensitiveCompare(b.alias) == .orderedAscending
         }
+    }
+
+    func meshPeerAuthToken() -> String {
+        guard let m = account.mesh else { return "" }
+        return PeerFileClient.deriveMeshToken(networkName: m.networkName, networkSecret: m.networkSecret)
+    }
+
+    func resolvedPeerFileEndpoint(for host: HostRecord) -> (host: String, port: Int, token: String)? {
+        let token = meshPeerAuthToken()
+        guard !token.isEmpty else { return nil }
+        if let p = probes[host.id],
+           p.fileAgentReachable,
+           let addr = p.fileAgentAddress, !addr.isEmpty,
+           let port = p.fileAgentPort, port > 0 {
+            return (addr, port, token)
+        }
+        if let ep = mesh.probeEndpoints[host.id] {
+            return ("127.0.0.1", ep.localFileAgentPort, token)
+        }
+        if let lan = host.lanIPs.first, !lan.isEmpty {
+            return (lan, PeerFileClient.defaultPort, token)
+        }
+        return nil
     }
 
     var selectedHost: HostRecord? {
@@ -310,11 +344,15 @@ final class AppStore: ObservableObject {
     }
 
     func probeHost(_ host: HostRecord, allowPortRediscovery: Bool = true) async {
+        guard inFlightProbeIds.insert(host.id).inserted else { return }
+        defer { inFlightProbeIds.remove(host.id) }
+
         struct ProbeRoute: Sendable {
             let address: String
             let httpPort: Int
             let httpsPortOverride: Int?
             let sshPort: Int
+            let fileAgentPort: Int
             let isMeshTunnel: Bool
             let routeHint: String
         }
@@ -336,6 +374,7 @@ final class AppStore: ObservableObject {
                     httpPort: host.httpPort,
                     httpsPortOverride: host.httpsPort,
                     sshPort: effectiveSshPort,
+                    fileAgentPort: PeerFileClient.defaultPort,
                     isMeshTunnel: false,
                     routeHint: "Mesh VPN"
                 ))
@@ -348,6 +387,7 @@ final class AppStore: ObservableObject {
                     httpPort: host.httpPort,
                     httpsPortOverride: host.httpsPort,
                     sshPort: effectiveSshPort,
+                    fileAgentPort: PeerFileClient.defaultPort,
                     isMeshTunnel: false,
                     routeHint: tag
                 ))
@@ -362,6 +402,7 @@ final class AppStore: ObservableObject {
                 httpPort: ep.localHttpPort,
                 httpsPortOverride: ep.localHttpsPort,
                 sshPort: ep.localSshPort,
+                fileAgentPort: ep.localFileAgentPort,
                 isMeshTunnel: true,
                 routeHint: peerBadge
             ))
@@ -375,9 +416,14 @@ final class AppStore: ObservableObject {
             return
         }
 
-        var current = probes[host.id] ?? HostProbeSnapshot()
-        current.state = .probing
-        probes[host.id] = current
+        // Silent monitoring rule: NEVER interrupt known .online or .offline hosts back into .probing.
+        // Only brand-new (.idle / nil) hosts show initial probing state.
+        let previous = probes[host.id]
+        if previous == nil || previous?.state == .idle {
+            var initial = previous ?? HostProbeSnapshot()
+            initial.state = .probing
+            probes[host.id] = initial
+        }
 
         // 1. Probe Sunshine across all candidate routes (fast 1.5s LAN timeout so Mesh fallback never stalls)
         struct SunshineHit: Sendable {
@@ -447,11 +493,49 @@ final class AppStore: ObservableObject {
             return meshFallback
         }
 
+        // 3. Probe Zero-SSH Peer File Agent (TCP 48025 / EasyTier No-TUN local forward) in parallel
+        struct FileAgentHit: Sendable {
+            let route: ProbeRoute
+            let ping: PeerPingResult
+        }
+        let peerToken = meshPeerAuthToken()
+        async let fileAgentHitTask: FileAgentHit? = {
+            guard !peerToken.isEmpty else { return nil }
+            return await withTaskGroup(of: FileAgentHit?.self) { group in
+                for r in routes {
+                    group.addTask {
+                        if let ping = await PeerFileClient.shared.ping(
+                            host: r.address,
+                            port: r.fileAgentPort,
+                            token: peerToken,
+                            timeout: r.isMeshTunnel ? 3.2 : 1.3
+                        ) {
+                            return FileAgentHit(route: r, ping: ping)
+                        }
+                        return nil
+                    }
+                }
+                var meshFallback: FileAgentHit? = nil
+                for await hit in group {
+                    guard let hit else { continue }
+                    if !hit.route.isMeshTunnel {
+                        group.cancelAll()
+                        return hit
+                    }
+                    if meshFallback == nil {
+                        meshFallback = hit
+                    }
+                }
+                return meshFallback
+            }
+        }()
+
         let sunshineHit = await sunshineHitTask
         let sshHit = await sshHitTask
+        let fileAgentHit = await fileAgentHitTask
         let meshPeer = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
 
-        let anyOnline = (sunshineHit != nil) || (sshHit != nil) || (meshPeer != nil)
+        let anyOnline = (sunshineHit != nil) || (sshHit != nil) || (fileAgentHit != nil) || (meshPeer != nil)
         guard anyOnline else {
             let offlineReason: String
             if case .connecting = mesh.state {
@@ -462,6 +546,31 @@ final class AppStore: ObservableObject {
                 offlineReason = L("Unreachable on LAN / Mesh", "局域网与组网均不可达")
             }
 
+            // 2-Miss Anti-Flap Hysteresis: never flip a previously-online host offline on a single missed probe.
+            // Keep existing online state intact and schedule a silent 2s confirmation re-probe.
+            if case .online = previous?.state {
+                let misses = (consecutiveOfflineMisses[host.id] ?? 0) + 1
+                consecutiveOfflineMisses[host.id] = misses
+                if misses < 2 {
+                    pendingConfirmTasks[host.id]?.cancel()
+                    pendingConfirmTasks[host.id] = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled, let self else { return }
+                        if let latest = self.hosts.first(where: { $0.id == host.id }) {
+                            await self.probeHost(latest, allowPortRediscovery: false)
+                        }
+                    }
+                    return
+                }
+            }
+
+            consecutiveOfflineMisses[host.id] = 0
+            consecutiveSshMisses[host.id] = 0
+            consecutiveFileAgentMisses[host.id] = 0
+            consecutiveSunshineMisses[host.id] = 0
+            pendingConfirmTasks[host.id]?.cancel()
+            pendingConfirmTasks.removeValue(forKey: host.id)
+
             probes[host.id] = HostProbeSnapshot(
                 state: .offline(offlineReason),
                 activeAddress: nil,
@@ -469,6 +578,10 @@ final class AppStore: ObservableObject {
                 sshActivePort: nil,
                 sshReachable: false,
                 sunshineReachable: false,
+                fileAgentReachable: false,
+                fileAgentAddress: nil,
+                fileAgentPort: nil,
+                peerHomeDirectory: nil,
                 isMeshTunnel: false,
                 probeHttpPort: mesh.probeEndpoints[host.id]?.localHttpPort,
                 probeHttpsPort: mesh.probeEndpoints[host.id]?.localHttpsPort,
@@ -482,23 +595,69 @@ final class AppStore: ObservableObject {
             return
         }
 
-        let primaryRoute = sunshineHit?.route ?? sshHit?.route
+        // Confirmed online: reset offline hysteresis
+        consecutiveOfflineMisses[host.id] = 0
+        pendingConfirmTasks[host.id]?.cancel()
+        pendingConfirmTasks.removeValue(forKey: host.id)
+
+        // Capability-level 1-miss anti-flap shielding (prevents transient SSH/Sunshine/FileAgent icon flicker)
+        let resolvedSunshineReachable: Bool
+        if sunshineHit != nil {
+            consecutiveSunshineMisses[host.id] = 0
+            resolvedSunshineReachable = true
+        } else if previous?.sunshineReachable == true {
+            let m = (consecutiveSunshineMisses[host.id] ?? 0) + 1
+            consecutiveSunshineMisses[host.id] = m
+            resolvedSunshineReachable = m < 2
+        } else {
+            resolvedSunshineReachable = false
+        }
+
+        let resolvedSshReachable: Bool
+        if sshHit != nil {
+            consecutiveSshMisses[host.id] = 0
+            resolvedSshReachable = true
+        } else if previous?.sshReachable == true {
+            let m = (consecutiveSshMisses[host.id] ?? 0) + 1
+            consecutiveSshMisses[host.id] = m
+            resolvedSshReachable = m < 2
+        } else {
+            resolvedSshReachable = false
+        }
+
+        let resolvedFileAgentReachable: Bool
+        if fileAgentHit != nil {
+            consecutiveFileAgentMisses[host.id] = 0
+            resolvedFileAgentReachable = true
+        } else if previous?.fileAgentReachable == true {
+            let m = (consecutiveFileAgentMisses[host.id] ?? 0) + 1
+            consecutiveFileAgentMisses[host.id] = m
+            resolvedFileAgentReachable = m < 2
+        } else {
+            resolvedFileAgentReachable = false
+        }
+
+        let primaryRoute = sunshineHit?.route ?? fileAgentHit?.route ?? sshHit?.route
         let isMesh = primaryRoute?.isMeshTunnel ?? (meshPeer != nil)
         let routeTag: String = {
             if isMesh, let mp = meshPeer { return mp.shortBadge }
             if let r = primaryRoute { return r.routeHint }
-            return meshPeer?.shortBadge ?? "Mesh"
+            return meshPeer?.shortBadge ?? previous?.routeTag ?? "Mesh"
         }()
 
         let rttMs: Int? = sunshineHit?.rttMs
+            ?? fileAgentHit?.ping.rttMs
             ?? sshHit?.rttMs
             ?? meshPeer.flatMap { $0.latencyMs > 0 ? Int($0.latencyMs.rounded()) : nil }
+            ?? previous?.probeRttMs
 
         // Fetch Sunshine app list if paired (or account-enabled)
-        var apps: [SunshineApp] = []
+        var apps: [SunshineApp] = resolvedSunshineReachable ? (previous?.apps ?? []) : []
         if let sHit = sunshineHit, (sHit.info.pairStatus || (!sHit.info.pairVerified && (host.isPaired || host.sunshineEnabled))) {
             let httpsPort = sHit.route.httpsPortOverride ?? sHit.info.httpsPort
-            apps = (try? await SunshineClient.shared.fetchAppList(address: sHit.route.address, httpsPort: httpsPort)) ?? []
+            if let fetched = try? await SunshineClient.shared.fetchAppList(address: sHit.route.address, httpsPort: httpsPort), !fetched.isEmpty {
+                apps = fetched
+            }
         }
 
         // Collect lightweight SSH metrics + actual running Sunshine process/port if SSH is reachable
@@ -531,6 +690,7 @@ final class AppStore: ObservableObject {
             if account.isLoggedIn {
                 await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
             }
+            inFlightProbeIds.remove(host.id)
             if let updated = hosts.first(where: { $0.id == host.id }) {
                 await probeHost(updated, allowPortRediscovery: false)
                 return
@@ -539,16 +699,20 @@ final class AppStore: ObservableObject {
 
         probes[host.id] = HostProbeSnapshot(
             state: .online,
-            activeAddress: sunshineHit?.route.address ?? sshHit?.route.address ?? (isMesh ? "127.0.0.1" : host.primaryDisplayAddress),
-            sshActiveAddress: sshHit?.route.address ?? (mesh.probeEndpoints[host.id] != nil ? "127.0.0.1" : host.primaryDisplayAddress),
-            sshActivePort: sshHit?.route.sshPort ?? mesh.probeEndpoints[host.id]?.localSshPort ?? effectiveSshPort,
-            sshReachable: sshHit != nil,
-            sunshineReachable: sunshineHit != nil,
+            activeAddress: sunshineHit?.route.address ?? fileAgentHit?.route.address ?? sshHit?.route.address ?? previous?.activeAddress ?? (isMesh ? "127.0.0.1" : host.primaryDisplayAddress),
+            sshActiveAddress: sshHit?.route.address ?? (resolvedSshReachable ? previous?.sshActiveAddress : nil) ?? (mesh.probeEndpoints[host.id] != nil ? "127.0.0.1" : host.primaryDisplayAddress),
+            sshActivePort: sshHit?.route.sshPort ?? (resolvedSshReachable ? previous?.sshActivePort : nil) ?? mesh.probeEndpoints[host.id]?.localSshPort ?? effectiveSshPort,
+            sshReachable: resolvedSshReachable,
+            sunshineReachable: resolvedSunshineReachable,
+            fileAgentReachable: resolvedFileAgentReachable,
+            fileAgentAddress: fileAgentHit?.route.address ?? (resolvedFileAgentReachable ? previous?.fileAgentAddress : nil),
+            fileAgentPort: fileAgentHit?.route.fileAgentPort ?? (resolvedFileAgentReachable ? previous?.fileAgentPort : nil),
+            peerHomeDirectory: fileAgentHit?.ping.homeDir ?? previous?.peerHomeDirectory,
             isMeshTunnel: isMesh,
-            probeHttpPort: sunshineHit?.route.httpPort ?? mesh.probeEndpoints[host.id]?.localHttpPort,
-            probeHttpsPort: sunshineHit?.route.httpsPortOverride ?? sunshineHit?.info.httpsPort ?? mesh.probeEndpoints[host.id]?.localHttpsPort,
+            probeHttpPort: sunshineHit?.route.httpPort ?? (resolvedSunshineReachable ? previous?.probeHttpPort : nil) ?? mesh.probeEndpoints[host.id]?.localHttpPort,
+            probeHttpsPort: sunshineHit?.route.httpsPortOverride ?? sunshineHit?.info.httpsPort ?? (resolvedSunshineReachable ? previous?.probeHttpsPort : nil) ?? mesh.probeEndpoints[host.id]?.localHttpsPort,
             routeTag: routeTag,
-            serverInfo: sunshineHit?.info,
+            serverInfo: sunshineHit?.info ?? (resolvedSunshineReachable ? previous?.serverInfo : nil),
             apps: apps,
             metrics: metrics,
             probeRttMs: rttMs,
@@ -896,14 +1060,30 @@ final class AppStore: ObservableObject {
         }
 
         let dims = host.resolution.dimensions
-        let fps = host.refreshRate.fps
-        var bitrate = host.autoBitrate
-            ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: fps)
+        let requestedFPS = host.refreshRate.fps
+        let requestedBitrate = host.autoBitrate
+            ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: requestedFPS)
             : host.customBitrateKbps
-        if useMeshTunnel && host.autoBitrate {
-            // Keep auto-bitrate balanced over userspace Mesh UDP forwarding to prevent queue bloat
-            bitrate = min(bitrate, 24_000)
-        }
+
+        let liveMeshPeer = useMeshTunnel ? mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias) : nil
+        let latencyFirstActive = host.latencyFirst || host.autoBitrate
+        let qualityProfile = StreamQualityMath.latencyFirstProfile(
+            requestedWidth: dims.width,
+            requestedHeight: dims.height,
+            requestedFPS: requestedFPS,
+            requestedBitrateKbps: requestedBitrate,
+            isMeshTunnel: useMeshTunnel,
+            latencyFirst: latencyFirstActive,
+            peer: liveMeshPeer
+        )
+
+        let adaptNotice: String? = qualityProfile.wasAdapted
+            ? L(
+                "Latency-first (\(qualityProfile.reason ?? routeLabel)): \(qualityProfile.shortLabel)",
+                "延迟优先（\(qualityProfile.reason ?? routeLabel)）：自动匹配 \(qualityProfile.shortLabel)"
+            )
+            : nil
+
         let chosenApp = appTitle ?? host.preferredAppTitle
         let sshConn = resolvedSSHConnection(for: host)
         let profile = hostProfile(for: host)
@@ -914,13 +1094,16 @@ final class AppStore: ObservableObject {
             address: chosenAddress,
             httpPort: host.httpPort,
             appTitle: chosenApp,
-            width: dims.width,
-            height: dims.height,
-            fps: fps,
-            bitrateKbps: bitrate,
+            width: qualityProfile.width,
+            height: qualityProfile.height,
+            fps: qualityProfile.fps,
+            bitrateKbps: qualityProfile.bitrateKbps,
             codec: host.codec,
             inputMode: defaultInputMode,
             isMeshTunnel: useMeshTunnel,
+            isRelayRoute: liveMeshPeer?.isRelay == true,
+            autoAdaptQuality: latencyFirstActive,
+            initialAdaptNotice: adaptNotice,
             routeLabel: routeLabel,
             enablePrivacyScreen: enablePrivacyScreen,
             sshHost: sshConn.host,

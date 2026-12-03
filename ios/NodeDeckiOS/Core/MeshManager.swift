@@ -15,8 +15,27 @@ struct MeshPeerTransport: Identifiable, Equatable, Sendable {
     let cost: Int
     let latencyMs: Double
     let proto: String
+    let lossRate: Double
+
+    init(
+        hostname: String,
+        virtualIP: String,
+        cost: Int,
+        latencyMs: Double,
+        proto: String,
+        lossRate: Double = 0
+    ) {
+        self.hostname = hostname
+        self.virtualIP = virtualIP
+        self.cost = cost
+        self.latencyMs = latencyMs
+        self.proto = proto
+        self.lossRate = lossRate
+    }
 
     var isDirect: Bool { cost == 1 }
+    var isRelay: Bool { !isDirect }
+    var isTCPRelay: Bool { !isDirect && proto.lowercased().contains("tcp") }
 
     var shortBadge: String {
         let p = proto.lowercased()
@@ -39,9 +58,11 @@ struct MeshProbeEndpoint: Equatable, Sendable {
     let localHttpPort: Int
     let localHttpsPort: Int
     let localSshPort: Int
+    let localFileAgentPort: Int
     let remoteHttpPort: Int
     let remoteHttpsPort: Int
     let remoteSshPort: Int
+    let remoteFileAgentPort: Int
 }
 
 struct MeshStreamEndpoint: Equatable, Sendable {
@@ -89,19 +110,21 @@ final class MeshManager: ObservableObject {
             .filter { !$0.virtualIP.isEmpty }
             .sorted { $0.id < $1.id }
 
-        // Assign deterministic local probe ports per synced host (HTTP, HTTPS, SSH: 36000..36600)
+        // Assign deterministic local probe ports per synced host (HTTP, HTTPS, SSH, Peer File Agent 48025: 36000..36800)
         var nextEndpoints: [String: MeshProbeEndpoint] = [:]
         for (idx, h) in meshHosts.enumerated() {
-            let base = 36000 + idx * 3
+            let base = 36000 + idx * 4
             nextEndpoints[h.id] = MeshProbeEndpoint(
                 hostId: h.id,
                 remoteVirtualIP: h.virtualIP,
                 localHttpPort: base,
                 localHttpsPort: base + 1,
                 localSshPort: base + 2,
+                localFileAgentPort: base + 3,
                 remoteHttpPort: h.httpPort,
                 remoteHttpsPort: h.httpsPort,
-                remoteSshPort: h.sshPort > 0 ? h.sshPort : 22
+                remoteSshPort: h.sshPort > 0 ? h.sshPort : 22,
+                remoteFileAgentPort: 48025
             )
         }
 
@@ -334,6 +357,7 @@ final class MeshManager: ObservableObject {
             addForward(proto: "tcp", localPort: ep.localHttpPort, dstIP: ep.remoteVirtualIP, dstPort: ep.remoteHttpPort)
             addForward(proto: "tcp", localPort: ep.localHttpsPort, dstIP: ep.remoteVirtualIP, dstPort: ep.remoteHttpsPort)
             addForward(proto: "tcp", localPort: ep.localSshPort, dstIP: ep.remoteVirtualIP, dstPort: ep.remoteSshPort)
+            addForward(proto: "tcp", localPort: ep.localFileAgentPort, dstIP: ep.remoteVirtualIP, dstPort: ep.remoteFileAgentPort)
         }
 
         // Full 6-port Sunshine TCP + UDP forwards for the active streaming host
@@ -424,6 +448,7 @@ final class MeshManager: ObservableObject {
 
                     var proto = ""
                     var latencyMs: Double = 0
+                    var lossRate: Double = 0
                     if let peer = pair["peer"] as? [String: Any],
                        let conns = peer["conns"] as? [[String: Any]],
                        let first = conns.first {
@@ -435,8 +460,17 @@ final class MeshManager: ObservableObject {
                            let latUs = (stats["latency_us"] as? NSNumber)?.doubleValue {
                             latencyMs = latUs / 1000.0
                         }
+                        if let lr = (first["loss_rate"] as? NSNumber)?.doubleValue {
+                            lossRate = lr
+                        } else if let stats = first["stats"] as? [String: Any],
+                                  let lr = (stats["loss_rate"] as? NSNumber)?.doubleValue {
+                            lossRate = lr
+                        }
                     } else if let pathLat = (route["path_latency"] as? NSNumber)?.doubleValue {
                         latencyMs = pathLat
+                    }
+                    if lossRate == 0, let lr = (route["loss_rate"] as? NSNumber)?.doubleValue {
+                        lossRate = lr
                     }
 
                     result.append(MeshPeerTransport(
@@ -444,7 +478,8 @@ final class MeshManager: ObservableObject {
                         virtualIP: ip,
                         cost: cost,
                         latencyMs: latencyMs,
-                        proto: proto
+                        proto: proto,
+                        lossRate: max(0, min(1, lossRate))
                     ))
                 }
             } else if let routes = inst["routes"] as? [[String: Any]] {

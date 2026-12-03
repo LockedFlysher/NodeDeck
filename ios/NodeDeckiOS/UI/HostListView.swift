@@ -87,11 +87,6 @@ struct HostListView: View {
                                     Label(host.isPinned ? L("Unpin", "取消置顶") : L("Pin to Top", "置顶显示"), systemImage: host.isPinned ? "pin.slash" : "pin")
                                 }
                                 Button {
-                                    Task { await store.probeHost(host) }
-                                } label: {
-                                    Label(L("Refresh Host", "刷新状态"), systemImage: "arrow.clockwise")
-                                }
-                                Button {
                                     UIPasteboard.general.string = host.sshCommandString
                                     store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
                                 } label: {
@@ -125,12 +120,6 @@ struct HostListView: View {
                                         Label(L("Delete", "删除"), systemImage: "trash")
                                     }
                                 }
-                                Button {
-                                    Task { await store.probeHost(host) }
-                                } label: {
-                                    Label(L("Probe", "探测"), systemImage: "arrow.clockwise")
-                                }
-                                .tint(AppTheme.accent)
                             }
                     }
                 } header: {
@@ -146,12 +135,6 @@ struct HostListView: View {
         }
         .listStyle(.sidebar)
         .searchable(text: $searchText, prompt: L("Search hosts or IPs", "搜索主机名或 IP"))
-        .refreshable {
-            if store.account.isLoggedIn {
-                await store.syncAccountNow(silent: true)
-            }
-            await store.probeAllHosts()
-        }
         .navigationTitle("NodeDeck")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -168,25 +151,12 @@ struct HostListView: View {
                         }
                     }
 
-                    Menu(L("Auto Refresh", "自动刷新周期")) {
-                        refreshOption(L("Every 15s", "每 15 秒"), 15)
-                        refreshOption(L("Every 30s", "每 30 秒"), 30)
-                        refreshOption(L("Every 60s", "每 60 秒"), 60)
-                        refreshOption(L("Manual", "仅手动"), 0)
-                    }
-
                     Divider()
 
                     Button {
                         showingKeysAndImport = true
                     } label: {
                         Label(L("SSH Keys & Config Import", "SSH 密钥与配置导入"), systemImage: "key.fill")
-                    }
-
-                    Button {
-                        Task { await store.probeAllHosts() }
-                    } label: {
-                        Label(L("Refresh All Hosts", "刷新全部主机"), systemImage: "arrow.clockwise")
                     }
 
                     Divider()
@@ -213,18 +183,6 @@ struct HostListView: View {
         }
         .sheet(isPresented: $showingGuide) {
             ArchitectureGuideSheet()
-        }
-    }
-
-    private func refreshOption(_ title: String, _ sec: Int) -> some View {
-        Button {
-            store.refreshIntervalSeconds = sec
-        } label: {
-            if store.refreshIntervalSeconds == sec {
-                Label(title, systemImage: "checkmark")
-            } else {
-                Text(title)
-            }
         }
     }
 

@@ -222,7 +222,9 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
         let duration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? TimeInterval) ?? 0.25
         let endFrameInView = convert(endFrameScreen, from: nil)
         let overlap: CGFloat
-        if bounds.intersects(endFrameInView) && endFrameInView.height > 80 {
+        // Detect docked software keyboards in both Portrait and Landscape (ignore tiny floating keyboards on iPad)
+        let isDockedWidth = bounds.width <= 0 || endFrameInView.width >= bounds.width * 0.72
+        if bounds.intersects(endFrameInView) && endFrameInView.height > 40 && isDockedWidth {
             overlap = max(0, bounds.maxY - endFrameInView.minY)
         } else {
             overlap = 0
@@ -905,12 +907,13 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
 
         let videoAspect = vw / vh
 
-        // Portrait with docked software keyboard: lift the video so its bottom edge sits
-        // flush against the top edge of the keyboard (or shortcut bar above the keyboard).
-        if viewH > viewW && keyboardOverlapHeight > 80 {
+        // Whenever a docked software keyboard or bottom shortcut bar is visible (both Portrait & Landscape),
+        // smoothly fit and center the remote video in the unobstructed upper viewport with zero occlusion.
+        let shortcutInset: CGFloat = showShortcutBar ? 58 : 0
+        let bottomOverlap = (keyboardOverlapHeight > 40 ? keyboardOverlapHeight : 0) + shortcutInset
+        if bottomOverlap > 0 {
             let safeTop = safeAreaInsets.top
-            let shortcutInset: CGFloat = showShortcutBar ? 58 : 0
-            let bottomLimit = max(safeTop + 120, viewH - keyboardOverlapHeight - shortcutInset)
+            let bottomLimit = max(safeTop + 120, viewH - bottomOverlap)
             let availH = max(1, bottomLimit - safeTop)
             let availAspect = viewW / availH
             let drawW: CGFloat
@@ -923,7 +926,7 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
                 drawH = drawW / videoAspect
             }
             let originX = (viewW - drawW) * 0.5
-            let originY = max(safeTop, bottomLimit - drawH)
+            let originY = safeTop + (availH - drawH) * 0.5
             return CGRect(x: originX, y: originY, width: drawW, height: drawH)
         }
 

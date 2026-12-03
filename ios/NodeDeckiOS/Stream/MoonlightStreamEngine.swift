@@ -303,7 +303,12 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
     private var lastHostLatencySumMs: Double = 0
     private var lastHostLatencyCount = 0
     private var lastFPSCheck: CFTimeInterval = CACurrentMediaTime()
+    private var lastDecodedFrameTime: CFTimeInterval = CACurrentMediaTime()
+    private var hasReceivedAnyFrame = false
     private var lastRendererStatus = "Ready"
+
+    private var decodeFailedObserver: NSObjectProtocol?
+    private var becameActiveObserver: NSObjectProtocol?
 
     private var opusDecoder: NDOpusDecoder?
     private var audioEngine: AVAudioEngine?
@@ -317,13 +322,77 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
     private var lastReportedVideoWidth: Int = 0
     private var lastReportedVideoHeight: Int = 0
 
+    struct PipelineHealthSnapshot: Sendable {
+        let secondsSinceLastFrame: Double
+        let hasReceivedAnyFrame: Bool
+        let rendererNeedsFlush: Bool
+    }
+
     var onStatsUpdate: (@Sendable (StreamPerformanceStats) -> Void)?
     var onVideoDimensionsChanged: (@Sendable (Int, Int) -> Void)?
+    var onDecoderStallFlush: (@Sendable (String) -> Void)?
 
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+
+        decodeFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVSampleBufferDisplayLayerFailedToDecode,
+            object: displayLayer,
+            queue: .main
+        ) { [weak self] _ in
+            self?.forceFlushAndRequestIDR(reason: "AVSampleBufferDisplayLayer decode error")
+        }
+
+        becameActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let renderer = self.displayLayer.sampleBufferRenderer
+            if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
+                self.forceFlushAndRequestIDR(reason: "Foreground resume flush")
+            }
+        }
+    }
+
+    deinit {
+        if let obs = decodeFailedObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = becameActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func healthSnapshot() -> PipelineHealthSnapshot {
+        renderLock.lock()
+        let sinceLast = max(0, CACurrentMediaTime() - lastDecodedFrameTime)
+        let gotFrame = hasReceivedAnyFrame
+        renderLock.unlock()
+        let renderer = displayLayer.sampleBufferRenderer
+        let needsFlush = renderer.requiresFlushToResumeDecoding || renderer.status == .failed
+        return PipelineHealthSnapshot(
+            secondsSinceLastFrame: sinceLast,
+            hasReceivedAnyFrame: gotFrame,
+            rendererNeedsFlush: needsFlush
+        )
+    }
+
+    func forceFlushAndRequestIDR(reason: String) {
+        renderLock.lock()
+        hasSubmittedKeyframe = false
+        consecutiveBackpressureFrames = 0
+        lastRendererStatus = "Recovering…"
+        renderLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLayer.sampleBufferRenderer.flush()
+        }
+        LiRequestIdrFrame()
+        onDecoderStallFlush?(reason)
     }
 
     func resetVideoState() {
@@ -336,6 +405,8 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         consecutiveBackpressureFrames = 0
         frameCounter = 0
         bytesCounter = 0
+        hasReceivedAnyFrame = false
+        lastDecodedFrameTime = CACurrentMediaTime()
         lastRendererStatus = "Ready"
         renderLock.unlock()
 
@@ -354,7 +425,10 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         self.hasSubmittedKeyframe = false
         self.frameCounter = 0
         self.bytesCounter = 0
-        self.lastFPSCheck = CACurrentMediaTime()
+        self.hasReceivedAnyFrame = false
+        let now = CACurrentMediaTime()
+        self.lastFPSCheck = now
+        self.lastDecodedFrameTime = now
         let isHEVC = (videoFormat & Int32(VIDEO_FORMAT_MASK_H265)) != 0
         let codec = isHEVC ? "HEVC (HW)" : "H.264 (HW)"
         let resolution = "\(width)×\(height)"
@@ -467,8 +541,12 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         let enqueueResult = enqueueAVCCFrame(avccData, formatDescription: fmtDesc, isIDR: isIDR)
         if !enqueueResult.ok {
             hasSubmittedKeyframe = false
+        } else {
+            lastDecodedFrameTime = CACurrentMediaTime()
+            hasReceivedAnyFrame = true
         }
         lastRendererStatus = enqueueResult.statusText
+        let stallFlushReason: String? = enqueueResult.didFlushStall ? enqueueResult.statusText : nil
 
         let now = CACurrentMediaTime()
         let elapsed = now - lastFPSCheck
@@ -492,6 +570,9 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
             lastFPSCheck = now
             renderLock.unlock()
 
+            if let stallFlushReason {
+                onDecoderStallFlush?(stallFlushReason)
+            }
             onStatsUpdate?(StreamPerformanceStats(
                 codec: codec,
                 resolution: res,
@@ -507,6 +588,9 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         }
 
         renderLock.unlock()
+        if let stallFlushReason {
+            onDecoderStallFlush?(stallFlushReason)
+        }
         return enqueueResult.ok ? Int32(DR_OK) : Int32(DR_NEED_IDR)
     }
 
@@ -514,7 +598,7 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         _ data: Data,
         formatDescription: CMVideoFormatDescription,
         isIDR: Bool
-    ) -> (ok: Bool, statusText: String) {
+    ) -> (ok: Bool, statusText: String, didFlushStall: Bool) {
         let count = data.count
         var blockBuffer: CMBlockBuffer?
         let status1 = CMBlockBufferCreateWithMemoryBlock(
@@ -529,7 +613,7 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
             blockBufferOut: &blockBuffer
         )
         guard status1 == kCMBlockBufferNoErr, let block = blockBuffer else {
-            return (false, "BlockBuf err \(status1)")
+            return (false, "BlockBuf err \(status1)", false)
         }
 
         let status2 = data.withUnsafeBytes { rawPtr in
@@ -541,7 +625,7 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
             )
         }
         guard status2 == kCMBlockBufferNoErr else {
-            return (false, "Copy err \(status2)")
+            return (false, "Copy err \(status2)", false)
         }
 
         var sampleSize = count
@@ -558,7 +642,7 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
             sampleBufferOut: &sampleBuffer
         )
         guard status3 == noErr, let sb = sampleBuffer else {
-            return (false, "SampleBuf err \(status3)")
+            return (false, "SampleBuf err \(status3)", false)
         }
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
@@ -578,33 +662,37 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         }
 
         let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
-            let errDesc = renderer.error?.localizedDescription ?? "Renderer failed"
+        // Critical iOS/iPadOS anti-freeze guard: Control Center, Stage Manager, Slide Over,
+        // or momentary VideoToolbox hiccups set `requiresFlushToResumeDecoding = true` while
+        // status stays `.rendering` — silently freezing the screen forever unless flushed + IDR.
+        if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
+            let errDesc = renderer.error?.localizedDescription ?? "Decoder flush required"
             renderer.flush()
             consecutiveBackpressureFrames = 0
-            return (false, "Recovered: \(errDesc)")
+            return (false, "Recovered: \(errDesc)", true)
         }
         if !renderer.isReadyForMoreMediaData {
             consecutiveBackpressureFrames += 1
             if isIDR {
                 renderer.flush()
                 consecutiveBackpressureFrames = 0
-            } else if consecutiveBackpressureFrames >= 4 {
+            } else if consecutiveBackpressureFrames >= 2 {
+                // Latency-first: never build up stale decode queue on iOS
                 renderer.flush()
                 consecutiveBackpressureFrames = 0
-                return (false, "Flushed backpressure")
+                return (false, "Flushed backpressure", true)
             }
         } else {
             consecutiveBackpressureFrames = 0
         }
         renderer.enqueue(sb)
-        if renderer.status == .failed {
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             let errDesc = renderer.error?.localizedDescription ?? "Enqueue failed"
             renderer.flush()
             consecutiveBackpressureFrames = 0
-            return (false, "Failed: \(errDesc)")
+            return (false, "Failed: \(errDesc)", true)
         }
-        return (true, "Rendering")
+        return (true, "Rendering", false)
     }
 
     private static func stripAnnexBStartCode(_ data: Data) -> Data {
@@ -858,7 +946,9 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var isMuted: Bool = false
     @Published var swapCmdToCtrl: Bool = true
     @Published var relativeMouseEnabled: Bool = false
-    @Published var showPerformanceHUD: Bool = true
+    @Published var showPerformanceHUD: Bool = false
+    @Published var autoQualityAdaptEnabled: Bool = true
+    @Published var adaptiveQualityNotice: String?
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
     @Published var clipboardAutoSync: Bool = true {
@@ -875,6 +965,7 @@ final class MoonlightStreamSession: ObservableObject {
     private var currentHTTPPort: Int = 47989
     private var currentAppTitle: String = "Desktop"
     private var currentIsMeshTunnel: Bool = false
+    private var currentIsRelayRoute: Bool = false
     private var sshHost: String = ""
     private var sshPort: Int = 22
     private var sshUser: String = ""
@@ -884,7 +975,16 @@ final class MoonlightStreamSession: ObservableObject {
     private var preferredDisplay: String = ""
     @Published var routeLabel: String = "Direct"
     private var launchTask: Task<Void, Never>?
+    private var healthWatchdogTask: Task<Void, Never>?
+    private var noticeDismissTask: Task<Void, Never>?
     private var clipboardPollTask: Task<Void, Never>?
+    private var streamStartedAt: CFTimeInterval = 0
+    private var lastAdaptiveStepAt: CFTimeInterval = 0
+    private var lastIdrRecoveryAt: CFTimeInterval = 0
+    private var recentStallTimes: [CFTimeInterval] = []
+    private var consecutiveHighRttSeconds: Int = 0
+    private var consecutiveLowFpsSeconds: Int = 0
+    private var consecutiveNoFrameSeconds: Int = 0
     private var isClipboardSyncInFlight = false
     private var lastSyncedChangeCount: Int = -1
     private var lastSyncedText: String = ""
@@ -913,11 +1013,31 @@ final class MoonlightStreamSession: ObservableObject {
                 self.actualVideoHeight = h
             }
         }
+        pipeline.onDecoderStallFlush = { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .streaming else { return }
+                let now = CACurrentMediaTime()
+                self.recentStallTimes.append(now)
+                self.recentStallTimes.removeAll { now - $0 > 18.0 }
+            }
+        }
+    }
+
+    func showAdaptiveNotice(_ message: String) {
+        adaptiveQualityNotice = message
+        noticeDismissTask?.cancel()
+        noticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.adaptiveQualityNotice = nil
+        }
     }
 
     func start(target: ActiveStreamTarget) {
         inputMode = target.inputMode
         currentIsMeshTunnel = target.isMeshTunnel
+        currentIsRelayRoute = target.isRelayRoute
+        autoQualityAdaptEnabled = target.autoAdaptQuality
         routeLabel = target.routeLabel
         sshHost = target.sshHost
         sshPort = target.sshPort
@@ -941,6 +1061,10 @@ final class MoonlightStreamSession: ObservableObject {
             bitrateKbps: target.bitrateKbps,
             codec: target.codec
         )
+
+        if let notice = target.initialAdaptNotice, !notice.isEmpty {
+            showAdaptiveNotice(notice)
+        }
 
         if target.enablePrivacyScreen && canSyncClipboard {
             Task { await setPrivacyScreen(enabled: true) }
@@ -975,6 +1099,15 @@ final class MoonlightStreamSession: ObservableObject {
         targetFPS = fps
         targetBitrateKbps = bitrateKbps
         targetCodec = codec
+
+        let now = CACurrentMediaTime()
+        streamStartedAt = now
+        lastAdaptiveStepAt = now
+        lastIdrRecoveryAt = 0
+        recentStallTimes.removeAll()
+        consecutiveHighRttSeconds = 0
+        consecutiveLowFpsSeconds = 0
+        consecutiveNoFrameSeconds = 0
 
         streamTitle = "\(hostAlias) · \(preferredAppTitle)"
         stats = StreamPerformanceStats(
@@ -1016,10 +1149,127 @@ final class MoonlightStreamSession: ObservableObject {
                     codec: codec
                 )
                 guard started, !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                self.startHealthWatchdog(generation: myGen)
             } catch {
                 guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.state = .disconnected(msg)
+            }
+        }
+    }
+
+    /// Independent 1-second watchdog that recovers frozen AVSampleBufferDisplayLayer frames
+    /// and automatically steps down resolution/FPS/bitrate under congestion (latency-first).
+    private func startHealthWatchdog(generation: UInt64) {
+        healthWatchdogTask?.cancel()
+        healthWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                guard let self, LimelightLifecycle.shared.isCurrent(generation: generation) else { break }
+                guard self.state == .streaming else { continue }
+
+                let now = CACurrentMediaTime()
+                let health = self.pipeline.healthSnapshot()
+
+                var rttVal: UInt32 = 0
+                var rttVar: UInt32 = 0
+                _ = LiGetEstimatedRttInfo(&rttVal, &rttVar)
+                if rttVal > 0 {
+                    self.stats.networkRttMs = Int(rttVal)
+                    self.stats.networkJitterMs = Int(rttVar)
+                }
+
+                // 1. Immediate decoder freeze recovery (flushes AVSampleBufferDisplayLayer + requests IDR)
+                if health.rendererNeedsFlush {
+                    if now - self.lastIdrRecoveryAt >= 1.5 {
+                        self.lastIdrRecoveryAt = now
+                        self.pipeline.forceFlushAndRequestIDR(reason: "Renderer flush required")
+                        self.stats.rendererStatus = "Recovering IDR…"
+                    }
+                    self.consecutiveNoFrameSeconds += 1
+                } else if health.secondsSinceLastFrame >= 2.2 {
+                    // Distinguish genuine stall/freeze from a static idle desktop:
+                    // - No initial frame decoded yet
+                    // - Elevated RTT (>= 80ms) or relay route
+                    // - Extended silence >= 4.5s (trigger a gentle IDR refresh, only count as congestion stall if RTT/relay)
+                    let likelyCongested = !health.hasReceivedAnyFrame || rttVal >= 80 || self.currentIsRelayRoute
+                    if likelyCongested || health.secondsSinceLastFrame >= 4.5 {
+                        if now - self.lastIdrRecoveryAt >= 2.5 {
+                            self.lastIdrRecoveryAt = now
+                            self.pipeline.forceFlushAndRequestIDR(reason: "Stall recovery")
+                            self.stats.rendererStatus = "Recovering IDR…"
+                        }
+                    }
+                    if likelyCongested {
+                        self.consecutiveNoFrameSeconds += 1
+                    } else {
+                        self.consecutiveNoFrameSeconds = 0
+                    }
+                } else {
+                    self.consecutiveNoFrameSeconds = 0
+                }
+
+                // 2. Latency-first automatic quality step-down under sustained congestion/stalls
+                guard self.autoQualityAdaptEnabled else { continue }
+                guard now - self.streamStartedAt >= 6.0, now - self.lastAdaptiveStepAt >= 15.0 else { continue }
+
+                self.recentStallTimes.removeAll { now - $0 > 18.0 }
+
+                let highRtt = rttVal >= 115 || (rttVal >= 85 && rttVar >= 35)
+                self.consecutiveHighRttSeconds = highRtt ? (self.consecutiveHighRttSeconds + 1) : 0
+
+                let activeLoadMbps = max(0.7, Double(self.targetBitrateKbps) / 1000.0 * 0.25)
+                let lowFpsUnderLoad = health.hasReceivedAnyFrame
+                    && self.stats.fps > 0
+                    && self.stats.fps < max(12, self.targetFPS * 45 / 100)
+                    && self.stats.bitrateMbps >= activeLoadMbps
+                self.consecutiveLowFpsSeconds = lowFpsUnderLoad ? (self.consecutiveLowFpsSeconds + 1) : 0
+
+                let downgradeReason: String? = {
+                    if self.recentStallTimes.count >= 2 || self.consecutiveNoFrameSeconds >= 5 {
+                        return L("frame stall", "画面卡顿")
+                    }
+                    if self.consecutiveHighRttSeconds >= 4 {
+                        return L("RTT \(rttVal)ms", "高延迟 \(rttVal)ms")
+                    }
+                    if self.consecutiveLowFpsSeconds >= 4 {
+                        return L("\(self.stats.fps) FPS drop", "帧率骤降")
+                    }
+                    return nil
+                }()
+
+                if let reason = downgradeReason,
+                   let next = StreamQualityMath.nextLowerLatencyStep(
+                       width: self.targetWidth,
+                       height: self.targetHeight,
+                       fps: self.targetFPS,
+                       bitrateKbps: self.targetBitrateKbps
+                   ) {
+                    self.lastAdaptiveStepAt = now
+                    self.recentStallTimes.removeAll()
+                    self.consecutiveHighRttSeconds = 0
+                    self.consecutiveLowFpsSeconds = 0
+                    self.consecutiveNoFrameSeconds = 0
+                    self.showAdaptiveNotice(
+                        L(
+                            "Latency-first (\(reason)): adapted to \(next.shortLabel)",
+                            "延迟优先（\(reason)）：自动降画质为 \(next.shortLabel)"
+                        )
+                    )
+                    self.start(
+                        hostAlias: self.currentHostAlias,
+                        address: self.currentAddress,
+                        httpPort: self.currentHTTPPort,
+                        preferredAppTitle: self.currentAppTitle,
+                        width: next.width,
+                        height: next.height,
+                        fps: next.fps,
+                        bitrateKbps: next.bitrateKbps,
+                        codec: self.targetCodec
+                    )
+                    break
+                }
             }
         }
     }
@@ -1077,6 +1327,8 @@ final class MoonlightStreamSession: ObservableObject {
         LimelightLifecycle.shared.interruptAndDisableInput()
         launchTask?.cancel()
         launchTask = nil
+        healthWatchdogTask?.cancel()
+        healthWatchdogTask = nil
         clipboardPollTask?.cancel()
         clipboardPollTask = nil
 

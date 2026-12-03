@@ -72,6 +72,33 @@ enum StreamInputMode: String, CaseIterable, Identifiable, Codable, Sendable {
     var id: String { rawValue }
 }
 
+struct StreamQualityProfile: Equatable, Sendable {
+    let width: Int
+    let height: Int
+    let fps: Int
+    let bitrateKbps: Int
+    let wasAdapted: Bool
+    let reason: String?
+
+    var shortLabel: String {
+        let hLabel: String
+        switch height {
+        case 2160...: hLabel = "4K"
+        case 1400..<2160: hLabel = "1440p"
+        case 1000..<1400: hLabel = "1080p"
+        case 700..<1000: hLabel = "720p"
+        default: hLabel = "\(width)×\(height)"
+        }
+        let mbpsStr: String
+        if bitrateKbps % 1000 == 0 {
+            mbpsStr = "\(bitrateKbps / 1000) Mbps"
+        } else {
+            mbpsStr = String(format: "%.1f Mbps", Double(bitrateKbps) / 1000.0)
+        }
+        return "\(hLabel) \(fps)Hz · \(mbpsStr)"
+    }
+}
+
 enum StreamQualityMath {
     static func recommendedBitrateKbps(width: Int, height: Int, fps: Int) -> Int {
         let clampedW = max(640, width)
@@ -82,6 +109,167 @@ enum StreamQualityMath {
         let raw = 20_000.0 * pow(pixelRatio, 0.72) * pow(fpsRatio, 0.75)
         let rounded = Int((raw / 2_000.0).rounded()) * 2_000
         return min(max(rounded, 4_000), 120_000)
+    }
+
+    /// Latency-first initial stream profile matching desktop commit c6f6476 / bc6fe6e.
+    /// Caps resolution, FPS, and bitrate to prevent EasyTier userspace smoltcp & relay buffer bloat
+    /// so iOS/iPadOS streams stay fluid and never freeze solid.
+    static func latencyFirstProfile(
+        requestedWidth: Int,
+        requestedHeight: Int,
+        requestedFPS: Int,
+        requestedBitrateKbps: Int,
+        isMeshTunnel: Bool,
+        latencyFirst: Bool,
+        peer: MeshPeerTransport?
+    ) -> StreamQualityProfile {
+        guard isMeshTunnel, latencyFirst else {
+            return StreamQualityProfile(
+                width: requestedWidth,
+                height: requestedHeight,
+                fps: requestedFPS,
+                bitrateKbps: requestedBitrateKbps,
+                wasAdapted: false,
+                reason: nil
+            )
+        }
+
+        var w = requestedWidth
+        var h = requestedHeight
+        var fps = requestedFPS
+        var capKbps = requestedBitrateKbps
+        var reason: String? = nil
+
+        func clampResolution(maxW: Int, maxH: Int) {
+            if w > maxW || h > maxH {
+                let scale = min(Double(maxW) / Double(max(1, w)), Double(maxH) / Double(max(1, h)))
+                w = max(1280, (Int((Double(w) * scale).rounded()) / 16) * 16)
+                h = max(720, (Int((Double(h) * scale).rounded()) / 16) * 16)
+            }
+        }
+
+        if let peer {
+            let lat = peer.latencyMs
+            let loss = peer.lossRate
+            if peer.isTCPRelay {
+                clampResolution(maxW: 1280, maxH: 720)
+                fps = min(fps, 30)
+                capKbps = min(capKbps, 4_500)
+                reason = "TCP Relay"
+            } else if peer.isRelay {
+                if lat >= 90 || loss >= 0.03 {
+                    clampResolution(maxW: 1280, maxH: 720)
+                    fps = min(fps, 30)
+                    capKbps = min(capKbps, 4_500)
+                } else {
+                    clampResolution(maxW: 1920, maxH: 1080)
+                    fps = min(fps, 30)
+                    capKbps = min(capKbps, 6_000)
+                }
+                reason = "UDP Relay"
+            } else {
+                // Direct P2P over EasyTier userspace smoltcp
+                if lat >= 100 || loss >= 0.05 {
+                    clampResolution(maxW: 1280, maxH: 720)
+                    fps = min(fps, 30)
+                    capKbps = min(capKbps, 6_000)
+                    reason = "High-RTT P2P"
+                } else if lat >= 55 || loss >= 0.02 {
+                    clampResolution(maxW: 1920, maxH: 1080)
+                    fps = min(fps, 60)
+                    capKbps = min(capKbps, 10_000)
+                    reason = "WAN P2P"
+                } else if lat >= 20 {
+                    clampResolution(maxW: 1920, maxH: 1080)
+                    fps = min(fps, 60)
+                    capKbps = min(capKbps, 14_000)
+                    reason = "Mesh P2P"
+                } else {
+                    // Fast LAN/Metro P2P via userspace smoltcp — cap to avoid socket buffer stalls
+                    clampResolution(maxW: 2560, maxH: 1440)
+                    fps = min(fps, 60)
+                    capKbps = min(capKbps, 20_000)
+                    reason = "Fast Mesh P2P"
+                }
+            }
+        } else {
+            // Peer telemetry not settled yet — start conservative for zero-freeze startup
+            clampResolution(maxW: 1920, maxH: 1080)
+            fps = min(fps, 60)
+            capKbps = min(capKbps, 10_000)
+            reason = "Mesh"
+        }
+
+        // Keep bitrate aligned with clamped resolution & FPS
+        let recForClamped = recommendedBitrateKbps(width: w, height: h, fps: fps)
+        let finalBitrate = max(1_500, min(capKbps, recForClamped))
+        let changed = (w != requestedWidth || h != requestedHeight || fps != requestedFPS || finalBitrate < requestedBitrateKbps)
+        return StreamQualityProfile(
+            width: w,
+            height: h,
+            fps: fps,
+            bitrateKbps: finalBitrate,
+            wasAdapted: changed,
+            reason: changed ? reason : nil
+        )
+    }
+
+    /// Runtime latency-first step-down ladder when live RTT spikes, FPS collapses under load,
+    /// or repeated decoder stalls occur. Preserves aspect ratio cleanly when stepping down.
+    static func nextLowerLatencyStep(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int
+    ) -> StreamQualityProfile? {
+        struct Rung {
+            let maxW: Int
+            let maxH: Int
+            let fps: Int
+            let bitrateKbps: Int
+        }
+        let ladder: [Rung] = [
+            Rung(maxW: 2560, maxH: 1440, fps: 60, bitrateKbps: 16_000),
+            Rung(maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 12_000),
+            Rung(maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 8_000),
+            Rung(maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 6_000),
+            Rung(maxW: 1280, maxH: 720,  fps: 30, bitrateKbps: 4_000),
+            Rung(maxW: 1280, maxH: 720,  fps: 30, bitrateKbps: 2_500),
+            Rung(maxW: 1280, maxH: 720,  fps: 30, bitrateKbps: 1_500),
+        ]
+
+        let curPixels = width * height
+        for rung in ladder {
+            var nextW = width
+            var nextH = height
+            if nextW > rung.maxW || nextH > rung.maxH {
+                let scale = min(Double(rung.maxW) / Double(max(1, width)), Double(rung.maxH) / Double(max(1, height)))
+                nextW = max(1280, (Int((Double(width) * scale).rounded()) / 16) * 16)
+                nextH = max(720, (Int((Double(height) * scale).rounded()) / 16) * 16)
+            }
+            let nextFPS = min(fps, rung.fps)
+            let nextBitrate = min(bitrateKbps, rung.bitrateKbps)
+            let nextPixels = nextW * nextH
+
+            let meaningfulBitrateDrop = nextBitrate <= Int(Double(bitrateKbps) * 0.80)
+            let lowerResolution = nextPixels < curPixels
+            let lowerFPS = nextFPS < fps
+
+            if meaningfulBitrateDrop || (lowerResolution && nextBitrate <= bitrateKbps) || (lowerFPS && nextBitrate <= bitrateKbps) {
+                if nextW == width && nextH == height && nextFPS == fps && nextBitrate == bitrateKbps {
+                    continue
+                }
+                return StreamQualityProfile(
+                    width: nextW,
+                    height: nextH,
+                    fps: nextFPS,
+                    bitrateKbps: max(1_500, nextBitrate),
+                    wasAdapted: true,
+                    reason: "Auto Latency-First"
+                )
+            }
+        }
+        return nil
     }
 }
 
@@ -546,6 +734,10 @@ struct HostProbeSnapshot: Equatable, Sendable {
     var sshActivePort: Int?
     var sshReachable: Bool = false
     var sunshineReachable: Bool = false
+    var fileAgentReachable: Bool = false
+    var fileAgentAddress: String?
+    var fileAgentPort: Int?
+    var peerHomeDirectory: String?
     var isMeshTunnel: Bool = false
     var probeHttpPort: Int?
     var probeHttpsPort: Int?
@@ -570,6 +762,9 @@ struct ActiveStreamTarget: Identifiable, Sendable {
     let codec: StreamCodecPreference
     let inputMode: StreamInputMode
     let isMeshTunnel: Bool
+    let isRelayRoute: Bool
+    let autoAdaptQuality: Bool
+    let initialAdaptNotice: String?
     let routeLabel: String
     let enablePrivacyScreen: Bool
     let sshHost: String
