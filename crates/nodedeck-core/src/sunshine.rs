@@ -117,6 +117,16 @@ pub fn write_host_conf(conf_dir: &Path, conf_path: &Path, patch: &HostConfPatch)
     fs::write(conf_path, rendered)
 }
 
+fn expand_home_path(p: &str) -> PathBuf {
+    let trimmed = p.trim();
+    if let Some(rest) = trimmed.strip_prefix("$HOME/").or_else(|| trimmed.strip_prefix("~/")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 /// Resolves the active `file_state` JSON path from `host.conf` (checking `~/.config/nodedeck/host.conf`
 /// first, then `~/.config/nodedeck/host/host.conf`).
 pub fn resolve_state_file_path(conf_dir: &Path) -> PathBuf {
@@ -126,7 +136,7 @@ pub fn resolve_state_file_path(conf_dir: &Path) -> PathBuf {
                 let cfg = parse_host_conf(&txt);
                 if let Some(state_str) = cfg.get("file_state") {
                     if !state_str.is_empty() && !is_corrupted_shell_path(state_str) {
-                        return PathBuf::from(state_str);
+                        return expand_home_path(state_str);
                     }
                 }
             }

@@ -43,8 +43,8 @@
 
   --radius-card: 8px;
   --radius-ctl: 7px;
-  --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  --mono: "Cascadia Code", "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Ubuntu", "Cantarell", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: "Cascadia Code", "SF Mono", "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", Consolas, monospace;
 }
 
 * { box-sizing: border-box; }
@@ -795,15 +795,18 @@ function renderSidebar() {
     mb.textContent = 'Local';
   }
 
-  // Local Host / Full Windows Capabilities Quick Bar
+  // Local Host / Full Capabilities Quick Bar
   const lhObj = S.local_host || {};
   const lhFull = !!lhObj.full_ready;
   const lhRun = !!lhObj.running;
+  const isLin = isLinuxHost();
   document.getElementById('lhQuickDot').className = `dot lg ${lhFull ? 'on' : (lhRun ? 'warn' : 'idle')}`;
   document.getElementById('icoLocalHost').style.color = lhFull ? 'var(--online)' : 'var(--accent)';
   document.getElementById('lhQuickLabel').textContent = lhFull
     ? (lang()==='zh' ? '全功能就绪 · SSH + 桌面' : 'Full Host · Ready')
-    : (lang()==='zh' ? '⚡ 激活 Windows 全功能' : '⚡ Enable Full Features');
+    : (isLin
+        ? (lang()==='zh' ? '⚡ 同步 Linux 本机全功能' : '⚡ Setup Linux Full Host')
+        : (lang()==='zh' ? '⚡ 激活 Windows 全功能' : '⚡ Enable Full Features'));
 
   // Refresh interval footer label
   const sec = Number(S.settings?.refresh_interval_secs ?? 30);
@@ -879,14 +882,22 @@ function renderSidebar() {
   });
 }
 
+function isLinuxHost() {
+  return (S?.host_platform || '').toLowerCase() === 'linux';
+}
+function hostOsLabel() {
+  return isLinuxHost() ? 'Linux' : 'Windows';
+}
+
 function getHostCaps(host, p) {
-  const acctDev = S?.account?.device || {};
+  const myVip = (S?.mesh?.virtual_ip || '').toLowerCase();
+  const hVip = (host.virtual_ip || '').toLowerCase();
+  const hHost = (host.hostname || '').toLowerCase();
   const isSelf = !!(p?.is_current_device)
-    || (!!acctDev.device_id && host.device_id === acctDev.device_id)
-    || (!!acctDev.virtual_ip && !!host.virtual_ip && host.virtual_ip.toLowerCase() === acctDev.virtual_ip.toLowerCase());
+    || (!!myVip && (hVip === myVip || hHost === myVip));
   const rawPlat = (host.platform || p?.metrics?.os_name || '').toLowerCase();
   let platform = 'unknown';
-  if (isSelf) platform = 'windows';
+  if (isSelf) platform = isLinuxHost() ? 'linux' : 'windows';
   else if (rawPlat.includes('win')) platform = 'windows';
   else if (rawPlat.includes('mac') || rawPlat.includes('darwin')) platform = 'macos';
   else if (rawPlat.includes('ios') || rawPlat.includes('ipad') || rawPlat.includes('iphone')) platform = 'ios';
@@ -1010,13 +1021,17 @@ function renderMain() {
 
   if (caps.isSelf) {
     const lh = S.local_host || {};
+    const osLbl = hostOsLabel();
+    const isLin = isLinuxHost();
     html += `<div class="card card-pad">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
-          <div style="font-size:15px;font-weight:600;margin-bottom:4px;">${lang()==='zh'?'当前设备（本机 Windows）':'Current Device (This Windows PC)'}</div>
+          <div style="font-size:15px;font-weight:600;margin-bottom:4px;">${lang()==='zh'?`当前设备（本机 ${osLbl}）`:`Current Device (This ${osLbl} Host)`}</div>
           <div class="muted" style="font-size:12.5px;line-height:1.5;">${lh.full_ready
-            ? (lang()==='zh'?'OpenSSH、免密公钥、防火墙与远程桌面被控端均已就绪，其他端可完整使用终端、监控、文件与远程桌面。':'OpenSSH, SSH keys, Firewall, and Remote Desktop host are all active — full capabilities enabled.')
-            : (lang()==='zh'?'一键激活 OpenSSH Server、同步账号免密公钥、放行防火墙并启动远程桌面被控端，让其他端获得完整控制能力。':'One-click enable OpenSSH Server, sync account SSH keys, open Firewall, and start Remote Desktop host.')}</div>
+            ? (lang()==='zh'?'OpenSSH、免密公钥与远程桌面被控端均已就绪，其他端可完整使用终端、监控、文件与远程桌面。':'OpenSSH, SSH keys, and Remote Desktop host are all active — full capabilities enabled.')
+            : (isLin
+                ? (lang()==='zh'?'一键同步账号免密公钥、配对证书并启动本机 nodedeck-host 远程桌面与 EasyTier 组网服务。':'One-click sync account SSH keys & certs, and start local nodedeck-host Remote Desktop + EasyTier Mesh.')
+                : (lang()==='zh'?'一键激活 OpenSSH Server、同步账号免密公钥、放行防火墙并启动远程桌面被控端，让其他端获得完整控制能力。':'One-click enable OpenSSH Server, sync account SSH keys, open Firewall, and start Remote Desktop host.'))}</div>
         </div>
         <div style="display:flex;gap:8px;">
           <button class="btn prominent" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow()">${ICO.bolt} ${busyActions['activate_full'] ? (lang()==='zh'?'激活中…':'Activating…') : (lh.full_ready ? (lang()==='zh'?'重新同步全功能':'Re-sync Full Host') : (lang()==='zh'?'一键激活全功能':'Activate Full Features'))}</button>
@@ -1332,7 +1347,10 @@ function renderRemoteTab(host, p, fwds, caps) {
           <label style="display:inline-flex;align-items:center;gap:6px;">
             <span class="muted">${t('hwaccel')}</span>
             <select onchange="updateHostPref('${esc(host.id)}',{hwaccel:this.value})">
-              ${[['auto','Auto (D3D11VA/DXVA2/CUDA)'],['d3d11va','D3D11VA'],['dxva2','DXVA2'],['cuda','CUDA'],['none','Software']].map(([v,l]) => `<option value="${v}" ${host.hwaccel===v?'selected':''}>${l}</option>`).join('')}
+              ${(isLinuxHost()
+                ? [['auto','Auto (VAAPI/NVDEC)'],['vaapi','VAAPI (Intel/AMD)'],['cuda','NVDEC (CUDA)'],['none','Software']]
+                : [['auto','Auto (D3D11VA/DXVA2/CUDA)'],['d3d11va','D3D11VA'],['dxva2','DXVA2'],['cuda','CUDA'],['none','Software']]
+              ).map(([v,l]) => `<option value="${v}" ${host.hwaccel===v?'selected':''}>${l}</option>`).join('')}
             </select>
           </label>
           <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -1404,7 +1422,7 @@ function renderWorkspaceTab(host, p) {
         </div>
         <div style="display:flex;gap:6px;">
           <button class="btn sm" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
-          <button class="btn sm" onclick="openSmbNow('${esc(addr)}')">${ICO.folder} SMB (\\\\${esc(addr)})</button>
+          <button class="btn sm" onclick="openSmbNow('${esc(addr)}','${esc(host.ssh_user||'')}')">${ICO.folder} ${isLinuxHost() ? `SFTP (${esc(addr)})` : `SMB (\\\\${esc(addr)})`}</button>
         </div>
       </div>
       <div class="card card-pad">
@@ -1535,7 +1553,12 @@ async function openVscodeNow(hostId, pathOverride = null) {
   catch (e) { showBanner(e.message, 'err'); }
 }
 function openUrl(url) { api('/api/ops/open_url', { url }).catch(()=>{}); }
-function openSmbNow(addr) { api('/api/ops/explorer', { path: `\\\\${addr}` }).catch(()=>{}); }
+function openSmbNow(addr, sshUser = '') {
+  const target = isLinuxHost()
+    ? `sftp://${sshUser ? sshUser + '@' : ''}${addr}`
+    : `\\\\${addr}`;
+  api('/api/ops/explorer', { path: target }).catch(()=>{});
+}
 async function toggleForward(id) {
   try { await api('/api/forwards/toggle', { id }); renderMain(); }
   catch (e) { showBanner(e.message, 'err'); }
@@ -1777,21 +1800,28 @@ async function saveEncoderNow(hostId) {
 function openLocalHostModal() {
   const lh = S.local_host || {};
   const isZh = lang() === 'zh';
+  const isLin = isLinuxHost();
+  const osLbl = hostOsLabel();
   const busyAct = !!busyActions['activate_full'];
+  const encList = isLin
+    ? [['auto','自动 (auto)'],['nvenc','NVIDIA NVENC'],['vaapi','VAAPI (Intel/AMD)'],['software','CPU 软编']]
+    : [['auto','自动 (auto)'],['nvenc','NVIDIA NVENC'],['amdvce','AMD AMF'],['quicksync','Intel QuickSync'],['software','CPU 软编']];
   openModal(`
-    <div class="modal-hdr"><span>${isZh ? '本机 Windows 全功能被控端' : 'Local Windows Full Host'}</span><button onclick="closeModal()">×</button></div>
+    <div class="modal-hdr"><span>${isZh ? `本机 ${osLbl} 全功能被控端` : `Local ${osLbl} Full Host`}</span><button onclick="closeModal()">×</button></div>
     <div class="card card-pad" style="margin-bottom:12px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
         <div>
-          <div style="font-weight:600;font-size:13.5px;">${lh.full_ready ? (isZh ? '✓ Windows 全功能已就绪' : '✓ Full Windows Capabilities Ready') : (isZh ? '激活 Windows 全功能（告别残血模式）' : 'Activate Full Windows Capabilities')}</div>
-          <div class="muted" style="font-size:11.5px;margin-top:2px;">${isZh ? '自动安装并启动 OpenSSH Server、同步账号免密公钥（含管理员 ACL）、配置防火墙并启动远程桌面服务。' : 'Installs & starts OpenSSH Server, syncs account SSH keys (with Admin ACL), opens Firewall, and starts Remote Desktop.'}</div>
+          <div style="font-weight:600;font-size:13.5px;">${lh.full_ready ? (isZh ? `✓ ${osLbl} 全功能已就绪` : `✓ Full ${osLbl} Capabilities Ready`) : (isZh ? `激活 ${osLbl} 全功能` : `Activate Full ${osLbl} Capabilities`)}</div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px;">${isLin
+            ? (isZh ? '自动同步账号免密公钥与配对证书，启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。' : 'Syncs account SSH keys & client certs, and starts local nodedeck-host Remote Desktop & EasyTier Mesh daemon.')
+            : (isZh ? '自动安装并启动 OpenSSH Server、同步账号免密公钥（含管理员 ACL）、配置防火墙并启动远程桌面服务。' : 'Installs & starts OpenSSH Server, syncs account SSH keys (with Admin ACL), opens Firewall, and starts Remote Desktop.')}</div>
         </div>
         <button class="btn prominent" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow()">
           ${ICO.bolt} ${busyAct ? (isZh ? '正在激活…' : 'Activating…') : (lh.full_ready ? (isZh ? '重新同步' : 'Re-sync') : (isZh ? '一键激活全功能' : 'Activate Full'))}
         </button>
       </div>
       <div style="border-top:1px solid var(--border);padding-top:8px;">
-        <div class="form-row"><span>1. OpenSSH Server (TCP 22 · ${esc(lh.ssh_user || 'Windows')})</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'已安装未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
+        <div class="form-row"><span>1. OpenSSH Server (TCP 22 · ${esc(lh.ssh_user || osLbl)})</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'已安装未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
         <div class="form-row"><span>2. ${isZh?'账号免密公钥同步 (authorized_keys)':'Account SSH Keys Synced'}</span><span class="capsule compact ${(lh.ssh_keys_synced||0)>0?'online':'relay'}">${lh.ssh_keys_synced || 0} ${isZh?'个公钥':'keys'}</span></div>
         <div class="form-row"><span>3. ${isZh?'本机远程桌面主机 (Sunshine)':'Local Remote Desktop Host'}</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')} · ${lh.paired_clients_count || 0} ${isZh?'证书':'certs'}</span></div>
         <div class="form-row"><span>4. ${isZh?'EasyTier 虚拟网卡组网':'EasyTier Virtual Mesh'}</span><span class="capsule compact ${lh.mesh_running?'online':'relay'}">${lh.mesh_running ? (isZh?'运行中':'Running') : (isZh?'未启动':'Stopped')}</span></div>
@@ -1799,7 +1829,7 @@ function openLocalHostModal() {
     </div>
     <div class="field"><label>${isZh?'本机硬件编码器':'Hardware Encoder'}</label>
       <select id="lhEnc">
-        ${[['auto','自动 (auto)'],['nvenc','NVIDIA NVENC'],['amdvce','AMD AMF'],['quicksync','Intel QuickSync'],['software','CPU 软编']].map(([v,l]) => `<option value="${v}" ${lh.encoder===v?'selected':''}>${l}</option>`).join('')}
+        ${encList.map(([v,l]) => `<option value="${v}" ${lh.encoder===v?'selected':''}>${l}</option>`).join('')}
       </select>
     </div>
     <div class="field"><label>${isZh?'远程桌面监听端口':'Remote Desktop Port'}</label><input class="input mono" id="lhPort" type="number" value="${lh.port || 47989}" /></div>
@@ -1827,8 +1857,9 @@ async function activateFullWindowsNow() {
     if (!document.getElementById('modalBackdrop').classList.contains('hidden')) openLocalHostModal();
     const lh = S.local_host || {};
     const errs = res?.detail?.script?.errors || [];
+    const osLbl = hostOsLabel();
     if (lh.full_ready) {
-      showBanner(lang()==='zh' ? '✓ Windows 全功能已激活（OpenSSH + 免密公钥 + 防火墙 + 远程桌面全部就绪）！' : '✓ Full Windows capabilities activated (OpenSSH + SSH keys + Firewall + Remote Desktop ready)!', 'ok');
+      showBanner(lang()==='zh' ? `✓ ${osLbl} 全功能已激活（OpenSSH + 免密公钥 + 远程桌面全部就绪）！` : `✓ Full ${osLbl} capabilities activated (OpenSSH + SSH keys + Remote Desktop ready)!`, 'ok');
     } else if (errs.length > 0) {
       showBanner((lang()==='zh' ? '部分步骤需要处理：' : 'Partial activation: ') + errs.join('; '), 'err');
     } else {
@@ -1847,7 +1878,7 @@ async function localHostAction(act) {
   try {
     await api(act === 'start' ? '/api/local_host/start' : '/api/local_host/stop', { restart: false });
     renderSidebar(); openLocalHostModal();
-    showBanner(act === 'start' ? '本机 Windows 被控端已启动。' : '本机被控端已停止。', 'ok');
+    showBanner(act === 'start' ? `本机 ${hostOsLabel()} 被控端已启动。` : '本机被控端已停止。', 'ok');
   } catch (e) { document.getElementById('lhErr').textContent = e.message; }
 }
 async function localHostSave() {
@@ -1976,7 +2007,7 @@ function openArchitectureModal() {
     <div style="line-height:1.65;color:var(--secondary);font-size:12.5px;">
       <p><strong style="color:var(--text);">本地优先、零遥测架构</strong>：NodeDeck 将所有主机配置、RSA-2048 客户端证书、被控端配置保存在本机目录：</p>
       <div class="card card-pad mono" style="font-size:11px;margin:8px 0 12px;color:var(--text);">${esc(S.state_dir)}</div>
-      <p><strong style="color:var(--text);">原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>nodedeck-stream.exe</code> 承载（Moonlight 协议栈 + FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染 + Opus 48kHz 音频），不经由网页渲染视频。</p>
+      <p><strong style="color:var(--text);">原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>${isLinuxHost() ? 'nodedeck-stream' : 'nodedeck-stream.exe'}</code> 承载（Moonlight 协议栈 + ${isLinuxHost() ? 'FFmpeg VAAPI/NVDEC 硬解 + SDL2 硬件渲染' : 'FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染'} + Opus 48kHz 音频），不经由网页渲染视频。</p>
       <p><strong style="color:var(--text);">端到端加密</strong>：组网层通过 EasyTier 加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板同步仅经由你本机 SSH 通道直达目标主机。</p>
       <p style="font-size:11.5px;">开源组件：NodeDeck（MIT）、moonlight-common-c（GPL-3.0）、Sunshine（GPL-3.0）、EasyTier（LGPL-3.0）、FFmpeg、SDL2、Opus、OpenSSL。</p>
     </div>

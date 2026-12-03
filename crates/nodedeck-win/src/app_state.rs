@@ -226,6 +226,7 @@ pub struct MeshOverview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullStatePayload {
+    pub host_platform: String,
     pub hosts: Vec<HostRecord>,
     pub probes: HashMap<String, HostProbeSnapshot>,
     pub mesh: MeshOverview,
@@ -267,6 +268,16 @@ impl AppState {
 
         let account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
             .ok()
+            .or_else(|| {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    fs::read_to_string("/etc/nodedeck/account.json").ok()
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    None
+                }
+            })
             .and_then(|s| AccountSession::parse_compat_json(&s).ok());
 
         let mut hosts: Vec<HostRecord> = fs::read_to_string(state_dir.join("hosts.json"))
@@ -279,8 +290,9 @@ impl AppState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        // Merge hosts from ~/.ssh/config
+        // Merge hosts from ~/.ssh/config and legacy Linux sunshine-hosts.json
         merge_ssh_config_hosts(&mut hosts);
+        merge_legacy_sunshine_hosts(&state_dir, &mut hosts);
         if let Some(ref acct) = account {
             merge_account_devices(&mut hosts, acct);
         }
@@ -382,6 +394,7 @@ impl AppState {
         };
 
         FullStatePayload {
+            host_platform: current_platform_name().to_string(),
             hosts,
             probes,
             mesh,
@@ -411,7 +424,23 @@ impl AppState {
         if self.is_mesh_daemon_running() {
             return;
         }
-        let Some(bin) = resolve_sibling_exe("nodedeck-mesh-daemon.exe") else {
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            if std::process::Command::new("systemctl")
+                .args(["--user", "enable", "--now", "nodedeck-mesh.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+
+        let Some(bin) = resolve_mesh_daemon_exe() else {
             return;
         };
 
@@ -447,13 +476,46 @@ impl AppState {
     }
 
     pub fn is_mesh_daemon_running(&self) -> bool {
-        if let Some(cli) = resolve_sibling_exe("easytier-cli.exe") {
-            if !fetch_live_peer_transports(&cli).is_empty() {
+        let paths = default_platform_paths();
+        let cli = resolve_sibling_exe(if cfg!(target_os = "windows") { "easytier-cli.exe" } else { "easytier-cli" })
+            .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
+        if let Some(cli_path) = cli {
+            if !fetch_live_peer_transports(&cli_path).is_empty() {
                 return true;
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        {
+            for args in [
+                &["--user", "is-active", "--quiet", "nodedeck-mesh.service"][..],
+                &["is-active", "--quiet", "nodedeck-mesh.service"][..],
+            ] {
+                if std::process::Command::new("systemctl")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
         let guard = self.mesh_daemon_pid.lock().unwrap();
-        guard.is_some()
+        if let Some(pid) = *guard {
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Path::new(&format!("/proc/{pid}")).exists();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = pid;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn stop_mesh_daemon(&self) {
@@ -474,13 +536,17 @@ impl AppState {
                 }
             }
             #[cfg(not(target_os = "windows"))]
-            let _ = pid;
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
         }
     }
 
     pub fn refresh_mesh_peers(&self) {
         let paths = default_platform_paths();
-        let cli = resolve_sibling_exe("easytier-cli.exe")
+        let cli = resolve_sibling_exe(if cfg!(target_os = "windows") { "easytier-cli.exe" } else { "easytier-cli" })
             .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
         if let Some(cli_path) = cli {
             let peers = fetch_live_peer_transports(&cli_path);
@@ -616,6 +682,15 @@ impl AppState {
         *self.mesh_peers.lock().unwrap() = Vec::new();
         self.save_account();
         self.stop_mesh_daemon();
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "nodedeck-mesh.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     pub async fn wake_remote_host(&self, host_id: &str) -> Result<String> {
@@ -665,10 +740,10 @@ impl AppState {
         Ok("Wake signal sent.".to_string())
     }
 
-    // ---- Local Windows Host (`host/sunshine.exe`) ----
+    // ---- Local Host (`host/sunshine.exe` on Windows, `/opt/nodedeck/host/bin/nodedeck-host` on Linux) ----
 
     pub fn inspect_local_host(&self) -> LocalHostStatus {
-        let bin = resolve_windows_host_exe();
+        let bin = resolve_local_host_exe();
         let conf_path = self.state_dir.join("host.conf");
         let cfg = fs::read_to_string(&conf_path)
             .map(|s| parse_host_conf(&s))
@@ -715,8 +790,12 @@ impl AppState {
             })
             .unwrap_or(0);
 
+        #[cfg(target_os = "windows")]
         let ssh_installed = Path::new(r"C:\Windows\System32\OpenSSH\sshd.exe").exists()
             || Path::new(r"C:\Program Files\OpenSSH\sshd.exe").exists();
+        #[cfg(not(target_os = "windows"))]
+        let ssh_installed = Path::new("/usr/sbin/sshd").exists() || Path::new("/usr/bin/sshd").exists();
+
         let ssh_running = TcpStream::connect_timeout(
             &std::net::SocketAddr::from(([127, 0, 0, 1], 22)),
             Duration::from_millis(160),
@@ -790,6 +869,73 @@ impl AppState {
             }
         }
 
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut steps: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            if let Some(home) = dirs::home_dir() {
+                let ssh_dir = home.join(".ssh");
+                let _ = fs::create_dir_all(&ssh_dir);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+                }
+                let auth_file = ssh_dir.join("authorized_keys");
+                let mut existing: Vec<String> = fs::read_to_string(&auth_file)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let mut added = 0usize;
+                for k in &key_lines {
+                    if !existing.iter().any(|x| x == k) {
+                        existing.push(k.clone());
+                        added += 1;
+                    }
+                }
+                if !existing.is_empty() {
+                    if let Err(e) = fs::write(&auth_file, existing.join("\n") + "\n") {
+                        errors.push(format!("authorized_keys write failed: {e}"));
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600));
+                        }
+                        steps.push(format!("Synced {added} new SSH key(s) ({} total)", existing.len()));
+                    }
+                }
+            }
+            if let Some(acct) = self.account.lock().unwrap().clone() {
+                self.sync_local_host_certs_from_account(&acct);
+                steps.push(format!("Synced {} Sunshine client cert(s)", acct.client_certs.len()));
+            }
+            let mut host_err: Option<String> = None;
+            if !self.inspect_local_host().running {
+                if let Err(e) = self.start_local_host(false) {
+                    host_err = Some(e.to_string());
+                    errors.push(format!("Local host start: {e}"));
+                } else {
+                    steps.push("Started local nodedeck-host Remote Desktop service".into());
+                }
+            }
+            self.ensure_mesh_daemon_running();
+            let _ = self.sync_account_now().await;
+            let lh = self.inspect_local_host();
+            if !lh.ssh_running {
+                errors.push("OpenSSH server (sshd) is not listening on TCP 22 — run: sudo apt install -y openssh-server && sudo systemctl enable --now ssh".into());
+            }
+            return Ok(serde_json::json!({
+                "local_host": lh,
+                "script": { "ok": lh.full_ready, "ssh_running": lh.ssh_running, "steps": steps, "errors": errors },
+                "host_error": host_err,
+            }));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
         let keys_stage = self.state_dir.join("authorized_keys_stage.txt");
         let ps1_path = self.state_dir.join("activate-full-host.ps1");
         let res_path = self.state_dir.join("activate-full-result.json");
@@ -909,7 +1055,7 @@ $out = @{{
         );
         fs::write(&ps1_path, ps_script)?;
 
-        // 3. Run elevated PowerShell script and wait cleanly for completion
+        // 3. (Windows) Run elevated PowerShell script and wait cleanly for completion
         let ps1_clone = ps1_path.clone();
         let elevated_ok = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(target_os = "windows")]
@@ -970,6 +1116,7 @@ $out = @{{
             "script": script_json,
             "host_error": host_err,
         }))
+        }
     }
 
     pub fn save_local_host_config(&self, encoder: &str, port: u16, restart_if_running: bool) -> Result<LocalHostStatus> {
@@ -991,14 +1138,42 @@ $out = @{{
     }
 
     pub fn start_local_host(&self, restart: bool) -> Result<LocalHostStatus> {
-        let Some(bin) = resolve_windows_host_exe() else {
-            bail!("Bundled Windows host binary (host\\sunshine.exe) not found.");
+        let Some(bin) = resolve_local_host_exe() else {
+            bail!(if cfg!(target_os = "windows") {
+                "Bundled Windows host binary (host\\sunshine.exe) not found."
+            } else {
+                "Bundled Linux host binary (/opt/nodedeck/host/bin/nodedeck-host) not found."
+            });
         };
         let conf_path = self.state_dir.join("host.conf");
         write_host_conf(&self.state_dir, &conf_path, &HostConfPatch::default())?;
         if let Some(acct) = self.account.lock().unwrap().clone() {
             self.sync_local_host_certs_from_account(&acct);
         }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let verb = if restart { "restart" } else { "start" };
+            let ok = std::process::Command::new("systemctl")
+                .args(["--user", verb, "nodedeck-host.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "enable", "nodedeck-host.service"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                std::thread::sleep(Duration::from_millis(700));
+                return Ok(self.inspect_local_host());
+            }
+        }
+
         if restart {
             self.stop_local_host();
             std::thread::sleep(Duration::from_millis(400));
@@ -1017,7 +1192,7 @@ $out = @{{
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd.spawn().context("start local Windows Sunshine host")?;
+        let child = cmd.spawn().context("start local Sunshine host")?;
         *self.local_host_child.lock().unwrap() = Some(child);
         std::thread::sleep(Duration::from_millis(700));
         Ok(self.inspect_local_host())
@@ -1036,6 +1211,15 @@ $out = @{{
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "nodedeck-host.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         std::thread::sleep(Duration::from_millis(250));
         self.inspect_local_host()
     }
@@ -1052,18 +1236,22 @@ $out = @{{
 
     pub fn is_self_host(&self, host: &HostRecord) -> bool {
         let acct = self.account.lock().unwrap().clone();
+        let primary = host.primary_address().trim().to_ascii_lowercase();
+        let hn = host.hostname.trim().to_ascii_lowercase();
         if let Some(ref a) = acct {
             if !a.device.device_id.is_empty() && host.device_id == a.device.device_id {
                 return true;
             }
-            if !a.device.virtual_ip.is_empty()
-                && !host.virtual_ip.is_empty()
-                && host.virtual_ip.eq_ignore_ascii_case(&a.device.virtual_ip)
-            {
-                return true;
+            if !a.device.virtual_ip.is_empty() {
+                let my_vip = a.device.virtual_ip.trim().to_ascii_lowercase();
+                if host.virtual_ip.trim().eq_ignore_ascii_case(&my_vip)
+                    || hn == my_vip
+                    || primary == my_vip
+                {
+                    return true;
+                }
             }
         }
-        let primary = host.primary_address().trim().to_ascii_lowercase();
         if host.proxy_jump.is_empty()
             && (host.ssh_port == 0 || host.ssh_port == 22)
             && (primary == "127.0.0.1" || primary == "localhost" || primary == "::1")
@@ -1298,8 +1486,12 @@ $out = @{{
             .cloned()
             .ok_or_else(|| anyhow!("Host not found"))?;
 
-        let stream_bin = resolve_sibling_exe("nodedeck-stream.exe")
-            .ok_or_else(|| anyhow!("nodedeck-stream.exe not found next to NodeDeck.exe"))?;
+        let stream_bin = resolve_stream_exe()
+            .ok_or_else(|| anyhow!(if cfg!(target_os = "windows") {
+                "nodedeck-stream.exe not found next to NodeDeck.exe"
+            } else {
+                "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+            }))?;
 
         let probe = self.probes.lock().unwrap().get(host_id).cloned();
         let addr = probe
@@ -1535,19 +1727,77 @@ fn resolve_sibling_exe(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_windows_host_exe() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for cand in [
-        exe_dir.join("host").join("nodedeck-host.exe"),
-        exe_dir.join("host").join("sunshine.exe"),
-        exe_dir.join("sunshine.exe"),
-        PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
-    ] {
-        if cand.is_file() {
-            return Some(cand);
-        }
+fn resolve_stream_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        resolve_sibling_exe("nodedeck-stream.exe")
     }
-    None
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_sibling_exe("nodedeck-stream").or_else(|| {
+            for p in [
+                PathBuf::from("/opt/nodedeck/nodedeck-stream"),
+                PathBuf::from("/usr/local/bin/nodedeck-stream"),
+            ] {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+    }
+}
+
+fn resolve_mesh_daemon_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        resolve_sibling_exe("nodedeck-mesh-daemon.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_sibling_exe("nodedeck-mesh-daemon").or_else(|| {
+            for p in [
+                PathBuf::from("/opt/nodedeck/nodedeck-mesh-daemon"),
+                PathBuf::from("/usr/local/bin/nodedeck-mesh-daemon"),
+            ] {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+    }
+}
+
+fn resolve_local_host_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        for cand in [
+            exe_dir.join("host").join("nodedeck-host.exe"),
+            exe_dir.join("host").join("sunshine.exe"),
+            exe_dir.join("sunshine.exe"),
+            PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cands = Vec::new();
+        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            cands.push(exe_dir.join("host").join("bin").join("nodedeck-host"));
+            cands.push(exe_dir.join("nodedeck-host"));
+        }
+        cands.push(PathBuf::from("/opt/nodedeck/host/bin/nodedeck-host"));
+        cands.push(PathBuf::from("/usr/local/bin/nodedeck-host"));
+        cands.push(PathBuf::from("/usr/bin/sunshine"));
+        cands.push(PathBuf::from("/usr/local/bin/sunshine"));
+        cands.into_iter().find(|p| p.is_file())
+    }
 }
 
 fn default_device_name() -> String {
@@ -1555,7 +1805,13 @@ fn default_device_name() -> String {
         .ok()
         .and_then(|s| s.into_string().ok())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Windows-PC".to_string())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "windows") {
+                "Windows-PC".to_string()
+            } else {
+                "Linux-Host".to_string()
+            }
+        })
 }
 
 fn get_or_create_device_id(state_dir: &Path, device_name: &str) -> String {
@@ -1571,9 +1827,42 @@ fn get_or_create_device_id(state_dir: &Path, device_name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
         .collect();
     let suffix: u32 = rand::random();
-    let id = format!("windows-{clean}-{suffix:08x}");
+    let prefix = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+    let id = format!("{prefix}-{clean}-{suffix:08x}");
     let _ = fs::write(id_file, &id);
     id
+}
+
+fn merge_legacy_sunshine_hosts(state_dir: &Path, hosts: &mut Vec<HostRecord>) {
+    let legacy_path = state_dir.join("sunshine-hosts.json");
+    let Ok(raw) = fs::read_to_string(&legacy_path) else { return };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+    let entries: Vec<serde_json::Value> = if let Some(obj) = val.as_object() {
+        obj.values().cloned().collect()
+    } else if let Some(arr) = val.as_array() {
+        arr.clone()
+    } else {
+        return;
+    };
+    for item in entries {
+        let alias = item.get("hostAlias").or_else(|| item.get("serverName")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        let addr = item.get("address").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if alias.is_empty() && addr.is_empty() {
+            continue;
+        }
+        let http_port = item.get("httpPort").and_then(|v| v.as_u64()).unwrap_or(47989) as u16;
+        let https_port = item.get("httpsPort").and_then(|v| v.as_u64()).unwrap_or(http_port.saturating_sub(5).max(1) as u64) as u16;
+        if let Some(existing) = hosts.iter_mut().find(|h| {
+            (!alias.is_empty() && h.alias.eq_ignore_ascii_case(alias))
+                || (!addr.is_empty() && (h.hostname == addr || h.virtual_ip == addr))
+        }) {
+            if http_port != 47989 && !existing.has_custom_port {
+                existing.http_port = http_port;
+                existing.https_port = https_port;
+                existing.has_custom_port = true;
+            }
+        }
+    }
 }
 
 fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
@@ -1809,7 +2098,9 @@ fn ensure_local_windows_ssh_key() -> Option<String> {
 
 fn count_synced_windows_ssh_keys() -> usize {
     let mut keys = std::collections::HashSet::new();
-    let mut paths: Vec<PathBuf> = vec![PathBuf::from(r"C:\ProgramData\ssh\administrators_authorized_keys")];
+    let mut paths: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    paths.push(PathBuf::from(r"C:\ProgramData\ssh\administrators_authorized_keys"));
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         paths.push(PathBuf::from(home).join(".ssh").join("authorized_keys"));
     }

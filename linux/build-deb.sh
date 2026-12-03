@@ -128,12 +128,24 @@ bundle_so() {
 bundle_so "libva.so.2" "$STAGE/opt/nodedeck/lib"
 bundle_so "libva-drm.so.2" "$STAGE/opt/nodedeck/lib"
 
+install -m 0755 "$ROOT/linux/nodedeck_linux_shell.py" "$STAGE/opt/nodedeck/nodedeck_linux_shell.py"
 install -m 0755 "$ROOT/linux/nodedeck_linux.py" "$STAGE/opt/nodedeck/nodedeck_linux.py"
 install -m 0755 "$ROOT/linux/nodedeck_mesh_agent.py" "$STAGE/opt/nodedeck/nodedeck_mesh_agent.py"
 
+# Build & bundle unified Rust desktop engine (1:1 macOS/Windows UI + async telemetry/SFTP/forwards)
+export PATH="$HOME/.cargo/bin:$PATH"
+if [[ -f "$ROOT/crates/nodedeck-win/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "=== Building unified Rust desktop engine (nodedeck-desktop) ==="
+  (cd "$ROOT/crates/nodedeck-win" && cargo build --release)
+  install -m 0755 "$ROOT/crates/nodedeck-win/target/release/NodeDeck" "$STAGE/opt/nodedeck/nodedeck-desktop"
+  strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-desktop" 2>/dev/null || true
+else
+  echo "ERROR: cargo or crates/nodedeck-win/Cargo.toml missing; cannot build nodedeck-desktop" >&2
+  exit 1
+fi
+
 # Build & bundle pure-Rust static nodedeck-mesh-daemon (zero Python/OpenSSL ABI deps) if Cargo is present
 RUST_MESH_BIN=""
-export PATH="$HOME/.cargo/bin:$PATH"
 if [[ -f "$ROOT/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
   echo "=== Building pure-Rust nodedeck-mesh-daemon ==="
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl"; then
@@ -308,7 +320,7 @@ fi
 
 cat > "$STAGE/usr/local/bin/nodedeck" <<'EOF'
 #!/usr/bin/env bash
-exec python3 /opt/nodedeck/nodedeck_linux.py "$@"
+exec python3 /opt/nodedeck/nodedeck_linux_shell.py "$@"
 EOF
 chmod 0755 "$STAGE/usr/local/bin/nodedeck"
 
@@ -321,7 +333,7 @@ Icon=nodedeck
 Terminal=false
 Type=Application
 Categories=Network;System;Utility;
-StartupWMClass=nodedeck_linux.py
+StartupWMClass=nodedeck
 EOF
 
 EXTRA_CLIENT_DEPENDS=""
@@ -339,7 +351,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: NodeDeck Contributors
-Depends: python3, python3-gi, gir1.2-gtk-3.0, libssl3t64 | libssl3, libdrm2, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
+Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, libssl3t64 | libssl3, libdrm2, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
 Description: NodeDeck All-in-One SSH Manager, Remote Desktop Client & Built-in Host
  Zero-cloud SSH workstation manager with live CPU/GPU telemetry, port forwarding,
  self-contained hardware-accelerated Moonlight streaming client (static FFmpeg + SDL2 + Opus),

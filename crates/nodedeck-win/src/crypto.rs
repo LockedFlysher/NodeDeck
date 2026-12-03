@@ -39,6 +39,22 @@ pub fn ensure_client_identity(state_dir: &Path) -> Result<ClientIdentity> {
     let key_path = state_dir.join("client.key");
     let uid_path = state_dir.join("uniqueid.txt");
 
+    // Seamlessly migrate legacy Linux Moonlight identity (~/.config/nodedeck/moonlight/*)
+    // so existing Linux .deb users retain all paired Sunshine hosts on upgrade.
+    if !cert_path.is_file() || !key_path.is_file() {
+        let legacy_dir = state_dir.join("moonlight");
+        let legacy_cert = legacy_dir.join("client.pem");
+        let legacy_key = legacy_dir.join("key.pem");
+        let legacy_uid = legacy_dir.join("uniqueid.txt");
+        if legacy_cert.is_file() && legacy_key.is_file() {
+            let _ = fs::copy(&legacy_cert, &cert_path);
+            let _ = fs::copy(&legacy_key, &key_path);
+            if legacy_uid.is_file() && !uid_path.is_file() {
+                let _ = fs::copy(&legacy_uid, &uid_path);
+            }
+        }
+    }
+
     if !cert_path.is_file() || !key_path.is_file() {
         let c_cert = CString::new(cert_path.to_string_lossy().as_bytes())?;
         let c_key = CString::new(key_path.to_string_lossy().as_bytes())?;

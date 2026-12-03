@@ -13,16 +13,21 @@ fn main() {
     println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.rc");
     println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.ico");
 
-    cc::Build::new()
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    let mut build = cc::Build::new();
+    build
         .file("src/win_crypto.c")
         .file(root.join("ios/NativeBridge/SunshinePairingCrypto.c"))
         .include(root.join("ios/NativeBridge"))
-        .include(&include_dir)
-        .opt_level(2)
-        .compile("nd_win_crypto");
+        .opt_level(2);
+
+    if target_os == "windows" {
+        build.include(&include_dir);
+    }
+    build.compile("nd_win_crypto");
 
     // Compile Windows PE resource (RT_GROUP_ICON + VERSIONINFO) so Explorer/Taskbar/Titlebar show NodeDeck icon
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
         let assets_dir = root.join("windows").join("assets");
@@ -42,13 +47,15 @@ fn main() {
             .expect("Failed to invoke windres for nodedeck.rc");
         assert!(status.success(), "windres failed compiling nodedeck.rc");
         println!("cargo:rustc-link-arg={}", res_obj.display());
-    }
 
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    println!("cargo:rustc-link-lib=static=crypto");
-    println!("cargo:rustc-link-lib=dylib=ws2_32");
-    println!("cargo:rustc-link-lib=dylib=crypt32");
-    println!("cargo:rustc-link-lib=dylib=bcrypt");
-    println!("cargo:rustc-link-lib=dylib=user32");
-    println!("cargo:rustc-link-lib=dylib=advapi32");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=static=crypto");
+        println!("cargo:rustc-link-lib=dylib=ws2_32");
+        println!("cargo:rustc-link-lib=dylib=crypt32");
+        println!("cargo:rustc-link-lib=dylib=bcrypt");
+        println!("cargo:rustc-link-lib=dylib=user32");
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+    } else {
+        println!("cargo:rustc-link-lib=crypto");
+    }
 }

@@ -67,8 +67,29 @@ fn main() {
 
     #[cfg(not(target_os = "windows"))]
     {
-        println!("NodeDeck UI listening at {url}");
-        let _ = rt.block_on(tokio::signal::ctrl_c());
+        println!("NODEDECK_URL={url}");
+        let _ = std::io::stdout().flush();
+        rt.block_on(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        });
         state.shutdown_all();
     }
     let _ = std::fs::remove_file(&port_file);

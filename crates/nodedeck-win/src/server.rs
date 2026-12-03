@@ -200,7 +200,13 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let cname = hostname::get()
                 .ok()
                 .and_then(|s| s.into_string().ok())
-                .unwrap_or_else(|| "NodeDeck-Windows".into());
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "windows") {
+                        "NodeDeck-Windows".into()
+                    } else {
+                        "NodeDeck-Linux".into()
+                    }
+                });
             let (port, state_path) = ssh_ops::pair_pinless_via_ssh(
                 &target,
                 &state.identity.cert_pem,

@@ -1135,7 +1135,7 @@ pub async fn sftp_upload_bytes(target: &SshTarget, remote_dir: &str, filename: &
     Ok(remote_full)
 }
 
-// ---- Windows Desktop Launchers (Terminal, VS Code Remote-SSH, Explorer) ----
+// ---- Desktop Launchers (Terminal, VS Code Remote-SSH, File Manager / Explorer) ----
 
 pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
     let dest = ssh_destination(target);
@@ -1154,21 +1154,45 @@ pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
     }
     ssh_args.push(dest);
 
-    // Prefer Windows Terminal (`wt.exe`), fall back to PowerShell / cmd
-    if std::process::Command::new("wt.exe")
-        .arg("new-tab")
-        .args(&ssh_args)
-        .spawn()
-        .is_ok()
+    #[cfg(target_os = "windows")]
     {
+        // Prefer Windows Terminal (`wt.exe`), fall back to PowerShell / cmd
+        if std::process::Command::new("wt.exe")
+            .arg("new-tab")
+            .args(&ssh_args)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let joined = ssh_args.join(" ");
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "NodeDeck SSH", "cmd.exe", "/K", &joined])
+            .spawn()
+            .context("launch Windows terminal")?;
         return Ok(());
     }
-    let joined = ssh_args.join(" ");
-    std::process::Command::new("cmd.exe")
-        .args(["/C", "start", "NodeDeck SSH", "cmd.exe", "/K", &joined])
-        .spawn()
-        .context("launch Windows terminal")?;
-    Ok(())
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &["-e"]),
+            ("gnome-terminal", &["--"]),
+            ("konsole", &["-e"]),
+            ("xfce4-terminal", &["-e"]),
+            ("alacritty", &["-e"]),
+            ("kitty", &[]),
+            ("xterm", &["-e"]),
+        ];
+        for (term, prefix) in candidates {
+            let mut cmd = std::process::Command::new(term);
+            cmd.args(*prefix).args(&ssh_args);
+            if cmd.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        bail!("No supported terminal emulator found (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, alacritty, kitty, xterm)")
+    }
 }
 
 pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
@@ -1178,30 +1202,49 @@ pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
     } else {
         remote_path.trim()
     };
-    let mut cmd = std::process::Command::new("cmd.exe");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd.exe");
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["/C", "code", "--remote", &target_arg, path])
+            .spawn()
+            .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
+        return Ok(());
     }
-    cmd.args(["/C", "code", "--remote", &target_arg, path])
-        .spawn()
-        .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("code")
+            .args(["--remote", &target_arg, path])
+            .spawn()
+            .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
+        Ok(())
+    }
 }
 
 pub fn open_url_in_browser(url: &str) {
-    let mut cmd = std::process::Command::new("cmd.exe");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd.exe");
         cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.args(["/C", "start", "", url]).spawn();
     }
-    let _ = cmd.args(["/C", "start", "", url]).spawn();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 pub fn open_explorer_path(path: &str) {
-    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }
 
 // ---- SSH Port Forward Supervisor (-L / -R / -D) ----
@@ -1314,8 +1357,7 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = pid;
-        false
+        Path::new(&format!("/proc/{pid}")).exists()
     }
 }
 
@@ -1330,7 +1372,9 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = pid;
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
     }
 }
 
@@ -1394,6 +1438,45 @@ pub fn set_windows_clipboard_text(text: &str) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn get_windows_clipboard_text() -> Option<String> { None }
+pub fn get_windows_clipboard_text() -> Option<String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-o", "-selection", "clipboard"]),
+        ("xsel", &["-ob"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(out) = std::process::Command::new(bin).args(*args).output() {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(not(target_os = "windows"))]
-pub fn set_windows_clipboard_text(_text: &str) {}
+pub fn set_windows_clipboard_text(text: &str) {
+    use std::io::Write;
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-i", "-selection", "clipboard"]),
+        ("xsel", &["-ib"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = std::process::Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+}
