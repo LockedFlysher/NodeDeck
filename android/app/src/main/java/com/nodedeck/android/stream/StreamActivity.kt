@@ -8,12 +8,18 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -90,6 +96,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
@@ -2000,6 +2007,129 @@ private fun ControlTileButton(
     }
 }
 
+private class DirectRemoteImeView(
+    context: Context,
+    private val onCommitText: (String) -> Unit,
+    private val onKeyTap: (vk: Int, extended: Boolean) -> Unit
+) : View(context) {
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_ACTION_NONE
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val s = text?.toString().orEmpty()
+                if (s.isNotEmpty()) onCommitText(s)
+                return true
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                val backCount = beforeLength.coerceIn(0, 32)
+                val delCount = afterLength.coerceIn(0, 32)
+                if (backCount == 0 && delCount == 0) {
+                    onKeyTap(0x08, false)
+                } else {
+                    repeat(backCount) { onKeyTap(0x08, false) }
+                    repeat(delCount) { onKeyTap(0x2E, true) }
+                }
+                return true
+            }
+
+            override fun performEditorAction(actionCode: Int): Boolean {
+                onKeyTap(0x0D, false)
+                return true
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (handleAndroidKeyEvent(event)) return true
+                return super.sendKeyEvent(event)
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && handleAndroidKeyEvent(event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun handleAndroidKeyEvent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_MULTIPLE) {
+            return event.action == KeyEvent.ACTION_UP && isHandledSpecialKey(event.keyCode)
+        }
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> { onKeyTap(0x08, false); return true }
+            KeyEvent.KEYCODE_FORWARD_DEL -> { onKeyTap(0x2E, true); return true }
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> { onKeyTap(0x0D, false); return true }
+            KeyEvent.KEYCODE_TAB -> { onKeyTap(0x09, false); return true }
+            KeyEvent.KEYCODE_ESCAPE -> { onKeyTap(0x1B, false); return true }
+            KeyEvent.KEYCODE_DPAD_LEFT -> { onKeyTap(0x25, true); return true }
+            KeyEvent.KEYCODE_DPAD_UP -> { onKeyTap(0x26, true); return true }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> { onKeyTap(0x27, true); return true }
+            KeyEvent.KEYCODE_DPAD_DOWN -> { onKeyTap(0x28, true); return true }
+            KeyEvent.KEYCODE_MOVE_HOME -> { onKeyTap(0x24, true); return true }
+            KeyEvent.KEYCODE_MOVE_END -> { onKeyTap(0x23, true); return true }
+            KeyEvent.KEYCODE_PAGE_UP -> { onKeyTap(0x21, true); return true }
+            KeyEvent.KEYCODE_PAGE_DOWN -> { onKeyTap(0x22, true); return true }
+        }
+        val chars = event.characters
+        if (!chars.isNullOrEmpty()) {
+            onCommitText(chars)
+            return true
+        }
+        val uni = event.unicodeChar
+        if (uni != 0 && !Character.isISOControl(uni)) {
+            onCommitText(String(Character.toChars(uni)))
+            return true
+        }
+        return false
+    }
+
+    private fun isHandledSpecialKey(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_DEL,
+        KeyEvent.KEYCODE_FORWARD_DEL,
+        KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_NUMPAD_ENTER,
+        KeyEvent.KEYCODE_TAB,
+        KeyEvent.KEYCODE_ESCAPE,
+        KeyEvent.KEYCODE_DPAD_LEFT,
+        KeyEvent.KEYCODE_DPAD_UP,
+        KeyEvent.KEYCODE_DPAD_RIGHT,
+        KeyEvent.KEYCODE_DPAD_DOWN,
+        KeyEvent.KEYCODE_MOVE_HOME,
+        KeyEvent.KEYCODE_MOVE_END,
+        KeyEvent.KEYCODE_PAGE_UP,
+        KeyEvent.KEYCODE_PAGE_DOWN -> true
+        else -> false
+    }
+}
+
+private fun asciiCharToVk(ch: Char): Int? = when (ch) {
+    in 'a'..'z' -> ch.uppercaseChar().code
+    in 'A'..'Z' -> ch.code
+    in '0'..'9' -> ch.code
+    ' ' -> 0x20
+    '-', '_' -> 0xBD
+    '=', '+' -> 0xBB
+    '[', '{' -> 0xDB
+    ']', '}' -> 0xDD
+    '\\', '|' -> 0xDC
+    ';', ':' -> 0xBA
+    '\'', '"' -> 0xDE
+    ',', '<' -> 0xBC
+    '.', '>' -> 0xBE
+    '/', '?' -> 0xBF
+    '`', '~' -> 0xC0
+    else -> null
+}
+
 @Composable
 private fun KeyboardAccessoryDock(
     modifier: Modifier = Modifier,
@@ -2010,16 +2140,7 @@ private fun KeyboardAccessoryDock(
     var shiftSticky by remember { mutableStateOf(false) }
     var winSticky by remember { mutableStateOf(false) }
     var showFnRow by remember { mutableStateOf(false) }
-    var textInput by remember { mutableStateOf("") }
-
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-
-    LaunchedEffect(Unit) {
-        delay(80L)
-        runCatching { focusRequester.requestFocus() }
-        keyboardController?.show()
-    }
+    var imeViewRef by remember { mutableStateOf<DirectRemoteImeView?>(null) }
 
     fun currentModifierFlags(): Byte {
         var m = 0
@@ -2051,6 +2172,32 @@ private fun KeyboardAccessoryDock(
         winSticky = false
     }
 
+    fun sendDirectText(raw: String) {
+        val hasStickyMod = ctrlSticky || altSticky || winSticky
+        if (hasStickyMod && raw.length == 1) {
+            val vk = asciiCharToVk(raw[0])
+            if (vk != null) {
+                sendTapVk(vk)
+                return
+            }
+        }
+        val buf = StringBuilder()
+        for (ch in raw) {
+            if (ch == '\n' || ch == '\r') {
+                if (buf.isNotEmpty()) {
+                    MoonlightNative.sendUtf8Text(buf.toString())
+                    buf.setLength(0)
+                }
+                sendTapVk(0x0D)
+            } else {
+                buf.append(ch)
+            }
+        }
+        if (buf.isNotEmpty()) {
+            MoonlightNative.sendUtf8Text(buf.toString())
+        }
+    }
+
     fun sendCombo(modVk: Int, modFlag: Byte, keyVk: Int, extMod: Boolean = false) {
         MoonlightNative.sendVirtualKey(modVk, true, extended = extMod)
         MoonlightNative.sendVirtualKey(keyVk, true, modifiers = modFlag)
@@ -2058,43 +2205,112 @@ private fun KeyboardAccessoryDock(
         MoonlightNative.sendVirtualKey(modVk, false, extended = extMod)
     }
 
+    fun hideImeAndClose() {
+        imeViewRef?.let { v ->
+            val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+            v.clearFocus()
+        }
+        onClose()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            imeViewRef?.let { v ->
+                val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(v.windowToken, 0)
+            }
+        }
+    }
+
+    // Invisible 1dp direct IME receiver + ultra-slim single-row modifier/function strip (NO text input box!)
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xF0131A22)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xEB111821)
     ) {
         Column(
-            modifier = Modifier.padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            // Invisible 1dp IME bridge that forwards all system keyboard input directly to remote host
+            AndroidView(
+                modifier = Modifier.size(1.dp),
+                factory = { ctx ->
+                    DirectRemoteImeView(
+                        context = ctx,
+                        onCommitText = { sendDirectText(it) },
+                        onKeyTap = { vk, ext -> sendTapVk(vk, ext) }
+                    ).also { view ->
+                        imeViewRef = view
+                        view.postDelayed({
+                            view.requestFocus()
+                            val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                        }, 60L)
+                    }
+                }
+            )
+
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                KeyChip("Esc") { sendTapVk(0x1B) }
-                KeyChip("Tab") { sendTapVk(0x09) }
-                KeyChip("Ctrl", active = ctrlSticky) { ctrlSticky = !ctrlSticky }
-                KeyChip("Alt", active = altSticky) { altSticky = !altSticky }
-                KeyChip("Shift", active = shiftSticky) { shiftSticky = !shiftSticky }
-                KeyChip("⌘/Win", active = winSticky) { winSticky = !winSticky }
-                KeyChip("Fn", active = showFnRow) { showFnRow = !showFnRow }
-                KeyChip("⌘+C") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x43, extMod = true) }
-                KeyChip("⌘+V") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x56, extMod = true) }
-                KeyChip("Ctrl+C") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
-                KeyChip("Ctrl+V") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
-                KeyChip("Ctrl+Z") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x5A) }
-                KeyChip("←") { sendTapVk(0x25, extended = true) }
-                KeyChip("↑") { sendTapVk(0x26, extended = true) }
-                KeyChip("↓") { sendTapVk(0x28, extended = true) }
-                KeyChip("→") { sendTapVk(0x27, extended = true) }
-                KeyChip("Bksp") { sendTapVk(0x08) }
-                KeyChip("Enter") { sendTapVk(0x0D) }
-                KeyChip("Del") { sendTapVk(0x2E, extended = true) }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    KeyChip("Esc") { sendTapVk(0x1B) }
+                    KeyChip("Tab") { sendTapVk(0x09) }
+                    KeyChip("Ctrl", active = ctrlSticky) { ctrlSticky = !ctrlSticky }
+                    KeyChip("Alt", active = altSticky) { altSticky = !altSticky }
+                    KeyChip("Shift", active = shiftSticky) { shiftSticky = !shiftSticky }
+                    KeyChip("⌘/Win", active = winSticky) { winSticky = !winSticky }
+                    KeyChip("Fn", active = showFnRow) { showFnRow = !showFnRow }
+                    KeyChip("←") { sendTapVk(0x25, extended = true) }
+                    KeyChip("↑") { sendTapVk(0x26, extended = true) }
+                    KeyChip("↓") { sendTapVk(0x28, extended = true) }
+                    KeyChip("→") { sendTapVk(0x27, extended = true) }
+                    KeyChip("Ctrl+C") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
+                    KeyChip("Ctrl+V") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
+                    KeyChip("⌘+C") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x43, extMod = true) }
+                    KeyChip("⌘+V") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x56, extMod = true) }
+                    KeyChip("Del") { sendTapVk(0x2E, extended = true) }
+                }
+                IconButton(
+                    onClick = {
+                        imeViewRef?.let { v ->
+                            v.requestFocus()
+                            val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Keyboard,
+                        contentDescription = "Show Keyboard",
+                        tint = NodeDeckColors.AccentLight,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { hideImeAndClose() },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Hide Keyboard",
+                        tint = Color(0xFF9EB3C2),
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
             }
 
             if (showFnRow) {
@@ -2102,7 +2318,7 @@ private fun KeyboardAccessoryDock(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     KeyChip("Home") { sendTapVk(0x24, extended = true) }
@@ -2112,51 +2328,6 @@ private fun KeyboardAccessoryDock(
                     for (fn in 1..12) {
                         KeyChip("F$fn") { sendTapVk(0x6F + fn) }
                     }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                OutlinedTextField(
-                    value = textInput,
-                    onValueChange = { textInput = it },
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(focusRequester),
-                    singleLine = true,
-                    placeholder = { Text("输入文本发送到远端…", fontSize = 13.sp) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = {
-                        if (textInput.isNotEmpty()) {
-                            MoonlightNative.sendUtf8Text(textInput)
-                            textInput = ""
-                        }
-                    }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = NodeDeckColors.AccentLight,
-                        unfocusedBorderColor = Color(0xFF334454)
-                    )
-                )
-                IconButton(onClick = {
-                    if (textInput.isNotEmpty()) {
-                        MoonlightNative.sendUtf8Text(textInput)
-                        textInput = ""
-                    } else {
-                        sendTapVk(0x0D)
-                    }
-                }) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = NodeDeckColors.AccentLight)
-                }
-                IconButton(onClick = {
-                    keyboardController?.hide()
-                    onClose()
-                }) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF9EB3C2))
                 }
             }
         }
