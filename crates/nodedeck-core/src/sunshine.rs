@@ -70,6 +70,7 @@ pub fn write_host_conf(conf_dir: &Path, conf_path: &Path, patch: &HostConfPatch)
         ("credentials_file", conf_dir.join("credentials.json")),
         ("pkey", conf_dir.join("host.key")),
         ("cert", conf_dir.join("host.cert")),
+        ("log_path", conf_dir.join("host.log")),
     ];
     for (k, default_path) in defaults {
         let needs_repair = match cfg.get(k) {
@@ -81,6 +82,12 @@ pub fn write_host_conf(conf_dir: &Path, conf_path: &Path, patch: &HostConfPatch)
         }
     }
     cfg.entry("port".to_string()).or_insert_with(|| "47989".to_string());
+    #[cfg(target_os = "windows")]
+    {
+        // Avoid 27s+ ViGEmBus driver probe stalls and duplicate tray icon on Windows hosts
+        cfg.entry("system_tray".to_string()).or_insert_with(|| "disabled".to_string());
+        cfg.entry("controller".to_string()).or_insert_with(|| "disabled".to_string());
+    }
 
     if let Some(enc) = &patch.encoder {
         if enc.is_empty() || enc.eq_ignore_ascii_case("auto") {

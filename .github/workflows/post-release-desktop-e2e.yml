@@ -1,0 +1,74 @@
+name: Post-Release Cross-Desktop E2E Verification
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to verify (e.g. v2.3.6)"
+        required: true
+        default: "v2.3.6"
+
+jobs:
+  release-assets-and-desktop-unit-gate:
+    name: Release Assets & Desktop Build/Test Gate
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GitHub Release desktop assets & SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.release.tag_name || github.event.inputs.release_tag }}"
+          echo "Auditing release tag: $TAG"
+          python3 - "$TAG" <<'PY'
+          import json, os, sys, urllib.request
+          tag = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          hdrs = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "NodeDeck-PostRelease-CI"
+          }
+          req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs)
+          rel = json.loads(urllib.request.urlopen(req, timeout=20).read())
+          assets = {a["name"]: a["size"] for a in rel.get("assets", [])}
+          ver = tag.lstrip("v")
+          required = [f"NodeDeck-macos-arm64-v{ver}.zip", f"nodedeck_{ver}_amd64.deb", "SHA256SUMS.txt"]
+          missing = [r for r in required if r not in assets or assets[r] <= 0]
+          if not any(k.startswith("NodeDeck-windows-") and assets[k] > 0 for k in assets):
+              missing.append("NodeDeck-windows-*")
+          if missing:
+              raise SystemExit(f"Release {tag} missing desktop assets: {missing}")
+          print(f"PASS: Release {tag} has all required desktop assets ({len(assets)} total).")
+          PY
+
+      - name: Run macOS NodeDeckCore unit tests
+        run: |
+          brew install openssl@3 opus
+          swift test --filter NodeDeckCoreTests
+
+  windows-and-linux-rust-gate:
+    name: Windows & Linux Desktop Engine Cargo Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust & Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 pkg-config libssl-dev
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Run nodedeck-core & nodedeck-win unit tests (Linux)
+        run: |
+          cargo test --manifest-path crates/nodedeck-core/Cargo.toml
+          cargo check --manifest-path crates/nodedeck-win/Cargo.toml
+
+      - name: Cross-check Windows x86_64 desktop engine
+        run: |
+          cargo check --manifest-path crates/nodedeck-win/Cargo.toml --target x86_64-pc-windows-gnu

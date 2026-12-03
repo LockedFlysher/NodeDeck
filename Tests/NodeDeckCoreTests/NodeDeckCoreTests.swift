@@ -686,7 +686,7 @@ final class NodeDeckCoreTests: XCTestCase {
     }
 
     func testStreamRefreshRatesAndRecommendedBitrates() {
-        XCTAssertEqual(StreamRefreshRate.allCases.map(\.fps), [60, 120, 144, 165])
+        XCTAssertEqual(StreamRefreshRate.allCases.map(\.fps), [30, 60, 120, 144, 165])
         XCTAssertEqual(StreamRefreshRate.hz120.label, "120Hz")
         XCTAssertEqual(StreamRefreshRate.hz144.clientRefreshRateX100, 14_400)
         XCTAssertEqual(StreamRefreshRate.hz165.clientRefreshRateX100, 16_500)

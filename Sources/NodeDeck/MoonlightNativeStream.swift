@@ -1260,8 +1260,14 @@ final class MoonlightStreamSession: ObservableObject {
                 streamConfig.fps = Int32(fps)
                 streamConfig.clientRefreshRateX100 = Int32(fps * 100)
                 streamConfig.bitrate = Int32(bitrateKbps)
-                streamConfig.packetSize = 1392
-                streamConfig.streamingRemotely = STREAM_CFG_AUTO
+                if session.address.hasPrefix("10.99.") {
+                    // EasyTier TUN MTU is 1360; cap RTP payload to 1024 to prevent UDP IP fragmentation
+                    streamConfig.packetSize = 1024
+                    streamConfig.streamingRemotely = STREAM_CFG_REMOTE
+                } else {
+                    streamConfig.packetSize = 1392
+                    streamConfig.streamingRemotely = STREAM_CFG_AUTO
+                }
                 streamConfig.audioConfiguration = 0x000302CA
                 streamConfig.supportedVideoFormats = Int32(VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264)
                 streamConfig.colorSpace = COLORSPACE_REC_709

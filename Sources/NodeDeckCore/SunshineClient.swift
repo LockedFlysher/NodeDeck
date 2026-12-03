@@ -95,6 +95,8 @@ public final class SunshineClient: @unchecked Sendable {
     private let p12Password = "nodedeck-moonlight"
     private let lock = NSLock()
     private var cachedCertPEM: String?
+    private var cachedCertPath: String?
+    private var cachedKeyPath: String?
     private var cachedUniqueId: String?
     private var cachedSession: URLSession?
 
@@ -165,21 +167,23 @@ public final class SunshineClient: @unchecked Sendable {
         }
 
         guard let certPEM = try? String(contentsOf: certURL, encoding: .utf8),
-              let p12Data = try? Data(contentsOf: p12URL)
+              FileManager.default.fileExists(atPath: keyURL.path)
         else {
             throw SunshineError.identityCreationFailed
         }
 
-        let identity = try loadPKCS12Identity(data: p12Data, password: p12Password)
-        let delegate = SunshineTLSDelegate(identity: identity)
+        // Plain ephemeral URLSession for HTTP requests; HTTPS mTLS uses /usr/bin/curl directly with
+        // client.crt + client.key so macOS login Keychain / SecurityAgent NEVER blocks on ACL prompts.
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: config)
 
         lock.lock()
         cachedCertPEM = certPEM
+        cachedCertPath = certURL.path
+        cachedKeyPath = keyURL.path
         cachedUniqueId = uniqueId
         cachedSession = session
         lock.unlock()
@@ -187,40 +191,46 @@ public final class SunshineClient: @unchecked Sendable {
         return (certPEM, uniqueId, session)
     }
 
-    private func loadPKCS12Identity(data: Data, password: String) throws -> SecIdentity {
-        let options: [String: Any] = [kSecImportExportPassphrase as String: password]
-        var items: CFArray?
-        let status = SecPKCS12Import(data as CFData, options as CFDictionary, &items)
-        guard status == errSecSuccess,
-              let array = items as? [[String: Any]],
-              let first = array.first,
-              let identityRef = first[kSecImportItemIdentity as String]
-        else {
-            throw SunshineError.identityCreationFailed
-        }
-        return (identityRef as! SecIdentity)
-    }
-
     // MARK: - API Calls
 
     public func fetchServerInfo(address: String, httpPort: Int = 47989) async throws -> SunshineServerInfo {
         let (_, uniqueId, session) = try ensureIdentity()
+        let query = ["uniqueid": uniqueId, "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")]
         let xml = try await requestXML(
             session: session,
             scheme: "http",
             address: address,
             port: httpPort,
             path: "/serverinfo",
-            query: ["uniqueid": uniqueId, "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")]
+            query: query
         )
         let root = SimpleXMLParser.parse(xml)
-        let hostname = root.firstText("hostname") ?? address
-        let appVersion = root.firstText("appversion") ?? "7.1.431.0"
-        let gfeVersion = root.firstText("GfeVersion") ?? "3.23.0.74"
-        let httpsPort = Int(root.firstText("HttpsPort") ?? "") ?? (httpPort - 5)
-        let pairStatus = root.firstText("PairStatus") == "1"
-        let currentGame = Int(root.firstText("currentgame") ?? "") ?? 0
-        let codecSupport = Int(root.firstText("ServerCodecModeSupport") ?? "") ?? 0
+        let httpsPort = Int(root.firstText("HttpsPort") ?? "") ?? max(1, httpPort - 5)
+
+        // Sunshine HTTP /serverinfo always reports PairStatus=0; query HTTPS mTLS /serverinfo for true PairStatus (CONSTITUTION Rule 1).
+        var mergedRoot = root
+        var pairStatus = root.firstText("PairStatus") == "1"
+        if !pairStatus,
+           let httpsXML = try? await requestXML(
+               session: session,
+               scheme: "https",
+               address: address,
+               port: httpsPort,
+               path: "/serverinfo",
+               query: query,
+               timeout: 4
+           ),
+           httpsXML.contains("<root") {
+            let httpsRoot = SimpleXMLParser.parse(httpsXML)
+            mergedRoot = httpsRoot
+            pairStatus = httpsRoot.firstText("PairStatus") == "1"
+        }
+
+        let hostname = mergedRoot.firstText("hostname") ?? root.firstText("hostname") ?? address
+        let appVersion = mergedRoot.firstText("appversion") ?? root.firstText("appversion") ?? "7.1.431.0"
+        let gfeVersion = mergedRoot.firstText("GfeVersion") ?? root.firstText("GfeVersion") ?? "3.23.0.74"
+        let currentGame = Int(mergedRoot.firstText("currentgame") ?? root.firstText("currentgame") ?? "") ?? 0
+        let codecSupport = Int(mergedRoot.firstText("ServerCodecModeSupport") ?? root.firstText("ServerCodecModeSupport") ?? "") ?? 0
 
         return SunshineServerInfo(
             hostname: hostname,
@@ -274,7 +284,7 @@ public final class SunshineClient: @unchecked Sendable {
         let rikey = Self.randomBytes(count: 16)
         let rikeyId = Int32.random(in: 1...Int32.max)
         // Always cancel any stale/busy session (e.g. left open by another client or old resolution)
-        // before calling /launch so Sunshine honors the requested width/height/fps cleanly.
+        // before calling /launch and wait until currentgame == 0 so Sunshine honors the new session cleanly.
         if info.currentGame != 0 {
             _ = try? await requestXML(
                 session: session,
@@ -288,7 +298,13 @@ public final class SunshineClient: @unchecked Sendable {
                 ],
                 timeout: 6
             )
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            for _ in 0..<10 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if let cur = try? await fetchServerInfo(address: address, httpPort: httpPort), cur.currentGame == 0 {
+                    break
+                }
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
         }
 
         let query: [String: String] = [
@@ -318,8 +334,35 @@ public final class SunshineClient: @unchecked Sendable {
         )
 
         var root = SimpleXMLParser.parse(xml)
-        var launched = root.firstText("gamesession") == "1" || root.firstText("resume") == "1" || root.firstText("sessionUrl0") != nil
-        if !launched {
+        var sessionURLOpt = root.firstText("sessionUrl0")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sessionURLOpt?.isEmpty ?? true {
+            // Retry once after explicit /cancel in case host was still tearing down a prior session
+            _ = try? await requestXML(
+                session: session,
+                scheme: "https",
+                address: address,
+                port: info.httpsPort,
+                path: "/cancel",
+                query: [
+                    "uniqueid": uniqueId,
+                    "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                ],
+                timeout: 6
+            )
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            xml = try await requestXML(
+                session: session,
+                scheme: "https",
+                address: address,
+                port: info.httpsPort,
+                path: "/launch",
+                query: query,
+                timeout: 20
+            )
+            root = SimpleXMLParser.parse(xml)
+            sessionURLOpt = root.firstText("sessionUrl0")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if sessionURLOpt?.isEmpty ?? true {
             xml = try await requestXML(
                 session: session,
                 scheme: "https",
@@ -330,11 +373,10 @@ public final class SunshineClient: @unchecked Sendable {
                 timeout: 20
             )
             root = SimpleXMLParser.parse(xml)
-            launched = root.firstText("gamesession") == "1" || root.firstText("resume") == "1" || root.firstText("sessionUrl0") != nil
+            sessionURLOpt = root.firstText("sessionUrl0")?.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let sessionURL = root.firstText("sessionUrl0") ?? "rtsp://\(address):48010"
-        guard launched else {
-            let msg = root.attributes["status_message"] ?? "Sunshine declined stream launch."
+        guard let sessionURL = sessionURLOpt, !sessionURL.isEmpty else {
+            let msg = root.attributes["status_message"] ?? "Sunshine declined stream launch (no RTSP session URL returned)."
             throw SunshineError.launchFailed(msg)
         }
 
@@ -547,6 +589,16 @@ public final class SunshineClient: @unchecked Sendable {
             throw SunshineError.networkError("Invalid URL for \(address):\(port)\(path)")
         }
 
+        if scheme.lowercased() == "https" {
+            let (certPath, keyPath): (String, String) = lock.withLock {
+                (
+                    cachedCertPath ?? Self.storageDirectoryURL.appendingPathComponent("client.crt").path,
+                    cachedKeyPath ?? Self.storageDirectoryURL.appendingPathComponent("client.key").path
+                )
+            }
+            return try await curlHTTPS(url: url.absoluteString, certPath: certPath, keyPath: keyPath, timeout: timeout)
+        }
+
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
 
@@ -566,6 +618,63 @@ public final class SunshineClient: @unchecked Sendable {
         }
     }
 
+    private func curlHTTPS(url: String, certPath: String, keyPath: String, timeout: TimeInterval) async throws -> String {
+        let maxSec = max(2, Int(ceil(timeout)))
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                proc.arguments = [
+                    "-sS",
+                    "-k",
+                    "--noproxy", "*",
+                    "--tlsv1.2",
+                    "--connect-timeout", String(min(maxSec, 6)),
+                    "--max-time", String(maxSec),
+                    "--cert", certPath,
+                    "--key", keyPath,
+                    "-w", "\n__ND_HTTP_CODE__:%{http_code}",
+                    url
+                ]
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                } catch {
+                    continuation.resume(throwing: SunshineError.networkError("Failed to launch curl: \(error.localizedDescription)"))
+                    return
+                }
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+
+                if proc.terminationStatus != 0 {
+                    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "curl exit \(proc.terminationStatus)"
+                    continuation.resume(throwing: SunshineError.networkError(errStr))
+                    return
+                }
+                guard let full = String(data: outData, encoding: .utf8) else {
+                    continuation.resume(throwing: SunshineError.invalidResponse("Non-UTF8 HTTPS response"))
+                    return
+                }
+                if let marker = full.range(of: "\n__ND_HTTP_CODE__:", options: .backwards) {
+                    let body = String(full[..<marker.lowerBound])
+                    let codeStr = String(full[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let code = Int(codeStr), !(200...299).contains(code) {
+                        continuation.resume(throwing: SunshineError.networkError("HTTP \(code)"))
+                        return
+                    }
+                    continuation.resume(returning: body)
+                } else {
+                    continuation.resume(returning: full)
+                }
+            }
+        }
+    }
+
     // MARK: - Crypto Wrappers (OpenSSL via CMoonlightCommon)
 
     private static func randomBytes(count: Int) -> Data {
@@ -576,32 +685,6 @@ public final class SunshineClient: @unchecked Sendable {
 
     private static func toHex(_ data: Data) -> String {
         data.map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-// MARK: - TLS Delegate (Self-Signed Sunshine Cert + Client Identity)
-
-private final class SunshineTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-    private let identity: SecIdentity
-
-    init(identity: SecIdentity) {
-        self.identity = identity
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        let method = challenge.protectionSpace.authenticationMethod
-        if method == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else if method == NSURLAuthenticationMethodClientCertificate {
-            completionHandler(.useCredential, URLCredential(identity: identity, certificates: nil, persistence: .forSession))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
     }
 }
 

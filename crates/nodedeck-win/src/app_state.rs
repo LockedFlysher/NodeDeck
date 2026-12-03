@@ -802,25 +802,20 @@ impl AppState {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto".to_string());
-        let child_alive = {
+        // Reap exited child handle if any, but NEVER claim running=true unless the host TCP port is actually listening!
+        {
             let mut guard = self.local_host_child.lock().unwrap();
-            match guard.as_mut() {
-                Some(ch) => match ch.try_wait() {
-                    Ok(None) => true,
-                    _ => {
-                        *guard = None;
-                        false
-                    }
-                },
-                None => false,
+            if let Some(ch) = guard.as_mut() {
+                if !matches!(ch.try_wait(), Ok(None)) {
+                    *guard = None;
+                }
             }
-        };
-        let running = child_alive
-            || TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_millis(220),
-            )
-            .is_ok();
+        }
+        let running = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(260),
+        )
+        .is_ok();
 
         let state_file = resolve_state_file_path(&self.state_dir);
         let paired_clients_count = fs::read_to_string(&state_file)
@@ -1076,19 +1071,36 @@ try {{
     }} | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Action -eq 'Block' }} | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }} catch {{}}
 $fwRules = @(
-    @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports='22' }},
-    @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports='47984,47989,48010' }},
-    @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports='47998-48000,48010' }},
-    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports='11010' }}
+    @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports=@('22') }},
+    @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports=@('47984','47989','48010') }},
+    @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports=@('47998-48000','48010') }},
+    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010') }}
 )
 foreach ($r in $fwRules) {{
     try {{
-        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {{
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Ports -Profile Any | Out-Null
-        }}
-    }} catch {{}}
+        Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Ports -Profile Any -ErrorAction Stop | Out-Null
+    }} catch {{
+        $errors += ("Firewall rule " + $r.Name + ": " + $_.Exception.Message)
+    }}
 }}
-$steps += 'Configured Windows Firewall rules (SSH 22 + Remote Desktop + EasyTier)'
+# Also add explicit Profile=Any Allow rules for the bundled sunshine.exe executable
+$sunshineCandidates = @(
+    'C:\Program Files\NodeDeck\host\sunshine.exe',
+    (Join-Path $PSScriptRoot 'host\sunshine.exe')
+) | Where-Object {{ Test-Path $_ }} | Select-Object -Unique
+foreach ($exe in $sunshineCandidates) {{
+    foreach ($proto in @('TCP', 'UDP')) {{
+        $rname = "NodeDeck-Host-$proto"
+        try {{
+            Get-NetFirewallRule -DisplayName $rname -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            New-NetFirewallRule -DisplayName $rname -Direction Inbound -Action Allow -Program $exe -Protocol $proto -Profile Any -ErrorAction Stop | Out-Null
+        }} catch {{
+            $errors += ("Firewall app rule " + $rname + ": " + $_.Exception.Message)
+        }}
+    }}
+}}
+$steps += 'Configured Windows Firewall rules (SSH 22 + Remote Desktop 47984/47989/48010/47998-48000 + EasyTier)'
 
 $sshdNow = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status -eq 'Running'
 $out = @{{
@@ -1242,9 +1254,53 @@ $out = @{{
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd.spawn().context("start local Sunshine host")?;
+        let mut child = cmd.spawn().context("start local Sunshine host")?;
+        // Wait until the host port is ACTUALLY listening (zero fake success!).
+        // On Windows (especially ARM64/VM or without ViGEmBus), Sunshine can take 10-20s to initialize.
+        let cfg_port = fs::read_to_string(&conf_path)
+            .ok()
+            .and_then(|s| parse_host_conf(&s).get("port").and_then(|v| v.parse::<u16>().ok()))
+            .filter(|&p| p > 0)
+            .unwrap_or(47989);
+        let wait_secs = if cfg!(target_os = "windows") { 25 } else { 8 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(exit_st)) = child.try_wait() {
+                let log_tail = fs::read_to_string(self.state_dir.join("host.log"))
+                    .ok()
+                    .map(|s| s.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default();
+                bail!(
+                    "本地远程桌面宿主启动后意外退出（{}）{}",
+                    exit_st,
+                    if log_tail.is_empty() { String::new() } else { format!(": {log_tail}") }
+                );
+            }
+            if TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], cfg_port)),
+                Duration::from_millis(250),
+            )
+            .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        }
         *self.local_host_child.lock().unwrap() = Some(child);
-        std::thread::sleep(Duration::from_millis(700));
+        if !ready {
+            let log_tail = fs::read_to_string(self.state_dir.join("host.log"))
+                .ok()
+                .map(|s| s.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default();
+            bail!(
+                "本地远程桌面宿主在 {} 秒内未监听端口 {}{}",
+                wait_secs,
+                cfg_port,
+                if log_tail.is_empty() { String::new() } else { format!(" ({log_tail})") }
+            );
+        }
         Ok(self.inspect_local_host())
     }
 

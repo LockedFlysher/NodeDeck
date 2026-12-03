@@ -113,17 +113,20 @@
 
 以下为本项目实战沉淀的硬性工程约束，任何 PR 或重构**禁止违背**：
 
-1. **Sunshine 配对状态判定铁律**：Sunshine 明文 HTTP `/serverinfo`（47989）永远返回 `PairStatus=0`；**仅 HTTPS 互信 `/serverinfo`（47984，TLSv1.2）返回 `PairStatus=1` 或 `401` 才代表真实配对状态**。OpenSSL 3.5 生成 PKCS#12 必须显式指定 `NID_aes_256_cbc`（见 [SunshineCryptoBridge.c](Sources/CMoonlightCommon/src/SunshineCryptoBridge.c)），否则 Apple `SecPKCS12Import` 导入失败。
-2. **Sunshine HTTP 链路铁律**：Sunshine API 请求必须显式禁用系统代理；发起 `/launch` 前若远端 `currentgame != 0` 必须先发 `/cancel` 清理残留会话；控制面 `activate_host` 指令状态同时接受 `"done"` 与成功态。
+1. **Sunshine 配对状态与 mTLS 铁律**：Sunshine 明文 HTTP `/serverinfo`（47989）永远返回 `PairStatus=0`；**仅 HTTPS 互信 `/serverinfo`（47984，TLSv1.2）返回 `PairStatus=1` 或 `401` 才代表真实配对状态**。OpenSSL 3.5 生成 PKCS#12 必须显式指定 `NID_aes_256_cbc`（见 [SunshineCryptoBridge.c](Sources/CMoonlightCommon/src/SunshineCryptoBridge.c)）；macOS 端 mTLS 请求（[SunshineClient.swift](Sources/NodeDeckCore/SunshineClient.swift)）必须强制 TLSv1.2 且直接持盘上 `client.crt`/`client.key` 发起，禁止将私钥导入登录钥匙串导致 `SecurityAgent` 阻塞超时。
+2. **Sunshine HTTP / RTSP / EasyTier MTU 铁律**：Sunshine API 请求必须显式禁用系统代理；发起 `/launch` 前若远端 `currentgame != 0` 必须先发 `/cancel` 并轮询等待 `currentgame == 0` 清理残留会话；严禁在空 `sessionUrl0` 时回退到明文 `rtsp://`；经 EasyTier 虚拟网（`10.99.*`，TUN MTU 1360）串流时所有端必须限包 `packetSize = 1024` + `STREAM_CFG_REMOTE` 避免跨 NAT UDP 分片丢包；控制面 `activate_host` 指令状态同时接受 `"done"` 与成功态。
 3. **远端服务探测铁律**：禁止盲写死 `~/.config/sunshine/sunshine.conf` 或 `capture = x11`。必须先检查正在运行的 `nodedeck-host`/`sunshine` 进程命令行定位真实 `.conf` 与 `file_state`，对 `systemctl --user` 显式注入 `XDG_RUNTIME_DIR` 与 `DBUS_SESSION_BUS_ADDRESS`，并对无 `systemctl` 的宿主机（如 macOS）做优雅降级。
 4. **iOS 无 TUN 组网吞吐铁律**：EasyTier v2.6.4 上游 `socks5.rs` 默认 smoltcp `udp_rx_size = 8192`（仅容 7 个视频包）必致关键帧丢包 >90% 并触发 `-101` (`ML_ERROR_NO_VIDEO_FRAME`)。iOS 构建必须持续应用 [patch_easytier.py](ios/EasyTierBridge/patch_easytier.py)（`udp_fast_rx` 零拷贝直通 + 4 MB smoltcp 兜底 + 2 MB 内核 UDP 缓存 + `-O3`）。
 5. **键盘注入铁律**：软键盘或文本输入的 ASCII 字符必须转换为标准 Win32 VK 按键序列（`LiSendKeyboardEvent2`，Shift 字符串行包裹 `VK_LSHIFT`），禁止对普通英文/符号走 `LiSendUtf8TextEvent`（会导致 Linux `Ctrl+Shift+U` 异常注入乱码）；仅中文/Emoji 等非 ASCII 走 UTF-8 通道。
 6. **指针坐标铁律**：绝对鼠标坐标映射必须使用解码器实际呈现尺寸（`CMVideoFormatDescriptionGetPresentationDimensions`），严禁仅用请求分辨率估算黑边；坐标严格限制在 `0 ... (width - 1)` / `0 ... (height - 1)`；竖屏软键盘抬升画面时，`videoLayer.frame` 与坐标映射矩形必须同源一致。
 7. **Linux 构建基线铁律**：通用 Linux Release 产物必须在 Ubuntu 22.04 LTS（glibc 2.35）环境构建并采用 `rustls`，禁止直接将高版本滚动/新 LTS 宿主机的动态链接产物当作通用发行包发布。
-8. **发布前实机端到端控制回归铁律（Mandatory Pre-Release E2E Gate）**：任何端（尤其是 Linux `.deb` / Windows `.msi`）在上传 GitHub Release 前，**严禁仅凭“编译通过”或“UI 打开截屏”放行**，必须真实通过全链路控制测试：
-   - **Linux `.deb`**：构建脚本 `linux/build-deb.sh` 自动执行 Stage 1（包结构审计 + 隔离 `HOME` 下旧版 `moonlight/client.crt` 证书无损迁移校验 + API/UI 加载检验）；**发布前必须额外在真实 Linux 宿主机执行 `RUN_LIVE_E2E=1` 或 `bash linux/scripts/test-linux-deb.sh <deb> --live`**，验证多主机实时探测、至少一台远端主机 `sunshine_paired=true`（mTLS 配对有效）、SFTP 文件列举、远端编码器读取、SSH `-L` 端口转发真实监听、远程桌面串流启动存活不崩溃、以及 GTK3+WebKit2 界面渲染无报错。
-   - **终端启动器兼容**：Linux 端打开 SSH 终端必须兼容 Ubuntu 25.04+/GNOME 47+ 默认的 `ptyxis`（使用 `ptyxis --new-window -- ssh ...`，禁止向 `ptyxis` 传 `-e`）以及 `gnome-terminal`/`konsole`/`xfce4-terminal`/`alacritty`/`kitty`/`xterm`。
-   - **无管道死锁约束**：桌面壳启动后端子进程时，严禁保留未消费的 `stdout`/`stderr` PIPE，串流子进程日志必须重定向至独立日志文件（`stream-last.log`）。
+8. **发布前 & 发布后全桌面端实机端到端回归铁律（Mandatory Pre-Release & Post-Release Desktop E2E Gate）**：任何桌面端（macOS / Windows / Linux）发布前后，**严禁仅凭“编译通过”、“进程存在”或“UI 截屏”伪造成功**，必须真机跑通全链路：
+   - **统一 Post-Release 全桌面端回归入口**：发布完成后必须在实机运行 `bash scripts/post-release-desktop-e2e.sh --macos --mac-targets "DA48=10.99.0.7:47989,5090=10.99.0.1:47989" --windows DA48 --linux 5090:~/nodedeck-build/artifacts/nodedeck_<ver>_amd64.deb --release v<ver>`（并由 `.github/workflows/post-release-desktop-e2e.yml` 自动校验 GitHub Release 资产与三端编译单测）。
+   - **真出帧 / 真监听零伪造约束**：
+     - **macOS**：`Tests/NodeDeckCoreTests/LiveStreamE2ETests.swift` 真实执行 mTLS `PairStatus=1` + `/launch` + `LiStartConnection`，断言收到真实 IDR 关键帧与 ≥ 10 视频帧且持续 3.5 秒不中断。
+     - **Windows**：审计 `NodeDeck-OpenSSH`、`NodeDeck-Sunshine-TCP`（`-LocalPort @('47984','47989','48010')` 字符串数组，禁止逗号拼接单字符串）、`NodeDeck-Sunshine-UDP`（`@('47998-48000','48010')`）、`NodeDeck-EasyTier-UDP` 与零 `Block` 规则；审计 `host.conf` 具备 `%APPDATA%\NodeDeck\host.log` 可写日志路径与 `controller = disabled`（避免 27s+ ViGEmBus 卡死）；`inspect_local_host` / `start_local_host` 必须以 TCP `47989` 真实监听为准；验证 Windows 出向 SFTP/远控与其他端入向串流真出帧。
+     - **Linux `.deb`**：构建自动执行 Stage 1（包结构审计 + 隔离 `HOME` 旧版证书无损迁移 + API/UI）；发布前后必须在实机执行 `bash linux/scripts/test-linux-deb.sh <deb> --live`，强制断言 `stream-last.log` 出现真实 `FIRST_FRAME_DECODED` 且首帧后继续存活 ≥ 3 秒 + SFTP/编码器/端口转发/GTK3+WebKit2 渲染全绿。
+   - **终端启动器与管道约束**：Linux 端打开 SSH 终端必须兼容 Ubuntu 25.04+/GNOME 47+ 的 `ptyxis`（`ptyxis --new-window -- ssh ...`，禁传 `-e`）；桌面壳严禁保留未消费的 `stdout`/`stderr` PIPE，串流日志独立写入 `stream-last.log`。
 
 ---
 

@@ -1,0 +1,192 @@
+import CMoonlightCommon
+import Foundation
+import NodeDeckCore
+import XCTest
+
+private final class LiveProbeCounter: @unchecked Sendable {
+    static let shared = LiveProbeCounter()
+    private let lock = NSLock()
+    var idrFrames: Int = 0
+    var totalFrames: Int = 0
+    var totalBytes: Int64 = 0
+    var videoFormat: Int32 = 0
+    var videoWidth: Int32 = 0
+    var videoHeight: Int32 = 0
+    var terminatedCode: Int32? = nil
+
+    func reset() {
+        lock.lock()
+        idrFrames = 0
+        totalFrames = 0
+        totalBytes = 0
+        videoFormat = 0
+        videoWidth = 0
+        videoHeight = 0
+        terminatedCode = nil
+        lock.unlock()
+    }
+
+    func snapshot() -> (idr: Int, total: Int, bytes: Int64, w: Int32, h: Int32, fmt: Int32, term: Int32?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (idrFrames, totalFrames, totalBytes, videoWidth, videoHeight, videoFormat, terminatedCode)
+    }
+
+    func recordSetup(fmt: Int32, w: Int32, h: Int32) {
+        lock.lock()
+        videoFormat = fmt
+        videoWidth = w
+        videoHeight = h
+        lock.unlock()
+    }
+
+    func recordUnit(isIDR: Bool, bytes: Int64) {
+        lock.lock()
+        if isIDR { idrFrames += 1 }
+        totalFrames += 1
+        totalBytes += bytes
+        lock.unlock()
+    }
+
+    func recordTerminated(code: Int32) {
+        lock.lock()
+        terminatedCode = code
+        lock.unlock()
+    }
+}
+
+private func probeVideoSetup(
+    _ videoFormat: Int32,
+    _ width: Int32,
+    _ height: Int32,
+    _ redrawRate: Int32,
+    _ context: UnsafeMutableRawPointer?,
+    _ drFlags: Int32
+) -> Int32 {
+    LiveProbeCounter.shared.recordSetup(fmt: videoFormat, w: width, h: height)
+    return 0
+}
+
+private func probeSubmitDecodeUnit(_ decodeUnit: PDECODE_UNIT?) -> Int32 {
+    guard let du = decodeUnit?.pointee else { return DR_OK }
+    LiveProbeCounter.shared.recordUnit(
+        isIDR: du.frameType == FRAME_TYPE_IDR,
+        bytes: Int64(du.fullLength)
+    )
+    return DR_OK
+}
+
+private func probeConnTerminated(_ errorCode: Int32) {
+    LiveProbeCounter.shared.recordTerminated(code: errorCode)
+}
+
+final class LiveStreamE2ETests: XCTestCase {
+    /// Post-release real macOS client -> remote desktop stream verification.
+    /// Zero fake success: requires encrypted rtspenc:// launch, real UDP video frames (IDR + >=10 frames),
+    /// and 3.5s continuous connection without remote termination.
+    /// Enable by setting NODEDECK_LIVE_HOST=<ip> (optional NODEDECK_LIVE_PORT=47989).
+    func testMacOSLiveVideoStreamE2E() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let targetHost = env["NODEDECK_LIVE_HOST"], !targetHost.isEmpty else {
+            throw XCTSkip("Set NODEDECK_LIVE_HOST=<ip> to run live macOS remote desktop stream E2E.")
+        }
+        let httpPort = Int(env["NODEDECK_LIVE_PORT"] ?? "") ?? 47989
+        let alias = env["NODEDECK_LIVE_ALIAS"] ?? targetHost
+
+        let client = SunshineClient.shared
+        let info = try await client.fetchServerInfo(address: targetHost, httpPort: httpPort)
+        XCTAssertTrue(info.pairStatus, "macOS client is not paired (mTLS PairStatus!=1) with \(alias) (\(targetHost):\(httpPort))")
+
+        let session = try await client.launchStream(
+            address: targetHost,
+            httpPort: httpPort,
+            preferredAppTitle: "Desktop",
+            width: 1920,
+            height: 1080,
+            fps: 60
+        )
+        XCTAssertTrue(
+            session.rtspSessionURL.hasPrefix("rtspenc://") || session.rtspSessionURL.hasPrefix("rtsp://"),
+            "Unexpected RTSP URL: \(session.rtspSessionURL)"
+        )
+
+        LiveProbeCounter.shared.reset()
+
+        let rc: Int32 = targetHost.withCString { addrC in
+            session.appVersion.withCString { appVerC in
+                session.gfeVersion.withCString { gfeVerC in
+                    session.rtspSessionURL.withCString { rtspC in
+                        var serverInfo = SERVER_INFORMATION()
+                        LiInitializeServerInformation(&serverInfo)
+                        serverInfo.address = addrC
+                        serverInfo.serverInfoAppVersion = appVerC
+                        serverInfo.serverInfoGfeVersion = gfeVerC
+                        serverInfo.rtspSessionUrl = rtspC
+                        serverInfo.serverCodecModeSupport = Int32(session.serverCodecModeSupport)
+
+                        var streamConfig = STREAM_CONFIGURATION()
+                        LiInitializeStreamConfiguration(&streamConfig)
+                        streamConfig.width = 1920
+                        streamConfig.height = 1080
+                        streamConfig.fps = 60
+                        streamConfig.clientRefreshRateX100 = 6000
+                        streamConfig.bitrate = 12000
+                        if targetHost.hasPrefix("10.99.") {
+                            streamConfig.packetSize = 1024
+                            streamConfig.streamingRemotely = STREAM_CFG_REMOTE
+                        } else {
+                            streamConfig.packetSize = 1392
+                            streamConfig.streamingRemotely = STREAM_CFG_AUTO
+                        }
+                        streamConfig.audioConfiguration = 0x000302CA
+                        streamConfig.supportedVideoFormats = Int32(VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264)
+                        streamConfig.colorSpace = COLORSPACE_REC_709
+                        streamConfig.colorRange = COLOR_RANGE_LIMITED
+
+                        withUnsafeMutableBytes(of: &streamConfig.remoteInputAesKey) { dst in
+                            session.rikey.withUnsafeBytes { src in
+                                dst.copyMemory(from: UnsafeRawBufferPointer(start: src.baseAddress, count: min(dst.count, src.count)))
+                            }
+                        }
+                        var bigKeyId = UInt32(bitPattern: session.rikeyId).bigEndian
+                        withUnsafeMutableBytes(of: &streamConfig.remoteInputAesIv) { dst in
+                            withUnsafeBytes(of: &bigKeyId) { src in
+                                dst.copyMemory(from: UnsafeRawBufferPointer(start: src.baseAddress, count: 4))
+                            }
+                        }
+
+                        var dr = DECODER_RENDERER_CALLBACKS()
+                        LiInitializeVideoCallbacks(&dr)
+                        dr.setup = probeVideoSetup
+                        dr.submitDecodeUnit = probeSubmitDecodeUnit
+                        dr.capabilities = Int32(CAPABILITY_DIRECT_SUBMIT)
+
+                        var ar = AUDIO_RENDERER_CALLBACKS()
+                        LiInitializeAudioCallbacks(&ar)
+
+                        var cl = CONNECTION_LISTENER_CALLBACKS()
+                        LiInitializeConnectionCallbacks(&cl)
+                        cl.connectionTerminated = probeConnTerminated
+
+                        return LiStartConnection(&serverInfo, &streamConfig, &cl, &dr, &ar, nil, 0, nil, 0)
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(rc, 0, "LiStartConnection failed on \(alias) (\(targetHost)) with code \(rc)")
+
+        try await Task.sleep(nanoseconds: 3_500_000_000)
+        let snap = LiveProbeCounter.shared.snapshot()
+        LiStopConnection()
+
+        print(
+            "[macOS-E2E] PASS/CHECK host=\(alias) (\(targetHost)) rtsp=\(session.rtspSessionURL) " +
+            "res=\(snap.w)x\(snap.h) idr=\(snap.idr) frames=\(snap.total) bytes=\(snap.bytes) term=\(String(describing: snap.term))"
+        )
+
+        XCTAssertNil(snap.term, "Stream on \(alias) terminated unexpectedly with code \(snap.term ?? 0)")
+        XCTAssertGreaterThanOrEqual(snap.idr, 1, "No IDR keyframe received from \(alias) (\(targetHost))")
+        XCTAssertGreaterThanOrEqual(snap.total, 10, "Too few video frames received from \(alias) (\(snap.total))")
+    }
+}

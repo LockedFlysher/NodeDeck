@@ -88,7 +88,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NodeDeckCoreTests",
-            dependencies: ["NodeDeckCore"]
+            dependencies: ["NodeDeckCore", "CMoonlightCommon"]
         )
     ],
     swiftLanguageModes: [.v5]
