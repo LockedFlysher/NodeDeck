@@ -232,4 +232,39 @@ final class LiveStreamE2ETests: XCTestCase {
         try await FileTransferService.deleteRemoteItem(host: host, path: remoteTestDir)
         print("[macOS-FT-E2E] PASS alias=\(alias) remoteHome=\(remoteHome) entries=\(homeEntries.count) bytes=\(payload.count)")
     }
+
+    /// Real macOS RemoteMetricsCollector.probeHost E2E against a live Windows host (e.g. DA48 or 哈尔的移动电脑).
+    /// Enable by setting NODEDECK_LIVE_PROBE_ALIAS=<ssh-alias>.
+    func testMacOSLiveWindowsProbeE2E() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let alias = env["NODEDECK_LIVE_PROBE_ALIAS"], !alias.isEmpty else {
+            throw XCTSkip("Set NODEDECK_LIVE_PROBE_ALIAS=<ssh-alias> to run live Windows probe E2E.")
+        }
+        let hosts = try SSHConfigParser.discover()
+        guard let host = hosts.first(where: { $0.alias == alias }) else {
+            XCTFail("Alias '\(alias)' not found in ~/.ssh/config")
+            return
+        }
+        let result = await RemoteMetricsCollector.probeHost(
+            host: host,
+            platform: .windows,
+            sunshineAddress: host.hostName,
+            sunshineHttpPort: 47989,
+            meshOnline: true,
+            timeout: 15
+        )
+        print("[macOS-WIN-PROBE-E2E] alias=\(alias) sshReachable=\(result.sshReachable) sunReachable=\(result.sunshineReachable) host=\(result.metrics?.hostname ?? "nil") os=\(result.metrics?.osName ?? "nil") err=\(result.errorMessage ?? "none")")
+        XCTAssertTrue(result.sshReachable, "Expected sshReachable == true for \(alias), got error: \(result.errorMessage ?? "none")")
+        XCTAssertNotNil(result.metrics, "Expected parsed Windows metrics for \(alias)")
+        let snapshot = HostSnapshot(
+            host: host,
+            state: .online,
+            metrics: result.metrics,
+            platform: .windows,
+            sshReachable: result.sshReachable,
+            sunshineReachable: result.sunshineReachable
+        )
+        XCTAssertTrue(snapshot.supportsSSH, "HostSnapshot.supportsSSH must be true so File Transfer & Terminal show up!")
+        XCTAssertTrue(snapshot.supportsWorkspace, "HostSnapshot.supportsWorkspace must be true!")
+    }
 }

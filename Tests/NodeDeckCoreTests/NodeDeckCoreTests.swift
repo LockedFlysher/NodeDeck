@@ -761,4 +761,83 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertLessThan(b1440_144, b4k_165)
         XCTAssertLessThanOrEqual(b4k_165, 120_000)
     }
+
+    func testNonASCIISSHHostConnectionArgumentsAndWindowsMetricsParsing() {
+        let asciiHost = SSHHost(
+            alias: "DA48",
+            hostName: "10.99.0.7",
+            user: "Windows",
+            port: 22,
+            identityFile: "~/.ssh/id_ed25519"
+        )
+        XCTAssertFalse(asciiHost.requiresExplicitSSHDestination)
+        let asciiConn = asciiHost.sshConnectionArguments(forSCP: false)
+        XCTAssertTrue(asciiConn.options.isEmpty)
+        XCTAssertEqual(asciiConn.destination, "DA48")
+        XCTAssertEqual(asciiHost.terminalCommand, "ssh DA48")
+
+        let cnHost = SSHHost(
+            alias: "哈尔的移动电脑",
+            hostName: "10.99.0.8",
+            user: "86788",
+            port: 2222,
+            identityFile: "/Users/test/.ssh/id_ed25519",
+            proxyJump: "mechrevo"
+        )
+        XCTAssertTrue(cnHost.requiresExplicitSSHDestination)
+        let cnConn = cnHost.sshConnectionArguments(forSCP: false)
+        XCTAssertEqual(cnConn.destination, "86788@10.99.0.8")
+        XCTAssertEqual(cnConn.options, ["-p", "2222", "-i", "/Users/test/.ssh/id_ed25519", "-J", "mechrevo"])
+        XCTAssertTrue(cnHost.terminalCommand.contains("86788@10.99.0.8"))
+        XCTAssertFalse(cnHost.terminalCommand.contains("哈尔的移动电脑"))
+
+        let scpConn = cnHost.sshConnectionArguments(forSCP: true)
+        XCTAssertEqual(scpConn.options.prefix(2), ["-P", "2222"])
+
+        let winOutput = """
+        NODEDECK_BEGIN
+        HOSTNAME=哈尔的移动电脑
+        OS=Windows 11 专业版
+        KERNEL=Windows 10.0.26100
+        ARCH=AMD64
+        USER=86788
+        HOME_DIR=C:\\Users\\86788
+        CANDIDATE_DIR=C:\\Users\\86788\\Documents
+        CPU_MODEL=Intel(R) Core(TM) Ultra 5 250K Plus
+        CPU_CORES=18
+        CPU_USAGE=4.5
+        LOAD1=0.81
+        LOAD5=0
+        LOAD15=0
+        UPTIME_SECONDS=12345
+        MEM_TOTAL=16908328960
+        MEM_AVAILABLE=6622150656
+        SWAP_TOTAL=0
+        SWAP_FREE=0
+        DISK_TOTAL=1999279050752
+        DISK_USED=1724772057088
+        DISK_AVAILABLE=274506993664
+        GPU=AMD Radeon RX 9070 XT, N/A, N/A, 4095, N/A, N/A, active
+        PROC=explorer|0.0|2.1
+        NODEDECK_END
+        """
+        let parsed = RemoteMetricsParser.parse(winOutput)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.hostname, "哈尔的移动电脑")
+        XCTAssertEqual(parsed?.osName, "Windows 11 专业版")
+        XCTAssertEqual(parsed?.homeDirectory, "C:\\Users\\86788")
+        XCTAssertEqual(parsed?.cpuCores, 18)
+
+        let snap = HostSnapshot(
+            host: cnHost,
+            state: .online,
+            metrics: parsed,
+            platform: .windows,
+            sshReachable: true,
+            sunshineReachable: true
+        )
+        XCTAssertTrue(snap.supportsSSH)
+        XCTAssertTrue(snap.supportsWorkspace)
+        XCTAssertTrue(snap.supportsPortForward)
+    }
 }

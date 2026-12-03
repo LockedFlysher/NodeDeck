@@ -770,7 +770,7 @@ struct HostDetailView: View {
                 )
 
                 MetricTile(
-                    title: "Disk (/)",
+                    title: snapshot.platform == .windows ? "Disk (C:)" : "Disk (/)",
                     value: DisplayFormat.percent(metrics.diskFraction),
                     subtitle: "\(DisplayFormat.bytes(metrics.diskAvailable)) free of \(DisplayFormat.bytes(metrics.diskTotal))",
                     fraction: metrics.diskFraction,

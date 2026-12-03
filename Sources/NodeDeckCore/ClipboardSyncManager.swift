@@ -41,7 +41,8 @@ public enum ClipboardSyncManager {
 
     private static func baseSSHArgs(for hostAlias: String) -> [String] {
         ensureControlDirectory()
-        return [
+        let (connOpts, dest) = SSHConfigParser.resolveConnectionArguments(forAlias: hostAlias, forSCP: false)
+        var args = [
             "-T",
             "-o", "BatchMode=yes",
             "-o", "ControlMaster=auto",
@@ -49,9 +50,11 @@ public enum ClipboardSyncManager {
             "-o", "ControlPersist=60",
             "-o", "ConnectTimeout=4",
             "-o", "ClearAllForwardings=yes",
-            "-o", "LogLevel=ERROR",
-            hostAlias
+            "-o", "LogLevel=ERROR"
         ]
+        args.append(contentsOf: connOpts)
+        args.append(dest)
+        return args
     }
 
     /// Resolves configured X11 display (e.g. ":99") from saved LinuxHostProfile when isolated virtual Xorg mode is active.

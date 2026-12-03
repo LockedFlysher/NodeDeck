@@ -242,7 +242,8 @@ public final class PortForwardManager: @unchecked Sendable {
         try await Task.detached(priority: .userInitiated) { [self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            proc.arguments = [
+            let (connOpts, dest) = SSHConfigParser.resolveConnectionArguments(forAlias: config.hostAlias, forSCP: false)
+            var sshArgs = [
                 "-N",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "BatchMode=yes",
@@ -250,9 +251,11 @@ public final class PortForwardManager: @unchecked Sendable {
                 "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=3",
                 "-o", "ConnectTimeout=8",
-                config.sshForwardFlag, config.sshForwardSpec,
-                config.hostAlias
+                config.sshForwardFlag, config.sshForwardSpec
             ]
+            sshArgs.append(contentsOf: connOpts)
+            sshArgs.append(dest)
+            proc.arguments = sshArgs
 
             let stderrPipe = Pipe()
             proc.standardOutput = FileHandle.nullDevice

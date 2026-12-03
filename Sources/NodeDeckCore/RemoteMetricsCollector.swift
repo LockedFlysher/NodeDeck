@@ -22,14 +22,17 @@ public enum RemoteMetricsCollector {
         }
     }
 
-    private static func evictMuxSocket(for alias: String) {
+    private static func evictMuxSocket(for host: SSHHost) {
+        let (connOpts, dest) = host.sshConnectionArguments(forSCP: false)
+        var args = [
+            "-O", "exit",
+            "-o", "ControlPath=\(controlPathTemplate)"
+        ]
+        args.append(contentsOf: connOpts)
+        args.append(dest)
         _ = ProcessRunner.run(
             executable: "/usr/bin/ssh",
-            arguments: [
-                "-O", "exit",
-                "-o", "ControlPath=\(controlPathTemplate)",
-                alias
-            ],
+            arguments: args,
             timeout: 2
         )
     }
@@ -200,7 +203,7 @@ public enum RemoteMetricsCollector {
         // 2. Parallel SSH probe (fast TCP preflight when no ProxyJump so Windows without sshd returns in ~2ms!)
         async let sshProbeTask: HostProbeResult = {
             if host.proxyJump == nil {
-                let tcpWait: Int32 = (platform == .windows) ? 900 : 1800
+                let tcpWait: Int32 = (platform == .windows) ? 1500 : 1800
                 let tcpRtt = await Task.detached(priority: .utility) {
                     measureTcpRttMs(host: host.hostName, port: host.port, timeoutMs: tcpWait)
                 }.value
@@ -226,7 +229,7 @@ public enum RemoteMetricsCollector {
         let sshRes = await sshProbeTask
 
         let sunshineReachable = (sunHit.info != nil) || (sunHit.rttMs != nil)
-        let sshReachable = sshRes.metrics != nil
+        let sshReachable = (sshRes.metrics != nil) || sshRes.sshReachable
 
         // 3. ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer confirmed reachability
         var pingMs: Double? = nil
@@ -273,31 +276,33 @@ public enum RemoteMetricsCollector {
         await Task.detached(priority: .utility) {
             ensureControlDirectory()
             let startedAt = Date()
+            let (connOpts, dest) = host.sshConnectionArguments(forSCP: false)
+            var args = [
+                "-T",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPath=\(controlPathTemplate)",
+                "-o", "ControlPersist=60",
+                "-o", "ConnectTimeout=5",
+                "-o", "ConnectionAttempts=1",
+                "-o", "ServerAliveInterval=4",
+                "-o", "ServerAliveCountMax=1",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "LogLevel=ERROR"
+            ]
+            args.append(contentsOf: connOpts)
+            args.append(contentsOf: [dest, "/bin/sh", "-s"])
             let result = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
-                arguments: [
-                    "-T",
-                    "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=accept-new",
-                    "-o", "ControlMaster=auto",
-                    "-o", "ControlPath=\(controlPathTemplate)",
-                    "-o", "ControlPersist=60",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ConnectionAttempts=1",
-                    "-o", "ServerAliveInterval=4",
-                    "-o", "ServerAliveCountMax=1",
-                    "-o", "ClearAllForwardings=yes",
-                    "-o", "LogLevel=ERROR",
-                    host.alias,
-                    "/bin/sh", "-s"
-                ],
+                arguments: args,
                 input: metricsScript,
                 timeout: timeout
             )
             let totalElapsedMs = Date().timeIntervalSince(startedAt) * 1_000
 
             if result.timedOut {
-                evictMuxSocket(for: host.alias)
+                evictMuxSocket(for: host)
                 return HostProbeResult(
                     metrics: nil,
                     latencyMilliseconds: totalElapsedMs,
@@ -314,15 +319,18 @@ public enum RemoteMetricsCollector {
                 return HostProbeResult(
                     metrics: metrics,
                     latencyMilliseconds: effectiveRTT,
-                    errorMessage: nil
+                    errorMessage: nil,
+                    isReachable: true,
+                    sshReachable: true
                 )
             }
 
-            evictMuxSocket(for: host.alias)
+            evictMuxSocket(for: host)
             let errCombined = result.stderr + "\n" + result.stdout
             if errCombined.localizedCaseInsensitiveContains("is not recognized") ||
+                errCombined.contains("不是内部或外部命令") ||
                 errCombined.localizedCaseInsensitiveContains("cannot find the path") ||
-                errCombined.localizedCaseInsensitiveContains("not found") && errCombined.localizedCaseInsensitiveContains("/bin/sh") {
+                (errCombined.localizedCaseInsensitiveContains("not found") && errCombined.localizedCaseInsensitiveContains("/bin/sh")) {
                 return await collectWindows(host: host, timeout: timeout)
             }
             let error = meaningfulError(from: result.stderr)
@@ -341,30 +349,35 @@ public enum RemoteMetricsCollector {
         await Task.detached(priority: .utility) {
             ensureControlDirectory()
             let startedAt = Date()
+            let (connOpts, dest) = host.sshConnectionArguments(forSCP: false)
+            var args = [
+                "-T",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPath=\(controlPathTemplate)",
+                "-o", "ControlPersist=60",
+                "-o", "ConnectTimeout=5",
+                "-o", "ConnectionAttempts=1",
+                "-o", "ServerAliveInterval=4",
+                "-o", "ServerAliveCountMax=1",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "LogLevel=ERROR"
+            ]
+            args.append(contentsOf: connOpts)
+            args.append(contentsOf: [
+                dest,
+                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsStdinRunnerEncodedCommand
+            ])
             let result = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
-                arguments: [
-                    "-T",
-                    "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=accept-new",
-                    "-o", "ControlMaster=auto",
-                    "-o", "ControlPath=\(controlPathTemplate)",
-                    "-o", "ControlPersist=60",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ConnectionAttempts=1",
-                    "-o", "ServerAliveInterval=4",
-                    "-o", "ServerAliveCountMax=1",
-                    "-o", "ClearAllForwardings=yes",
-                    "-o", "LogLevel=ERROR",
-                    host.alias,
-                    "powershell", "-NoProfile", "-NonInteractive", "-Command", "-"
-                ],
+                arguments: args,
                 input: windowsMetricsScript,
                 timeout: timeout
             )
             let totalElapsedMs = Date().timeIntervalSince(startedAt) * 1_000
             if result.timedOut {
-                evictMuxSocket(for: host.alias)
+                evictMuxSocket(for: host)
                 return HostProbeResult(metrics: nil, latencyMilliseconds: totalElapsedMs, errorMessage: "Connection timed out")
             }
             if let metrics = RemoteMetricsParser.parse(result.stdout) {
@@ -381,7 +394,7 @@ public enum RemoteMetricsCollector {
                     detectedPlatform: .windows
                 )
             }
-            evictMuxSocket(for: host.alias)
+            evictMuxSocket(for: host)
             let error = meaningfulError(from: result.stderr)
             return HostProbeResult(
                 metrics: nil,
@@ -391,8 +404,25 @@ public enum RemoteMetricsCollector {
         }.value
     }
 
+    /// Tiny UTF-16LE base64 wrapper that reads the entire UTF-8 script from stdin and executes it as a single block.
+    /// Avoids BOTH PowerShell 5.1 `-Command -` stdin REPL truncation at multiline `foreach`/`if` blocks
+    /// AND Windows `cmd.exe`'s 8,191-char command-line limit for long `-EncodedCommand` payloads.
+    static let windowsStdinRunnerEncodedCommand: String = {
+        let runner = "[Console]::InputEncoding=[Text.Encoding]::UTF8; Invoke-Expression ([Console]::In.ReadToEnd())"
+        var utf16le = Data()
+        utf16le.reserveCapacity(runner.utf16.count * 2)
+        for unit in runner.utf16 {
+            var le = unit.littleEndian
+            withUnsafeBytes(of: &le) { utf16le.append(contentsOf: $0) }
+        }
+        return utf16le.base64EncodedString()
+    }()
+
     static let windowsMetricsScript = #"""
 $ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 Write-Output 'NODEDECK_BEGIN'
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1

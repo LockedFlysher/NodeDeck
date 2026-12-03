@@ -72,8 +72,44 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
         port == 22 ? "\(user)@\(hostName)" : "\(user)@\(hostName):\(port)"
     }
 
+    public var requiresExplicitSSHDestination: Bool {
+        alias.isEmpty
+            || !alias.allSatisfy(\.isASCII)
+            || alias.contains(where: \.isWhitespace)
+    }
+
+    /// Returns explicit SSH/SCP transport options (`-p`/`-P`, `-i`, `-J`) and destination (`user@hostName`)
+    /// whenever the host alias contains non-ASCII characters or whitespace (macOS OpenSSH rejects non-ASCII
+    /// aliases under UTF-8 locales with `hostname contains invalid characters`), while preserving direct alias
+    /// lookup for standard ASCII aliases so custom `~/.ssh/config` directives remain intact.
+    public func sshConnectionArguments(forSCP: Bool = false) -> (options: [String], destination: String) {
+        guard requiresExplicitSSHDestination, !hostName.isEmpty else {
+            return ([], alias)
+        }
+        var opts: [String] = []
+        if port > 0 && port != 22 {
+            opts.append(forSCP ? "-P" : "-p")
+            opts.append("\(port)")
+        }
+        if let idFile = identityFile, !idFile.isEmpty {
+            opts.append("-i")
+            opts.append((idFile as NSString).expandingTildeInPath)
+        }
+        if let jump = proxyJump, !jump.isEmpty {
+            opts.append("-J")
+            opts.append(jump)
+        }
+        let dest = user.isEmpty ? hostName : "\(user)@\(hostName)"
+        return (opts, dest)
+    }
+
     public var terminalCommand: String {
-        "ssh \(Shell.quote(alias))"
+        let (opts, dest) = sshConnectionArguments(forSCP: false)
+        if opts.isEmpty {
+            return "ssh \(Shell.quote(dest))"
+        }
+        let quotedOpts = opts.map { Shell.quote($0) }.joined(separator: " ")
+        return "ssh \(quotedOpts) \(Shell.quote(dest))"
     }
 
     public var shortEndpoint: String {

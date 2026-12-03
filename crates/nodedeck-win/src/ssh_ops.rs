@@ -503,6 +503,9 @@ print(json.dumps(out))
 
 const WINDOWS_FULL_METRICS_PS: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
@@ -598,10 +601,15 @@ pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics>
             return Ok(metrics);
         }
     }
-    // Windows OpenSSH fallback via PowerShell (when remote host doesn't have python3)
+    // Windows OpenSSH fallback: run a tiny -EncodedCommand stdin-eval wrapper so PowerShell 5.1
+    // executes the full UTF-8 script as one block (avoids BOTH `-Command -` REPL truncation AND cmd.exe's 8191-char limit).
+    let ps_runner_enc = encode_ps_utf16le_b64(
+        "[Console]::InputEncoding=[Text.Encoding]::UTF8; Invoke-Expression ([Console]::In.ReadToEnd())",
+    );
+    let ps_cmd = format!("powershell -NoProfile -NonInteractive -EncodedCommand {ps_runner_enc}");
     let (ps_code, ps_out, ps_err) = run_ssh_command(
         target,
-        "powershell -NoProfile -NonInteractive -Command -",
+        &ps_cmd,
         Some(WINDOWS_FULL_METRICS_PS.as_bytes()),
         12,
     )

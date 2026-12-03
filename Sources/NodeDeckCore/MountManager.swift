@@ -451,7 +451,9 @@ public enum MountManager {
                 config.label.isEmpty ? (localPath as NSString).lastPathComponent : config.label
             )
             let logFileURL = logDirectoryURL.appendingPathComponent("nodedeck-rclone-\(volName).log")
-            let sshCommand = "/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=no -o IPQoS=none -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o ClearAllForwardings=yes \(Shell.quote(selectedAlias))"
+            let (connOpts, dest) = SSHConfigParser.resolveConnectionArguments(forAlias: selectedAlias, forSCP: false)
+            let connPart = (connOpts + [dest]).map { Shell.quote($0) }.joined(separator: " ")
+            let sshCommand = "/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=no -o IPQoS=none -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o ClearAllForwardings=yes \(connPart)"
 
             let result = ProcessRunner.run(
                 executable: rclone,

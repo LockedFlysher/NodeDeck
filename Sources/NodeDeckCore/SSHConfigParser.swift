@@ -49,6 +49,27 @@ public enum SSHConfigParser {
         return box.items.compactMap { $0 }
     }
 
+    public static func resolveConnectionArguments(
+        forAlias alias: String,
+        forSCP: Bool = false,
+        configURL: URL = defaultConfigURL
+    ) -> (options: [String], destination: String) {
+        let needsExplicit = alias.isEmpty
+            || !alias.allSatisfy(\.isASCII)
+            || alias.contains(where: \.isWhitespace)
+        guard needsExplicit else {
+            return ([], alias)
+        }
+        if let hosts = try? discover(configURL: configURL),
+           let match = hosts.first(where: { h in
+               h.allAliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
+           }) {
+            return match.sshConnectionArguments(forSCP: forSCP)
+        }
+        let resolved = resolve(alias: alias, alternateAliases: [])
+        return resolved.sshConnectionArguments(forSCP: forSCP)
+    }
+
     public static func discoverAliases(configURL: URL) throws -> [String] {
         let groups = try discoverHostGroups(configURL: configURL)
         return groups.flatMap { [$0.primary] + $0.alternates }
