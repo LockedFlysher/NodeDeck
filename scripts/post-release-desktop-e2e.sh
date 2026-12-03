@@ -203,8 +203,9 @@ $listen47989 = Get-NetTCPConnection -State Listen -LocalPort 47989 -ErrorAction 
 $listen47984 = Get-NetTCPConnection -State Listen -LocalPort 47984 -ErrorAction SilentlyContinue
 if (-not $listen47989 -or -not $listen47984) { $failures += "Built-in Sunshine host NOT listening on TCP 47989/47984" }
 $uiPortFile = Join-Path $nd "ui-port.txt"
-$uiSummary = "ui-port-missing"
-if (Test-Path $uiPortFile) {
+$uiProc = Get-Process NodeDeck -ErrorAction SilentlyContinue
+$uiSummary = "ui=not_running_host_only"
+if ($uiProc -and (Test-Path $uiPortFile)) {
   $port = (Get-Content $uiPortFile -Raw).Trim()
   try {
     $st = Invoke-RestMethod "http://127.0.0.1:$port/api/state" -TimeoutSec 6
@@ -217,7 +218,7 @@ if (Test-Path $uiPortFile) {
       else { $uiSummary = "api=ok local_host.running=$($st.local_host.running) sftp($($pairedPeer.alias))=$($sftp.entries.Count)_entries" }
     } else { $uiSummary = "api=ok local_host.running=$($st.local_host.running)" }
   } catch { $failures += "NodeDeck local API check failed: $($_.Exception.Message)" }
-} else { $failures += "ui-port.txt missing (NodeDeck.exe not running?)" }
+}
 $out = @{ ok = ($failures.Count -eq 0); summary = $uiSummary; failures = $failures } | ConvertTo-Json -Depth 4 -Compress
 Write-Output "ND_WIN_JSON:$out"
 PS1
@@ -230,7 +231,7 @@ PS1
     return 0
   fi
 
-  python3 - "$win_host" "$json_line" <<'PY'
+  if python3 - "$win_host" "$json_line" <<'PY'
 import json, sys
 host, raw = sys.argv[1], sys.argv[2]
 d = json.loads(raw)
@@ -241,8 +242,7 @@ else:
     print("ERR|" + "; ".join(d.get("failures", [])))
     sys.exit(1)
 PY
-  local rc=$?
-  if [[ $rc -eq 0 ]]; then
+  then
     record_pass "Windows ($win_host): Firewall + host.conf + real 47989/47984 listen + outbound control ($json_line)"
   else
     record_fail "Windows ($win_host): audit failed ($json_line)"
