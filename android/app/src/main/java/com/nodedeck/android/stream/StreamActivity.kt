@@ -42,11 +42,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -116,6 +118,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
@@ -868,19 +871,37 @@ private fun StreamScreen(
     var orbOffsetX by remember { mutableFloatStateOf(24f) }
     var orbOffsetY by remember { mutableFloatStateOf(160f) }
     var orbOnRightEdge by remember { mutableStateOf(true) }
+    var keyboardDockHeightPx by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(showKeyboardDock) {
+        if (!showKeyboardDock) {
+            keyboardDockHeightPx = 0
+        }
+    }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        val viewW = maxWidth
-        val viewH = maxHeight
         val screenW = with(density) { maxWidth.toPx() }
         val screenH = with(density) { maxHeight.toPx() }
         val orbPx = with(density) { 46.dp.toPx() }
         val edgeMarginPx = with(density) { 10.dp.toPx() }
         val tuckShiftPx = with(density) { 14.dp.toPx() }
+
+        val imeBottomPx = WindowInsets.ime.getBottom(density)
+        val targetBottomReservePx = if (showKeyboardDock) {
+            (imeBottomPx + keyboardDockHeightPx).toFloat().coerceIn(0f, (screenH * 0.72f).coerceAtLeast(0f))
+        } else {
+            0f
+        }
+        val animatedBottomReservePx by animateFloatAsState(
+            targetValue = targetBottomReservePx,
+            animationSpec = tween(durationMillis = 200),
+            label = "keyboardViewportReserve"
+        )
+        val bottomReserveDp = with(density) { animatedBottomReservePx.toDp() }
 
         LaunchedEffect(screenW, screenH) {
             if (!orbInitialized && screenW > 100f && screenH > 100f) {
@@ -898,82 +919,94 @@ private fun StreamScreen(
             }
         }
 
-        val videoAspect = videoW.toFloat() / videoH.coerceAtLeast(1).toFloat()
-        val viewAspect = viewW.value / viewH.value.coerceAtLeast(1f)
-        val (surfaceW, surfaceH) = if (!fillCropMode) {
-            if (viewAspect > videoAspect) {
-                (viewH * videoAspect) to viewH
-            } else {
-                viewW to (viewW / videoAspect)
-            }
-        } else {
-            if (viewAspect > videoAspect) {
-                viewW to (viewW / videoAspect)
-            } else {
-                (viewH * videoAspect) to viewH
-            }
-        }
-
-        val surfaceWPx = with(density) { surfaceW.toPx() }
-        val surfaceHPx = with(density) { surfaceH.toPx() }
-        viewport.updateBounds(
-            containerW = screenW,
-            containerH = screenH,
-            baseSurfaceW = surfaceWPx,
-            baseSurfaceH = surfaceHPx
-        )
-
-        // 1. Aspect-ratio-exact SurfaceView with smooth zoom + focal pan transform
-        AndroidView(
+        // Video & Touch Stage: occupies the exact clear viewport above IME + hotkey dock
+        BoxWithConstraints(
             modifier = Modifier
-                .align(Alignment.Center)
-                .size(surfaceW, surfaceH)
-                .graphicsLayer(
-                    scaleX = viewport.zoomScale,
-                    scaleY = viewport.zoomScale,
-                    translationX = viewport.panX,
-                    translationY = viewport.panY
-                ),
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            session.attachSurface(holder.surface)
-                        }
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            session.attachSurface(holder.surface)
-                        }
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            session.attachSurface(null)
-                        }
-                    })
-                }
-            }
-        )
+                .fillMaxSize()
+                .padding(bottom = bottomReserveDp)
+        ) {
+            val stageW = maxWidth
+            val stageH = maxHeight
+            val stageWPx = with(density) { stageW.toPx() }
+            val stageHPx = with(density) { stageH.toPx() }
 
-        // 2. Full-screen untransformed multi-touch receiver
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                View(ctx).apply {
-                    setOnTouchListener(
-                        StreamTouchInputController(
-                            view = this,
-                            viewport = viewport,
-                            isTouchpadMode = { session.touchpadMode.value },
-                            getPointerSensitivity = { pointerSensitivity },
-                            getScrollSensitivity = { scrollSensitivity },
-                            getVideoDims = {
-                                val m = Regex("""(\d+)\s*[x×]\s*(\d+)""").find(session.stats.value.resolution)
-                                val w = m?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 } ?: session.targetWidth.value
-                                val h = m?.groupValues?.getOrNull(2)?.toIntOrNull()?.takeIf { it > 0 } ?: session.targetHeight.value
-                                w to h
-                            }
-                        )
-                    )
+            val videoAspect = videoW.toFloat() / videoH.coerceAtLeast(1).toFloat()
+            val stageAspect = stageW.value / stageH.value.coerceAtLeast(1f)
+            val (surfaceW, surfaceH) = if (!fillCropMode) {
+                if (stageAspect > videoAspect) {
+                    (stageH * videoAspect) to stageH
+                } else {
+                    stageW to (stageW / videoAspect)
+                }
+            } else {
+                if (stageAspect > videoAspect) {
+                    stageW to (stageW / videoAspect)
+                } else {
+                    (stageH * videoAspect) to stageH
                 }
             }
-        )
+
+            val surfaceWPx = with(density) { surfaceW.toPx() }
+            val surfaceHPx = with(density) { surfaceH.toPx() }
+            viewport.updateBounds(
+                containerW = stageWPx,
+                containerH = stageHPx,
+                baseSurfaceW = surfaceWPx,
+                baseSurfaceH = surfaceHPx
+            )
+
+            // 1. Aspect-ratio-exact SurfaceView centered cleanly above keyboard + hotkey dock
+            AndroidView(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(surfaceW, surfaceH)
+                    .graphicsLayer(
+                        scaleX = viewport.zoomScale,
+                        scaleY = viewport.zoomScale,
+                        translationX = viewport.panX,
+                        translationY = viewport.panY
+                    ),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                session.attachSurface(holder.surface)
+                            }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                session.attachSurface(holder.surface)
+                            }
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                session.attachSurface(null)
+                            }
+                        })
+                    }
+                }
+            )
+
+            // 2. Stage-matched multi-touch receiver (keeps direct touch pixel-exact when keyboard is open)
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    View(ctx).apply {
+                        setOnTouchListener(
+                            StreamTouchInputController(
+                                view = this,
+                                viewport = viewport,
+                                isTouchpadMode = { session.touchpadMode.value },
+                                getPointerSensitivity = { pointerSensitivity },
+                                getScrollSensitivity = { scrollSensitivity },
+                                getVideoDims = {
+                                    val m = Regex("""(\d+)\s*[x×]\s*(\d+)""").find(session.stats.value.resolution)
+                                    val w = m?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 } ?: session.targetWidth.value
+                                    val h = m?.groupValues?.getOrNull(2)?.toIntOrNull()?.takeIf { it > 0 } ?: session.targetHeight.value
+                                    w to h
+                                }
+                            )
+                        )
+                    }
+                }
+            )
+        }
 
         // 3. Floating Zoom Indicator & 1-Tap Reset Pill (forehead stays 100% clean during normal streaming)
         AnimatedVisibility(
@@ -1213,12 +1246,13 @@ private fun StreamScreen(
             }
         }
 
-        // 8. Auto-Focused Keyboard & Function Key Dock
+        // 8. Auto-Focused Direct IME Keyboard & Slim Function Key Bar
         if (showKeyboardDock) {
             KeyboardAccessoryDock(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .imePadding(),
+                    .imePadding()
+                    .onSizeChanged { keyboardDockHeightPx = it.height },
                 onClose = { showKeyboardDock = false }
             )
         }
