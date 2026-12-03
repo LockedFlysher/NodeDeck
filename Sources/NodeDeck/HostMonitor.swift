@@ -120,6 +120,9 @@ final class HostMonitor: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var autoRefreshTask: Task<Void, Never>?
+    private var consecutiveOfflineMisses: [String: Int] = [:]
+    private var consecutiveSSHMisses: [String: Int] = [:]
+    private var consecutiveFileAgentMisses: [String: Int] = [:]
     private var feedbackDismissTask: Task<Void, Never>?
     private var refreshingAliases = Set<String>()
 
@@ -130,7 +133,7 @@ final class HostMonitor: ObservableObject {
         self.configURL = configURL
         self.mountsURL = mountsURL
         let storedInterval = UserDefaults.standard.double(forKey: Self.refreshIntervalKey)
-        self.refreshInterval = storedInterval > 0 ? storedInterval : 30
+        self.refreshInterval = storedInterval >= 8 ? storedInterval : 12
         let storedRes = UserDefaults.standard.string(forKey: Self.streamResolutionKey)
             .flatMap(StreamResolutionPreset.init(rawValue:)) ?? .hd1080
         self.streamResolution = storedRes
@@ -881,6 +884,7 @@ final class HostMonitor: ObservableObject {
                         sunshineReachable: previous?.sunshineReachable ?? false,
                         meshReachable: previous?.meshReachable ?? false,
                         pingReachable: isSelf || (previous?.pingReachable ?? false),
+                        fileAgentReachable: previous?.fileAgentReachable ?? false,
                         sshErrorMessage: isSelf ? nil : previous?.sshErrorMessage
                     )
                 }
@@ -917,7 +921,13 @@ final class HostMonitor: ObservableObject {
                 let isSelf = isCurrentDevice(host)
                 snapshot.isCurrentDevice = isSelf
                 snapshot.platform = resolvedPlatform(for: host)
-                snapshot.state = isSelf ? .online : .checking
+                // Never interrupt an already-known .online or .offline host back to .checking!
+                // Only show .checking on brand-new hosts that have never completed a probe yet.
+                if isSelf {
+                    snapshot.state = .online
+                } else if snapshot.state == .idle {
+                    snapshot.state = .checking
+                }
                 snapshots[host.alias] = snapshot
             }
         }
@@ -1017,8 +1027,11 @@ final class HostMonitor: ObservableObject {
         }
 
         refreshingAliases.insert(alias)
-        snapshot.state = .checking
-        snapshots[alias] = snapshot
+        // Silent background re-probe: never interrupt .online / .offline state into .checking
+        if snapshot.state == .idle {
+            snapshot.state = .checking
+            snapshots[alias] = snapshot
+        }
 
         Task {
             await refreshMountStatus()
@@ -1049,6 +1062,7 @@ final class HostMonitor: ObservableObject {
     }
 
     private func apply(_ result: HostProbeResult, to snapshot: inout HostSnapshot) {
+        let alias = snapshot.host.alias
         snapshot.isCurrentDevice = isCurrentDevice(snapshot.host)
         if let det = result.detectedPlatform, det != .unknown {
             snapshot.platform = det
@@ -1058,22 +1072,53 @@ final class HostMonitor: ObservableObject {
                 snapshot.platform = resolved
             }
         }
-        snapshot.sshReachable = result.sshReachable
-        snapshot.sunshineReachable = result.sunshineReachable
-        snapshot.meshReachable = result.meshReachable
-        snapshot.pingReachable = result.pingReachable
-        snapshot.fileAgentReachable = result.fileAgentReachable
-        snapshot.latencyMilliseconds = result.latencyMilliseconds
 
         if snapshot.isCurrentDevice || result.isReachable {
+            consecutiveOfflineMisses[alias] = 0
             snapshot.state = .online
+            snapshot.sunshineReachable = result.sunshineReachable
+            snapshot.meshReachable = result.meshReachable
+            snapshot.pingReachable = result.pingReachable
+            if let lat = result.latencyMilliseconds {
+                snapshot.latencyMilliseconds = lat
+            }
+
+            // Hysteresis for SSH & Peer File Agent so a single transient WAN hiccup never flickers buttons off
+            if result.sshReachable {
+                consecutiveSSHMisses[alias] = 0
+                snapshot.sshReachable = true
+            } else if snapshot.sshReachable {
+                let misses = (consecutiveSSHMisses[alias] ?? 0) + 1
+                consecutiveSSHMisses[alias] = misses
+                if misses >= 2 {
+                    snapshot.sshReachable = false
+                }
+            } else {
+                snapshot.sshReachable = false
+            }
+
+            if result.fileAgentReachable {
+                consecutiveFileAgentMisses[alias] = 0
+                snapshot.fileAgentReachable = true
+            } else if snapshot.fileAgentReachable {
+                let misses = (consecutiveFileAgentMisses[alias] ?? 0) + 1
+                consecutiveFileAgentMisses[alias] = misses
+                if misses >= 2 {
+                    snapshot.fileAgentReachable = false
+                }
+            } else {
+                snapshot.fileAgentReachable = false
+            }
+
             if let metrics = result.metrics {
                 snapshot.metrics = metrics
                 snapshot.lastUpdated = metrics.capturedAt
                 snapshot.sshErrorMessage = nil
             } else {
                 snapshot.lastUpdated = Date()
-                snapshot.sshErrorMessage = result.errorMessage
+                if !snapshot.sshReachable {
+                    snapshot.sshErrorMessage = result.errorMessage
+                }
             }
             snapshot.message = nil
 
@@ -1093,7 +1138,31 @@ final class HostMonitor: ObservableObject {
                 try? SunshineClient.saveHosts(sunshineHostConfigs)
             }
         } else {
+            // Confirm definitively before flipping an online host to offline (eliminates false WAN blips)
+            if snapshot.state == .online {
+                let misses = (consecutiveOfflineMisses[alias] ?? 0) + 1
+                consecutiveOfflineMisses[alias] = misses
+                if misses < 2 {
+                    // Keep .online seamlessly and trigger a silent confirmation check 2s later
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        await MainActor.run {
+                            self?.refresh(alias: alias)
+                        }
+                    }
+                    return
+                }
+            }
+            consecutiveOfflineMisses[alias] = 0
+            consecutiveSSHMisses[alias] = 0
+            consecutiveFileAgentMisses[alias] = 0
             snapshot.state = .offline
+            snapshot.sshReachable = false
+            snapshot.sunshineReachable = false
+            snapshot.meshReachable = false
+            snapshot.pingReachable = false
+            snapshot.fileAgentReachable = false
+            snapshot.latencyMilliseconds = nil
             snapshot.message = result.errorMessage
             snapshot.sshErrorMessage = result.errorMessage
         }
@@ -1102,8 +1171,7 @@ final class HostMonitor: ObservableObject {
     private func configureAutoRefresh() {
         autoRefreshTask?.cancel()
 
-        guard refreshInterval > 0 else { return }
-        let interval = refreshInterval
+        let interval = max(8.0, refreshInterval > 0 ? refreshInterval : 12.0)
 
         autoRefreshTask = Task {
             while !Task.isCancelled {

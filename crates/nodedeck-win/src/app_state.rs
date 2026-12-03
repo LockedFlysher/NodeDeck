@@ -8,7 +8,7 @@ use nodedeck_core::{
     DEFAULT_CONTROL_PLANE_URL,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -208,7 +208,7 @@ pub struct AppSettings {
 }
 
 fn default_lang() -> String { "zh".into() }
-fn default_refresh() -> u64 { 30 }
+fn default_refresh() -> u64 { 12 }
 fn default_routing_mode() -> String { "latency".into() }
 fn default_theme() -> String { "system".into() }
 
@@ -264,12 +264,99 @@ pub struct FullStatePayload {
     pub last_stream_notice: Option<StreamExitNotice>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostMissCounters {
+    pub offline: u8,
+    pub ssh: u8,
+    pub file_agent: u8,
+    pub sunshine: u8,
+}
+
+const OFFLINE_CONFIRM_THRESHOLD: u8 = 2;
+const CAPABILITY_MISS_THRESHOLD: u8 = 2;
+
+/// Non-disruptive state transition guard:
+/// - Never flips an online host offline on a single transient probe miss.
+/// - Returns `(resolved_snapshot, needs_confirm_reprobe)`.
+/// - While online, shields `ssh_reachable`, `file_agent_reachable`, `sunshine_reachable`,
+///   and cached `metrics` from 1-tick network jitter.
+pub fn apply_probe_hysteresis(
+    prev: Option<&HostProbeSnapshot>,
+    mut candidate: HostProbeSnapshot,
+    counters: &mut HostMissCounters,
+) -> (HostProbeSnapshot, bool) {
+    let was_online = prev.map(|p| p.online).unwrap_or(false);
+    if !candidate.online {
+        if was_online {
+            counters.offline = counters.offline.saturating_add(1);
+            if counters.offline < OFFLINE_CONFIRM_THRESHOLD {
+                let mut held = prev.unwrap().clone();
+                held.last_checked_epoch = candidate.last_checked_epoch;
+                return (held, true);
+            }
+        }
+        counters.ssh = 0;
+        counters.file_agent = 0;
+        counters.sunshine = 0;
+        if candidate.metrics.is_none() {
+            if let Some(p) = prev {
+                candidate.metrics = p.metrics.clone();
+            }
+        }
+        return (candidate, false);
+    }
+
+    counters.offline = 0;
+
+    if let Some(p) = prev {
+        if candidate.ssh_reachable {
+            counters.ssh = 0;
+        } else if p.ssh_reachable {
+            counters.ssh = counters.ssh.saturating_add(1);
+            if counters.ssh < CAPABILITY_MISS_THRESHOLD {
+                candidate.ssh_reachable = true;
+                if candidate.metrics.is_none() {
+                    candidate.metrics = p.metrics.clone();
+                }
+            }
+        }
+
+        if candidate.file_agent_reachable {
+            counters.file_agent = 0;
+        } else if p.file_agent_reachable {
+            counters.file_agent = counters.file_agent.saturating_add(1);
+            if counters.file_agent < CAPABILITY_MISS_THRESHOLD {
+                candidate.file_agent_reachable = true;
+            }
+        }
+
+        if candidate.sunshine_reachable {
+            counters.sunshine = 0;
+        } else if p.sunshine_reachable {
+            counters.sunshine = counters.sunshine.saturating_add(1);
+            if counters.sunshine < CAPABILITY_MISS_THRESHOLD {
+                candidate.sunshine_reachable = true;
+                candidate.sunshine_paired = p.sunshine_paired;
+                candidate.sunshine_pair_verified = p.sunshine_pair_verified;
+                if candidate.sunshine_apps.is_empty() {
+                    candidate.sunshine_apps = p.sunshine_apps.clone();
+                }
+            }
+        }
+    }
+
+    (candidate, false)
+}
+
 pub struct AppState {
     pub state_dir: PathBuf,
     pub identity: ClientIdentity,
     pub cp: ControlPlaneClient,
     pub hosts: Mutex<Vec<HostRecord>>,
     pub probes: Mutex<HashMap<String, HostProbeSnapshot>>,
+    pub probe_misses: Mutex<HashMap<String, HostMissCounters>>,
+    pub pending_confirm_reprobes: Mutex<HashSet<String>>,
+    pub probing_all: AtomicBool,
     pub account: Mutex<Option<AccountSession>>,
     pub mesh_peers: Mutex<Vec<MeshPeerTransport>>,
     pub port_forwards: Mutex<Vec<PortForwardRule>>,
@@ -338,6 +425,9 @@ impl AppState {
             cp: ControlPlaneClient::new(),
             hosts: Mutex::new(hosts),
             probes: Mutex::new(HashMap::new()),
+            probe_misses: Mutex::new(HashMap::new()),
+            pending_confirm_reprobes: Mutex::new(HashSet::new()),
+            probing_all: AtomicBool::new(false),
             account: Mutex::new(account),
             mesh_peers: Mutex::new(Vec::new()),
             port_forwards: Mutex::new(port_forwards),
@@ -1516,7 +1606,72 @@ $out = @{{
         false
     }
 
-    pub async fn probe_host(&self, host_id: &str) -> Result<HostProbeSnapshot> {
+    fn commit_probe_snapshot(self: &Arc<Self>, host_id: &str, candidate: HostProbeSnapshot) -> HostProbeSnapshot {
+        let (resolved, needs_confirm) = {
+            let mut probes = self.probes.lock().unwrap();
+            let mut misses = self.probe_misses.lock().unwrap();
+            let prev = probes.get(host_id);
+            let counters = misses.entry(host_id.to_string()).or_default();
+            let (snap, confirm) = apply_probe_hysteresis(prev, candidate, counters);
+            probes.insert(host_id.to_string(), snap.clone());
+            (snap, confirm)
+        };
+
+        if needs_confirm {
+            let should_spawn = {
+                let mut pending = self.pending_confirm_reprobes.lock().unwrap();
+                pending.insert(host_id.to_string())
+            };
+            if should_spawn {
+                let st = Arc::clone(self);
+                let hid = host_id.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    st.pending_confirm_reprobes.lock().unwrap().remove(&hid);
+                    let _ = st.probe_host(&hid).await;
+                });
+            }
+        }
+        resolved
+    }
+
+    pub async fn probe_all_hosts(self: &Arc<Self>) {
+        if self
+            .probing_all
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetFlag(&self.probing_all);
+
+        self.refresh_mesh_peers();
+        let ids: Vec<String> = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| h.id.clone())
+            .collect();
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids {
+            let st = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let _ = st.probe_host(&id).await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    pub async fn probe_host(self: &Arc<Self>, host_id: &str) -> Result<HostProbeSnapshot> {
         let host = self
             .hosts
             .lock()
@@ -1604,8 +1759,7 @@ $out = @{{
                 last_checked_epoch: now_epoch,
                 last_error: if online { String::new() } else { "Mobile device unreachable".to_string() },
             };
-            self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
-            return Ok(snap);
+            return Ok(self.commit_probe_snapshot(host_id, snap));
         }
 
         // Prefer reachable direct LAN address if Sunshine answers fast
@@ -1732,8 +1886,7 @@ $out = @{{
             last_checked_epoch: now_epoch,
             last_error,
         };
-        self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
-        Ok(snap)
+        Ok(self.commit_probe_snapshot(host_id, snap))
     }
 
     // ---- Stream Launch (Spawns 100% Native Hardware-Accelerated `nodedeck-stream.exe`) ----
@@ -2746,5 +2899,79 @@ pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
             fs::remove_file(&path).context("remove nodedeck.desktop autostart entry")?;
         }
         Ok(read_os_launch_at_login())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_snap(online: bool, ssh: bool, fa: bool, sun: bool, epoch: i64) -> HostProbeSnapshot {
+        HostProbeSnapshot {
+            host_id: "h1".into(),
+            online,
+            ssh_reachable: ssh,
+            file_agent_reachable: fa,
+            sunshine_reachable: sun,
+            active_address: "10.99.0.7".into(),
+            route_badge: "P2P".into(),
+            is_p2p: true,
+            latency_ms: if online { Some(12.0) } else { None },
+            last_checked_epoch: epoch,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn online_host_stays_online_on_first_miss_and_flips_on_second() {
+        let mut c = HostMissCounters::default();
+        let prev = mk_snap(true, true, true, true, 100);
+
+        // First transient miss must NOT flip online -> offline, and must request confirmation reprobe
+        let (r1, confirm1) = apply_probe_hysteresis(Some(&prev), mk_snap(false, false, false, false, 112), &mut c);
+        assert!(r1.online, "must preserve online state on single transient miss");
+        assert!(r1.ssh_reachable && r1.file_agent_reachable && r1.sunshine_reachable);
+        assert!(confirm1, "must request silent confirmation re-probe");
+        assert_eq!(c.offline, 1);
+
+        // Second consecutive miss confirms genuinely offline and flips cleanly online -> offline
+        let (r2, confirm2) = apply_probe_hysteresis(Some(&r1), mk_snap(false, false, false, false, 114), &mut c);
+        assert!(!r2.online, "must flip cleanly to offline after 2 consecutive misses");
+        assert!(!confirm2);
+    }
+
+    #[test]
+    fn online_host_recovers_immediately_after_single_miss() {
+        let mut c = HostMissCounters::default();
+        let prev = mk_snap(true, true, true, false, 100);
+        let (r1, confirm1) = apply_probe_hysteresis(Some(&prev), mk_snap(false, false, false, false, 112), &mut c);
+        assert!(r1.online && confirm1);
+
+        let (r2, confirm2) = apply_probe_hysteresis(Some(&r1), mk_snap(true, true, true, false, 114), &mut c);
+        assert!(r2.online && !confirm2);
+        assert_eq!(c.offline, 0);
+    }
+
+    #[test]
+    fn capability_jitter_shielded_for_one_tick_while_online() {
+        let mut c = HostMissCounters::default();
+        let prev = mk_snap(true, true, true, true, 100);
+        let (r1, confirm1) = apply_probe_hysteresis(Some(&prev), mk_snap(true, false, false, false, 112), &mut c);
+        assert!(r1.online && !confirm1);
+        assert!(r1.ssh_reachable, "ssh capability should not flicker off on 1 miss");
+        assert!(r1.file_agent_reachable, "file agent capability should not flicker off on 1 miss");
+        assert!(r1.sunshine_reachable, "sunshine capability should not flicker off on 1 miss");
+
+        let (r2, _) = apply_probe_hysteresis(Some(&r1), mk_snap(true, false, false, false, 124), &mut c);
+        assert!(r2.online);
+        assert!(!r2.ssh_reachable && !r2.file_agent_reachable && !r2.sunshine_reachable);
+    }
+
+    #[test]
+    fn brand_new_offline_host_marks_offline_immediately() {
+        let mut c = HostMissCounters::default();
+        let (r1, confirm1) = apply_probe_hysteresis(None, mk_snap(false, false, false, false, 100), &mut c);
+        assert!(!r1.online);
+        assert!(!confirm1);
     }
 }

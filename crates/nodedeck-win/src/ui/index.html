@@ -718,7 +718,6 @@ select option { background: var(--select-opt-bg); color: var(--text); }
       <div class="sb-hdr-actions">
         <button class="sb-icon-btn" id="btnAccount" title="账号与内置组网"></button>
         <button class="sb-icon-btn" id="btnAddHost" title="添加设备"></button>
-        <button class="sb-icon-btn" id="btnProbeAll" title="刷新全部主机"></button>
       </div>
     </div>
 
@@ -760,10 +759,10 @@ select option { background: var(--select-opt-bg); color: var(--text); }
 
     <div class="divider"></div>
     <div class="sb-footer">
-      <button class="sb-footer-btn" id="btnRefreshInterval" title="自动刷新间隔">
-        <span id="icoClock"></span>
-        <span id="refreshIntervalLabel">30秒</span>
-      </button>
+      <span id="liveSyncIndicator" style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--secondary);padding:0 4px;user-select:none;">
+        <span class="dot on" style="width:6px;height:6px;opacity:0.85;"></span>
+        <span id="liveSyncLabel">后台实时监测</span>
+      </span>
       <div style="flex:1"></div>
       <button class="sb-footer-btn" id="btnArch" title="技术原理与安全透明" style="color:var(--accent);"></button>
       <button class="sb-footer-btn" id="btnTheme" title="外观模式：跟随系统 / 浅色 / 深色"></button>
@@ -834,11 +833,9 @@ const ICO = {
 document.getElementById('brandBadge').innerHTML = ICO.terminal;
 document.getElementById('btnAccount').innerHTML = ICO.user;
 document.getElementById('btnAddHost').innerHTML = ICO.plus;
-document.getElementById('btnProbeAll').innerHTML = ICO.refresh;
 document.getElementById('icoSearch').innerHTML = ICO.search;
 document.getElementById('icoLocalHost').innerHTML = ICO.desktop;
 document.getElementById('icoChevron').innerHTML = ICO.chevronR;
-document.getElementById('icoClock').innerHTML = ICO.clock;
 document.getElementById('btnArch').innerHTML = ICO.shield;
 document.getElementById('btnSettings').innerHTML = ICO.gear;
 
@@ -866,7 +863,7 @@ const I18N = {
     addHost: '添加设备', signInAccount: '登录账号',
     resUsage: '资源占用', gpuSection: 'GPU 加速卡', slurmSection: 'Slurm 集群',
     procSection: '高负载进程', sortedByCpu: '按 CPU 排序',
-    noMetrics: '尚未获取到 SSH 实时监控数据，点击右上角刷新或先配置 SSH 用户名/密钥。',
+    noMetrics: '后台将自动采集 SSH 实时监控数据；如持续无数据请检查 SSH 用户名/密钥。',
     readyConnect: '已就绪，点击即可直连', notPairedYet: '尚未配对', readyPill: '已就绪',
     resolution: '分辨率', refreshRate: '帧率', codec: '视频编码', hwaccel: '硬解',
     bitrate: '码率', auto: '自动', clipboardSync: '自动剪贴板同步', privacyScreen: '隐私屏模式',
@@ -895,7 +892,7 @@ const I18N = {
     addHost: 'Add Device', signInAccount: 'Sign In',
     resUsage: 'Resource Usage', gpuSection: 'GPU Accelerators', slurmSection: 'Slurm Cluster',
     procSection: 'Top Processes', sortedByCpu: 'Sorted by CPU',
-    noMetrics: 'No SSH metrics yet. Click Refresh or configure SSH username/key.',
+    noMetrics: 'SSH metrics are collected automatically in the background; check SSH user/key if unavailable.',
     readyConnect: 'Ready to connect', notPairedYet: 'Not paired yet', readyPill: 'Ready',
     resolution: 'Res', refreshRate: 'FPS', codec: 'Codec', hwaccel: 'Decode',
     bitrate: 'Bitrate', auto: 'Auto', clipboardSync: 'Clipboard Sync', privacyScreen: 'Privacy Screen',
@@ -1067,11 +1064,9 @@ function renderSidebar() {
         ? (lang()==='zh' ? '⚡ 同步 Linux 本机全功能' : '⚡ Setup Linux Full Host')
         : (lang()==='zh' ? '⚡ 激活 Windows 全功能' : '⚡ Enable Full Features'));
 
-  // Refresh interval footer label
-  const sec = Number(S.settings?.refresh_interval_secs ?? 30);
-  document.getElementById('refreshIntervalLabel').textContent = sec === 0
-    ? (lang() === 'zh' ? '手动' : 'Manual')
-    : (sec >= 60 ? `${Math.round(sec/60)}${lang()==='zh'?'分钟':'m'}` : `${sec}${lang()==='zh'?'秒':'s'}`);
+  // Live background sync footer label
+  const liveLbl = document.getElementById('liveSyncLabel');
+  if (liveLbl) liveLbl.textContent = lang() === 'zh' ? '后台实时监测' : 'Live Sync';
 
   // Host list (1:1 HostRow)
   const listEl = document.getElementById('hostList');
@@ -1177,6 +1172,7 @@ function getHostCaps(host, p) {
 function renderMain() {
   const pane = document.getElementById('mainPane');
   if (!S) return;
+  lastMainFingerprint = computeMainFingerprint();
   const host = S.hosts.find(h => h.id === selectedHostId);
   if (!host) {
     pane.innerHTML = `<div class="empty-state">
@@ -1252,7 +1248,6 @@ function renderMain() {
       <div class="action-bar">
         ${primaryBtns}
         <button class="btn icon-only ${host.pinned ? 'pinned' : ''}" onclick="togglePinHost('${esc(host.id)}')" title="Pin">${ICO.pin}</button>
-        ${!caps.isSelf ? `<button class="btn icon-only ${busyActions['probe'] ? 'spinning' : ''}" ${busyActions['probe']?'disabled':''} onclick="probeSelected()" title="Refresh">${ICO.refresh}</button>` : ''}
         <button class="btn icon-only" onclick="openHostEditor('${esc(host.id)}')" title="Edit">${ICO.edit}</button>
       </div>
     </div>`;
@@ -1741,28 +1736,28 @@ let busyActions = {};
 
 function setBtnBusy(key, busy) {
   busyActions[key] = busy;
-  const probeBtn = document.getElementById('btnProbeAll');
-  if (probeBtn) probeBtn.classList.toggle('spinning', isProbingAll);
 }
 
 async function probeSelected() {
   if (!selectedHostId || busyActions['probe']) return;
-  setBtnBusy('probe', true);
-  renderMain();
+  busyActions['probe'] = true;
   try { await api('/api/probe', { host_id: selectedHostId }); }
-  catch (e) { showBanner(e.message, 'err'); }
-  finally { setBtnBusy('probe', false); renderSidebar(); renderMain(); }
+  catch {}
+  finally {
+    busyActions['probe'] = false;
+    renderSidebar();
+    syncMainIfChanged();
+  }
 }
 async function probeAll() {
   if (isProbingAll) return;
   isProbingAll = true;
-  document.getElementById('btnProbeAll')?.classList.add('spinning');
   try { await api('/api/probe_all', {}); }
-  catch (e) { showBanner(e.message, 'err'); }
+  catch {}
   finally {
     isProbingAll = false;
-    document.getElementById('btnProbeAll')?.classList.remove('spinning');
-    renderSidebar(); renderMain();
+    renderSidebar();
+    syncMainIfChanged();
   }
 }
 async function updateHostPref(hostId, patch) {
@@ -2895,14 +2890,6 @@ document.getElementById('btnAddHost').onclick = () => openHostEditor(null);
 document.getElementById('btnLocalHost').onclick = openLocalHostModal;
 document.getElementById('btnArch').onclick = openArchitectureModal;
 document.getElementById('btnSettings').onclick = openSettingsModal;
-document.getElementById('btnProbeAll').onclick = probeAll;
-document.getElementById('btnRefreshInterval').onclick = async () => {
-  const steps = [0, 15, 30, 60, 120, 300];
-  const cur = Number(S?.settings?.refresh_interval_secs ?? 30);
-  const next = steps[(steps.indexOf(cur) + 1) % steps.length];
-  await api('/api/settings', { refresh_interval_secs: next });
-  renderSidebar();
-};
 const _mqlLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
 function applyTheme() {
   const pref = (S?.settings?.theme || 'system').toLowerCase();
@@ -2958,17 +2945,52 @@ function checkStreamExitNotice() {
   }
 }
 
+let lastMainFingerprint = '';
+function computeMainFingerprint() {
+  if (!S || !selectedHostId) return '';
+  const h = S.hosts.find(x => x.id === selectedHostId);
+  const p = S.probes[selectedHostId] || null;
+  const fwds = (S.port_forwards || []).filter(f => f.host_id === selectedHostId);
+  return JSON.stringify({
+    tab: activeTab,
+    h,
+    p: p ? { ...p, last_checked_epoch: 0 } : null,
+    lh: S.local_host,
+    fwds,
+    af: S.active_forward_ids,
+    lang: lang(),
+  });
+}
+function isUserEditingMain() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const pane = document.getElementById('mainPane');
+  if (!pane || !pane.contains(active)) return false;
+  const tag = (active.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+function syncMainIfChanged() {
+  const fp = computeMainFingerprint();
+  if (fp !== lastMainFingerprint && !isUserEditingMain()) {
+    lastMainFingerprint = fp;
+    renderMain();
+  }
+}
+
 async function boot() {
   try {
     S = await api('/api/state');
     if (S?.last_stream_notice?.id) lastSeenStreamNoticeId = S.last_stream_notice.id;
     applyTheme();
-    renderSidebar(); renderMain(); probeAll();
+    renderSidebar();
+    lastMainFingerprint = computeMainFingerprint();
+    renderMain();
     setInterval(async () => {
       try {
         S = await api('/api/state');
         checkStreamExitNotice();
         renderSidebar();
+        syncMainIfChanged();
       } catch {}
     }, 3000);
   } catch (e) {

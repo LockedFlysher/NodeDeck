@@ -114,18 +114,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/probe_all") => {
-            state.refresh_mesh_peers();
-            let ids: Vec<String> = state.hosts.lock().unwrap().iter().map(|h| h.id.clone()).collect();
-            let mut handles = Vec::new();
-            for id in ids {
-                let st = Arc::clone(state);
-                handles.push(tokio::spawn(async move {
-                    let _ = st.probe_host(&id).await;
-                }));
-            }
-            for h in handles {
-                let _ = h.await;
-            }
+            state.probe_all_hosts().await;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 

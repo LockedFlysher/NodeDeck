@@ -500,16 +500,6 @@ struct HostDetailView: View {
         .buttonStyle(.bordered)
         .help(store.isPinned(snapshot.host.alias) ? l10n.t("取消置顶", "Unpin host") : l10n.t("置顶此主机", "Pin host to top"))
 
-        Button {
-            store.refresh(alias: snapshot.host.alias)
-        } label: {
-            Image(systemName: "arrow.clockwise")
-                .frame(width: 18, height: 18)
-        }
-        .buttonStyle(.bordered)
-        .disabled(snapshot.state == .checking)
-        .help(l10n.t("刷新主机指标", "Refresh this host"))
-
         Menu {
             Button(l10n.t("复制 SSH 命令", "Copy SSH Command")) {
                 TerminalLauncher.copyCommand(for: snapshot.host)
@@ -735,11 +725,9 @@ struct HostDetailView: View {
                 }
             }
             Spacer()
-            Button(l10n.t("重试", "Retry")) {
-                store.refresh(alias: snapshot.host.alias)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            Text(l10n.t("后台自动监测中", "Auto-reconnecting"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(12)
         .background(
@@ -1105,17 +1093,16 @@ struct HostDetailView: View {
     }
 
     private var noMetricsPlaceholder: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             Image(systemName: "gauge.with.dots.needle.0percent")
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(.secondary)
-            Text("No performance data yet")
+            Text(l10n.t("暂无性能数据", "No performance data yet"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Button("Check Now") {
-                store.refresh(alias: snapshot.host.alias)
-            }
-            .buttonStyle(.bordered)
+            Text(l10n.t("后台将自动静默采集", "Collecting automatically in the background"))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 54)

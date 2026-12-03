@@ -102,11 +102,24 @@ fn main() {
         tokio::spawn(async move {
             bg.refresh_mesh_peers();
             let _ = bg.sync_account_now().await;
+            // Silent initial host discovery on boot (non-blocking for UI startup)
+            let init_probe = Arc::clone(&bg);
+            tokio::spawn(async move {
+                init_probe.probe_all_hosts().await;
+            });
+
             let mut tick: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 tick += 1;
                 bg.refresh_mesh_peers();
+                // Silent automatic background host probe every ~12s (zero manual refresh needed)
+                if tick % 4 == 0 {
+                    let probe_bg = Arc::clone(&bg);
+                    tokio::spawn(async move {
+                        probe_bg.probe_all_hosts().await;
+                    });
+                }
                 if tick % 10 == 0 {
                     let _ = bg.sync_account_now().await;
                 }

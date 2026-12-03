@@ -92,21 +92,6 @@ struct SidebarView: View {
             }
             .buttonStyle(.borderless)
             .help(l10n.t("添加设备 (⌘N)", "Add Device (⌘N)"))
-
-            if store.isRefreshing || store.isScanning {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 24, height: 24)
-            } else {
-                Button {
-                    store.refreshAll()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help(l10n.t("刷新全部主机 (⌘R)", "Refresh all hosts (⌘R)"))
-            }
         }
         .padding(.top, 32)
         .padding(.horizontal, 14)
@@ -279,10 +264,6 @@ struct SidebarView: View {
             store.togglePin(host.alias)
         }
 
-        Button(l10n.t("刷新主机状态", "Refresh Host")) {
-            store.refresh(alias: host.alias)
-        }
-
         Divider()
 
         Button(l10n.t("复制 SSH 命令", "Copy SSH Command")) {
@@ -344,22 +325,15 @@ struct SidebarView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            Menu {
-                Picker(l10n.t("自动刷新", "Auto refresh"), selection: $store.refreshInterval) {
-                    Text(l10n.t("手动", "Manual")).tag(0.0)
-                    Text(l10n.t("每 15 秒", "Every 15s")).tag(15.0)
-                    Text(l10n.t("每 30 秒", "Every 30s")).tag(30.0)
-                    Text(l10n.t("每 1 分钟", "Every 1m")).tag(60.0)
-                    Text(l10n.t("每 2 分钟", "Every 2m")).tag(120.0)
-                    Text(l10n.t("每 5 分钟", "Every 5m")).tag(300.0)
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Label(refreshLabel, systemImage: "clock.arrow.circlepath")
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(AppTheme.statusColor(.online))
+                    .frame(width: 6, height: 6)
+                Text(l10n.t("后台实时监测", "Live Sync"))
                     .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .help(l10n.t("设备状态在后台静默自动同步，无需手动刷新", "Device status syncs silently in the background"))
 
             Spacer()
 
@@ -463,18 +437,6 @@ struct SidebarView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 38)
-    }
-
-    private var refreshLabel: String {
-        switch Int(store.refreshInterval) {
-        case 0: return l10n.t("手动", "Manual")
-        case 15: return l10n.t("15秒", "15s")
-        case 30: return l10n.t("30秒", "30s")
-        case 60: return l10n.t("1分钟", "1m")
-        case 120: return l10n.t("2分钟", "2m")
-        case 300: return l10n.t("5分钟", "5m")
-        default: return "\(Int(store.refreshInterval))s"
-        }
     }
 }
 

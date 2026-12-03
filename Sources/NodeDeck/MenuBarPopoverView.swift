@@ -62,22 +62,6 @@ struct MenuBarPopoverView: View {
             }
 
             Spacer()
-
-            Button {
-                store.refreshAll()
-            } label: {
-                if store.isRefreshing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 22, height: 22)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 22, height: 22)
-                }
-            }
-            .buttonStyle(.borderless)
-            .help(l10n.t("刷新主机与挂载", "Refresh hosts and mounts"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
