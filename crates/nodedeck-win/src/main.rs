@@ -2,6 +2,7 @@
 
 mod app_state;
 mod crypto;
+mod peer_fs;
 mod server;
 mod ssh_ops;
 mod sunshine;
@@ -90,8 +91,9 @@ fn main() {
         });
     }
 
-    // Start localhost API server and background Mesh + Control Plane sync loop
+    // Start localhost API server, Zero-SSH Peer File Agent (TCP 48025), and background Mesh + Control Plane sync loop
     let port: u16 = rt.block_on(async {
+        state.start_peer_file_server();
         let p = server::start_http_api(Arc::clone(&state))
             .await
             .expect("Failed to bind NodeDeck UI API server");

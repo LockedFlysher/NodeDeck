@@ -505,6 +505,7 @@ public struct HostSnapshot: Identifiable, Sendable {
     public var sunshineReachable: Bool
     public var meshReachable: Bool
     public var pingReachable: Bool
+    public var fileAgentReachable: Bool
     public var sshErrorMessage: String?
 
     public var id: String { host.alias }
@@ -519,6 +520,12 @@ public struct HostSnapshot: Identifiable, Sendable {
             return sshReachable || metrics != nil
         }
         return true
+    }
+
+    /// True whenever either SSH or the authenticated Zero-SSH NodeDeck Peer File Agent (TCP 48025) is available.
+    public var supportsFileTransfer: Bool {
+        guard !isCurrentDevice, !platform.isMobile else { return false }
+        return supportsSSH || fileAgentReachable
     }
 
     public var supportsWorkspace: Bool {
@@ -542,6 +549,7 @@ public struct HostSnapshot: Identifiable, Sendable {
         sunshineReachable: Bool = false,
         meshReachable: Bool = false,
         pingReachable: Bool = false,
+        fileAgentReachable: Bool = false,
         sshErrorMessage: String? = nil
     ) {
         self.host = host
@@ -556,6 +564,7 @@ public struct HostSnapshot: Identifiable, Sendable {
         self.sunshineReachable = sunshineReachable
         self.meshReachable = meshReachable
         self.pingReachable = pingReachable
+        self.fileAgentReachable = fileAgentReachable
         self.sshErrorMessage = sshErrorMessage
     }
 }
@@ -569,6 +578,7 @@ public struct HostProbeResult: Sendable {
     public let sunshineReachable: Bool
     public let meshReachable: Bool
     public let pingReachable: Bool
+    public let fileAgentReachable: Bool
     public let detectedPlatform: DevicePlatform?
     public let sunshineServerName: String?
     public let sunshinePaired: Bool?
@@ -584,6 +594,7 @@ public struct HostProbeResult: Sendable {
         sunshineReachable: Bool = false,
         meshReachable: Bool = false,
         pingReachable: Bool = false,
+        fileAgentReachable: Bool = false,
         detectedPlatform: DevicePlatform? = nil,
         sunshineServerName: String? = nil,
         sunshinePaired: Bool? = nil,
@@ -598,7 +609,8 @@ public struct HostProbeResult: Sendable {
         self.sunshineReachable = sunshineReachable
         self.meshReachable = meshReachable
         self.pingReachable = pingReachable
-        self.isReachable = isReachable ?? (sshOk || sunshineReachable || meshReachable || pingReachable)
+        self.fileAgentReachable = fileAgentReachable
+        self.isReachable = isReachable ?? (sshOk || sunshineReachable || meshReachable || pingReachable || fileAgentReachable)
         self.detectedPlatform = detectedPlatform
         self.sunshineServerName = sunshineServerName
         self.sunshinePaired = sunshinePaired

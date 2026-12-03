@@ -167,10 +167,30 @@ fn configure_ssh_cmd(cmd: &mut Command, target: &SshTarget, connect_timeout: u64
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
+        "IPQoS=none",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
         "LogLevel=ERROR",
         "-o",
         &format!("ConnectTimeout={connect_timeout}"),
     ]);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mux_dir = format!("/tmp/ndmux-{}", std::env::var("USER").unwrap_or_else(|_| "u".into()));
+        let _ = std::fs::create_dir_all(&mux_dir);
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={mux_dir}/%C"),
+            "-o",
+            "ControlPersist=90",
+        ]);
+    }
 
     if !target.password.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
@@ -1074,6 +1094,20 @@ fn build_scp_command(target: &SshTarget) -> Command {
         "-o", "LogLevel=ERROR",
         "-o", "ConnectTimeout=10",
     ]);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mux_dir = format!("/tmp/ndmux-{}", std::env::var("USER").unwrap_or_else(|_| "u".into()));
+        let _ = std::fs::create_dir_all(&mux_dir);
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={mux_dir}/%C"),
+            "-o",
+            "ControlPersist=90",
+        ]);
+    }
+
     if !target.password.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("SSH_ASKPASS", exe);
@@ -1348,6 +1382,310 @@ pub async fn sftp_transfer_upload(target: &SshTarget, local_path: &str, remote_d
     Ok(remote_full)
 }
 
+fn posix_shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+pub async fn stream_upload_single_file<F>(
+    target: &SshTarget,
+    local_file: &Path,
+    remote_dest_path: &str,
+    is_windows_remote: bool,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    mut on_bytes: F,
+) -> Result<u64>
+where
+    F: FnMut(u64),
+{
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    let file_size = std::fs::metadata(local_file)?.len();
+    let mut file = std::fs::File::open(local_file)?;
+
+    let mut cmd = Command::new(ssh_binary());
+    configure_ssh_cmd(&mut cmd, target, 10);
+    cmd.arg("-T");
+    cmd.arg(ssh_destination(target));
+
+    if is_windows_remote {
+        let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_dest_path.as_bytes());
+        let ps = format!(
+            "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+             $dst=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}'));\
+             $tmp=$dst+'.ndpart';$rem=[int64]{file_size};\
+             $fs=[System.IO.File]::Create($tmp);\
+             try {{ $inp=[Console]::OpenStandardInput();[Console]::Out.WriteLine('ND_READY');[Console]::Out.Flush();$buf=New-Object byte[] 65536;\
+               while ($rem -gt 0) {{ $want=[int][Math]::Min([int64]$buf.Length,$rem);$n=$inp.Read($buf,0,$want);if ($n -le 0) {{ break }};$fs.Write($buf,0,$n);$rem-=$n }} \
+             }} finally {{ $fs.Dispose() }};\
+             if ($rem -ne 0) {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw 'Incomplete upload' }};\
+             if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Force }};\
+             Move-Item -LiteralPath $tmp -Destination $dst -Force"
+        );
+        let enc = encode_ps_utf16le_b64(&ps);
+        cmd.arg(format!("powershell -NoProfile -NonInteractive -EncodedCommand {enc}"));
+    } else {
+        let tmp_remote = format!("{remote_dest_path}.ndpart");
+        cmd.arg(format!(
+            "printf 'ND_READY\\n' && cat > {} && mv -f {} {}",
+            posix_shell_quote(&tmp_remote),
+            posix_shell_quote(&tmp_remote),
+            posix_shell_quote(remote_dest_path)
+        ));
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Ok(mut g) = child_pid.lock() {
+        *g = child.id();
+    }
+
+    if let Some(mut stdout) = child.stdout.take() {
+        use tokio::io::AsyncReadExt;
+        let mut ready_buf = Vec::new();
+        let mut tmp = [0u8; 256];
+        while !ready_buf.windows(8).any(|w| w == b"ND_READY") {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                if let Ok(mut g) = child_pid.lock() { *g = None; }
+                bail!("Cancelled");
+            }
+            let n = tokio::time::timeout(Duration::from_secs(15), stdout.read(&mut tmp))
+                .await
+                .map_err(|_| anyhow::anyhow!("等待远端传输就绪超时"))??;
+            if n == 0 {
+                break;
+            }
+            ready_buf.extend_from_slice(&tmp[..n]);
+            if ready_buf.len() > 4096 {
+                break;
+            }
+        }
+    }
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Failed to open SSH stdin pipe"))?;
+
+    let mut sent: u64 = 0;
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut last_report = std::time::Instant::now() - Duration::from_secs(1);
+    while sent < file_size {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            if let Ok(mut g) = child_pid.lock() { *g = None; }
+            bail!("Cancelled");
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stdin.write_all(&buf[..n]).await?;
+        sent += n as u64;
+        if last_report.elapsed() >= Duration::from_millis(80) || sent >= file_size {
+            last_report = std::time::Instant::now();
+            on_bytes(sent);
+        }
+    }
+    let _ = stdin.shutdown().await;
+    drop(stdin);
+
+    let out = child.wait_with_output().await?;
+    if let Ok(mut g) = child_pid.lock() {
+        *g = None;
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("{}", if err.is_empty() { "SSH 上传失败".into() } else { err });
+    }
+    on_bytes(file_size);
+    Ok(file_size)
+}
+
+pub async fn stream_download_single_file<F>(
+    target: &SshTarget,
+    remote_file_path: &str,
+    local_dest: &Path,
+    is_windows_remote: bool,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    mut on_bytes: F,
+) -> Result<u64>
+where
+    F: FnMut(u64),
+{
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    let part_path = local_dest.with_extension(format!("ndpart-{}", rand::random::<u32>()));
+    let mut out_file = std::fs::File::create(&part_path)?;
+
+    let mut cmd = Command::new(ssh_binary());
+    configure_ssh_cmd(&mut cmd, target, 10);
+    cmd.arg("-T");
+    cmd.arg(ssh_destination(target));
+
+    if is_windows_remote {
+        let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_file_path.as_bytes());
+        let ps = format!(
+            "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+             $src=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}'));\
+             $fs=[System.IO.File]::OpenRead($src);\
+             try {{ $fs.CopyTo([Console]::OpenStandardOutput()) }} finally {{ $fs.Dispose() }}"
+        );
+        let enc = encode_ps_utf16le_b64(&ps);
+        cmd.arg(format!("powershell -NoProfile -NonInteractive -EncodedCommand {enc}"));
+    } else {
+        cmd.arg(format!("cat {}", posix_shell_quote(remote_file_path)));
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Ok(mut g) = child_pid.lock() {
+        *g = child.id();
+    }
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Failed to open SSH stdout pipe"))?;
+
+    let mut received: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_report = std::time::Instant::now() - Duration::from_secs(1);
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            drop(out_file);
+            let _ = std::fs::remove_file(&part_path);
+            if let Ok(mut g) = child_pid.lock() { *g = None; }
+            bail!("Cancelled");
+        }
+        let n = stdout.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        out_file.write_all(&buf[..n])?;
+        received += n as u64;
+        if last_report.elapsed() >= Duration::from_millis(80) {
+            last_report = std::time::Instant::now();
+            on_bytes(received);
+        }
+    }
+    drop(out_file);
+
+    let out = child.wait_with_output().await?;
+    if let Ok(mut g) = child_pid.lock() {
+        *g = None;
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&part_path);
+        bail!("Cancelled");
+    }
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&part_path);
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("{}", if err.is_empty() { "SSH 下载失败".into() } else { err });
+    }
+    if local_dest.exists() {
+        let _ = std::fs::remove_file(local_dest);
+    }
+    std::fs::rename(&part_path, local_dest)?;
+    on_bytes(received);
+    Ok(received)
+}
+
+pub async fn scp_upload_cancellable(
+    target: &SshTarget,
+    local_path: &str,
+    remote_dir: &str,
+    final_name: &str,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<String> {
+    use std::sync::atomic::Ordering;
+    let src = Path::new(local_path.trim());
+    let orig_name = src.file_name().and_then(|s| s.to_str()).unwrap_or(final_name);
+    let remote_target = if final_name == orig_name {
+        normalize_scp_remote_path(remote_dir)
+    } else {
+        normalize_scp_remote_path(&join_remote_path(remote_dir, final_name))
+    };
+    let mut cmd = build_scp_command(target);
+    cmd.arg(src);
+    cmd.arg(format!("{}:{remote_target}", ssh_destination(target)));
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    if let Ok(mut g) = child_pid.lock() { *g = child.id(); }
+    let out = child.wait_with_output().await?;
+    if let Ok(mut g) = child_pid.lock() { *g = None; }
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    if !out.status.success() {
+        bail!("上传失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(join_remote_path(remote_dir, final_name))
+}
+
+pub async fn scp_download_cancellable(
+    target: &SshTarget,
+    remote_path: &str,
+    local_dir: &Path,
+    final_name: &str,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<PathBuf> {
+    use std::sync::atomic::Ordering;
+    let orig_name = remote_path
+        .trim()
+        .trim_end_matches(|c| c == '/' || c == '\\')
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(final_name);
+    let local_dst = local_dir.join(final_name);
+    let scp_target = if final_name == orig_name {
+        local_dir.to_path_buf()
+    } else {
+        local_dst.clone()
+    };
+    let mut cmd = build_scp_command(target);
+    cmd.arg(format!("{}:{}", ssh_destination(target), normalize_scp_remote_path(remote_path)));
+    cmd.arg(&scp_target);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    if let Ok(mut g) = child_pid.lock() { *g = child.id(); }
+    let out = child.wait_with_output().await?;
+    if let Ok(mut g) = child_pid.lock() { *g = None; }
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_dir_all(&local_dst);
+        bail!("Cancelled");
+    }
+    if !out.status.success() {
+        bail!("下载失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(local_dst)
+}
+
 pub async fn sftp_download_to_downloads(target: &SshTarget, remote_path: &str) -> Result<PathBuf> {
     let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
     sftp_transfer_download(target, remote_path, &dl_dir.to_string_lossy()).await
@@ -1530,6 +1868,7 @@ impl PortForwardSupervisor {
         cmd.args([
             "-N",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "ControlMaster=no",
             "-o", "ServerAliveInterval=20",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "UserKnownHostsFile=/dev/null",

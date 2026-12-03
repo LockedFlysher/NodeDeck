@@ -264,12 +264,14 @@ final class HostMonitor: ObservableObject {
             ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
             : accountSession.deviceName
         let localIP = accountSession.virtualIp
-        let remoteIP = host.hostName
+        let acctDev = accountDevice(for: host)
+        let remoteIP = (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
         FileTransferWindowController.shared.openWindow(
             for: host,
             localDeviceName: localName,
             localIP: localIP,
-            remoteIP: remoteIP
+            remoteIP: remoteIP,
+            peerAuthToken: currentPeerFileAuthToken
         )
     }
 
@@ -956,6 +958,7 @@ final class HostMonitor: ObservableObject {
                 )
             }
 
+            let peerAuthTok = self.currentPeerFileAuthToken
             await withTaskGroup(of: (String, HostProbeResult).self) { group in
                 for job in jobs {
                     group.addTask {
@@ -966,7 +969,8 @@ final class HostMonitor: ObservableObject {
                             sunshineHttpPort: job.sunshineHttpPort,
                             meshOnline: job.meshOnline,
                             meshLatencyMs: job.meshLatencyMs,
-                            isCurrentDevice: job.isCurrentDevice
+                            isCurrentDevice: job.isCurrentDevice,
+                            peerAuthToken: peerAuthTok
                         )
                         return (job.host.alias, res)
                     }
@@ -1033,7 +1037,8 @@ final class HostMonitor: ObservableObject {
                 sunshineHttpPort: sunPort > 0 ? sunPort : 47989,
                 meshOnline: mesh != nil,
                 meshLatencyMs: meshLat,
-                isCurrentDevice: false
+                isCurrentDevice: false,
+                peerAuthToken: self.currentPeerFileAuthToken
             )
             refreshingAliases.remove(alias)
 
@@ -1057,6 +1062,7 @@ final class HostMonitor: ObservableObject {
         snapshot.sunshineReachable = result.sunshineReachable
         snapshot.meshReachable = result.meshReachable
         snapshot.pingReachable = result.pingReachable
+        snapshot.fileAgentReachable = result.fileAgentReachable
         snapshot.latencyMilliseconds = result.latencyMilliseconds
 
         if snapshot.isCurrentDevice || result.isReachable {

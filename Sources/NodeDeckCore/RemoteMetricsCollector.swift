@@ -146,6 +146,7 @@ public enum RemoteMetricsCollector {
         meshOnline: Bool = false,
         meshLatencyMs: Double? = nil,
         isCurrentDevice: Bool = false,
+        peerAuthToken: String = "",
         timeout: TimeInterval = 12
     ) async -> HostProbeResult {
         if isCurrentDevice {
@@ -225,21 +226,29 @@ public enum RemoteMetricsCollector {
             return await collect(host: host, timeout: timeout)
         }()
 
+        // 2b. Parallel Zero-SSH Peer File Agent probe (TCP 48025) when signed into an account
+        async let peerAgentProbeTask: Bool = {
+            guard !targetAddr.isEmpty, !peerAuthToken.isEmpty else { return false }
+            let ping = await PeerFileTransferClient.ping(host: targetAddr, authToken: peerAuthToken, timeoutMs: 900)
+            return ping?.ok == true
+        }()
+
         let sunHit = await sunshineProbeTask
         let sshRes = await sshProbeTask
+        let fileAgentReachable = await peerAgentProbeTask
 
         let sunshineReachable = (sunHit.info != nil) || (sunHit.rttMs != nil)
         let sshReachable = (sshRes.metrics != nil) || sshRes.sshReachable
 
-        // 3. ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer confirmed reachability
+        // 3. ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability
         var pingMs: Double? = nil
-        if !sunshineReachable && !sshReachable && !meshOnline && host.proxyJump == nil {
+        if !sunshineReachable && !sshReachable && !meshOnline && !fileAgentReachable && host.proxyJump == nil {
             pingMs = await Task.detached(priority: .utility) {
                 measureIcmpPingMs(host: host.hostName, timeoutSec: 1.8)
             }.value
         }
 
-        let isReachable = sshReachable || sunshineReachable || meshOnline || (pingMs != nil)
+        let isReachable = sshReachable || sunshineReachable || meshOnline || fileAgentReachable || (pingMs != nil)
         let bestLatency = sshRes.metrics != nil
             ? sshRes.latencyMilliseconds
             : (sunHit.rttMs ?? meshLatencyMs ?? pingMs ?? sshRes.latencyMilliseconds)
@@ -261,6 +270,7 @@ public enum RemoteMetricsCollector {
             sunshineReachable: sunshineReachable,
             meshReachable: meshOnline,
             pingReachable: pingMs != nil,
+            fileAgentReachable: fileAgentReachable,
             detectedPlatform: detectedPlatform,
             sunshineServerName: sunHit.info?.hostname,
             sunshinePaired: sunHit.info?.pairStatus,
@@ -329,8 +339,10 @@ public enum RemoteMetricsCollector {
             let errCombined = result.stderr + "\n" + result.stdout
             if errCombined.localizedCaseInsensitiveContains("is not recognized") ||
                 errCombined.contains("不是内部或外部命令") ||
+                errCombined.contains("找不到指定的路径") ||
                 errCombined.localizedCaseInsensitiveContains("cannot find the path") ||
-                (errCombined.localizedCaseInsensitiveContains("not found") && errCombined.localizedCaseInsensitiveContains("/bin/sh")) {
+                (errCombined.localizedCaseInsensitiveContains("not found") && errCombined.localizedCaseInsensitiveContains("/bin/sh")) ||
+                ((result.status == 1 || result.status == 3) && result.stdout.isEmpty && result.stderr.contains("\u{FFFD}")) {
                 return await collectWindows(host: host, timeout: timeout)
             }
             let error = meaningfulError(from: result.stderr)

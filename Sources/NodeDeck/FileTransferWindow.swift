@@ -9,7 +9,13 @@ final class FileTransferWindowController {
 
     private var windows: [String: NSWindow] = [:]
 
-    func openWindow(for host: SSHHost, localDeviceName: String, localIP: String, remoteIP: String) {
+    func openWindow(
+        for host: SSHHost,
+        localDeviceName: String,
+        localIP: String,
+        remoteIP: String,
+        peerAuthToken: String = ""
+    ) {
         if let existing = windows[host.alias], existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -20,7 +26,8 @@ final class FileTransferWindowController {
             host: host,
             localDeviceName: localDeviceName,
             localIP: localIP,
-            remoteIP: remoteIP
+            remoteIP: remoteIP,
+            peerAuthToken: peerAuthToken
         )
         let rootView = FileTransferWindowView(vm: vm)
         let hosting = NSHostingController(rootView: rootView)
@@ -56,6 +63,10 @@ final class FileTransferViewModel: ObservableObject {
     let localDeviceName: String
     let localIP: String
     let remoteIP: String
+    let peerAuthToken: String
+
+    @Published var activeTransport: FileTransferTransport = .ssh
+    @Published var conflictPolicy: FileConflictPolicy = .overwrite
 
     @Published var localPath: String = FileTransferService.localHomeDirectory()
     @Published var localPathInput: String = FileTransferService.localHomeDirectory()
@@ -79,17 +90,33 @@ final class FileTransferViewModel: ObservableObject {
     @Published var newFolderName: String = ""
 
     private var isProcessingQueue = false
+    private var activeCancelTokens: [UUID: FileTransferCancellationToken] = [:]
 
-    init(host: SSHHost, localDeviceName: String, localIP: String, remoteIP: String) {
+    init(
+        host: SSHHost,
+        localDeviceName: String,
+        localIP: String,
+        remoteIP: String,
+        peerAuthToken: String = ""
+    ) {
         self.host = host
         self.localDeviceName = localDeviceName
         self.localIP = localIP
         self.remoteIP = remoteIP
+        self.peerAuthToken = peerAuthToken
     }
 
     func initialLoad() {
         loadLocal(path: localPath, pushHistory: false)
-        loadRemote(path: remotePath, pushHistory: false)
+        let rIP = remoteIP
+        let tok = peerAuthToken
+        Task {
+            self.activeTransport = await FileTransferService.detectBestTransport(
+                peerAddress: rIP,
+                peerAuthToken: tok
+            )
+            self.loadRemote(path: self.remotePath, pushHistory: false)
+        }
     }
 
     // MARK: - Local Navigation
@@ -158,9 +185,16 @@ final class FileTransferViewModel: ObservableObject {
         remoteLoading = true
         remoteError = nil
         let targetHost = host
+        let peerIP = remoteIP
+        let authTok = peerAuthToken
         Task {
             do {
-                let (cwd, entries) = try await FileTransferService.listRemoteDirectory(host: targetHost, path: path)
+                let (cwd, entries) = try await FileTransferService.listRemoteDirectory(
+                    host: targetHost,
+                    path: path,
+                    peerAddress: peerIP,
+                    peerAuthToken: authTok
+                )
                 if pushHistory && cwd != prev && !prev.isEmpty {
                     self.remoteHistory.append(prev)
                 }
@@ -205,9 +239,16 @@ final class FileTransferViewModel: ObservableObject {
 
     func deleteRemote(_ entry: FileTransferEntry) {
         let targetHost = host
+        let peerIP = remoteIP
+        let authTok = peerAuthToken
         Task {
             do {
-                try await FileTransferService.deleteRemoteItem(host: targetHost, path: entry.path)
+                try await FileTransferService.deleteRemoteItem(
+                    host: targetHost,
+                    path: entry.path,
+                    peerAddress: peerIP,
+                    peerAuthToken: authTok
+                )
                 self.remoteSelection.remove(entry.path)
                 self.loadRemote(path: self.remotePath, pushHistory: false)
             } catch {
@@ -231,9 +272,17 @@ final class FileTransferViewModel: ObservableObject {
         if isRemote {
             let targetHost = host
             let parent = remotePath
+            let peerIP = remoteIP
+            let authTok = peerAuthToken
             Task {
                 do {
-                    _ = try await FileTransferService.createRemoteDirectory(host: targetHost, parent: parent, name: name)
+                    _ = try await FileTransferService.createRemoteDirectory(
+                        host: targetHost,
+                        parent: parent,
+                        name: name,
+                        peerAddress: peerIP,
+                        peerAuthToken: authTok
+                    )
                     self.loadRemote(path: parent, pushHistory: false)
                 } catch {
                     self.remoteError = error.localizedDescription
@@ -267,6 +316,8 @@ final class FileTransferViewModel: ObservableObject {
                 direction: .upload,
                 localPath: entry.path,
                 remotePath: remoteDest,
+                conflictPolicy: conflictPolicy,
+                transport: activeTransport,
                 status: .queued
             )
             tasks.insert(task, at: 0)
@@ -307,6 +358,8 @@ final class FileTransferViewModel: ObservableObject {
                 direction: .download,
                 localPath: localDest,
                 remotePath: entry.path,
+                conflictPolicy: conflictPolicy,
+                transport: activeTransport,
                 status: .queued
             )
             tasks.insert(task, at: 0)
@@ -314,11 +367,26 @@ final class FileTransferViewModel: ObservableObject {
         processQueueIfNeeded()
     }
 
+    func cancelTask(_ taskID: UUID) {
+        if let token = activeCancelTokens[taskID] {
+            token.cancel()
+        }
+        if let idx = tasks.firstIndex(where: { $0.id == taskID }) {
+            if tasks[idx].status == .queued || tasks[idx].status == .transferring {
+                tasks[idx].status = .cancelled
+                tasks[idx].speedBytesPerSec = 0
+            }
+        }
+    }
+
     func clearCompletedTasks() {
         tasks.removeAll { item in
-            if case .completed = item.status { return true }
-            if case .failed = item.status { return true }
-            return false
+            switch item.status {
+            case .completed, .failed, .skipped, .cancelled:
+                return true
+            case .queued, .transferring:
+                return false
+            }
         }
     }
 
@@ -326,43 +394,102 @@ final class FileTransferViewModel: ObservableObject {
         guard !isProcessingQueue else { return }
         isProcessingQueue = true
         let targetHost = host
+        let peerIP = remoteIP
+        let authTok = peerAuthToken
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             while let idx = self.tasks.lastIndex(where: { $0.status == .queued }) {
                 let taskID = self.tasks[idx].id
                 let item = self.tasks[idx]
                 self.tasks[idx].status = .transferring
+                let cancelToken = FileTransferCancellationToken()
+                self.activeCancelTokens[taskID] = cancelToken
+
+                let progressHandler: @Sendable (FileTransferProgress) -> Void = { [weak self] prog in
+                    Task { @MainActor in
+                        guard let self, let curIdx = self.tasks.firstIndex(where: { $0.id == taskID }) else { return }
+                        if self.tasks[curIdx].status == .transferring {
+                            self.tasks[curIdx].bytesTransferred = prog.bytesTransferred
+                            if prog.totalBytes > 0 {
+                                self.tasks[curIdx].size = max(self.tasks[curIdx].size, prog.totalBytes)
+                            }
+                            self.tasks[curIdx].speedBytesPerSec = prog.speedBytesPerSec
+                        }
+                    }
+                }
 
                 do {
                     switch item.direction {
                     case .upload:
                         let remoteDir = FileTransferService.parentPath(of: item.remotePath)
-                        _ = try await FileTransferService.uploadItem(
+                        let outcome = try await FileTransferService.uploadItemWithProgress(
                             host: targetHost,
                             localPath: item.localPath,
-                            remoteDir: remoteDir
+                            remoteDir: remoteDir,
+                            conflict: item.conflictPolicy,
+                            peerAddress: peerIP,
+                            peerAuthToken: authTok,
+                            cancelToken: cancelToken,
+                            onProgress: progressHandler
                         )
                         if let curIdx = self.tasks.firstIndex(where: { $0.id == taskID }) {
-                            self.tasks[curIdx].status = .completed
+                            self.tasks[curIdx].remotePath = outcome.finalPath
+                            self.tasks[curIdx].speedBytesPerSec = 0
+                            if outcome.skipped {
+                                self.tasks[curIdx].status = .skipped
+                            } else {
+                                self.tasks[curIdx].bytesTransferred = max(self.tasks[curIdx].bytesTransferred, outcome.bytesTransferred)
+                                self.tasks[curIdx].status = .completed
+                            }
                         }
-                        self.loadRemote(path: self.remotePath, pushHistory: false)
+                        if !outcome.skipped {
+                            self.loadRemote(path: self.remotePath, pushHistory: false)
+                        }
                     case .download:
                         let localDir = FileTransferService.parentPath(of: item.localPath)
-                        _ = try await FileTransferService.downloadItem(
+                        let outcome = try await FileTransferService.downloadItemWithProgress(
                             host: targetHost,
                             remotePath: item.remotePath,
-                            localDir: localDir
+                            localDir: localDir,
+                            isDirectoryHint: item.isDirectory,
+                            sizeHint: item.size,
+                            conflict: item.conflictPolicy,
+                            peerAddress: peerIP,
+                            peerAuthToken: authTok,
+                            cancelToken: cancelToken,
+                            onProgress: progressHandler
                         )
                         if let curIdx = self.tasks.firstIndex(where: { $0.id == taskID }) {
-                            self.tasks[curIdx].status = .completed
+                            self.tasks[curIdx].localPath = outcome.finalPath
+                            self.tasks[curIdx].speedBytesPerSec = 0
+                            if outcome.skipped {
+                                self.tasks[curIdx].status = .skipped
+                            } else {
+                                self.tasks[curIdx].bytesTransferred = max(self.tasks[curIdx].bytesTransferred, outcome.bytesTransferred)
+                                self.tasks[curIdx].status = .completed
+                            }
                         }
-                        self.loadLocal(path: self.localPath, pushHistory: false)
+                        if !outcome.skipped {
+                            self.loadLocal(path: self.localPath, pushHistory: false)
+                        }
+                    }
+                } catch FileTransferError.cancelled {
+                    if let curIdx = self.tasks.firstIndex(where: { $0.id == taskID }) {
+                        self.tasks[curIdx].status = .cancelled
+                        self.tasks[curIdx].speedBytesPerSec = 0
                     }
                 } catch {
                     if let curIdx = self.tasks.firstIndex(where: { $0.id == taskID }) {
-                        self.tasks[curIdx].status = .failed(error.localizedDescription)
+                        if cancelToken.isCancelled {
+                            self.tasks[curIdx].status = .cancelled
+                        } else {
+                            self.tasks[curIdx].status = .failed(error.localizedDescription)
+                        }
+                        self.tasks[curIdx].speedBytesPerSec = 0
                     }
                 }
+                self.activeCancelTokens.removeValue(forKey: taskID)
             }
             self.isProcessingQueue = false
         }
@@ -790,9 +917,24 @@ struct FileTransferWindowView: View {
 
     private var transferQueueSection: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(l10n.t("文件传输列表", "Transfer List"))
                     .font(.system(size: 12, weight: .semibold))
+
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(vm.activeTransport == .peerAgent ? AppTheme.statusColor(.online) : AppTheme.accent)
+                        .frame(width: 6, height: 6)
+                    Text(vm.activeTransport == .peerAgent
+                         ? l10n.t("Mesh 直传 (免 SSH)", "Mesh Direct (Zero-SSH)")
+                         : l10n.t("SSH 复用流", "SSH Multiplexed"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule(style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+
                 if !vm.tasks.isEmpty {
                     let active = vm.tasks.filter { $0.status == .queued || $0.status == .transferring }.count
                     let done = vm.tasks.filter { $0.status == .completed }.count
@@ -804,9 +946,25 @@ struct FileTransferWindowView: View {
                         .background(Capsule(style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
                 }
                 Spacer()
+
+                HStack(spacing: 5) {
+                    Text(l10n.t("同名冲突", "Conflict"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $vm.conflictPolicy) {
+                        Text(l10n.t("覆盖", "Overwrite")).tag(FileConflictPolicy.overwrite)
+                        Text(l10n.t("跳过", "Skip")).tag(FileConflictPolicy.skip)
+                        Text(l10n.t("重命名", "Rename")).tag(FileConflictPolicy.rename)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 82)
+                }
+
                 if vm.tasks.contains(where: { item in
                     switch item.status {
-                    case .completed, .failed: return true
+                    case .completed, .failed, .skipped, .cancelled: return true
                     case .queued, .transferring: return false
                     }
                 }) {
@@ -819,23 +977,23 @@ struct FileTransferWindowView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(height: 30)
+            .frame(height: 32)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
 
             Divider()
 
-            // 5-column header (文件名称 | 大小 | 本地路径 | 远程路径 | 状态)
+            // 5-column header (文件名称 | 大小 | 本地路径 | 远程路径 | 状态 / 进度)
             HStack(spacing: 8) {
                 Text(l10n.t("文件名称", "File Name"))
-                    .frame(width: 180, alignment: .leading)
+                    .frame(width: 170, alignment: .leading)
                 Text(l10n.t("大小", "Size"))
                     .frame(width: 78, alignment: .trailing)
                 Text(l10n.t("本地路径", "Local Path"))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(l10n.t("远程路径", "Remote Path"))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(l10n.t("状态", "Status"))
-                    .frame(width: 160, alignment: .leading)
+                Text(l10n.t("状态 / 进度", "Status / Progress"))
+                    .frame(width: 225, alignment: .leading)
             }
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.secondary)
@@ -863,9 +1021,9 @@ struct FileTransferWindowView: View {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                 }
-                                .frame(width: 180, alignment: .leading)
+                                .frame(width: 170, alignment: .leading)
 
-                                Text(item.isDirectory ? l10n.t("文件夹", "Folder") : DisplayFormat.bytes(item.size))
+                                Text(item.isDirectory && item.size == 0 ? l10n.t("文件夹", "Folder") : DisplayFormat.bytes(item.size))
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .frame(width: 78, alignment: .trailing)
@@ -886,39 +1044,90 @@ struct FileTransferWindowView: View {
                                     .help(item.remotePath)
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                                statusCell(item.status)
-                                    .frame(width: 160, alignment: .leading)
+                                statusCell(item)
+                                    .frame(width: 225, alignment: .leading)
                             }
                             .font(.system(size: 11.5))
                             .padding(.horizontal, 14)
-                            .frame(height: 26)
+                            .frame(height: 28)
                             Divider().opacity(0.4)
                         }
                     }
                 }
             }
         }
-        .frame(height: 185)
+        .frame(height: 192)
+    }
+
+    private func formatSpeed(_ bps: Double) -> String {
+        guard bps > 1 else { return "" }
+        if bps >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", bps / (1024 * 1024))
+        }
+        return String(format: "%.0f KB/s", bps / 1024)
     }
 
     @ViewBuilder
-    private func statusCell(_ status: FileTransferStatus) -> some View {
-        switch status {
+    private func statusCell(_ item: FileTransferTaskItem) -> some View {
+        switch item.status {
         case .queued:
-            Label(l10n.t("等待中", "Queued"), systemImage: "clock")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Label(l10n.t("等待中", "Queued"), systemImage: "clock")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    vm.cancelTask(item.id)
+                } label: {
+                    Image(systemName: "xmark.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(l10n.t("取消排队", "Cancel"))
+            }
         case .transferring:
             HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text(l10n.t("传输中…", "Transferring…"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(AppTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    ProgressView(value: item.size > 0 ? item.progressFraction : nil)
+                        .progressViewStyle(.linear)
+                        .tint(AppTheme.accent)
+                    HStack(spacing: 4) {
+                        if item.size > 0 {
+                            Text("\(Int(item.progressFraction * 100))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(AppTheme.accent)
+                        }
+                        let spd = formatSpeed(item.speedBytesPerSec)
+                        if !spd.isEmpty {
+                            Text(spd)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Button {
+                    vm.cancelTask(item.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(l10n.t("取消传输", "Cancel transfer"))
             }
         case .completed:
             Label(l10n.t("已完成", "Completed"), systemImage: "checkmark.circle.fill")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(AppTheme.statusColor(.online))
+        case .skipped:
+            Label(l10n.t("已跳过（同名）", "Skipped"), systemImage: "arrow.uturn.right.circle.fill")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.orange)
+        case .cancelled:
+            Label(l10n.t("已取消", "Cancelled"), systemImage: "slash.circle")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         case .failed(let err):
             Label(err, systemImage: "xmark.circle.fill")
                 .font(.system(size: 11))

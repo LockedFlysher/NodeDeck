@@ -839,5 +839,110 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertTrue(snap.supportsSSH)
         XCTAssertTrue(snap.supportsWorkspace)
         XCTAssertTrue(snap.supportsPortForward)
+        XCTAssertTrue(snap.supportsFileTransfer)
+
+        // Zero-SSH Windows host with Peer File Agent active still supports File Transfer
+        let zeroSSHWin = HostSnapshot(
+            host: cnHost,
+            state: .online,
+            metrics: nil,
+            platform: .windows,
+            sshReachable: false,
+            sunshineReachable: true,
+            fileAgentReachable: true
+        )
+        XCTAssertFalse(zeroSSHWin.supportsSSH)
+        XCTAssertTrue(zeroSSHWin.supportsFileTransfer)
+    }
+
+    func testPeerFileAgentProtocolParityAndLocalRoundTrip() async throws {
+        // 1. Cross-platform protocol parity (identical to Rust `peer_fs::tests`)
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "nodedeck-demo", networkSecret: "s3cr3t-mesh-key")
+        XCTAssertEqual(tok.count, 64)
+        XCTAssertTrue(PeerFileAgentProtocol.constantTimeEquals(tok, tok))
+        XCTAssertFalse(PeerFileAgentProtocol.constantTimeEquals(tok, "0000"))
+        XCTAssertEqual(PeerFileAgentProtocol.deriveAuthToken(networkName: "", networkSecret: "abc"), "")
+
+        let existing: Set<String> = ["photo.png", "photo (1).png", "docs", ".env"]
+        XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: "photo.png", isDirectory: false, existingNames: existing), "photo (2).png")
+        XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: "docs", isDirectory: true, existingNames: existing), "docs (1)")
+        XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: ".env", isDirectory: false, existingNames: existing), ".env (1)")
+        XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: "fresh.txt", isDirectory: false, existingNames: existing), "fresh.txt")
+
+        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("127.0.0.1"))
+        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("10.99.0.8"))
+        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("192.168.1.3"))
+        XCTAssertFalse(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("8.8.8.8"))
+
+        // 2. Real loopback PeerFileTransferServer round-trip (auth reject, upload+progress, skip, rename, download, delete)
+        let testPort = 48125
+        PeerFileTransferServer.shared.stop()
+        PeerFileTransferServer.shared.configure(networkName: "nodedeck-demo", networkSecret: "s3cr3t-mesh-key", port: testPort)
+        defer { PeerFileTransferServer.shared.stop() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let badPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: testPort, authToken: "wrong-token")
+        XCTAssertNil(badPing)
+
+        let goodPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: testPort, authToken: tok)
+        XCTAssertEqual(goodPing?.ok, true)
+        XCTAssertEqual(goodPing?.platform, "macos")
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-peerfs-\(UUID().uuidString)")
+        let srcDir = tmpDir.appendingPathComponent("src")
+        let remoteDir = tmpDir.appendingPathComponent("remote")
+        let dlDir = tmpDir.appendingPathComponent("dl")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let payload = Data((0..<(256 * 1024)).map { UInt8(($0 * 17 + 5) & 0xFF) })
+        let sampleFile = srcDir.appendingPathComponent("sample.bin")
+        try payload.write(to: sampleFile)
+
+        final class ProgressBox: @unchecked Sendable {
+            var count = 0
+            var lastBytes: UInt64 = 0
+        }
+        let pbox = ProgressBox()
+        let up1 = try await PeerFileTransferClient.uploadItem(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: tok,
+            localPath: sampleFile.path,
+            remoteDir: remoteDir.path,
+            conflict: .overwrite,
+            onProgress: { prog in
+                pbox.count += 1
+                pbox.lastBytes = prog.bytesTransferred
+            }
+        )
+        XCTAssertFalse(up1.skipped)
+        XCTAssertEqual(up1.bytesTransferred, UInt64(payload.count))
+        XCTAssertGreaterThanOrEqual(pbox.count, 1)
+        XCTAssertEqual(pbox.lastBytes, UInt64(payload.count))
+
+        // Conflict: skip
+        let upSkip = try await PeerFileTransferClient.uploadItem(
+            host: "127.0.0.1", port: testPort, authToken: tok,
+            localPath: sampleFile.path, remoteDir: remoteDir.path, conflict: .skip
+        )
+        XCTAssertTrue(upSkip.skipped)
+
+        // Conflict: rename -> sample (1).bin
+        let upRename = try await PeerFileTransferClient.uploadItem(
+            host: "127.0.0.1", port: testPort, authToken: tok,
+            localPath: sampleFile.path, remoteDir: remoteDir.path, conflict: .rename
+        )
+        XCTAssertFalse(upRename.skipped)
+        XCTAssertTrue(upRename.finalPath.hasSuffix("sample (1).bin"))
+
+        // Download & verify byte-for-byte equality
+        let dl1 = try await PeerFileTransferClient.downloadItem(
+            host: "127.0.0.1", port: testPort, authToken: tok,
+            remotePath: upRename.finalPath, localDir: dlDir.path, conflict: .overwrite
+        )
+        let dlBytes = try Data(contentsOf: URL(fileURLWithPath: dl1.finalPath))
+        XCTAssertEqual(dlBytes, payload)
     }
 }

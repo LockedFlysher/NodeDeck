@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct FileTransferEntry: Identifiable, Hashable, Codable, Sendable {
@@ -35,6 +36,8 @@ public enum FileTransferStatus: Equatable, Sendable {
     case queued
     case transferring
     case completed
+    case skipped
+    case cancelled
     case failed(String)
 }
 
@@ -42,10 +45,14 @@ public struct FileTransferTaskItem: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let fileName: String
     public let isDirectory: Bool
-    public let size: UInt64
+    public var size: UInt64
     public let direction: FileTransferDirection
-    public let localPath: String
-    public let remotePath: String
+    public var localPath: String
+    public var remotePath: String
+    public var conflictPolicy: FileConflictPolicy
+    public var transport: FileTransferTransport
+    public var bytesTransferred: UInt64
+    public var speedBytesPerSec: Double
     public var status: FileTransferStatus
 
     public init(
@@ -56,6 +63,10 @@ public struct FileTransferTaskItem: Identifiable, Equatable, Sendable {
         direction: FileTransferDirection,
         localPath: String,
         remotePath: String,
+        conflictPolicy: FileConflictPolicy = .overwrite,
+        transport: FileTransferTransport = .ssh,
+        bytesTransferred: UInt64 = 0,
+        speedBytesPerSec: Double = 0,
         status: FileTransferStatus = .queued
     ) {
         self.id = id
@@ -65,7 +76,16 @@ public struct FileTransferTaskItem: Identifiable, Equatable, Sendable {
         self.direction = direction
         self.localPath = localPath
         self.remotePath = remotePath
+        self.conflictPolicy = conflictPolicy
+        self.transport = transport
+        self.bytesTransferred = bytesTransferred
+        self.speedBytesPerSec = speedBytesPerSec
         self.status = status
+    }
+
+    public var progressFraction: Double {
+        guard size > 0 else { return status == .completed ? 1.0 : 0.0 }
+        return min(1.0, Double(bytesTransferred) / Double(size))
     }
 }
 
@@ -73,17 +93,39 @@ public enum FileTransferError: LocalizedError {
     case sshFailed(String)
     case transferFailed(String)
     case invalidResponse(String)
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
         case .sshFailed(let msg): return msg
         case .transferFailed(let msg): return msg
         case .invalidResponse(let msg): return msg
+        case .cancelled: return "已取消传输"
         }
     }
 }
 
 public enum FileTransferService {
+    private static var controlSocketDirectory: String {
+        "/tmp/ndmux-\(getuid())"
+    }
+
+    private static var controlPathTemplate: String {
+        "\(controlSocketDirectory)/%C"
+    }
+
+    private static func ensureControlDirectory() {
+        let dir = controlSocketDirectory
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: dir, isDirectory: &isDir) || !isDir.boolValue {
+            try? FileManager.default.createDirectory(
+                atPath: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+    }
+
     public static func localHomeDirectory() -> String {
         FileManager.default.homeDirectoryForCurrentUser.path
     }
@@ -227,15 +269,31 @@ public enum FileTransferService {
         try FileManager.default.removeItem(atPath: path)
     }
 
-    // MARK: - SSH / SCP Helpers
+    // MARK: - SSH / SCP Helpers (with ControlMaster Multiplexing)
 
-    private static func sshBaseArgs(for host: SSHHost, forSCP: Bool) -> ([String], String) {
+    private static func sshBaseArgs(for host: SSHHost, forSCP: Bool, multiplex: Bool = true) -> ([String], String) {
         var args: [String] = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "IPQoS=none",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "LogLevel=ERROR"
         ]
+        if !forSCP {
+            args.insert("-T", at: 0)
+        }
+        if multiplex {
+            ensureControlDirectory()
+            args.append(contentsOf: [
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPath=\(controlPathTemplate)",
+                "-o", "ControlPersist=90"
+            ])
+        } else {
+            args.append(contentsOf: ["-o", "ControlMaster=no"])
+        }
         if host.port > 0 && host.port != 22 {
             args.append(forSCP ? "-P" : "-p")
             args.append("\(host.port)")
@@ -258,11 +316,21 @@ public enum FileTransferService {
     }
 
     private static func runSSH(host: SSHHost, remoteCommand: String, timeout: TimeInterval = 15) -> ProcessRunResult {
-        let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: false)
+        let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: false, multiplex: true)
         var args = baseArgs
         args.append(dest)
         args.append(remoteCommand)
         return ProcessRunner.run(executable: "/usr/bin/ssh", arguments: args, timeout: timeout)
+    }
+
+    private static func encodePSUTF16LE(_ script: String) -> String {
+        var utf16le = Data()
+        utf16le.reserveCapacity(script.utf16.count * 2)
+        for unit in script.utf16 {
+            var le = unit.littleEndian
+            withUnsafeBytes(of: &le) { utf16le.append(contentsOf: $0) }
+        }
+        return utf16le.base64EncodedString()
     }
 
     private struct RemoteListPayload: Decodable {
@@ -270,8 +338,31 @@ public enum FileTransferService {
         let entries: [FileTransferEntry]
     }
 
-    public static func listRemoteDirectory(host: SSHHost, path: String) async throws -> (cwd: String, entries: [FileTransferEntry]) {
-        try await Task.detached(priority: .userInitiated) {
+    public static func detectBestTransport(
+        peerAddress: String?,
+        peerAuthToken: String
+    ) async -> FileTransferTransport {
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+                return .peerAgent
+            }
+        }
+        return .ssh
+    }
+
+    public static func listRemoteDirectory(
+        host: SSHHost,
+        path: String,
+        peerAddress: String? = nil,
+        peerAuthToken: String = ""
+    ) async throws -> (cwd: String, entries: [FileTransferEntry]) {
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if let peerRes = try? await PeerFileTransferClient.listDirectory(host: addr, authToken: peerAuthToken, path: path) {
+                return peerRes
+            }
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
             let reqPath = path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : path
             let pB64 = Data(reqPath.utf8).base64EncodedString()
 
@@ -312,6 +403,7 @@ public enum FileTransferService {
 
             // Fallback: PowerShell (Windows OpenSSH remote host without Python)
             let ps = """
+            $ProgressPreference = 'SilentlyContinue'
             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
             $req = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)'))
             if ([string]::IsNullOrWhiteSpace($req) -or $req -eq '~') { $target = $HOME } else { $target = $req }
@@ -326,12 +418,11 @@ public enum FileTransferService {
             $items = @($items | Sort-Object @{Expression={-not $_.is_dir}}, @{Expression={$_.name.ToLower()}})
             @{ cwd=$resolved; entries=$items } | ConvertTo-Json -Depth 4 -Compress
             """
-            let psData = ps.data(using: .utf16LittleEndian) ?? Data()
-            let psEnc = psData.base64EncodedString()
+            let psEnc = encodePSUTF16LE(ps)
             let psRes = runSSH(host: host, remoteCommand: "powershell -NoProfile -NonInteractive -EncodedCommand \(psEnc)", timeout: 18)
             guard !psRes.timedOut, psRes.status == 0 else {
                 let err = psRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw FileTransferError.sshFailed(err.isEmpty ? "无法读取远端目录（请确认 SSH 连通）" : err)
+                throw FileTransferError.sshFailed(err.isEmpty ? "无法读取远端目录（请确认 SSH 或 NodeDeck 直传服务连通）" : err)
             }
             guard let jsonLine = psRes.stdout.split(whereSeparator: \.isNewline).reversed().first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }),
                   let data = String(jsonLine).data(using: .utf8),
@@ -343,12 +434,24 @@ public enum FileTransferService {
         }.value
     }
 
-    public static func createRemoteDirectory(host: SSHHost, parent: String, name: String) async throws -> String {
+    public static func createRemoteDirectory(
+        host: SSHHost,
+        parent: String,
+        name: String,
+        peerAddress: String? = nil,
+        peerAuthToken: String = ""
+    ) async throws -> String {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, !cleanName.contains("/"), !cleanName.contains("\\") else {
             throw FileTransferError.invalidResponse("无效的文件夹名称")
         }
         let target = joinPath(parent, cleanName)
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if (try? await PeerFileTransferClient.createDirectory(host: addr, authToken: peerAuthToken, path: target)) != nil {
+                return target
+            }
+        }
+
         try await Task.detached(priority: .userInitiated) {
             let pB64 = Data(target.utf8).base64EncodedString()
             if !isWindowsPath(target) {
@@ -358,8 +461,8 @@ public enum FileTransferService {
                     return
                 }
             }
-            let ps = "$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)')); New-Item -ItemType Directory -Force -Path $p | Out-Null"
-            let psEnc = (ps.data(using: .utf16LittleEndian) ?? Data()).base64EncodedString()
+            let ps = "$ProgressPreference='SilentlyContinue'; $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)')); New-Item -ItemType Directory -Force -Path $p | Out-Null"
+            let psEnc = encodePSUTF16LE(ps)
             let psRes = runSSH(host: host, remoteCommand: "powershell -NoProfile -NonInteractive -EncodedCommand \(psEnc)", timeout: 15)
             guard !psRes.timedOut, psRes.status == 0 else {
                 throw FileTransferError.sshFailed(psRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -368,7 +471,18 @@ public enum FileTransferService {
         return target
     }
 
-    public static func deleteRemoteItem(host: SSHHost, path: String) async throws {
+    public static func deleteRemoteItem(
+        host: SSHHost,
+        path: String,
+        peerAddress: String? = nil,
+        peerAuthToken: String = ""
+    ) async throws {
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if (try? await PeerFileTransferClient.deleteItem(host: addr, authToken: peerAuthToken, path: path)) != nil {
+                return
+            }
+        }
+
         try await Task.detached(priority: .userInitiated) {
             let pB64 = Data(path.utf8).base64EncodedString()
             if !isWindowsPath(path) {
@@ -378,8 +492,8 @@ public enum FileTransferService {
                     return
                 }
             }
-            let ps = "$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)')); Remove-Item -LiteralPath $p -Recurse -Force"
-            let psEnc = (ps.data(using: .utf16LittleEndian) ?? Data()).base64EncodedString()
+            let ps = "$ProgressPreference='SilentlyContinue'; $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)')); Remove-Item -LiteralPath $p -Recurse -Force"
+            let psEnc = encodePSUTF16LE(ps)
             let psRes = runSSH(host: host, remoteCommand: "powershell -NoProfile -NonInteractive -EncodedCommand \(psEnc)", timeout: 15)
             guard !psRes.timedOut, psRes.status == 0 else {
                 throw FileTransferError.sshFailed(psRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -389,48 +503,521 @@ public enum FileTransferService {
 
     private static func normalizeSCPRemotePath(_ remotePath: String) -> String {
         if isWindowsPath(remotePath) {
-            // OpenSSH sftp/scp on Windows expects forward slashes (e.g. C:/Users/name/file)
             return remotePath.replacingOccurrences(of: "\\", with: "/")
         }
         return remotePath
     }
 
-    public static func uploadItem(host: SSHHost, localPath: String, remoteDir: String) async throws -> String {
-        let name = baseName(of: localPath)
-        let remoteDestPath = joinPath(remoteDir, name)
-        try await Task.detached(priority: .userInitiated) {
-            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: true)
-            var args = baseArgs
-            args.append("-r")
-            args.append(localPath)
-            let remoteDirForSCP = normalizeSCPRemotePath(remoteDir)
-            args.append("\(dest):\(remoteDirForSCP)")
-            let res = ProcessRunner.run(executable: "/usr/bin/scp", arguments: args, timeout: 600)
-            guard !res.timedOut, res.status == 0 else {
-                let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw FileTransferError.transferFailed(err.isEmpty ? "上传失败（exit \(res.status)）" : err)
+    private static func computeLocalDirectorySize(_ path: String) -> UInt64 {
+        var total: UInt64 = 0
+        let url = URL(fileURLWithPath: path)
+        if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+            for case let fileURL as URL in enumerator {
+                if let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]),
+                   vals.isDirectory != true {
+                    total &+= UInt64(max(0, vals.fileSize ?? 0))
+                }
             }
+        }
+        return total
+    }
+
+    // MARK: - Streaming Upload & Download (Progress + Speed + Cancel + Conflict Policy)
+
+    public static func uploadItemWithProgress(
+        host: SSHHost,
+        localPath: String,
+        remoteDir: String,
+        conflict: FileConflictPolicy = .overwrite,
+        peerAddress: String? = nil,
+        peerAuthToken: String = "",
+        cancelToken: FileTransferCancellationToken? = nil,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
+    ) async throws -> FileTransferOutcome {
+        if cancelToken?.isCancelled == true {
+            throw FileTransferError.cancelled
+        }
+        // 1. Prefer Zero-SSH Peer File Agent when available
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+                return try await PeerFileTransferClient.uploadItem(
+                    host: addr,
+                    authToken: peerAuthToken,
+                    localPath: localPath,
+                    remoteDir: remoteDir,
+                    conflict: conflict,
+                    cancelToken: cancelToken,
+                    onProgress: onProgress
+                )
+            }
+        }
+
+        // 2. Multiplexed SSH Streaming (files) or cancellable SCP (folders)
+        var isDirObj: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: localPath, isDirectory: &isDirObj) else {
+            throw FileTransferError.transferFailed("本地文件不存在: \(localPath)")
+        }
+        let isDir = isDirObj.boolValue
+        let itemName = baseName(of: localPath)
+
+        // Resolve conflict against remote directory
+        var finalName = itemName
+        if conflict != .overwrite {
+            let (_, existingEntries) = (try? await listRemoteDirectory(host: host, path: remoteDir)) ?? (remoteDir, [])
+            let existingNames = Set(existingEntries.map(\.name))
+            if existingNames.contains(where: { $0.caseInsensitiveCompare(itemName) == .orderedSame }) {
+                switch conflict {
+                case .skip:
+                    return FileTransferOutcome(finalPath: joinPath(remoteDir, itemName), bytesTransferred: 0, skipped: true)
+                case .rename:
+                    finalName = PeerFileAgentProtocol.makeNonCollidingName(originalName: itemName, isDirectory: isDir, existingNames: existingNames)
+                case .overwrite:
+                    break
+                }
+            }
+        }
+        let remoteDestPath = joinPath(remoteDir, finalName)
+
+        if !isDir && !isWindowsPath(remoteDestPath) {
+            return try await streamSSHUploadSingleFile(
+                host: host,
+                localFilePath: localPath,
+                remoteDestPath: remoteDestPath,
+                cancelToken: cancelToken,
+                onProgress: onProgress
+            )
+        }
+
+        // Windows OpenSSH (native sftp-server.exe via scp, avoids PowerShell stdin/ConPTY stalls)
+        // and recursive directory uploads via cancellable scp
+        return try await Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
+            let totalBytes: UInt64
+            if isDir {
+                totalBytes = computeLocalDirectorySize(localPath)
+            } else {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: localPath)
+                totalBytes = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            }
+            onProgress?(FileTransferProgress(bytesTransferred: 0, totalBytes: totalBytes, speedBytesPerSec: 0))
+
+            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: true, multiplex: false)
+            var args = baseArgs
+            if isDir {
+                args.append("-r")
+            }
+            args.append(localPath)
+            let remoteTargetForSCP = normalizeSCPRemotePath(finalName == itemName ? remoteDir : remoteDestPath)
+            args.append("\(dest):\(remoteTargetForSCP)")
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+            proc.arguments = args
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            proc.standardInput = FileHandle.nullDevice
+            try proc.run()
+            cancelToken?.registerChildPid(proc.processIdentifier)
+            defer { cancelToken?.clearChildPid() }
+            proc.waitUntilExit()
+
+            if cancelToken?.isCancelled == true {
+                throw FileTransferError.cancelled
+            }
+            if proc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let err = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw FileTransferError.transferFailed(err.isEmpty ? "上传失败（exit \(proc.terminationStatus)）" : err)
+            }
+            let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+            onProgress?(FileTransferProgress(bytesTransferred: totalBytes, totalBytes: totalBytes, speedBytesPerSec: Double(totalBytes) / elapsed))
+            return FileTransferOutcome(finalPath: remoteDestPath, bytesTransferred: totalBytes, skipped: false)
         }.value
-        return remoteDestPath
+    }
+
+    public static func downloadItemWithProgress(
+        host: SSHHost,
+        remotePath: String,
+        localDir: String,
+        isDirectoryHint: Bool = false,
+        sizeHint: UInt64 = 0,
+        conflict: FileConflictPolicy = .overwrite,
+        peerAddress: String? = nil,
+        peerAuthToken: String = "",
+        cancelToken: FileTransferCancellationToken? = nil,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
+    ) async throws -> FileTransferOutcome {
+        if cancelToken?.isCancelled == true {
+            throw FileTransferError.cancelled
+        }
+        // 1. Prefer Zero-SSH Peer File Agent when available
+        if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
+            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+                return try await PeerFileTransferClient.downloadItem(
+                    host: addr,
+                    authToken: peerAuthToken,
+                    remotePath: remotePath,
+                    localDir: localDir,
+                    conflict: conflict,
+                    cancelToken: cancelToken,
+                    onProgress: onProgress
+                )
+            }
+        }
+
+        // 2. Resolve local conflict policy
+        try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
+        let itemName = baseName(of: remotePath)
+        let existingNames = Set((try? FileManager.default.contentsOfDirectory(atPath: localDir)) ?? [])
+        var finalName = itemName
+        if existingNames.contains(where: { $0.caseInsensitiveCompare(itemName) == .orderedSame }) {
+            switch conflict {
+            case .skip:
+                return FileTransferOutcome(finalPath: joinPath(localDir, itemName), bytesTransferred: 0, skipped: true)
+            case .rename:
+                finalName = PeerFileAgentProtocol.makeNonCollidingName(originalName: itemName, isDirectory: isDirectoryHint, existingNames: existingNames)
+            case .overwrite:
+                break
+            }
+        }
+        let localDestPath = joinPath(localDir, finalName)
+
+        if !isDirectoryHint && !isWindowsPath(remotePath) {
+            return try await streamSSHDownloadSingleFile(
+                host: host,
+                remoteFilePath: remotePath,
+                localDestPath: localDestPath,
+                expectedSize: sizeHint,
+                cancelToken: cancelToken,
+                onProgress: onProgress
+            )
+        }
+
+        // Windows OpenSSH (native sftp-server.exe via scp) and recursive directory download via cancellable scp
+        return try await Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
+            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: true, multiplex: false)
+            var args = baseArgs
+            if isDirectoryHint {
+                args.append("-r")
+            }
+            args.append("\(dest):\(normalizeSCPRemotePath(remotePath))")
+            args.append(finalName == itemName ? localDir : localDestPath)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+            proc.arguments = args
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            proc.standardInput = FileHandle.nullDevice
+            try proc.run()
+            cancelToken?.registerChildPid(proc.processIdentifier)
+            defer { cancelToken?.clearChildPid() }
+
+            // Poll growing destination size every 120ms for live byte progress & speed during scp download
+            while proc.isRunning {
+                if cancelToken?.isCancelled == true {
+                    proc.terminate()
+                    break
+                }
+                if !isDirectoryHint,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: localDestPath),
+                   let curBytes = (attrs[.size] as? NSNumber)?.uint64Value {
+                    let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+                    onProgress?(FileTransferProgress(
+                        bytesTransferred: curBytes,
+                        totalBytes: max(sizeHint, curBytes),
+                        speedBytesPerSec: Double(curBytes) / elapsed
+                    ))
+                }
+                usleep(120_000)
+            }
+            proc.waitUntilExit()
+
+            if cancelToken?.isCancelled == true {
+                try? FileManager.default.removeItem(atPath: localDestPath)
+                throw FileTransferError.cancelled
+            }
+            if proc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let err = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw FileTransferError.transferFailed(err.isEmpty ? "下载失败（exit \(proc.terminationStatus)）" : err)
+            }
+            let totalBytes: UInt64
+            if isDirectoryHint {
+                totalBytes = computeLocalDirectorySize(localDestPath)
+            } else {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: localDestPath)
+                totalBytes = (attrs?[.size] as? NSNumber)?.uint64Value ?? sizeHint
+            }
+            let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+            onProgress?(FileTransferProgress(bytesTransferred: totalBytes, totalBytes: max(sizeHint, totalBytes), speedBytesPerSec: Double(totalBytes) / elapsed))
+            return FileTransferOutcome(finalPath: localDestPath, bytesTransferred: totalBytes, skipped: false)
+        }.value
+    }
+
+    private static func streamSSHUploadSingleFile(
+        host: SSHHost,
+        localFilePath: String,
+        remoteDestPath: String,
+        cancelToken: FileTransferCancellationToken?,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)?
+    ) async throws -> FileTransferOutcome {
+        try await Task.detached(priority: .userInitiated) {
+            let attrs = try FileManager.default.attributesOfItem(atPath: localFilePath)
+            let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            guard let fileHandle = FileHandle(forReadingAtPath: localFilePath) else {
+                throw FileTransferError.transferFailed("无法读取本地文件: \(localFilePath)")
+            }
+            defer { try? fileHandle.close() }
+
+            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: false, multiplex: false)
+            var args = baseArgs
+            args.append(dest)
+            let isWinRemote = isWindowsPath(remoteDestPath)
+            if isWinRemote {
+                let pB64 = Data(remoteDestPath.utf8).base64EncodedString()
+                let ps = """
+                $ErrorActionPreference='Stop'
+                $ProgressPreference='SilentlyContinue'
+                $dst=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)'))
+                $tmp=$dst + '.ndpart'
+                $rem=[int64]\(fileSize)
+                $fs=[System.IO.File]::Create($tmp)
+                try {
+                    $inp=[Console]::OpenStandardInput()
+                    [Console]::Out.WriteLine('ND_READY'); [Console]::Out.Flush()
+                    $buf=New-Object byte[] 65536
+                    while ($rem -gt 0) {
+                        $want=[int][Math]::Min([int64]$buf.Length, $rem)
+                        $n=$inp.Read($buf, 0, $want)
+                        if ($n -le 0) { break }
+                        $fs.Write($buf, 0, $n)
+                        $rem -= $n
+                    }
+                } finally { $fs.Dispose() }
+                if ($rem -ne 0) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw "Incomplete upload ($rem bytes remaining)" }
+                if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+                Move-Item -LiteralPath $tmp -Destination $dst -Force
+                """
+                args.append(contentsOf: ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePSUTF16LE(ps)])
+            } else {
+                let tmpRemote = remoteDestPath + ".ndpart"
+                args.append("printf 'ND_READY\\n' && cat > \(Shell.quote(tmpRemote)) && mv -f \(Shell.quote(tmpRemote)) \(Shell.quote(remoteDestPath))")
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = args
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            final class ErrBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var buf = Data()
+                func append(_ d: Data) { lock.lock(); buf.append(d); lock.unlock() }
+                func text() -> String {
+                    lock.lock(); defer { lock.unlock() }
+                    return String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            let errBox = ErrBox()
+            errPipe.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                if d.isEmpty { h.readabilityHandler = nil } else { errBox.append(d) }
+            }
+            try proc.run()
+            cancelToken?.registerChildPid(proc.processIdentifier)
+            defer {
+                cancelToken?.clearChildPid()
+                errPipe.fileHandleForReading.readabilityHandler = nil
+            }
+
+            // Wait until remote shell/PowerShell prints ND_READY so stdin bytes are never sent before
+            // the remote reader is open (prevents Windows OpenSSH early-EOF hangs and ensures real transfer speed).
+            let outHandle = outPipe.fileHandleForReading
+            var readyBuf = Data()
+            let readyMarker = Data("ND_READY".utf8)
+            while readyBuf.range(of: readyMarker) == nil {
+                if cancelToken?.isCancelled == true { break }
+                let d = outHandle.availableData
+                if d.isEmpty { break }
+                readyBuf.append(d)
+                if readyBuf.count > 4096 { break }
+            }
+            let transferStartedAt = Date()
+
+            let writeHandle = inPipe.fileHandleForWriting
+            var sent: UInt64 = 0
+            var lastReport = Date.distantPast
+            var writeFailed = false
+
+            while sent < fileSize {
+                if cancelToken?.isCancelled == true {
+                    break
+                }
+                let chunk = (try? fileHandle.read(upToCount: 32 * 1024)) ?? Data()
+                if chunk.isEmpty { break }
+                do {
+                    try writeHandle.write(contentsOf: chunk)
+                    sent += UInt64(chunk.count)
+                } catch {
+                    writeFailed = true
+                    break
+                }
+                let now = Date()
+                if now.timeIntervalSince(lastReport) >= 0.08 || sent >= fileSize {
+                    lastReport = now
+                    let elapsed = max(0.05, now.timeIntervalSince(transferStartedAt))
+                    onProgress?(FileTransferProgress(
+                        bytesTransferred: sent,
+                        totalBytes: fileSize,
+                        speedBytesPerSec: Double(sent) / elapsed
+                    ))
+                }
+            }
+            try? writeHandle.close()
+            proc.waitUntilExit()
+            errPipe.fileHandleForReading.readabilityHandler = nil
+
+            if cancelToken?.isCancelled == true {
+                throw FileTransferError.cancelled
+            }
+            if writeFailed || proc.terminationStatus != 0 {
+                let err = errBox.text()
+                throw FileTransferError.transferFailed(err.isEmpty ? "上传失败（exit \(proc.terminationStatus)）" : err)
+            }
+            let elapsed = max(0.05, Date().timeIntervalSince(transferStartedAt))
+            onProgress?(FileTransferProgress(bytesTransferred: fileSize, totalBytes: fileSize, speedBytesPerSec: Double(fileSize) / elapsed))
+            return FileTransferOutcome(finalPath: remoteDestPath, bytesTransferred: fileSize, skipped: false)
+        }.value
+    }
+
+    private static func streamSSHDownloadSingleFile(
+        host: SSHHost,
+        remoteFilePath: String,
+        localDestPath: String,
+        expectedSize: UInt64,
+        cancelToken: FileTransferCancellationToken?,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)?
+    ) async throws -> FileTransferOutcome {
+        try await Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
+            let partPath = localDestPath + ".ndpart-\(UUID().uuidString.prefix(6))"
+            guard FileManager.default.createFile(atPath: partPath, contents: nil),
+                  let outHandle = FileHandle(forWritingAtPath: partPath) else {
+                throw FileTransferError.transferFailed("无法创建本地文件: \(localDestPath)")
+            }
+
+            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: false, multiplex: false)
+            var args = baseArgs
+            args.append(dest)
+            if isWindowsPath(remoteFilePath) {
+                let pB64 = Data(remoteFilePath.utf8).base64EncodedString()
+                let ps = """
+                $ErrorActionPreference='Stop'
+                $ProgressPreference='SilentlyContinue'
+                $src=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(pB64)'))
+                $fs=[System.IO.File]::OpenRead($src)
+                try { $fs.CopyTo([Console]::OpenStandardOutput()) } finally { $fs.Dispose() }
+                """
+                args.append(contentsOf: ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePSUTF16LE(ps)])
+            } else {
+                args.append("cat \(Shell.quote(remoteFilePath))")
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = args
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            final class DlErrBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var buf = Data()
+                func append(_ d: Data) { lock.lock(); buf.append(d); lock.unlock() }
+                func text() -> String {
+                    lock.lock(); defer { lock.unlock() }
+                    return String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            let errBox = DlErrBox()
+            errPipe.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                if d.isEmpty { h.readabilityHandler = nil } else { errBox.append(d) }
+            }
+            try proc.run()
+            cancelToken?.registerChildPid(proc.processIdentifier)
+            defer {
+                cancelToken?.clearChildPid()
+                errPipe.fileHandleForReading.readabilityHandler = nil
+            }
+
+            let readHandle = outPipe.fileHandleForReading
+            var received: UInt64 = 0
+            var lastReport = Date.distantPast
+            var ioFailed = false
+
+            while true {
+                if cancelToken?.isCancelled == true { break }
+                let chunk = (try? readHandle.read(upToCount: 64 * 1024)) ?? Data()
+                if chunk.isEmpty { break }
+                do {
+                    try outHandle.write(contentsOf: chunk)
+                    received += UInt64(chunk.count)
+                } catch {
+                    ioFailed = true
+                    break
+                }
+                let now = Date()
+                if now.timeIntervalSince(lastReport) >= 0.08 {
+                    lastReport = now
+                    let elapsed = max(0.05, now.timeIntervalSince(startedAt))
+                    onProgress?(FileTransferProgress(
+                        bytesTransferred: received,
+                        totalBytes: max(expectedSize, received),
+                        speedBytesPerSec: Double(received) / elapsed
+                    ))
+                }
+            }
+            try? outHandle.close()
+            proc.waitUntilExit()
+            errPipe.fileHandleForReading.readabilityHandler = nil
+
+            if cancelToken?.isCancelled == true {
+                try? FileManager.default.removeItem(atPath: partPath)
+                throw FileTransferError.cancelled
+            }
+            if ioFailed || proc.terminationStatus != 0 {
+                try? FileManager.default.removeItem(atPath: partPath)
+                let err = errBox.text()
+                throw FileTransferError.transferFailed(err.isEmpty ? "下载失败（exit \(proc.terminationStatus)）" : err)
+            }
+            if FileManager.default.fileExists(atPath: localDestPath) {
+                try FileManager.default.removeItem(atPath: localDestPath)
+            }
+            try FileManager.default.moveItem(atPath: partPath, toPath: localDestPath)
+            let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+            onProgress?(FileTransferProgress(bytesTransferred: received, totalBytes: max(expectedSize, received), speedBytesPerSec: Double(received) / elapsed))
+            return FileTransferOutcome(finalPath: localDestPath, bytesTransferred: received, skipped: false)
+        }.value
+    }
+
+    // Backwards-compatible simple wrappers
+    public static func uploadItem(host: SSHHost, localPath: String, remoteDir: String) async throws -> String {
+        let out = try await uploadItemWithProgress(host: host, localPath: localPath, remoteDir: remoteDir)
+        return out.finalPath
     }
 
     public static func downloadItem(host: SSHHost, remotePath: String, localDir: String) async throws -> String {
-        let name = baseName(of: remotePath)
-        let localDestPath = joinPath(localDir, name)
-        try await Task.detached(priority: .userInitiated) {
-            try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
-            let (baseArgs, dest) = sshBaseArgs(for: host, forSCP: true)
-            var args = baseArgs
-            args.append("-r")
-            let remoteForSCP = normalizeSCPRemotePath(remotePath)
-            args.append("\(dest):\(remoteForSCP)")
-            args.append(localDir)
-            let res = ProcessRunner.run(executable: "/usr/bin/scp", arguments: args, timeout: 600)
-            guard !res.timedOut, res.status == 0 else {
-                let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw FileTransferError.transferFailed(err.isEmpty ? "下载失败（exit \(res.status)）" : err)
-            }
-        }.value
-        return localDestPath
+        let out = try await downloadItemWithProgress(host: host, remotePath: remotePath, localDir: localDir)
+        return out.finalPath
     }
 }

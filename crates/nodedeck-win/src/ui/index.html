@@ -665,21 +665,36 @@ select option { background: var(--select-opt-bg); color: var(--text); }
   font-size: 12px; font-weight: 600;
 }
 .ft-queue-hdr {
-  display: grid; grid-template-columns: 185px 78px minmax(0,1fr) minmax(0,1fr) 156px; gap: 8px;
+  display: grid; grid-template-columns: 170px 78px minmax(0,1fr) minmax(0,1fr) 220px; gap: 8px;
   padding: 5px 14px; font-size: 11px; font-weight: 600; color: var(--secondary);
   background: var(--win-bg); border-bottom: 1px solid var(--divider);
 }
 .ft-queue-body { flex: 1; min-height: 0; overflow-y: auto; }
 .ft-q-row {
-  display: grid; grid-template-columns: 185px 78px minmax(0,1fr) minmax(0,1fr) 156px; gap: 8px;
-  align-items: center; padding: 0 14px; height: 27px; font-size: 11.5px;
+  display: grid; grid-template-columns: 170px 78px minmax(0,1fr) minmax(0,1fr) 220px; gap: 8px;
+  align-items: center; padding: 0 14px; height: 30px; font-size: 11.5px;
   border-bottom: 1px solid var(--row-sep);
 }
 .ft-q-cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ft-q-path { font-family: var(--mono); font-size: 11px; color: var(--secondary); direction: rtl; text-align: left; }
 .ft-status-done { color: var(--online); font-weight: 600; }
 .ft-status-err { color: var(--critical); font-weight: 500; }
+.ft-status-skip { color: #f59e0b; font-weight: 600; }
 .ft-status-run { color: var(--accent); font-weight: 600; }
+.ft-prog-wrap { display: flex; align-items: center; gap: 6px; width: 100%; }
+.ft-prog-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ft-prog-track { height: 4px; border-radius: 99px; background: var(--row-sep); overflow: hidden; }
+.ft-prog-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.12s linear; }
+.ft-prog-meta { display: flex; align-items: center; gap: 6px; font-size: 10px; font-family: var(--mono); color: var(--secondary); }
+.ft-cancel-btn {
+  border: none; background: transparent; color: var(--secondary); cursor: pointer;
+  padding: 2px 4px; border-radius: 4px; font-size: 12px; line-height: 1;
+}
+.ft-cancel-btn:hover { background: var(--row-sep); color: var(--critical); }
+.ft-policy-sel {
+  height: 22px; font-size: 11px; padding: 0 6px; border-radius: 5px;
+  border: 1px solid var(--divider); background: var(--card-bg); color: var(--text);
+}
 .ft-ctx-bar {
   display: flex; align-items: center; gap: 6px; padding: 4px 10px;
   border-top: 1px solid var(--row-sep); background: var(--sidebar-bg); font-size: 11px; color: var(--secondary);
@@ -1149,12 +1164,14 @@ function getHostCaps(host, p) {
   else if (rawPlat.includes('linux') || rawPlat.includes('ubuntu') || rawPlat.includes('debian')) platform = 'linux';
   const isMobile = platform === 'ios' || platform === 'android';
   const sshReachable = !!(p?.ssh_reachable || p?.metrics);
+  const fileAgentReachable = !!(p?.file_agent_reachable);
   const supportsRemoteDesktop = !isSelf && !isMobile;
   const supportsSSH = !isSelf && !isMobile && (platform !== 'windows' || sshReachable);
+  const supportsFileTransfer = !isSelf && !isMobile && (supportsSSH || fileAgentReachable);
   const platformLabel = {
     windows: 'Windows', macos: 'macOS', linux: 'Linux', ios: 'iOS / iPadOS', android: 'Android', unknown: ''
   }[platform] || '';
-  return { isSelf, platform, platformLabel, isMobile, sshReachable, supportsRemoteDesktop, supportsSSH };
+  return { isSelf, platform, platformLabel, isMobile, sshReachable, fileAgentReachable, supportsRemoteDesktop, supportsSSH, supportsFileTransfer };
 }
 
 function renderMain() {
@@ -1198,6 +1215,7 @@ function renderMain() {
     primaryBtns = '';
   } else if (!caps.supportsSSH) {
     primaryBtns = `<button class="btn prominent" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+      ${caps.supportsFileTransfer ? `<button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>` : ''}
       ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   } else {
     primaryBtns = `<button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
@@ -1847,6 +1865,8 @@ async function sftpUploadFile(hostId, file) {
 let FT = {
   open: false,
   hostId: null,
+  transport: 'ssh',
+  conflictPolicy: 'overwrite',
   localCwd: '~',
   localHome: '~',
   localEntries: [],
@@ -1861,8 +1881,8 @@ let FT = {
   remoteLoading: false,
   remoteError: null,
   tasks: [],
-  processing: false,
-  nextTaskId: 1,
+  pollTimer: null,
+  lastDoneCount: 0,
 };
 
 function ftIsWinPath(p) {
@@ -1920,15 +1940,18 @@ function openFileTransferWindow(hostId) {
     FT.remoteSelection = new Set();
     FT.remoteHistory = [];
     FT.remoteError = null;
+    FT.transport = 'ssh';
   }
   document.getElementById('ftBackdrop').classList.add('open');
   renderFileTransferWindow();
   ftLoadLocal(FT.localCwd || '~', false);
   ftLoadRemote(FT.remoteCwd || '~', false);
+  ftPollTasks(true);
 }
 
 function closeFileTransferWindow() {
   FT.open = false;
+  if (FT.pollTimer) { clearTimeout(FT.pollTimer); FT.pollTimer = null; }
   document.getElementById('ftBackdrop').classList.remove('open');
 }
 
@@ -1962,6 +1985,7 @@ async function ftLoadRemote(path, pushHistory = true) {
     const res = await api('/api/sftp/list', { host_id: FT.hostId, path: path || '~' });
     if (pushHistory && res.cwd !== prev && prev) FT.remoteHistory.push(prev);
     FT.remoteCwd = res.cwd;
+    if (res.transport) FT.transport = res.transport;
     FT.remoteEntries = res.entries || [];
     const valid = new Set(FT.remoteEntries.map(e => e.path));
     FT.remoteSelection = new Set([...FT.remoteSelection].filter(p => valid.has(p)));
@@ -2026,62 +2050,72 @@ function ftSendSelected(direction) {
   }
 }
 
-function ftEnqueueTransfers(direction, entries) {
+async function ftEnqueueTransfers(direction, entries) {
   for (const e of entries) {
     if (FT.localCwd === '__DRIVES__') continue;
-    FT.tasks.unshift({
-      id: FT.nextTaskId++,
-      name: e.name,
-      is_dir: !!e.is_dir,
-      size: e.size || 0,
-      direction,
-      localPath: direction === 'upload' ? e.path : ftJoinPath(FT.localCwd, e.name),
-      remotePath: direction === 'upload' ? ftJoinPath(FT.remoteCwd, e.name) : e.path,
-      targetDir: direction === 'upload' ? FT.remoteCwd : FT.localCwd,
-      status: 'queued',
-      error: '',
-    });
+    const localPath = direction === 'upload' ? e.path : ftJoinPath(FT.localCwd, e.name);
+    const remotePath = direction === 'upload' ? ftJoinPath(FT.remoteCwd, e.name) : e.path;
+    const targetDir = direction === 'upload' ? FT.remoteCwd : FT.localCwd;
+    try {
+      const res = await api('/api/transfer/start', {
+        host_id: FT.hostId,
+        direction,
+        local_path: localPath,
+        remote_path: remotePath,
+        target_dir: targetDir,
+        is_dir: !!e.is_dir,
+        size: e.size || 0,
+        conflict_policy: FT.conflictPolicy || 'overwrite',
+      });
+      if (res.tasks) FT.tasks = res.tasks;
+    } catch (err) {
+      showBanner(err.message || 'Transfer failed', 'err');
+    }
   }
   renderFileTransferWindow();
-  ftProcessQueue();
+  ftPollTasks(true);
 }
 
-async function ftProcessQueue() {
-  if (FT.processing) return;
-  FT.processing = true;
+async function ftPollTasks(force = false) {
+  if (FT.pollTimer) { clearTimeout(FT.pollTimer); FT.pollTimer = null; }
+  if (!FT.open && !force) return;
   try {
-    while (true) {
-      const next = [...FT.tasks].reverse().find(t => t.status === 'queued');
-      if (!next) break;
-      next.status = 'transferring';
-      renderFileTransferWindow();
-      try {
-        if (next.direction === 'upload') {
-          await api('/api/transfer/upload', {
-            host_id: FT.hostId,
-            local_path: next.localPath,
-            remote_dir: next.targetDir,
-          });
-          next.status = 'completed';
-          if (FT.open) ftLoadRemote(FT.remoteCwd, false);
-        } else {
-          await api('/api/transfer/download', {
-            host_id: FT.hostId,
-            remote_path: next.remotePath,
-            local_dir: next.targetDir,
-          });
-          next.status = 'completed';
-          if (FT.open) ftLoadLocal(FT.localCwd, false);
-        }
-      } catch (e) {
-        next.status = 'failed';
-        next.error = e.message || 'Transfer failed';
+    const r = await fetch('/api/transfer/tasks');
+    const data = await r.json();
+    if (data && Array.isArray(data.tasks)) {
+      const prevDone = FT.lastDoneCount;
+      const curDone = data.tasks.filter(x => x.status === 'completed').length;
+      FT.tasks = data.tasks;
+      FT.lastDoneCount = curDone;
+      if (curDone > prevDone && FT.open) {
+        ftLoadLocal(FT.localCwd, false);
+        ftLoadRemote(FT.remoteCwd, false);
       }
       renderFileTransferWindow();
+      const hasActive = data.tasks.some(x => x.status === 'queued' || x.status === 'transferring');
+      if (hasActive && FT.open) {
+        FT.pollTimer = setTimeout(() => ftPollTasks(false), 260);
+      }
     }
-  } finally {
-    FT.processing = false;
-  }
+  } catch (_) {}
+}
+
+async function ftCancelTask(taskId) {
+  try {
+    const res = await api('/api/transfer/cancel', { task_id: taskId });
+    if (res.tasks) FT.tasks = res.tasks;
+    renderFileTransferWindow();
+  } catch (_) {}
+}
+
+function ftSetConflictPolicy(val) {
+  FT.conflictPolicy = val;
+}
+
+function ftFormatSpeed(bps) {
+  if (!bps || bps < 1) return '';
+  if (bps >= 1048576) return `${(bps / 1048576).toFixed(1)} MB/s`;
+  return `${(bps / 1024).toFixed(0)} KB/s`;
 }
 
 async function ftNewFolder(side) {
@@ -2127,8 +2161,13 @@ async function ftDeleteSelected(side) {
   }
 }
 
-function ftClearFinished() {
-  FT.tasks = FT.tasks.filter(t => t.status === 'queued' || t.status === 'transferring');
+async function ftClearFinished() {
+  try {
+    const res = await api('/api/transfer/clear', {});
+    if (res.tasks) FT.tasks = res.tasks;
+  } catch (_) {
+    FT.tasks = FT.tasks.filter(t => t.status === 'queued' || t.status === 'transferring');
+  }
   renderFileTransferWindow();
 }
 
@@ -2150,7 +2189,7 @@ function renderFileTransferWindow() {
 
   const activeCnt = FT.tasks.filter(x => x.status === 'queued' || x.status === 'transferring').length;
   const doneCnt = FT.tasks.filter(x => x.status === 'completed').length;
-  const hasFinished = FT.tasks.some(x => x.status === 'completed' || x.status === 'failed');
+  const hasFinished = FT.tasks.some(x => ['completed', 'failed', 'skipped', 'cancelled'].includes(x.status));
 
   const renderPaneBody = (side, entries, sel, loading, err) => {
     if (loading && entries.length === 0) {
@@ -2265,31 +2304,59 @@ function renderFileTransferWindow() {
       <div class="ft-queue-bar">
         <div style="display:flex;align-items:center;gap:8px;">
           <span>${isZh ? '文件传输列表' : 'Transfer List'}</span>
+          <span class="capsule compact ${FT.transport === 'peer_agent' ? 'online' : ''}" style="font-size:10.5px;">
+            ${FT.transport === 'peer_agent' ? (isZh ? 'Mesh 直传 (免 SSH)' : 'Mesh Direct (Zero-SSH)') : (isZh ? 'SSH 复用流' : 'SSH Multiplexed')}
+          </span>
           ${FT.tasks.length ? `<span class="capsule compact">${isZh ? `进行中 ${activeCnt} · 已完成 ${doneCnt}` : `Active ${activeCnt} · Done ${doneCnt}`}</span>` : ''}
         </div>
-        ${hasFinished ? `<button class="btn sm" style="height:21px;font-size:11px;" onclick="ftClearFinished()">${isZh ? '清空记录' : 'Clear Finished'}</button>` : ''}
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label style="font-size:11px;font-weight:400;color:var(--secondary);display:flex;align-items:center;gap:4px;">
+            ${isZh ? '同名冲突' : 'Conflict'}
+            <select class="ft-policy-sel" onchange="ftSetConflictPolicy(this.value)">
+              <option value="overwrite" ${FT.conflictPolicy==='overwrite'?'selected':''}>${isZh ? '覆盖' : 'Overwrite'}</option>
+              <option value="skip" ${FT.conflictPolicy==='skip'?'selected':''}>${isZh ? '跳过' : 'Skip'}</option>
+              <option value="rename" ${FT.conflictPolicy==='rename'?'selected':''}>${isZh ? '重命名' : 'Rename'}</option>
+            </select>
+          </label>
+          ${hasFinished ? `<button class="btn sm" style="height:21px;font-size:11px;" onclick="ftClearFinished()">${isZh ? '清空记录' : 'Clear Finished'}</button>` : ''}
+        </div>
       </div>
       <div class="ft-queue-hdr">
         <span>${isZh ? '文件名称' : 'File Name'}</span>
         <span style="text-align:right;">${isZh ? '大小' : 'Size'}</span>
         <span>${isZh ? '本地路径' : 'Local Path'}</span>
         <span>${isZh ? '远程路径' : 'Remote Path'}</span>
-        <span>${isZh ? '状态' : 'Status'}</span>
+        <span>${isZh ? '状态 / 进度' : 'Status / Progress'}</span>
       </div>
       <div class="ft-queue-body">
         ${!FT.tasks.length
           ? `<div class="ft-empty" style="min-height:80px;font-size:11.5px;color:var(--tertiary);">${isZh ? '选中文件后点击上方传输箭头，或双击文件即可开始互传（按住 Ctrl/Cmd 可多选）' : 'Select files and click a transfer arrow above, or double-click a file to transfer (Ctrl/Cmd to multi-select)'}</div>`
           : FT.tasks.map(tk => {
-              let stHtml = `<span class="muted">${isZh ? '等待中' : 'Queued'}</span>`;
-              if (tk.status === 'transferring') stHtml = `<span class="ft-status-run">${isZh ? '传输中…' : 'Transferring…'}</span>`;
-              else if (tk.status === 'completed') stHtml = `<span class="ft-status-done">✓ ${isZh ? '已完成' : 'Completed'}</span>`;
+              const lpath = tk.local_path || tk.localPath || '';
+              const rpath = tk.remote_path || tk.remotePath || '';
+              const total = tk.total_bytes || tk.size || 0;
+              const done = tk.bytes_transferred || 0;
+              const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
+              const spd = ftFormatSpeed(tk.speed_bps || 0);
+              let stHtml = `<div class="ft-prog-wrap"><span class="muted">${isZh ? '等待中' : 'Queued'}</span><button class="ft-cancel-btn" onclick="ftCancelTask('${esc(tk.id)}')" title="${isZh ? '取消' : 'Cancel'}">✕</button></div>`;
+              if (tk.status === 'transferring') {
+                stHtml = `<div class="ft-prog-wrap">
+                  <div class="ft-prog-col">
+                    <div class="ft-prog-track"><div class="ft-prog-fill" style="width:${total > 0 ? pct : 35}%"></div></div>
+                    <div class="ft-prog-meta"><span>${total > 0 ? pct + '%' : (isZh ? '传输中…' : 'Sending…')}</span>${spd ? `<span>${spd}</span>` : ''}</div>
+                  </div>
+                  <button class="ft-cancel-btn" onclick="ftCancelTask('${esc(tk.id)}')" title="${isZh ? '取消传输' : 'Cancel transfer'}">✕</button>
+                </div>`;
+              } else if (tk.status === 'completed') stHtml = `<span class="ft-status-done">✓ ${isZh ? '已完成' : 'Completed'}</span>`;
+              else if (tk.status === 'skipped') stHtml = `<span class="ft-status-skip">↷ ${isZh ? '已跳过（同名）' : 'Skipped'}</span>`;
+              else if (tk.status === 'cancelled') stHtml = `<span class="muted">⊘ ${isZh ? '已取消' : 'Cancelled'}</span>`;
               else if (tk.status === 'failed') stHtml = `<span class="ft-status-err" title="${esc(tk.error)}">✕ ${esc(tk.error)}</span>`;
               const arrow = tk.direction === 'upload' ? '→' : '←';
               return `<div class="ft-q-row">
                 <div class="ft-q-cell" title="${esc(tk.name)}"><span style="color:var(--accent);font-weight:700;margin-right:4px;">${arrow}</span>${esc(tk.name)}</div>
-                <div class="ft-q-cell mono muted" style="text-align:right;">${tk.is_dir ? (isZh ? '文件夹' : 'Folder') : ftFormatBytes(tk.size)}</div>
-                <div class="ft-q-cell ft-q-path" title="${esc(tk.localPath)}">${esc(tk.localPath)}</div>
-                <div class="ft-q-cell ft-q-path" title="${esc(tk.remotePath)}">${esc(tk.remotePath)}</div>
+                <div class="ft-q-cell mono muted" style="text-align:right;">${tk.is_dir && total === 0 ? (isZh ? '文件夹' : 'Folder') : ftFormatBytes(total)}</div>
+                <div class="ft-q-cell ft-q-path" title="${esc(lpath)}">${esc(lpath)}</div>
+                <div class="ft-q-cell ft-q-path" title="${esc(rpath)}">${esc(rpath)}</div>
                 <div class="ft-q-cell">${stHtml}</div>
               </div>`;
             }).join('')}

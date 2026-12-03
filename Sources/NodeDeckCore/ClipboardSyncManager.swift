@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public enum ClipboardSyncError: LocalizedError {
     case sshFailed(String)
@@ -15,9 +16,10 @@ public enum ClipboardSyncError: LocalizedError {
     }
 }
 
-/// Fast SSH-multiplexed bidirectional clipboard bridge between macOS NSPasteboard and remote Linux (X11 / Wayland) or macOS hosts.
+/// Fast SSH-multiplexed bidirectional clipboard bridge between macOS NSPasteboard and remote Linux (X11 / Wayland), macOS, or Windows (PowerShell) hosts.
 public enum ClipboardSyncManager {
     public static let maxBytes = 256 * 1024
+    private static let windowsHostCache = OSAllocatedUnfairLock(initialState: Set<String>())
 
     private static var controlSocketDirectory: String {
         "/tmp/ndmux-\(getuid())"
@@ -37,6 +39,49 @@ public enum ClipboardSyncManager {
                 attributes: [.posixPermissions: 0o700]
             )
         }
+    }
+
+    private static func encodePowerShellUTF16LE(_ script: String) -> String {
+        var utf16le = Data()
+        utf16le.reserveCapacity(script.utf16.count * 2)
+        for unit in script.utf16 {
+            var le = unit.littleEndian
+            withUnsafeBytes(of: &le) { utf16le.append(contentsOf: $0) }
+        }
+        return utf16le.base64EncodedString()
+    }
+
+    private static let windowsPushEncodedCommand: String = encodePowerShellUTF16LE(
+        "$ProgressPreference='SilentlyContinue'; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"
+    )
+
+    private static let windowsPullEncodedCommand: String = encodePowerShellUTF16LE(
+        "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t=Get-Clipboard -Raw; if ($null -ne $t) { [Console]::Out.Write([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$t))) }"
+    )
+
+    private static func isWindowsShellFallbackError(_ result: ProcessRunResult) -> Bool {
+        let combined = result.stderr + "\n" + result.stdout
+        if combined.localizedCaseInsensitiveContains("is not recognized")
+            || combined.contains("不是内部或外部命令")
+            || combined.contains("找不到指定的路径")
+            || combined.localizedCaseInsensitiveContains("cannot find the path")
+            || (combined.localizedCaseInsensitiveContains("/bin/sh") && combined.localizedCaseInsensitiveContains("not found")) {
+            return true
+        }
+        // Non-English Windows cmd.exe emits CP936/CP950/Shift-JIS bytes for "The system cannot find the path specified."
+        // which decode with U+FFFD replacement characters under UTF-8 and exit with status 1 or 3.
+        if (result.status == 1 || result.status == 3) && result.stdout.isEmpty && result.stderr.contains("\u{FFFD}") {
+            return true
+        }
+        return false
+    }
+
+    private static func isCachedWindowsHost(_ hostAlias: String) -> Bool {
+        windowsHostCache.withLock { $0.contains(hostAlias.lowercased()) }
+    }
+
+    private static func markWindowsHost(_ hostAlias: String) {
+        windowsHostCache.withLock { _ = $0.insert(hostAlias.lowercased()) }
     }
 
     private static func baseSSHArgs(for hostAlias: String) -> [String] {
@@ -141,16 +186,67 @@ public enum ClipboardSyncManager {
         """
     }
 
+    private static func pushTextWindows(_ text: String, to hostAlias: String) throws {
+        let res = ProcessRunner.run(
+            executable: "/usr/bin/ssh",
+            arguments: baseSSHArgs(for: hostAlias) + [
+                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPushEncodedCommand
+            ],
+            input: text,
+            timeout: 10
+        )
+        if res.timedOut {
+            throw ClipboardSyncError.sshFailed("Windows clipboard push timed out.")
+        }
+        if res.status != 0 {
+            let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ClipboardSyncError.sshFailed(err.isEmpty ? "Remote Windows clipboard write failed (exit \(res.status))." : err)
+        }
+    }
+
+    private static func pullTextWindows(from hostAlias: String) throws -> String {
+        let res = ProcessRunner.run(
+            executable: "/usr/bin/ssh",
+            arguments: baseSSHArgs(for: hostAlias) + [
+                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPullEncodedCommand
+            ],
+            timeout: 10
+        )
+        if res.timedOut {
+            throw ClipboardSyncError.sshFailed("Windows clipboard pull timed out.")
+        }
+        if res.status != 0 {
+            let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if err.isEmpty {
+                throw ClipboardSyncError.emptyClipboard
+            }
+            throw ClipboardSyncError.sshFailed(err)
+        }
+        let b64 = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !b64.isEmpty else {
+            throw ClipboardSyncError.emptyClipboard
+        }
+        guard let decoded = Data(base64Encoded: b64),
+              let text = String(data: decoded, encoding: .utf8),
+              !text.isEmpty
+        else {
+            throw ClipboardSyncError.emptyClipboard
+        }
+        return text
+    }
+
     public static func pushText(
         _ text: String,
         to hostAlias: String,
-        preferredDisplay: String? = nil
+        preferredDisplay: String? = nil,
+        platform: DevicePlatform = .unknown
     ) async throws {
         let byteCount = text.utf8.count
         guard byteCount <= maxBytes else {
             throw ClipboardSyncError.payloadTooLarge(byteCount)
         }
 
+        let useWindowsFirst = (platform == .windows) || isCachedWindowsHost(hostAlias)
         let resolvedHint = sanitizedDisplay(preferredDisplay ?? resolvePreferredDisplay(for: hostAlias))
         let remoteScript = """
         if command -v pbcopy >/dev/null 2>&1; then
@@ -172,6 +268,10 @@ public enum ClipboardSyncManager {
         """
 
         try await Task.detached(priority: .userInitiated) {
+            if useWindowsFirst {
+                try pushTextWindows(text, to: hostAlias)
+                return
+            }
             let res = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
                 arguments: baseSSHArgs(for: hostAlias) + ["/bin/sh -c \(Shell.quote(remoteScript))"],
@@ -182,6 +282,11 @@ public enum ClipboardSyncManager {
                 throw ClipboardSyncError.sshFailed("Clipboard push timed out.")
             }
             if res.status != 0 {
+                if isWindowsShellFallbackError(res) {
+                    markWindowsHost(hostAlias)
+                    try pushTextWindows(text, to: hostAlias)
+                    return
+                }
                 let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw ClipboardSyncError.sshFailed(err.isEmpty ? "Remote clipboard write failed (exit \(res.status))." : err)
             }
@@ -190,8 +295,10 @@ public enum ClipboardSyncManager {
 
     public static func pullText(
         from hostAlias: String,
-        preferredDisplay: String? = nil
+        preferredDisplay: String? = nil,
+        platform: DevicePlatform = .unknown
     ) async throws -> String {
+        let useWindowsFirst = (platform == .windows) || isCachedWindowsHost(hostAlias)
         let resolvedHint = sanitizedDisplay(preferredDisplay ?? resolvePreferredDisplay(for: hostAlias))
         let remoteScript = """
         if command -v pbpaste >/dev/null 2>&1; then
@@ -212,6 +319,9 @@ public enum ClipboardSyncManager {
         """
 
         return try await Task.detached(priority: .userInitiated) {
+            if useWindowsFirst {
+                return try pullTextWindows(from: hostAlias)
+            }
             let res = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
                 arguments: baseSSHArgs(for: hostAlias) + ["/bin/sh -c \(Shell.quote(remoteScript))"],
@@ -221,6 +331,10 @@ public enum ClipboardSyncManager {
                 throw ClipboardSyncError.sshFailed("Clipboard pull timed out.")
             }
             if res.status != 0 {
+                if isWindowsShellFallbackError(res) {
+                    markWindowsHost(hostAlias)
+                    return try pullTextWindows(from: hostAlias)
+                }
                 let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 if err.isEmpty {
                     throw ClipboardSyncError.emptyClipboard

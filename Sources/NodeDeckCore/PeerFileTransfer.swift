@@ -1,0 +1,1222 @@
+import CryptoKit
+import Darwin
+import Foundation
+import os
+
+public enum FileConflictPolicy: String, CaseIterable, Codable, Identifiable, Sendable {
+    case overwrite
+    case skip
+    case rename
+
+    public var id: String { rawValue }
+}
+
+public enum FileTransferTransport: String, Equatable, Sendable {
+    case peerAgent
+    case ssh
+}
+
+public struct FileTransferProgress: Equatable, Sendable {
+    public let bytesTransferred: UInt64
+    public let totalBytes: UInt64
+    public let speedBytesPerSec: Double
+
+    public init(bytesTransferred: UInt64, totalBytes: UInt64, speedBytesPerSec: Double) {
+        self.bytesTransferred = bytesTransferred
+        self.totalBytes = totalBytes
+        self.speedBytesPerSec = speedBytesPerSec
+    }
+
+    public var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, Double(bytesTransferred) / Double(totalBytes))
+    }
+}
+
+public struct FileTransferOutcome: Equatable, Sendable {
+    public let finalPath: String
+    public let bytesTransferred: UInt64
+    public let skipped: Bool
+
+    public init(finalPath: String, bytesTransferred: UInt64, skipped: Bool = false) {
+        self.finalPath = finalPath
+        self.bytesTransferred = bytesTransferred
+        self.skipped = skipped
+    }
+}
+
+/// Thread-safe cancellation token shared between the UI and an active SSH or Peer File Agent transfer.
+public final class FileTransferCancellationToken: @unchecked Sendable {
+    private struct State {
+        var cancelled = false
+        var childPid: pid_t = 0
+        var activeSocket: Int32 = -1
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.withLock { $0.cancelled }
+    }
+
+    public func registerChildPid(_ pid: pid_t) {
+        let shouldKill: Bool = lock.withLock { st in
+            st.childPid = pid
+            return st.cancelled
+        }
+        if shouldKill && pid > 0 {
+            _ = kill(pid, SIGTERM)
+        }
+    }
+
+    public func clearChildPid() {
+        lock.withLock { $0.childPid = 0 }
+    }
+
+    public func registerSocket(_ fd: Int32) {
+        let shouldShutdown: Bool = lock.withLock { st in
+            st.activeSocket = fd
+            return st.cancelled
+        }
+        if shouldShutdown && fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+    }
+
+    public func clearSocket() {
+        lock.withLock { $0.activeSocket = -1 }
+    }
+
+    public func cancel() {
+        let (pid, fd): (pid_t, Int32) = lock.withLock { st in
+            st.cancelled = true
+            return (st.childPid, st.activeSocket)
+        }
+        if pid > 0 {
+            _ = kill(pid, SIGTERM)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+                if kill(pid, 0) == 0 {
+                    _ = kill(pid, SIGKILL)
+                }
+            }
+        }
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+    }
+}
+
+public enum PeerFileAgentProtocol {
+    public static let defaultPort: Int = 48025
+
+    /// Deterministic auth token shared across all same-account desktop devices on the EasyTier Mesh.
+    public static func deriveAuthToken(networkName: String, networkSecret: String) -> String {
+        let name = networkName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = networkSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !secret.isEmpty else { return "" }
+        let material = "nodedeck-peer-fs-v1:\(name):\(secret)"
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count, !a.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    public static func isPrivateOrLoopbackIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        let a = parts[0], b = parts[1]
+        if a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 100 && (64...127).contains(b) { return true } // CGNAT / overlay VPN
+        return false
+    }
+
+    /// Canonical cross-platform conflict rename helper (identical to Rust `peer_fs::make_non_colliding_name`).
+    public static func makeNonCollidingName(
+        originalName: String,
+        isDirectory: Bool,
+        existingNames: Set<String>
+    ) -> String {
+        let lowerExisting = Set(existingNames.map { $0.lowercased() })
+        if !lowerExisting.contains(originalName.lowercased()) {
+            return originalName
+        }
+        let stem: String
+        let ext: String
+        if !isDirectory, let dot = originalName.lastIndex(of: "."), dot > originalName.startIndex {
+            stem = String(originalName[..<dot])
+            ext = String(originalName[dot...])
+        } else {
+            stem = originalName
+            ext = ""
+        }
+        for n in 1...9999 {
+            let candidate = "\(stem) (\(n))\(ext)"
+            if !lowerExisting.contains(candidate.lowercased()) {
+                return candidate
+            }
+        }
+        return "\(stem) (\(UUID().uuidString.prefix(6)))\(ext)"
+    }
+}
+
+public struct PeerFileAgentPing: Decodable, Sendable {
+    public let ok: Bool
+    public let `protocol`: Int?
+    public let platform: String?
+    public let hostname: String?
+    public let home: String?
+}
+
+/// Authenticated Zero-SSH Peer File Server (TCP 48025) running inside NodeDeck on macOS.
+public final class PeerFileTransferServer: @unchecked Sendable {
+    public static let shared = PeerFileTransferServer()
+
+    private struct State {
+        var authToken: String = ""
+        var listenFd: Int32 = -1
+        var port: Int = PeerFileAgentProtocol.defaultPort
+        var running: Bool = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let acceptQueue = DispatchQueue(label: "com.nodedeck.peerfs.accept", qos: .utility)
+
+    private init() {}
+
+    public var currentAuthToken: String {
+        lock.withLock { $0.authToken }
+    }
+
+    public func configure(networkName: String, networkSecret: String, port: Int = PeerFileAgentProtocol.defaultPort) {
+        let token = PeerFileAgentProtocol.deriveAuthToken(networkName: networkName, networkSecret: networkSecret)
+        let shouldStart: Bool = lock.withLock { st in
+            st.authToken = token
+            st.port = port
+            return !token.isEmpty && !st.running
+        }
+        if shouldStart {
+            startListening(port: port)
+        } else if token.isEmpty {
+            stop()
+        }
+    }
+
+    public func stop() {
+        let fd: Int32 = lock.withLock { st in
+            st.running = false
+            let cur = st.listenFd
+            st.listenFd = -1
+            return cur
+        }
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+
+    private func startListening(port: Int) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 32) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        lock.withLock { st in
+            st.listenFd = fd
+            st.running = true
+        }
+
+        acceptQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                let isRunning = self.lock.withLock { $0.running }
+                if !isRunning { break }
+
+                var peerAddr = sockaddr_in()
+                var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFd = withUnsafeMutablePointer(to: &peerAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(fd, $0, &peerLen)
+                    }
+                }
+                if clientFd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                var noSigPipe: Int32 = 1
+                setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addrCopy = peerAddr.sin_addr
+                let peerIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                    .map { String(cString: $0) } ?? ""
+
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.handleClient(fd: clientFd, peerIP: peerIP)
+                }
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32, peerIP: String) {
+        defer { Darwin.close(fd) }
+
+        guard PeerFileAgentProtocol.isPrivateOrLoopbackIPv4(peerIP) else {
+            Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "error": "Private/Mesh IP required"])
+            return
+        }
+
+        let expectedToken = lock.withLock { $0.authToken }
+        guard !expectedToken.isEmpty else {
+            Self.sendJSON(fd: fd, status: 401, reason: "Unauthorized", payload: ["ok": false, "error": "Account not signed in"])
+            return
+        }
+
+        // Read HTTP headers up to \r\n\r\n
+        var headerBuf = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let sep = Data([0x0d, 0x0a, 0x0d, 0x0a])
+        var headerEndRange: Range<Data.Index>? = nil
+        while headerEndRange == nil {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { return }
+            headerBuf.append(chunk, count: n)
+            headerEndRange = headerBuf.range(of: sep)
+            if headerBuf.count > 64 * 1024 { return }
+        }
+        guard let range = headerEndRange else { return }
+        let headerData = headerBuf.subdata(in: 0..<range.lowerBound)
+        let initialBody = headerBuf.subdata(in: range.upperBound..<headerBuf.endIndex)
+        guard let headerStr = String(data: headerData, encoding: .utf8) else { return }
+
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return }
+        let reqParts = reqLine.split(separator: " ")
+        guard reqParts.count >= 2 else { return }
+        let method = String(reqParts[0]).uppercased()
+        let rawTarget = String(reqParts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let providedToken = headers["x-nodedeck-mesh-auth"] ?? ""
+        guard PeerFileAgentProtocol.constantTimeEquals(providedToken, expectedToken) else {
+            Self.sendJSON(fd: fd, status: 401, reason: "Unauthorized", payload: ["ok": false, "error": "Invalid mesh auth token"])
+            return
+        }
+
+        let contentLength = UInt64(headers["content-length"] ?? "") ?? 0
+        let urlComps = URLComponents(string: "http://local\(rawTarget)")
+        let path = urlComps?.path ?? rawTarget
+        var query: [String: String] = [:]
+        for item in urlComps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        switch (method, path) {
+        case ("GET", "/peer/v1/ping"):
+            Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                "ok": true,
+                "protocol": 1,
+                "platform": "macos",
+                "hostname": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+                "home": FileTransferService.localHomeDirectory()
+            ])
+
+        case ("POST", "/peer/v1/list"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 2 * 1024 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Invalid JSON body"])
+                return
+            }
+            let reqPath = (obj["path"] as? String) ?? "~"
+            do {
+                let (cwd, entries) = try FileTransferService.listLocalDirectory(at: reqPath)
+                let entryDicts: [[String: Any]] = entries.map {
+                    ["name": $0.name, "path": $0.path, "is_dir": $0.isDirectory, "size": $0.size, "modified": Int64($0.modified)]
+                }
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true,
+                    "cwd": cwd,
+                    "home": FileTransferService.localHomeDirectory(),
+                    "entries": entryDicts
+                ])
+            } catch {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+            }
+
+        case ("POST", "/peer/v1/mkdir"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 256 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let targetPath = obj["path"] as? String, !targetPath.isEmpty else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            do {
+                let expanded = (targetPath as NSString).expandingTildeInPath
+                try FileManager.default.createDirectory(atPath: expanded, withIntermediateDirectories: true)
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: ["ok": true, "path": expanded])
+            } catch {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+            }
+
+        case ("POST", "/peer/v1/delete"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 256 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let targetPath = obj["path"] as? String, !targetPath.isEmpty else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            do {
+                try FileTransferService.deleteLocalItem(at: (targetPath as NSString).expandingTildeInPath)
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: ["ok": true])
+            } catch {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+            }
+
+        case ("POST", "/peer/v1/stat"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 256 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let targetPath = obj["path"] as? String else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            let expanded = (targetPath as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: expanded)
+                let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true, "exists": true, "is_dir": isDir.boolValue, "size": isDir.boolValue ? 0 : size
+                ])
+            } else {
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true, "exists": false, "is_dir": false, "size": 0
+                ])
+            }
+
+        case ("POST", "/peer/v1/upload"):
+            let dirRaw = (query["dir"] ?? "~")
+            let nameRaw = (query["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let policy = FileConflictPolicy(rawValue: query["conflict"] ?? "overwrite") ?? .overwrite
+            guard !nameRaw.isEmpty, !nameRaw.contains("/"), !nameRaw.contains("\\") else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Invalid upload filename"])
+                return
+            }
+            let dirExpanded = (dirRaw as NSString).expandingTildeInPath
+            try? FileManager.default.createDirectory(atPath: dirExpanded, withIntermediateDirectories: true)
+
+            let existing = (try? FileManager.default.contentsOfDirectory(atPath: dirExpanded)) ?? []
+            let existingSet = Set(existing)
+            var finalName = nameRaw
+            if existingSet.contains(where: { $0.caseInsensitiveCompare(nameRaw) == .orderedSame }) {
+                switch policy {
+                case .skip:
+                    // Drain body if small or just close cleanly after response
+                    Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                        "ok": true,
+                        "path": FileTransferService.joinPath(dirExpanded, nameRaw),
+                        "bytes": 0,
+                        "skipped": true
+                    ])
+                    return
+                case .rename:
+                    finalName = PeerFileAgentProtocol.makeNonCollidingName(
+                        originalName: nameRaw,
+                        isDirectory: false,
+                        existingNames: existingSet
+                    )
+                case .overwrite:
+                    break
+                }
+            }
+
+            let finalPath = FileTransferService.joinPath(dirExpanded, finalName)
+            let partPath = FileTransferService.joinPath(dirExpanded, ".nodedeck-part-\(UUID().uuidString.prefix(8))")
+            guard FileManager.default.createFile(atPath: partPath, contents: nil),
+                  let handle = FileHandle(forWritingAtPath: partPath) else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "error": "Failed to create destination file"])
+                return
+            }
+
+            var written: UInt64 = 0
+            var failed = false
+            if !initialBody.isEmpty {
+                let take = Int(min(UInt64(initialBody.count), contentLength))
+                if take > 0 {
+                    do {
+                        try handle.write(contentsOf: initialBody.prefix(take))
+                        written += UInt64(take)
+                    } catch {
+                        failed = true
+                    }
+                }
+            }
+            var ioBuf = [UInt8](repeating: 0, count: 64 * 1024)
+            while !failed && written < contentLength {
+                let toRead = Int(min(UInt64(ioBuf.count), contentLength - written))
+                let n = Darwin.read(fd, &ioBuf, toRead)
+                if n <= 0 {
+                    failed = true
+                    break
+                }
+                do {
+                    try handle.write(contentsOf: Data(bytes: ioBuf, count: n))
+                    written += UInt64(n)
+                } catch {
+                    failed = true
+                    break
+                }
+            }
+            try? handle.close()
+
+            if failed || written != contentLength {
+                try? FileManager.default.removeItem(atPath: partPath)
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Incomplete upload stream"])
+                return
+            }
+
+            do {
+                if FileManager.default.fileExists(atPath: finalPath) {
+                    try FileManager.default.removeItem(atPath: finalPath)
+                }
+                try FileManager.default.moveItem(atPath: partPath, toPath: finalPath)
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true, "path": finalPath, "bytes": written, "skipped": false
+                ])
+            } catch {
+                try? FileManager.default.removeItem(atPath: partPath)
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "error": error.localizedDescription])
+            }
+
+        case ("GET", "/peer/v1/download"):
+            guard let reqPath = query["path"], !reqPath.isEmpty else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            let expanded = (reqPath as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: expanded),
+                  let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+                  let handle = FileHandle(forReadingAtPath: expanded) else {
+                Self.sendJSON(fd: fd, status: 404, reason: "Not Found", payload: ["ok": false, "error": "File not found"])
+                return
+            }
+            defer { try? handle.close() }
+            let respHeader = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(fileSize)\r\nConnection: close\r\n\r\n"
+            guard Self.writeAll(fd: fd, data: Data(respHeader.utf8)) else { return }
+            while true {
+                let data = (try? handle.read(upToCount: 64 * 1024)) ?? Data()
+                if data.isEmpty { break }
+                if !Self.writeAll(fd: fd, data: data) { break }
+            }
+
+        default:
+            Self.sendJSON(fd: fd, status: 404, reason: "Not Found", payload: ["ok": false, "error": "Unknown endpoint"])
+        }
+    }
+
+    private static func readExactBody(fd: Int32, initial: Data, length: UInt64) -> Data? {
+        var out = Data()
+        out.reserveCapacity(Int(length))
+        if !initial.isEmpty {
+            out.append(initial.prefix(Int(length)))
+        }
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        while UInt64(out.count) < length {
+            let need = Int(min(UInt64(buf.count), length - UInt64(out.count)))
+            let n = Darwin.read(fd, &buf, need)
+            if n <= 0 { return nil }
+            out.append(buf, count: n)
+        }
+        return out
+    }
+
+    @discardableResult
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < data.count {
+                let w = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if w <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                offset += w
+            }
+            return true
+        }
+    }
+
+    private static func sendJSON(fd: Int32, status: Int, reason: String, payload: [String: Any]) {
+        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        _ = writeAll(fd: fd, data: Data(header.utf8))
+        _ = writeAll(fd: fd, data: body)
+    }
+}
+
+/// Streaming client for the Zero-SSH Peer File Agent (TCP 48025).
+public enum PeerFileTransferClient {
+    private static func connectTCP(host: String, port: Int, timeoutMs: Int32 = 1500) -> Int32 {
+        guard !host.isEmpty, port > 0 && port <= 65535 else { return -1 }
+        var hints = addrinfo(
+            ai_flags: 0, ai_family: AF_INET, ai_socktype: SOCK_STREAM, ai_protocol: IPPROTO_TCP,
+            ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil
+        )
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &res) == 0, let addr = res else { return -1 }
+        defer { freeaddrinfo(addr) }
+
+        let fd = socket(addr.pointee.ai_family, addr.pointee.ai_socktype, addr.pointee.ai_protocol)
+        guard fd >= 0 else { return -1 }
+        var noSig: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        let rc = Darwin.connect(fd, addr.pointee.ai_addr, addr.pointee.ai_addrlen)
+        if rc != 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(fd)
+                return -1
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, timeoutMs) > 0 else {
+                Darwin.close(fd)
+                return -1
+            }
+            var soErr: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0, soErr == 0 else {
+                Darwin.close(fd)
+                return -1
+            }
+        }
+        // Switch back to blocking mode with sensible socket read/write timeouts
+        _ = fcntl(fd, F_SETFL, flags)
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        return fd
+    }
+
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < data.count {
+                let w = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if w <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                offset += w
+            }
+            return true
+        }
+    }
+
+    private static func readHTTPResponseHeaders(fd: Int32) -> (status: Int, contentLength: UInt64?, initialBody: Data)? {
+        var buf = Data()
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        let sep = Data([0x0d, 0x0a, 0x0d, 0x0a])
+        var sepRange: Range<Data.Index>? = nil
+        while sepRange == nil {
+            let n = Darwin.read(fd, &tmp, tmp.count)
+            if n <= 0 { return nil }
+            buf.append(tmp, count: n)
+            sepRange = buf.range(of: sep)
+            if buf.count > 64 * 1024 { return nil }
+        }
+        guard let range = sepRange,
+              let headerStr = String(data: buf.subdata(in: 0..<range.lowerBound), encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        let statusParts = (lines.first ?? "").split(separator: " ")
+        let status = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 0) : 0
+        var cl: UInt64? = nil
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                if k == "content-length" {
+                    cl = UInt64(String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces))
+                }
+            }
+        }
+        return (status, cl, buf.subdata(in: range.upperBound..<buf.endIndex))
+    }
+
+    private static func jsonRequest(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        method: String,
+        path: String,
+        body: [String: Any]? = nil,
+        timeoutMs: Int32 = 1500
+    ) throws -> Data {
+        guard !authToken.isEmpty else {
+            throw FileTransferError.transferFailed("Missing mesh auth token")
+        }
+        let fd = connectTCP(host: host, port: port, timeoutMs: timeoutMs)
+        guard fd >= 0 else {
+            throw FileTransferError.transferFailed("Peer File Agent unreachable at \(host):\(port)")
+        }
+        defer { Darwin.close(fd) }
+
+        let bodyData = try body.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
+        var req = "\(method) \(path) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nConnection: close\r\n"
+        if body != nil {
+            req += "Content-Type: application/json\r\nContent-Length: \(bodyData.count)\r\n"
+        }
+        req += "\r\n"
+        guard writeAll(fd: fd, data: Data(req.utf8)),
+              (bodyData.isEmpty || writeAll(fd: fd, data: bodyData)) else {
+            throw FileTransferError.transferFailed("Failed to send Peer File Agent request")
+        }
+        guard let (status, cl, initial) = readHTTPResponseHeaders(fd: fd) else {
+            throw FileTransferError.invalidResponse("Empty response from Peer File Agent")
+        }
+        var out = initial
+        var tmp = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            if let cl, UInt64(out.count) >= cl { break }
+            let n = Darwin.read(fd, &tmp, tmp.count)
+            if n <= 0 { break }
+            out.append(tmp, count: n)
+        }
+        if status < 200 || status >= 300 {
+            if let obj = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
+               let err = obj["error"] as? String {
+                throw FileTransferError.transferFailed(err)
+            }
+            throw FileTransferError.transferFailed("Peer File Agent HTTP \(status)")
+        }
+        return out
+    }
+
+    public static func ping(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        timeoutMs: Int32 = 900
+    ) async -> PeerFileAgentPing? {
+        guard !host.isEmpty, !authToken.isEmpty else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let data = try? jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "GET", path: "/peer/v1/ping", timeoutMs: timeoutMs
+            ) else { return nil }
+            return try? JSONDecoder().decode(PeerFileAgentPing.self, from: data)
+        }.value
+    }
+
+    private struct PeerListResponse: Decodable {
+        let ok: Bool
+        let cwd: String
+        let entries: [FileTransferEntry]
+    }
+
+    public static func listDirectory(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        path: String
+    ) async throws -> (cwd: String, entries: [FileTransferEntry]) {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/list", body: ["path": path], timeoutMs: 3000
+            )
+            let parsed = try JSONDecoder().decode(PeerListResponse.self, from: data)
+            return (parsed.cwd, parsed.entries)
+        }.value
+    }
+
+    public static func createDirectory(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        path: String
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            _ = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/mkdir", body: ["path": path], timeoutMs: 3000
+            )
+        }.value
+    }
+
+    public static func deleteItem(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        path: String
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            _ = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/delete", body: ["path": path], timeoutMs: 5000
+            )
+        }.value
+    }
+
+    private struct PeerUploadResponse: Decodable {
+        let ok: Bool
+        let path: String
+        let bytes: UInt64
+        let skipped: Bool?
+    }
+
+    private static func urlQueryEncode(_ s: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=?+#")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    private static func uploadSingleFile(
+        host: String,
+        port: Int,
+        authToken: String,
+        localFilePath: String,
+        remoteDir: String,
+        remoteName: String,
+        conflict: FileConflictPolicy,
+        baseOffset: UInt64,
+        aggregateTotal: UInt64,
+        startedAt: Date,
+        cancelToken: FileTransferCancellationToken?,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)?
+    ) throws -> FileTransferOutcome {
+        if cancelToken?.isCancelled == true {
+            throw FileTransferError.cancelled
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: localFilePath)
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if conflict == .skip {
+            let destPath = FileTransferService.joinPath(remoteDir, remoteName)
+            if let statData = try? jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/stat", body: ["path": destPath], timeoutMs: 3000
+            ),
+               let st = try? JSONDecoder().decode(PeerStatResponse.self, from: statData),
+               st.exists {
+                return FileTransferOutcome(finalPath: destPath, bytesTransferred: 0, skipped: true)
+            }
+        }
+        guard let handle = FileHandle(forReadingAtPath: localFilePath) else {
+            throw FileTransferError.transferFailed("无法读取本地文件: \(localFilePath)")
+        }
+        defer { try? handle.close() }
+
+        let fd = connectTCP(host: host, port: port, timeoutMs: 4000)
+        guard fd >= 0 else {
+            throw FileTransferError.transferFailed("Peer File Agent 连接失败 (\(host):\(port))")
+        }
+        cancelToken?.registerSocket(fd)
+        defer {
+            cancelToken?.clearSocket()
+            Darwin.close(fd)
+        }
+
+        let target = "/peer/v1/upload?dir=\(urlQueryEncode(remoteDir))&name=\(urlQueryEncode(remoteName))&conflict=\(conflict.rawValue)"
+        let reqHeader = "POST \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(fileSize)\r\nConnection: close\r\n\r\n"
+        guard writeAll(fd: fd, data: Data(reqHeader.utf8)) else {
+            throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("上传请求发送失败")
+        }
+
+        var sent: UInt64 = 0
+        var lastReport = Date.distantPast
+        while sent < fileSize {
+            if cancelToken?.isCancelled == true {
+                throw FileTransferError.cancelled
+            }
+            let chunk = (try? handle.read(upToCount: 64 * 1024)) ?? Data()
+            if chunk.isEmpty { break }
+            if !writeAll(fd: fd, data: chunk) {
+                throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("上传流中断")
+            }
+            sent += UInt64(chunk.count)
+            let now = Date()
+            if now.timeIntervalSince(lastReport) >= 0.08 || sent >= fileSize {
+                lastReport = now
+                let elapsed = max(0.05, now.timeIntervalSince(startedAt))
+                let aggSent = baseOffset + sent
+                onProgress?(FileTransferProgress(
+                    bytesTransferred: aggSent,
+                    totalBytes: max(aggregateTotal, aggSent),
+                    speedBytesPerSec: Double(aggSent) / elapsed
+                ))
+            }
+        }
+
+        guard let (status, cl, initial) = readHTTPResponseHeaders(fd: fd) else {
+            throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.invalidResponse("远端未返回上传结果")
+        }
+        var respData = initial
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        while true {
+            if let cl, UInt64(respData.count) >= cl { break }
+            let n = Darwin.read(fd, &tmp, tmp.count)
+            if n <= 0 { break }
+            respData.append(tmp, count: n)
+        }
+        guard status >= 200 && status < 300,
+              let parsed = try? JSONDecoder().decode(PeerUploadResponse.self, from: respData),
+              parsed.ok else {
+            throw FileTransferError.transferFailed("远端接收失败 (HTTP \(status))")
+        }
+        return FileTransferOutcome(finalPath: parsed.path, bytesTransferred: parsed.bytes, skipped: parsed.skipped ?? false)
+    }
+
+    private static func collectLocalDirectoryTree(
+        at localPath: String
+    ) -> (subdirs: [String], files: [(local: String, relDir: String, name: String, size: UInt64)]) {
+        var files: [(local: String, relDir: String, name: String, size: UInt64)] = []
+        var subdirs: [String] = []
+        let baseURL = URL(fileURLWithPath: localPath).standardizedFileURL
+        if let enumerator = FileManager.default.enumerator(at: baseURL, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+            for case let fileURL as URL in enumerator {
+                let rel = fileURL.path.replacingOccurrences(of: baseURL.path, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !rel.isEmpty else { continue }
+                let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if vals?.isDirectory == true {
+                    subdirs.append(rel)
+                } else {
+                    let parentRel = (rel as NSString).deletingLastPathComponent
+                    let fname = fileURL.lastPathComponent
+                    files.append((fileURL.path, parentRel, fname, UInt64(max(0, vals?.fileSize ?? 0))))
+                }
+            }
+        }
+        return (subdirs, files)
+    }
+
+    public static func uploadItem(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        localPath: String,
+        remoteDir: String,
+        conflict: FileConflictPolicy = .overwrite,
+        cancelToken: FileTransferCancellationToken? = nil,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
+    ) async throws -> FileTransferOutcome {
+        try await Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: localPath, isDirectory: &isDir) else {
+                throw FileTransferError.transferFailed("本地文件不存在: \(localPath)")
+            }
+            let itemName = FileTransferService.baseName(of: localPath)
+            if !isDir.boolValue {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: localPath)
+                let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+                return try uploadSingleFile(
+                    host: host, port: port, authToken: authToken,
+                    localFilePath: localPath, remoteDir: remoteDir, remoteName: itemName,
+                    conflict: conflict, baseOffset: 0, aggregateTotal: size,
+                    startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
+                )
+            }
+
+            // Recursive folder upload over Peer File Agent
+            let remoteListData = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/list", body: ["path": remoteDir], timeoutMs: 3000
+            )
+            let remoteEntries = (try? JSONDecoder().decode(PeerListResponse.self, from: remoteListData))?.entries ?? []
+            let existingNames = Set(remoteEntries.map(\.name))
+            var targetFolderName = itemName
+            if existingNames.contains(where: { $0.caseInsensitiveCompare(itemName) == .orderedSame }) {
+                switch conflict {
+                case .skip:
+                    return FileTransferOutcome(finalPath: FileTransferService.joinPath(remoteDir, itemName), bytesTransferred: 0, skipped: true)
+                case .rename:
+                    targetFolderName = PeerFileAgentProtocol.makeNonCollidingName(originalName: itemName, isDirectory: true, existingNames: existingNames)
+                case .overwrite:
+                    break
+                }
+            }
+            let rootRemoteDir = FileTransferService.joinPath(remoteDir, targetFolderName)
+            _ = try jsonRequest(host: host, port: port, authToken: authToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": rootRemoteDir], timeoutMs: 3000)
+
+            let (subdirs, files) = collectLocalDirectoryTree(at: localPath)
+            for sd in subdirs {
+                if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
+                var cur = rootRemoteDir
+                for part in sd.split(separator: "/") {
+                    cur = FileTransferService.joinPath(cur, String(part))
+                }
+                _ = try jsonRequest(host: host, port: port, authToken: authToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": cur], timeoutMs: 3000)
+            }
+
+            let totalBytes = files.reduce(UInt64(0)) { $0 + $1.size }
+            var offset: UInt64 = 0
+            for f in files {
+                if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
+                var destDir = rootRemoteDir
+                if !f.relDir.isEmpty {
+                    for part in f.relDir.split(separator: "/") {
+                        destDir = FileTransferService.joinPath(destDir, String(part))
+                    }
+                }
+                _ = try uploadSingleFile(
+                    host: host, port: port, authToken: authToken,
+                    localFilePath: f.local, remoteDir: destDir, remoteName: f.name,
+                    conflict: .overwrite, baseOffset: offset, aggregateTotal: totalBytes,
+                    startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
+                )
+                offset += f.size
+            }
+            return FileTransferOutcome(finalPath: rootRemoteDir, bytesTransferred: offset, skipped: false)
+        }.value
+    }
+
+    private static func downloadSingleFile(
+        host: String,
+        port: Int,
+        authToken: String,
+        remotePath: String,
+        localDir: String,
+        localName: String,
+        conflict: FileConflictPolicy,
+        baseOffset: UInt64,
+        aggregateTotal: UInt64,
+        startedAt: Date,
+        cancelToken: FileTransferCancellationToken?,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)?
+    ) throws -> FileTransferOutcome {
+        if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
+        try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
+        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: localDir)) ?? [])
+        var finalName = localName
+        if existing.contains(where: { $0.caseInsensitiveCompare(localName) == .orderedSame }) {
+            switch conflict {
+            case .skip:
+                return FileTransferOutcome(finalPath: FileTransferService.joinPath(localDir, localName), bytesTransferred: 0, skipped: true)
+            case .rename:
+                finalName = PeerFileAgentProtocol.makeNonCollidingName(originalName: localName, isDirectory: false, existingNames: existing)
+            case .overwrite:
+                break
+            }
+        }
+        let finalPath = FileTransferService.joinPath(localDir, finalName)
+        let partPath = FileTransferService.joinPath(localDir, ".nodedeck-dl-\(UUID().uuidString.prefix(8))")
+
+        let fd = connectTCP(host: host, port: port, timeoutMs: 4000)
+        guard fd >= 0 else {
+            throw FileTransferError.transferFailed("Peer File Agent 连接失败 (\(host):\(port))")
+        }
+        cancelToken?.registerSocket(fd)
+        defer {
+            cancelToken?.clearSocket()
+            Darwin.close(fd)
+        }
+
+        let target = "/peer/v1/download?path=\(urlQueryEncode(remotePath))"
+        let req = "GET \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nConnection: close\r\n\r\n"
+        guard writeAll(fd: fd, data: Data(req.utf8)) else {
+            throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("下载请求发送失败")
+        }
+        guard let (status, cl, initial) = readHTTPResponseHeaders(fd: fd), status >= 200 && status < 300 else {
+            throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("远端下载失败")
+        }
+
+        let expectedBytes = cl ?? 0
+        let effTotal = max(aggregateTotal, baseOffset + expectedBytes)
+        guard FileManager.default.createFile(atPath: partPath, contents: nil),
+              let handle = FileHandle(forWritingAtPath: partPath) else {
+            throw FileTransferError.transferFailed("无法创建本地目标文件")
+        }
+
+        var received: UInt64 = 0
+        var failed = false
+        if !initial.isEmpty {
+            do {
+                try handle.write(contentsOf: initial)
+                received += UInt64(initial.count)
+            } catch {
+                failed = true
+            }
+        }
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        var lastReport = Date.distantPast
+        while !failed {
+            if let cl, received >= cl { break }
+            if cancelToken?.isCancelled == true {
+                failed = true
+                break
+            }
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n == 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                failed = true
+                break
+            }
+            do {
+                try handle.write(contentsOf: Data(bytes: buf, count: n))
+                received += UInt64(n)
+            } catch {
+                failed = true
+                break
+            }
+            let now = Date()
+            if now.timeIntervalSince(lastReport) >= 0.08 || (cl != nil && received >= cl!) {
+                lastReport = now
+                let elapsed = max(0.05, now.timeIntervalSince(startedAt))
+                let agg = baseOffset + received
+                onProgress?(FileTransferProgress(
+                    bytesTransferred: agg,
+                    totalBytes: max(effTotal, agg),
+                    speedBytesPerSec: Double(agg) / elapsed
+                ))
+            }
+        }
+        try? handle.close()
+
+        if cancelToken?.isCancelled == true {
+            try? FileManager.default.removeItem(atPath: partPath)
+            throw FileTransferError.cancelled
+        }
+        if failed || (cl != nil && received != cl!) {
+            try? FileManager.default.removeItem(atPath: partPath)
+            throw FileTransferError.transferFailed("下载流不完整")
+        }
+        if FileManager.default.fileExists(atPath: finalPath) {
+            try FileManager.default.removeItem(atPath: finalPath)
+        }
+        try FileManager.default.moveItem(atPath: partPath, toPath: finalPath)
+        return FileTransferOutcome(finalPath: finalPath, bytesTransferred: received, skipped: false)
+    }
+
+    private struct PeerStatResponse: Decodable {
+        let ok: Bool
+        let exists: Bool
+        let is_dir: Bool
+        let size: UInt64
+    }
+
+    public static func downloadItem(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        remotePath: String,
+        localDir: String,
+        conflict: FileConflictPolicy = .overwrite,
+        cancelToken: FileTransferCancellationToken? = nil,
+        onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
+    ) async throws -> FileTransferOutcome {
+        try await Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
+            let statData = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/stat", body: ["path": remotePath], timeoutMs: 3000
+            )
+            let st = try JSONDecoder().decode(PeerStatResponse.self, from: statData)
+            guard st.exists else {
+                throw FileTransferError.transferFailed("远端项目不存在: \(remotePath)")
+            }
+            let itemName = FileTransferService.baseName(of: remotePath)
+            if !st.is_dir {
+                return try downloadSingleFile(
+                    host: host, port: port, authToken: authToken,
+                    remotePath: remotePath, localDir: localDir, localName: itemName,
+                    conflict: conflict, baseOffset: 0, aggregateTotal: st.size,
+                    startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
+                )
+            }
+
+            // Recursive folder download over Peer File Agent
+            try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
+            let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: localDir)) ?? [])
+            var folderName = itemName
+            if existing.contains(where: { $0.caseInsensitiveCompare(itemName) == .orderedSame }) {
+                switch conflict {
+                case .skip:
+                    return FileTransferOutcome(finalPath: FileTransferService.joinPath(localDir, itemName), bytesTransferred: 0, skipped: true)
+                case .rename:
+                    folderName = PeerFileAgentProtocol.makeNonCollidingName(originalName: itemName, isDirectory: true, existingNames: existing)
+                case .overwrite:
+                    break
+                }
+            }
+            let rootLocalDir = FileTransferService.joinPath(localDir, folderName)
+            try FileManager.default.createDirectory(atPath: rootLocalDir, withIntermediateDirectories: true)
+
+            var queue: [(remote: String, local: String)] = [(remotePath, rootLocalDir)]
+            var files: [(remote: String, localDir: String, name: String, size: UInt64)] = []
+            while let cur = queue.first {
+                queue.removeFirst()
+                if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
+                let listData = try jsonRequest(
+                    host: host, port: port, authToken: authToken,
+                    method: "POST", path: "/peer/v1/list", body: ["path": cur.remote], timeoutMs: 3000
+                )
+                let entries = (try? JSONDecoder().decode(PeerListResponse.self, from: listData))?.entries ?? []
+                for e in entries {
+                    if e.isDirectory {
+                        let subLocal = FileTransferService.joinPath(cur.local, e.name)
+                        try FileManager.default.createDirectory(atPath: subLocal, withIntermediateDirectories: true)
+                        queue.append((e.path, subLocal))
+                    } else {
+                        files.append((e.path, cur.local, e.name, e.size))
+                    }
+                }
+            }
+            let totalBytes = files.reduce(UInt64(0)) { $0 + $1.size }
+            var offset: UInt64 = 0
+            for f in files {
+                if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
+                let out = try downloadSingleFile(
+                    host: host, port: port, authToken: authToken,
+                    remotePath: f.remote, localDir: f.localDir, localName: f.name,
+                    conflict: .overwrite, baseOffset: offset, aggregateTotal: totalBytes,
+                    startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
+                )
+                offset += out.bytesTransferred
+            }
+            return FileTransferOutcome(finalPath: rootLocalDir, bytesTransferred: offset, skipped: false)
+        }.value
+    }
+}

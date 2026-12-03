@@ -1,0 +1,1607 @@
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::ssh_ops::{self, SftpEntry, SshTarget};
+
+pub const PEER_FILE_AGENT_PORT: u16 = 48025;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileConflictPolicy {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl FileConflictPolicy {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "skip" => Self::Skip,
+            "rename" => Self::Rename,
+            _ => Self::Overwrite,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Skip => "skip",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+/// Deterministic auth token shared across all same-account desktop devices (identical to Swift `PeerFileAgentProtocol.deriveAuthToken`).
+pub fn derive_auth_token(network_name: &str, network_secret: &str) -> String {
+    let name = network_name.trim();
+    let secret = network_secret.trim();
+    if name.is_empty() || secret.is_empty() {
+        return String::new();
+    }
+    let material = format!("nodedeck-peer-fs-v1:{name}:{secret}");
+    let mut hasher = Sha256::new();
+    hasher.update(material.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..ab.len() {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0
+}
+
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 127
+                || a == 10
+                || (a == 192 && b == 168)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Canonical cross-platform conflict rename helper (identical to Swift `PeerFileAgentProtocol.makeNonCollidingName`).
+pub fn make_non_colliding_name(
+    original_name: &str,
+    is_dir: bool,
+    existing_names: &HashSet<String>,
+) -> String {
+    let lower: HashSet<String> = existing_names.iter().map(|s| s.to_lowercase()).collect();
+    if !lower.contains(&original_name.to_lowercase()) {
+        return original_name.to_string();
+    }
+    let (stem, ext) = if !is_dir {
+        if let Some(dot) = original_name.rfind('.') {
+            if dot > 0 {
+                (&original_name[..dot], &original_name[dot..])
+            } else {
+                (original_name, "")
+            }
+        } else {
+            (original_name, "")
+        }
+    } else {
+        (original_name, "")
+    };
+    for n in 1..=9999 {
+        let cand = format!("{stem} ({n}){ext}");
+        if !lower.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    format!("{stem} ({}){ext}", rand::random::<u32>())
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_map(raw_target: &str) -> (&str, HashMap<String, String>) {
+    let mut map = HashMap::new();
+    let (path, q) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => return (raw_target, map),
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode_query(k), percent_decode_query(v));
+        }
+    }
+    (path, map)
+}
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    let t = raw.trim();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    if t.is_empty() || t == "~" {
+        return home;
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    PathBuf::from(t)
+}
+
+fn join_remote_path(dir: &str, name: &str) -> String {
+    let d = dir.trim();
+    if d.contains('\\') || (d.len() >= 2 && d.as_bytes()[1] == b':') {
+        let sep = if d.contains('\\') { "\\" } else { "/" };
+        if d.ends_with('\\') || d.ends_with('/') {
+            format!("{d}{name}")
+        } else {
+            format!("{d}{sep}{name}")
+        }
+    } else if d.is_empty() || d == "/" {
+        format!("/{name}")
+    } else if d.ends_with('/') {
+        format!("{d}{name}")
+    } else {
+        format!("{d}/{name}")
+    }
+}
+
+fn base_name(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    if let Some(pos) = trimmed.rfind(|c| c == '/' || c == '\\') {
+        trimmed[pos + 1..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+// =============================================================================
+// 1. Authenticated Zero-SSH Peer File Server (TCP 48025)
+// =============================================================================
+
+pub struct PeerFileServerHandle {
+    auth_token: Arc<Mutex<String>>,
+}
+
+impl PeerFileServerHandle {
+    pub fn start(initial_token: String) -> Self {
+        let auth_token = Arc::new(Mutex::new(initial_token));
+        let tok_ref = Arc::clone(&auth_token);
+        tokio::spawn(async move {
+            let bind_addr = format!("0.0.0.0:{PEER_FILE_AGENT_PORT}");
+            let Ok(listener) = TcpListener::bind(&bind_addr).await else {
+                return;
+            };
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else {
+                    continue;
+                };
+                let tok = Arc::clone(&tok_ref);
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(stream, peer_addr, tok).await;
+                });
+            }
+        });
+        Self { auth_token }
+    }
+
+    pub fn set_auth_token(&self, token: String) {
+        if let Ok(mut g) = self.auth_token.lock() {
+            *g = token;
+        }
+    }
+}
+
+async fn write_peer_json(stream: &mut TcpStream, status: u16, reason: &str, v: Value) -> Result<()> {
+    let body = serde_json::to_vec(&v)?;
+    let hdr = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_exact_body(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    content_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(content_len);
+    let take = initial.len().min(content_len);
+    out.extend_from_slice(&initial[..take]);
+    let mut tmp = [0u8; 16384];
+    while out.len() < content_len {
+        let need = (content_len - out.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..need]).await?;
+        if n == 0 {
+            bail!("Unexpected EOF reading request body");
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    Ok(out)
+}
+
+async fn handle_peer_conn(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    auth_token: Arc<Mutex<String>>,
+) -> Result<()> {
+    if !is_private_or_loopback_ip(peer_addr.ip()) {
+        write_peer_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            json!({"ok": false, "error": "Private/Mesh IP required"}),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let expected = auth_token.lock().map(|g| g.clone()).unwrap_or_default();
+    if expected.is_empty() {
+        write_peer_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            json!({"ok": false, "error": "Account not signed in"}),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let raw_target = parts.next().unwrap_or("/");
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let provided = headers.get("x-nodedeck-mesh-auth").map(|s| s.as_str()).unwrap_or("");
+    if !constant_time_eq(provided, &expected) {
+        write_peer_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            json!({"ok": false, "error": "Invalid mesh auth token"}),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let content_len: u64 = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let initial_body = &buf[header_end..];
+    let (path, query) = parse_query_map(raw_target);
+
+    match (method.as_str(), path) {
+        ("GET", "/peer/v1/ping") => {
+            let platform = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+            let host_name = hostname::get()
+                .ok()
+                .and_then(|h| h.into_string().ok())
+                .unwrap_or_else(|| platform.to_string());
+            let home = dirs::home_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "~".into());
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "protocol": 1,
+                    "platform": platform,
+                    "hostname": host_name,
+                    "home": home
+                }),
+            )
+            .await?;
+        }
+
+        ("POST", "/peer/v1/list") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(2 * 1024 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let req_path = v["path"].as_str().unwrap_or("~").to_string();
+            match tokio::task::spawn_blocking(move || ssh_ops::local_list_dir(&req_path)).await? {
+                Ok((cwd, home, entries)) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({"ok": true, "cwd": cwd, "home": home, "entries": entries}),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/mkdir") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(256 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            match tokio::task::spawn_blocking(move || {
+                let p = expand_local_path(&req_path);
+                std::fs::create_dir_all(&p)?;
+                Ok::<String, anyhow::Error>(p.to_string_lossy().into_owned())
+            })
+            .await?
+            {
+                Ok(created) => {
+                    write_peer_json(&mut stream, 200, "OK", json!({"ok": true, "path": created})).await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/delete") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(256 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            match tokio::task::spawn_blocking(move || ssh_ops::local_delete(&req_path)).await? {
+                Ok(_) => {
+                    write_peer_json(&mut stream, 200, "OK", json!({"ok": true})).await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/stat") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(256 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let p = expand_local_path(&req_path);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({"ok": true, "exists": true, "is_dir": is_dir, "size": size}),
+                )
+                .await?;
+            } else {
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({"ok": true, "exists": false, "is_dir": false, "size": 0}),
+                )
+                .await?;
+            }
+        }
+
+        ("POST", "/peer/v1/upload") => {
+            let dir_raw = query.get("dir").cloned().unwrap_or_else(|| "~".into());
+            let name_raw = query.get("name").cloned().unwrap_or_default().trim().to_string();
+            let policy = FileConflictPolicy::from_str_lossy(
+                query.get("conflict").map(|s| s.as_str()).unwrap_or("overwrite"),
+            );
+            if name_raw.is_empty() || name_raw.contains('/') || name_raw.contains('\\') {
+                write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": "Invalid upload filename"})).await?;
+                return Ok(());
+            }
+            let dir_path = expand_local_path(&dir_raw);
+            let _ = std::fs::create_dir_all(&dir_path);
+
+            let mut existing = HashSet::new();
+            if let Ok(rd) = std::fs::read_dir(&dir_path) {
+                for ent in rd.flatten() {
+                    existing.insert(ent.file_name().to_string_lossy().into_owned());
+                }
+            }
+            let mut final_name = name_raw.clone();
+            if existing.iter().any(|e| e.eq_ignore_ascii_case(&name_raw)) {
+                match policy {
+                    FileConflictPolicy::Skip => {
+                        let full = dir_path.join(&name_raw).to_string_lossy().into_owned();
+                        write_peer_json(
+                            &mut stream,
+                            200,
+                            "OK",
+                            json!({"ok": true, "path": full, "bytes": 0, "skipped": true}),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    FileConflictPolicy::Rename => {
+                        final_name = make_non_colliding_name(&name_raw, false, &existing);
+                    }
+                    FileConflictPolicy::Overwrite => {}
+                }
+            }
+
+            let final_path = dir_path.join(&final_name);
+            let part_path = dir_path.join(format!(".nodedeck-part-{}", rand::random::<u32>()));
+            let mut file = match std::fs::File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    write_peer_json(&mut stream, 500, "Internal Server Error", json!({"ok": false, "error": e.to_string()})).await?;
+                    return Ok(());
+                }
+            };
+
+            let mut written: u64 = 0;
+            let mut failed = false;
+            if !initial_body.is_empty() {
+                let take = (initial_body.len() as u64).min(content_len) as usize;
+                if take > 0 {
+                    if file.write_all(&initial_body[..take]).is_err() {
+                        failed = true;
+                    } else {
+                        written += take as u64;
+                    }
+                }
+            }
+            let mut io_buf = vec![0u8; 64 * 1024];
+            while !failed && written < content_len {
+                let to_read = ((content_len - written) as usize).min(io_buf.len());
+                match stream.read(&mut io_buf[..to_read]).await {
+                    Ok(0) | Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if file.write_all(&io_buf[..n]).is_err() {
+                            failed = true;
+                            break;
+                        }
+                        written += n as u64;
+                    }
+                }
+            }
+            drop(file);
+
+            if failed || written != content_len {
+                let _ = std::fs::remove_file(&part_path);
+                write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": "Incomplete upload stream"})).await?;
+                return Ok(());
+            }
+
+            if final_path.exists() {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                let _ = std::fs::remove_file(&part_path);
+                write_peer_json(&mut stream, 500, "Internal Server Error", json!({"ok": false, "error": e.to_string()})).await?;
+                return Ok(());
+            }
+
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "path": final_path.to_string_lossy(),
+                    "bytes": written,
+                    "skipped": false
+                }),
+            )
+            .await?;
+        }
+
+        ("GET", "/peer/v1/download") => {
+            let req_path = query.get("path").cloned().unwrap_or_default();
+            let p = expand_local_path(&req_path);
+            let meta = match std::fs::metadata(&p) {
+                Ok(m) if !m.is_dir() => m,
+                _ => {
+                    write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "File not found"})).await?;
+                    return Ok(());
+                }
+            };
+            let file_size = meta.len();
+            let mut file = match std::fs::File::open(&p) {
+                Ok(f) => f,
+                Err(e) => {
+                    write_peer_json(&mut stream, 500, "Internal Server Error", json!({"ok": false, "error": e.to_string()})).await?;
+                    return Ok(());
+                }
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(hdr.as_bytes()).await?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = stream.flush().await;
+        }
+
+        _ => {
+            write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Unknown endpoint"})).await?;
+        }
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// 2. Peer File Agent Async Client (Zero-SSH Fast Path)
+// =============================================================================
+
+async fn connect_peer(host: &str, port: u16, timeout_ms: u64) -> Result<TcpStream> {
+    let addr = format!("{host}:{port}");
+    let stream = tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("Peer File Agent connection timed out ({addr})"))??;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+async fn read_http_response_headers(stream: &mut TcpStream) -> Result<(u16, Option<u64>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            bail!("Connection closed before HTTP response headers");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            bail!("HTTP response header too large");
+        }
+    };
+    let header_str = String::from_utf8_lossy(&buf[..end - 4]);
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut cl: Option<u64> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                cl = v.trim().parse().ok();
+            }
+        }
+    }
+    Ok((status, cl, buf[end..].to_vec()))
+}
+
+async fn peer_json_request(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: u64,
+) -> Result<Value> {
+    if host.trim().is_empty() || auth_token.is_empty() {
+        bail!("Peer File Agent unavailable (missing host or auth token)");
+    }
+    let mut stream = connect_peer(host, port, timeout_ms).await?;
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(&v)?,
+        None => Vec::new(),
+    };
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\nConnection: close\r\n"
+    );
+    if !body_bytes.is_empty() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        ));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    if !body_bytes.is_empty() {
+        stream.write_all(&body_bytes).await?;
+    }
+    stream.flush().await?;
+
+    let (status, cl, mut out) = tokio::time::timeout(
+        Duration::from_millis(timeout_ms.max(3000)),
+        read_http_response_headers(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Peer File Agent response timed out"))??;
+
+    let mut tmp = [0u8; 16384];
+    loop {
+        if let Some(expected) = cl {
+            if out.len() as u64 >= expected {
+                break;
+            }
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+
+    let val: Value = serde_json::from_slice(&out).unwrap_or_else(|_| json!({"ok": false}));
+    if status < 200 || status >= 300 || val["ok"].as_bool() == Some(false) {
+        let err = val["error"]
+            .as_str()
+            .unwrap_or("Peer File Agent request failed");
+        bail!("{err} (HTTP {status})");
+    }
+    Ok(val)
+}
+
+pub async fn peer_ping(host: &str, auth_token: &str) -> bool {
+    if host.trim().is_empty() || auth_token.is_empty() {
+        return false;
+    }
+    peer_json_request(host, PEER_FILE_AGENT_PORT, auth_token, "GET", "/peer/v1/ping", None, 900)
+        .await
+        .is_ok()
+}
+
+pub async fn peer_list_dir(
+    host: &str,
+    auth_token: &str,
+    path: &str,
+) -> Result<(String, Vec<SftpEntry>)> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        "POST",
+        "/peer/v1/list",
+        Some(json!({"path": path})),
+        3500,
+    )
+    .await?;
+    let cwd = v["cwd"].as_str().unwrap_or(path).to_string();
+    let entries: Vec<SftpEntry> = serde_json::from_value(v["entries"].clone()).unwrap_or_default();
+    Ok((cwd, entries))
+}
+
+pub async fn peer_mkdir(host: &str, auth_token: &str, path: &str) -> Result<()> {
+    let _ = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        "POST",
+        "/peer/v1/mkdir",
+        Some(json!({"path": path})),
+        3500,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn peer_delete(host: &str, auth_token: &str, path: &str) -> Result<()> {
+    let _ = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        "POST",
+        "/peer/v1/delete",
+        Some(json!({"path": path})),
+        5000,
+    )
+    .await?;
+    Ok(())
+}
+
+// =============================================================================
+// 3. Background Transfer Queue Manager (Progress + Speed + Cancel + Conflicts)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferTaskSnapshot {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub direction: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub conflict_policy: String,
+    pub transport: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub status: String, // queued | transferring | completed | skipped | cancelled | failed
+    pub error: String,
+}
+
+struct ManagedTask {
+    snap: TransferTaskSnapshot,
+    cancel_flag: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+#[derive(Default)]
+pub struct TransferManager {
+    tasks: Mutex<Vec<ManagedTask>>,
+}
+
+impl TransferManager {
+    pub fn list_tasks(&self) -> Vec<TransferTaskSnapshot> {
+        self.tasks
+            .lock()
+            .map(|g| g.iter().map(|t| t.snap.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_finished(&self) {
+        if let Ok(mut g) = self.tasks.lock() {
+            g.retain(|t| t.snap.status == "queued" || t.snap.status == "transferring");
+        }
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        let mut pid_to_kill: Option<u32> = None;
+        let mut found = false;
+        if let Ok(mut g) = self.tasks.lock() {
+            if let Some(t) = g.iter_mut().find(|x| x.snap.id == task_id) {
+                found = true;
+                t.cancel_flag.store(true, Ordering::SeqCst);
+                if t.snap.status == "queued" || t.snap.status == "transferring" {
+                    t.snap.status = "cancelled".into();
+                    t.snap.speed_bps = 0.0;
+                }
+                if let Ok(p) = t.child_pid.lock() {
+                    pid_to_kill = *p;
+                }
+            }
+        }
+        if let Some(pid) = pid_to_kill {
+            kill_process_by_pid(pid);
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_task(
+        self: &Arc<Self>,
+        host_id: String,
+        direction: String,
+        local_path: String,
+        remote_path: String,
+        target_dir: String,
+        is_dir: bool,
+        size_hint: u64,
+        conflict_policy: FileConflictPolicy,
+        peer_host: Option<String>,
+        peer_auth_token: String,
+        ssh_target: Option<SshTarget>,
+    ) -> String {
+        let id = format!("ft-{}", rand::random::<u64>());
+        let name = if direction == "upload" {
+            base_name(&local_path)
+        } else {
+            base_name(&remote_path)
+        };
+        let transport = if peer_host.is_some() && !peer_auth_token.is_empty() {
+            "peer_agent"
+        } else {
+            "ssh"
+        };
+        let snap = TransferTaskSnapshot {
+            id: id.clone(),
+            host_id,
+            name,
+            is_dir,
+            direction: direction.clone(),
+            local_path: local_path.clone(),
+            remote_path: remote_path.clone(),
+            conflict_policy: conflict_policy.as_str().to_string(),
+            transport: transport.to_string(),
+            bytes_transferred: 0,
+            total_bytes: size_hint,
+            speed_bps: 0.0,
+            status: "transferring".into(),
+            error: String::new(),
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(Mutex::new(None));
+        if let Ok(mut g) = self.tasks.lock() {
+            g.insert(
+                0,
+                ManagedTask {
+                    snap,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    child_pid: Arc::clone(&child_pid),
+                },
+            );
+            if g.len() > 200 {
+                g.truncate(200);
+            }
+        }
+
+        let mgr = Arc::clone(self);
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let res = run_transfer_task(
+                &mgr,
+                &task_id,
+                &direction,
+                &local_path,
+                &remote_path,
+                &target_dir,
+                conflict_policy,
+                peer_host.as_deref(),
+                &peer_auth_token,
+                ssh_target.as_ref(),
+                &cancel_flag,
+                &child_pid,
+            )
+            .await;
+
+            if let Ok(mut g) = mgr.tasks.lock() {
+                if let Some(t) = g.iter_mut().find(|x| x.snap.id == task_id) {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        t.snap.status = "cancelled".into();
+                        t.snap.speed_bps = 0.0;
+                    } else {
+                        match res {
+                            Ok((final_path, bytes, skipped)) => {
+                                if direction == "upload" {
+                                    t.snap.remote_path = final_path;
+                                } else {
+                                    t.snap.local_path = final_path;
+                                }
+                                if skipped {
+                                    t.snap.status = "skipped".into();
+                                } else {
+                                    t.snap.bytes_transferred = bytes.max(t.snap.bytes_transferred);
+                                    t.snap.total_bytes = t.snap.total_bytes.max(t.snap.bytes_transferred);
+                                    t.snap.status = "completed".into();
+                                }
+                                t.snap.speed_bps = 0.0;
+                            }
+                            Err(e) => {
+                                t.snap.status = "failed".into();
+                                t.snap.error = e.to_string();
+                                t.snap.speed_bps = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        id
+    }
+
+    fn update_progress(&self, task_id: &str, bytes: u64, total: u64, speed_bps: f64, transport: Option<&str>) {
+        if let Ok(mut g) = self.tasks.lock() {
+            if let Some(t) = g.iter_mut().find(|x| x.snap.id == task_id) {
+                t.snap.bytes_transferred = bytes;
+                if total > 0 {
+                    t.snap.total_bytes = total.max(bytes);
+                }
+                t.snap.speed_bps = speed_bps;
+                if let Some(tr) = transport {
+                    t.snap.transport = tr.to_string();
+                }
+            }
+        }
+    }
+}
+
+fn kill_process_by_pid(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_transfer_task(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    direction: &str,
+    local_path: &str,
+    remote_path: &str,
+    target_dir: &str,
+    conflict: FileConflictPolicy,
+    peer_host: Option<&str>,
+    peer_auth_token: &str,
+    ssh_target: Option<&SshTarget>,
+    cancel_flag: &Arc<AtomicBool>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<(String, u64, bool)> {
+    // Prefer Zero-SSH Peer File Agent when reachable
+    if let Some(phost) = peer_host {
+        if !peer_auth_token.is_empty() && peer_ping(phost, peer_auth_token).await {
+            mgr.update_progress(task_id, 0, 0, 0.0, Some("peer_agent"));
+            if direction == "upload" {
+                return peer_upload_item(
+                    mgr, task_id, phost, peer_auth_token, local_path, target_dir, conflict, cancel_flag,
+                )
+                .await;
+            } else {
+                return peer_download_item(
+                    mgr, task_id, phost, peer_auth_token, remote_path, target_dir, conflict, cancel_flag,
+                )
+                .await;
+            }
+        }
+    }
+
+    let target = ssh_target.ok_or_else(|| {
+        anyhow::anyhow!("目标主机未开启 SSH 且 NodeDeck 直传服务不可达")
+    })?;
+    mgr.update_progress(task_id, 0, 0, 0.0, Some("ssh"));
+
+    if direction == "upload" {
+        ssh_upload_with_progress(mgr, task_id, target, local_path, target_dir, conflict, cancel_flag, child_pid).await
+    } else {
+        ssh_download_with_progress(mgr, task_id, target, remote_path, target_dir, conflict, cancel_flag, child_pid).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn peer_upload_single(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    host: &str,
+    auth_token: &str,
+    local_file: &Path,
+    remote_dir: &str,
+    remote_name: &str,
+    conflict: FileConflictPolicy,
+    base_offset: u64,
+    agg_total: u64,
+    started_at: Instant,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(String, u64, bool)> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    if conflict == FileConflictPolicy::Skip {
+        let dest_path = join_remote_path(remote_dir, remote_name);
+        if let Ok(st) = peer_json_request(
+            host,
+            PEER_FILE_AGENT_PORT,
+            auth_token,
+            "POST",
+            "/peer/v1/stat",
+            Some(json!({"path": dest_path})),
+            3000,
+        )
+        .await
+        {
+            if st["exists"].as_bool() == Some(true) {
+                return Ok((dest_path, 0, true));
+            }
+        }
+    }
+    let file_size = std::fs::metadata(local_file)?.len();
+    let mut f = std::fs::File::open(local_file)?;
+    let mut stream = connect_peer(host, PEER_FILE_AGENT_PORT, 4000).await?;
+
+    let target = format!(
+        "/peer/v1/upload?dir={}&name={}&conflict={}",
+        percent_encode_query(remote_dir),
+        percent_encode_query(remote_name),
+        conflict.as_str()
+    );
+    let hdr = format!(
+        "POST {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+
+    let mut sent: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+    while sent < file_size {
+        if cancel_flag.load(Ordering::SeqCst) {
+            bail!("Cancelled");
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).await?;
+        sent += n as u64;
+        if last_report.elapsed() >= Duration::from_millis(80) || sent >= file_size {
+            last_report = Instant::now();
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            let agg = base_offset + sent;
+            mgr.update_progress(task_id, agg, agg_total.max(agg), agg as f64 / elapsed, None);
+        }
+    }
+    stream.flush().await?;
+
+    let (status, cl, mut out) = read_http_response_headers(&mut stream).await?;
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(expected) = cl {
+            if out.len() as u64 >= expected {
+                break;
+            }
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    let v: Value = serde_json::from_slice(&out).unwrap_or_else(|_| json!({"ok": false}));
+    if status < 200 || status >= 300 || v["ok"].as_bool() != Some(true) {
+        bail!("{}", v["error"].as_str().unwrap_or("Peer upload failed"));
+    }
+    let final_path = v["path"].as_str().unwrap_or(remote_dir).to_string();
+    let skipped = v["skipped"].as_bool().unwrap_or(false);
+    let bytes = v["bytes"].as_u64().unwrap_or(sent);
+    Ok((final_path, bytes, skipped))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn peer_upload_item(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    host: &str,
+    auth_token: &str,
+    local_path: &str,
+    remote_dir: &str,
+    conflict: FileConflictPolicy,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(String, u64, bool)> {
+    let started_at = Instant::now();
+    let src = PathBuf::from(local_path);
+    let meta = std::fs::metadata(&src)?;
+    let item_name = base_name(local_path);
+    if !meta.is_dir() {
+        return peer_upload_single(
+            mgr, task_id, host, auth_token, &src, remote_dir, &item_name, conflict, 0, meta.len(), started_at, cancel_flag,
+        )
+        .await;
+    }
+
+    let (_, remote_entries) = peer_list_dir(host, auth_token, remote_dir).await?;
+    let existing: HashSet<String> = remote_entries.into_iter().map(|e| e.name).collect();
+    let mut folder_name = item_name.clone();
+    if existing.iter().any(|e| e.eq_ignore_ascii_case(&item_name)) {
+        match conflict {
+            FileConflictPolicy::Skip => {
+                return Ok((join_remote_path(remote_dir, &item_name), 0, true));
+            }
+            FileConflictPolicy::Rename => {
+                folder_name = make_non_colliding_name(&item_name, true, &existing);
+            }
+            FileConflictPolicy::Overwrite => {}
+        }
+    }
+    let root_remote = join_remote_path(remote_dir, &folder_name);
+    peer_mkdir(host, auth_token, &root_remote).await?;
+
+    let mut stack = vec![(src.clone(), root_remote.clone())];
+    let mut files: Vec<(PathBuf, String, String, u64)> = Vec::new();
+    while let Some((cur_local, cur_remote)) = stack.pop() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            bail!("Cancelled");
+        }
+        for ent in std::fs::read_dir(&cur_local)?.flatten() {
+            let p = ent.path();
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                let sub_remote = join_remote_path(&cur_remote, &nm);
+                peer_mkdir(host, auth_token, &sub_remote).await?;
+                stack.push((p, sub_remote));
+            } else if let Ok(m) = ent.metadata() {
+                files.push((p, cur_remote.clone(), nm, m.len()));
+            }
+        }
+    }
+    let total: u64 = files.iter().map(|f| f.3).sum();
+    let mut offset: u64 = 0;
+    for (p, rdir, nm, sz) in files {
+        let (_, _, _) = peer_upload_single(
+            mgr, task_id, host, auth_token, &p, &rdir, &nm, FileConflictPolicy::Overwrite, offset, total, started_at, cancel_flag,
+        )
+        .await?;
+        offset += sz;
+    }
+    Ok((root_remote, offset, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn peer_download_single(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    host: &str,
+    auth_token: &str,
+    remote_path: &str,
+    local_dir: &Path,
+    local_name: &str,
+    conflict: FileConflictPolicy,
+    base_offset: u64,
+    agg_total: u64,
+    started_at: Instant,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(String, u64, bool)> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        bail!("Cancelled");
+    }
+    std::fs::create_dir_all(local_dir)?;
+    let mut existing = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(local_dir) {
+        for ent in rd.flatten() {
+            existing.insert(ent.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let mut final_name = local_name.to_string();
+    if existing.iter().any(|e| e.eq_ignore_ascii_case(local_name)) {
+        match conflict {
+            FileConflictPolicy::Skip => {
+                return Ok((local_dir.join(local_name).to_string_lossy().into_owned(), 0, true));
+            }
+            FileConflictPolicy::Rename => {
+                final_name = make_non_colliding_name(local_name, false, &existing);
+            }
+            FileConflictPolicy::Overwrite => {}
+        }
+    }
+    let final_path = local_dir.join(&final_name);
+    let part_path = local_dir.join(format!(".nodedeck-dl-{}", rand::random::<u32>()));
+
+    let mut stream = connect_peer(host, PEER_FILE_AGENT_PORT, 4000).await?;
+    let target = format!("/peer/v1/download?path={}", percent_encode_query(remote_path));
+    let hdr = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.flush().await?;
+
+    let (status, cl, initial) = read_http_response_headers(&mut stream).await?;
+    if status < 200 || status >= 300 {
+        bail!("Peer download failed (HTTP {status})");
+    }
+    let expected_total = agg_total.max(base_offset + cl.unwrap_or(0));
+
+    let mut file = std::fs::File::create(&part_path)?;
+    let mut received: u64 = 0;
+    if !initial.is_empty() {
+        file.write_all(&initial)?;
+        received += initial.len() as u64;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+    loop {
+        if let Some(expected) = cl {
+            if received >= expected {
+                break;
+            }
+        }
+        if cancel_flag.load(Ordering::SeqCst) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            bail!("Cancelled");
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        received += n as u64;
+        if last_report.elapsed() >= Duration::from_millis(80) {
+            last_report = Instant::now();
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            let agg = base_offset + received;
+            mgr.update_progress(task_id, agg, expected_total.max(agg), agg as f64 / elapsed, None);
+        }
+    }
+    drop(file);
+    if let Some(expected) = cl {
+        if received != expected {
+            let _ = std::fs::remove_file(&part_path);
+            bail!("Incomplete peer download stream ({received}/{expected})");
+        }
+    }
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&part_path, &final_path)?;
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+    let agg = base_offset + received;
+    mgr.update_progress(task_id, agg, expected_total.max(agg), agg as f64 / elapsed, None);
+    Ok((final_path.to_string_lossy().into_owned(), received, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn peer_download_item(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    host: &str,
+    auth_token: &str,
+    remote_path: &str,
+    local_dir: &str,
+    conflict: FileConflictPolicy,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(String, u64, bool)> {
+    let started_at = Instant::now();
+    let st = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        "POST",
+        "/peer/v1/stat",
+        Some(json!({"path": remote_path})),
+        3500,
+    )
+    .await?;
+    if st["exists"].as_bool() != Some(true) {
+        bail!("远端文件不存在: {remote_path}");
+    }
+    let is_dir = st["is_dir"].as_bool().unwrap_or(false);
+    let size = st["size"].as_u64().unwrap_or(0);
+    let item_name = base_name(remote_path);
+    let dst_dir = expand_local_path(local_dir);
+
+    if !is_dir {
+        return peer_download_single(
+            mgr, task_id, host, auth_token, remote_path, &dst_dir, &item_name, conflict, 0, size, started_at, cancel_flag,
+        )
+        .await;
+    }
+
+    std::fs::create_dir_all(&dst_dir)?;
+    let mut existing = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dst_dir) {
+        for ent in rd.flatten() {
+            existing.insert(ent.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let mut folder_name = item_name.clone();
+    if existing.iter().any(|e| e.eq_ignore_ascii_case(&item_name)) {
+        match conflict {
+            FileConflictPolicy::Skip => {
+                return Ok((dst_dir.join(&item_name).to_string_lossy().into_owned(), 0, true));
+            }
+            FileConflictPolicy::Rename => {
+                folder_name = make_non_colliding_name(&item_name, true, &existing);
+            }
+            FileConflictPolicy::Overwrite => {}
+        }
+    }
+    let root_local = dst_dir.join(&folder_name);
+    std::fs::create_dir_all(&root_local)?;
+
+    let mut queue = vec![(remote_path.to_string(), root_local.clone())];
+    let mut files: Vec<(String, PathBuf, String, u64)> = Vec::new();
+    while let Some((cur_remote, cur_local)) = queue.pop() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            bail!("Cancelled");
+        }
+        let (_, entries) = peer_list_dir(host, auth_token, &cur_remote).await?;
+        for e in entries {
+            if e.is_dir {
+                let sub = cur_local.join(&e.name);
+                std::fs::create_dir_all(&sub)?;
+                queue.push((e.path, sub));
+            } else {
+                files.push((e.path, cur_local.clone(), e.name, e.size));
+            }
+        }
+    }
+    let total: u64 = files.iter().map(|f| f.3).sum();
+    let mut offset: u64 = 0;
+    for (rpath, ldir, nm, _sz) in files {
+        let (_, bytes, _) = peer_download_single(
+            mgr, task_id, host, auth_token, &rpath, &ldir, &nm, FileConflictPolicy::Overwrite, offset, total, started_at, cancel_flag,
+        )
+        .await?;
+        offset += bytes;
+    }
+    Ok((root_local.to_string_lossy().into_owned(), offset, false))
+}
+
+// =============================================================================
+// 4. SSH Streaming Fallback with Real-Time Byte Progress, Cancel & Conflicts
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+async fn ssh_upload_with_progress(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    target: &SshTarget,
+    local_path: &str,
+    remote_dir: &str,
+    conflict: FileConflictPolicy,
+    cancel_flag: &Arc<AtomicBool>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<(String, u64, bool)> {
+    let started_at = Instant::now();
+    let src = PathBuf::from(local_path);
+    let meta = std::fs::metadata(&src)?;
+    let item_name = base_name(local_path);
+
+    // Check remote conflict policy via listing destination directory
+    let (_, remote_entries) = ssh_ops::sftp_list_dir(target, remote_dir).await.unwrap_or_default();
+    let existing: HashSet<String> = remote_entries.into_iter().map(|e| e.name).collect();
+    let mut final_name = item_name.clone();
+    if existing.iter().any(|e| e.eq_ignore_ascii_case(&item_name)) {
+        match conflict {
+            FileConflictPolicy::Skip => {
+                return Ok((join_remote_path(remote_dir, &item_name), 0, true));
+            }
+            FileConflictPolicy::Rename => {
+                final_name = make_non_colliding_name(&item_name, meta.is_dir(), &existing);
+            }
+            FileConflictPolicy::Overwrite => {}
+        }
+    }
+    let remote_full = join_remote_path(remote_dir, &final_name);
+
+    // For POSIX single files, stream raw 64 KiB chunks over SSH stdin for exact live progress & instant cancel.
+    // For Windows OpenSSH remotes (or directories), use native SFTP/SCP (avoids Windows PowerShell ConPTY stdin stalls).
+    let is_win_remote = remote_dir.contains('\\') || (remote_dir.len() >= 2 && remote_dir.as_bytes()[1] == b':');
+    if !meta.is_dir() && !is_win_remote {
+        let file_size = meta.len();
+        mgr.update_progress(task_id, 0, file_size, 0.0, Some("ssh"));
+        let bytes = ssh_ops::stream_upload_single_file(
+            target,
+            &src,
+            &remote_full,
+            false,
+            cancel_flag,
+            child_pid,
+            |sent| {
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                mgr.update_progress(task_id, sent, file_size, sent as f64 / elapsed, None);
+            },
+        )
+        .await?;
+        return Ok((remote_full, bytes, false));
+    }
+
+    let total = if meta.is_dir() { compute_local_dir_size(&src) } else { meta.len() };
+    mgr.update_progress(task_id, 0, total, 0.0, Some("ssh"));
+    let final_dest = ssh_ops::scp_upload_cancellable(target, local_path, remote_dir, &final_name, cancel_flag, child_pid).await?;
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+    mgr.update_progress(task_id, total, total, total as f64 / elapsed, None);
+    Ok((final_dest, total, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ssh_download_with_progress(
+    mgr: &Arc<TransferManager>,
+    task_id: &str,
+    target: &SshTarget,
+    remote_path: &str,
+    local_dir: &str,
+    conflict: FileConflictPolicy,
+    cancel_flag: &Arc<AtomicBool>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<(String, u64, bool)> {
+    let started_at = Instant::now();
+    let item_name = base_name(remote_path);
+    let dst_dir = expand_local_path(local_dir);
+    std::fs::create_dir_all(&dst_dir)?;
+
+    let mut existing = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dst_dir) {
+        for ent in rd.flatten() {
+            existing.insert(ent.file_name().to_string_lossy().into_owned());
+        }
+    }
+
+    // Inspect remote parent listing to check is_dir & exact file size
+    let parent_remote = {
+        let t = remote_path.trim().trim_end_matches(|c| c == '/' || c == '\\');
+        match t.rfind(|c| c == '/' || c == '\\') {
+            Some(0) => "/".to_string(),
+            Some(pos) => t[..pos].to_string(),
+            None => "~".to_string(),
+        }
+    };
+    let (_, parent_entries) = ssh_ops::sftp_list_dir(target, &parent_remote).await.unwrap_or_default();
+    let matched = parent_entries.iter().find(|e| e.name.eq_ignore_ascii_case(&item_name));
+    let is_dir = matched.map(|e| e.is_dir).unwrap_or(false);
+    let size_hint = matched.map(|e| e.size).unwrap_or(0);
+
+    let mut final_name = item_name.clone();
+    if existing.iter().any(|e| e.eq_ignore_ascii_case(&item_name)) {
+        match conflict {
+            FileConflictPolicy::Skip => {
+                return Ok((dst_dir.join(&item_name).to_string_lossy().into_owned(), 0, true));
+            }
+            FileConflictPolicy::Rename => {
+                final_name = make_non_colliding_name(&item_name, is_dir, &existing);
+            }
+            FileConflictPolicy::Overwrite => {}
+        }
+    }
+    let final_local = dst_dir.join(&final_name);
+
+    let is_win_remote = remote_path.contains('\\') || (remote_path.len() >= 2 && remote_path.as_bytes()[1] == b':');
+    if !is_dir && !is_win_remote {
+        mgr.update_progress(task_id, 0, size_hint, 0.0, Some("ssh"));
+        let bytes = ssh_ops::stream_download_single_file(
+            target,
+            remote_path,
+            &final_local,
+            false,
+            cancel_flag,
+            child_pid,
+            |recvd| {
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                mgr.update_progress(task_id, recvd, size_hint.max(recvd), recvd as f64 / elapsed, None);
+            },
+        )
+        .await?;
+        return Ok((final_local.to_string_lossy().into_owned(), bytes, false));
+    }
+
+    let local_dst = ssh_ops::scp_download_cancellable(target, remote_path, &dst_dir, &final_name, cancel_flag, child_pid).await?;
+    let total = if is_dir {
+        compute_local_dir_size(&local_dst)
+    } else {
+        std::fs::metadata(&local_dst).map(|m| m.len()).unwrap_or(size_hint)
+    };
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+    mgr.update_progress(task_id, total, size_hint.max(total), total as f64 / elapsed, None);
+    Ok((local_dst.to_string_lossy().into_owned(), total, false))
+}
+
+fn compute_local_dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(m) = ent.metadata() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_auth_token_derivation_matches_swift_spec() {
+        // Must match NodeDeckCoreTests.testPeerFileAgentProtocolParity
+        let tok = derive_auth_token("nodedeck-demo", "s3cr3t-mesh-key");
+        assert_eq!(tok.len(), 64);
+        assert!(constant_time_eq(&tok, &tok));
+        assert!(!constant_time_eq(&tok, "0000"));
+        assert_eq!(derive_auth_token("", "abc"), "");
+        assert_eq!(derive_auth_token("abc", ""), "");
+    }
+
+    #[test]
+    fn parity_conflict_non_colliding_name_matches_swift_spec() {
+        let mut set = HashSet::new();
+        set.insert("photo.png".to_string());
+        set.insert("photo (1).png".to_string());
+        set.insert("docs".to_string());
+        set.insert(".env".to_string());
+
+        assert_eq!(make_non_colliding_name("photo.png", false, &set), "photo (2).png");
+        assert_eq!(make_non_colliding_name("docs", true, &set), "docs (1)");
+        assert_eq!(make_non_colliding_name(".env", false, &set), ".env (1)");
+        assert_eq!(make_non_colliding_name("fresh.txt", false, &set), "fresh.txt");
+    }
+
+    #[test]
+    fn private_ip_filter_allows_mesh_and_rejects_public_wan() {
+        assert!(is_private_or_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_loopback_ip("10.99.0.8".parse().unwrap()));
+        assert!(is_private_or_loopback_ip("192.168.1.3".parse().unwrap()));
+        assert!(is_private_or_loopback_ip("172.16.0.5".parse().unwrap()));
+        assert!(is_private_or_loopback_ip("100.64.1.2".parse().unwrap()));
+        assert!(!is_private_or_loopback_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_private_or_loopback_ip("124.220.202.57".parse().unwrap()));
+    }
+}

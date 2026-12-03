@@ -4,6 +4,7 @@ import NodeDeckCore
 extension HostMonitor {
     func loadAccountStateFromDisk() {
         accountSession = EmbeddedEasyTierManager.loadSession()
+        configurePeerFileServerFromSession()
         if accountSession.isLoggedIn {
             Task {
                 await syncAccountState(silent: true)
@@ -16,6 +17,25 @@ extension HostMonitor {
             }
             startAccountHeartbeatLoop()
         }
+    }
+
+    func configurePeerFileServerFromSession() {
+        if let mesh = accountSession.mesh, !mesh.networkName.isEmpty, !mesh.networkSecret.isEmpty {
+            PeerFileTransferServer.shared.configure(
+                networkName: mesh.networkName,
+                networkSecret: mesh.networkSecret
+            )
+        } else {
+            PeerFileTransferServer.shared.stop()
+        }
+    }
+
+    var currentPeerFileAuthToken: String {
+        guard let mesh = accountSession.mesh else { return "" }
+        return PeerFileAgentProtocol.deriveAuthToken(
+            networkName: mesh.networkName,
+            networkSecret: mesh.networkSecret
+        )
     }
 
     func startAccountHeartbeatLoop() {
@@ -142,6 +162,7 @@ extension HostMonitor {
         let cleared = AccountSession(serverUrl: prev.serverUrl.isEmpty ? ControlPlaneClient.defaultServerURL : prev.serverUrl)
         accountSession = cleared
         accountDevices = []
+        configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(cleared)
         showFeedback(.info, AppLocalization.shared.t("已退出账号", "Signed out"))
     }
@@ -171,6 +192,7 @@ extension HostMonitor {
         )
         accountSession = session
         accountDevices = response.devices
+        configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(session)
         _ = try? EmbeddedEasyTierManager.writeRuntimeToml(for: session)
 

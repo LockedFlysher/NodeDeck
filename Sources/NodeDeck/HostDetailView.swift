@@ -413,6 +413,18 @@ struct HostDetailView: View {
             .buttonStyle(.borderedProminent)
             .tint(AppTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
+
+            if snapshot.supportsFileTransfer {
+                Button {
+                    store.openFileTransfer(for: snapshot.host)
+                } label: {
+                    Label(l10n.t("文件传输", "File Transfer"), systemImage: "arrow.left.arrow.right")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(l10n.t("通过 NodeDeck Mesh 免 SSH 直传文件", "Open Zero-SSH Mesh File Transfer window"))
+            }
         } else {
             Button {
                 store.openSSHInTerminal(for: snapshot.host)

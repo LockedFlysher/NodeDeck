@@ -151,6 +151,8 @@ pub struct HostProbeSnapshot {
     pub mesh_reachable: bool,
     #[serde(default)]
     pub ping_reachable: bool,
+    #[serde(default)]
+    pub file_agent_reachable: bool,
     pub active_address: String,
     pub route_badge: String,
     pub is_p2p: bool,
@@ -281,6 +283,8 @@ pub struct AppState {
     pub pending_app_quit: AtomicBool,
     pub on_window_show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub on_app_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub peer_server: Mutex<Option<crate::peer_fs::PeerFileServerHandle>>,
+    pub transfers: Arc<crate::peer_fs::TransferManager>,
 }
 
 impl AppState {
@@ -347,9 +351,55 @@ impl AppState {
             pending_app_quit: AtomicBool::new(false),
             on_window_show: Mutex::new(None),
             on_app_quit: Mutex::new(None),
+            peer_server: Mutex::new(None),
+            transfers: Arc::new(crate::peer_fs::TransferManager::default()),
         });
         state.save_hosts();
         Ok(state)
+    }
+
+    pub fn current_peer_auth_token(&self) -> String {
+        if let Some(ref acct) = *self.account.lock().unwrap() {
+            return crate::peer_fs::derive_auth_token(
+                &acct.mesh.network_name,
+                &acct.mesh.network_secret,
+            );
+        }
+        String::new()
+    }
+
+    pub fn start_peer_file_server(&self) {
+        let tok = self.current_peer_auth_token();
+        let mut g = self.peer_server.lock().unwrap();
+        if let Some(ref handle) = *g {
+            handle.set_auth_token(tok);
+        } else {
+            *g = Some(crate::peer_fs::PeerFileServerHandle::start(tok));
+        }
+    }
+
+    pub fn refresh_peer_file_server_auth(&self) {
+        let tok = self.current_peer_auth_token();
+        if let Some(ref handle) = *self.peer_server.lock().unwrap() {
+            handle.set_auth_token(tok);
+        }
+    }
+
+    pub fn resolved_peer_address(&self, host_id: &str) -> Option<String> {
+        if let Some(p) = self.probes.lock().unwrap().get(host_id) {
+            if !p.active_address.trim().is_empty() {
+                return Some(p.active_address.clone());
+            }
+        }
+        let hs = self.hosts.lock().unwrap();
+        let h = hs.iter().find(|x| x.id == host_id)?;
+        if !h.virtual_ip.trim().is_empty() {
+            return Some(h.virtual_ip.clone());
+        }
+        if !h.hostname.trim().is_empty() {
+            return Some(h.hostname.clone());
+        }
+        None
     }
 
     #[allow(dead_code)]
@@ -732,6 +782,7 @@ impl AppState {
         *self.account.lock().unwrap() = Some(sess.clone());
         self.save_account();
         self.save_hosts();
+        self.refresh_peer_file_server_auth();
         self.sync_local_host_certs_from_account(&sess);
         self.ensure_mesh_daemon_running();
         Ok(())
@@ -793,6 +844,7 @@ impl AppState {
         *self.account.lock().unwrap() = Some(updated.clone());
         self.save_account();
         self.save_hosts();
+        self.refresh_peer_file_server_auth();
         self.sync_local_host_certs_from_account(&updated);
         self.refresh_mesh_peers();
         Ok(())
@@ -801,6 +853,7 @@ impl AppState {
     pub fn logout(&self) {
         *self.account.lock().unwrap() = None;
         *self.mesh_peers.lock().unwrap() = Vec::new();
+        self.refresh_peer_file_server_auth();
         self.save_account();
         self.stop_mesh_daemon();
         #[cfg(not(target_os = "windows"))]
@@ -1155,6 +1208,7 @@ try {{
 }} catch {{}}
 $fwRules = @(
     @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports=@('22') }},
+    @{{ Name='NodeDeck-PeerFile-TCP'; Proto='TCP'; Ports=@('48025') }},
     @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports=@('47984','47989','48010') }},
     @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports=@('47998-48000','48010') }},
     @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010') }}
@@ -1485,6 +1539,7 @@ $out = @{{
                 ssh_reachable: false,
                 mesh_reachable: true,
                 ping_reachable: true,
+                file_agent_reachable: false,
                 active_address: host.primary_address(),
                 route_badge: "Local".to_string(),
                 is_p2p: true,
@@ -1536,6 +1591,7 @@ $out = @{{
                 ssh_reachable: false,
                 mesh_reachable,
                 ping_reachable: ping_ms.is_some(),
+                file_agent_reachable: false,
                 active_address: active_addr,
                 route_badge,
                 is_p2p,
@@ -1575,7 +1631,7 @@ $out = @{{
             let ssh_port_open = if !ssh_target.proxy_jump.is_empty() {
                 true
             } else {
-                let wait_ms = if plat_low.contains("win") { 900 } else { 1800 };
+                let wait_ms = if plat_low.contains("win") { 1500 } else { 1800 };
                 fast_tcp_probe(&ssh_target.host, ssh_target.port, wait_ms).await
             };
             if ssh_port_open {
@@ -1633,15 +1689,22 @@ $out = @{{
             Vec::new()
         };
 
-        // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer confirmed reachability
-        let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !active_addr.is_empty() {
+        let peer_auth_tok = self.current_peer_auth_token();
+        let file_agent_reachable = if !active_addr.is_empty() && !peer_auth_tok.is_empty() {
+            crate::peer_fs::peer_ping(&active_addr, &peer_auth_tok).await
+        } else {
+            false
+        };
+
+        // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability
+        let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !file_agent_reachable && !active_addr.is_empty() {
             icmp_ping_ms(&active_addr).await
         } else {
             None
         };
         let ping_reachable = ping_ms.is_some();
 
-        let online = sunshine_reachable || ssh_reachable || mesh_reachable || ping_reachable;
+        let online = sunshine_reachable || ssh_reachable || mesh_reachable || file_agent_reachable || ping_reachable;
         if online {
             last_error.clear();
         }
@@ -1656,6 +1719,7 @@ $out = @{{
             ssh_reachable,
             mesh_reachable,
             ping_reachable,
+            file_agent_reachable,
             active_address: active_addr,
             route_badge,
             is_p2p,

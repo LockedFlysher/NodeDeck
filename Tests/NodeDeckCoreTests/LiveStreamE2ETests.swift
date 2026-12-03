@@ -267,4 +267,18 @@ final class LiveStreamE2ETests: XCTestCase {
         XCTAssertTrue(snapshot.supportsSSH, "HostSnapshot.supportsSSH must be true so File Transfer & Terminal show up!")
         XCTAssertTrue(snapshot.supportsWorkspace, "HostSnapshot.supportsWorkspace must be true!")
     }
+
+    /// Real macOS <-> Windows UTF-8 clipboard sync E2E (push Chinese + emoji + multiline, pull back, assert exact match).
+    /// Enable by setting NODEDECK_LIVE_CLIP_ALIAS=<ssh-alias> (e.g. DA48 or 哈尔的移动电脑).
+    func testMacOSLiveClipboardWindowsE2E() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let alias = env["NODEDECK_LIVE_CLIP_ALIAS"], !alias.isEmpty else {
+            throw XCTSkip("Set NODEDECK_LIVE_CLIP_ALIAS=<ssh-alias> to run live Windows clipboard sync E2E.")
+        }
+        let sample = "NodeDeck 剪贴板同步测试 🚀\nLine 2: 跨端 UTF-8 100% 校验 #\(UUID().uuidString.prefix(6))"
+        try await ClipboardSyncManager.pushText(sample, to: alias)
+        let pulled = try await ClipboardSyncManager.pullText(from: alias)
+        print("[macOS-CLIP-E2E] alias=\(alias) matched=\(pulled == sample) len=\(pulled.utf8.count)")
+        XCTAssertEqual(pulled, sample, "Windows clipboard pull did not match pushed UTF-8 text on \(alias)")
+    }
 }

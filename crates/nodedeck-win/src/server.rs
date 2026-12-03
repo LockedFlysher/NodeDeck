@@ -473,6 +473,51 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true }))
         }
 
+        ("POST", "/api/transfer/start") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").to_string();
+            let direction = body["direction"].as_str().unwrap_or("upload").to_string();
+            let local_path = body["local_path"].as_str().unwrap_or("").to_string();
+            let remote_path = body["remote_path"].as_str().unwrap_or("").to_string();
+            let target_dir = body["target_dir"].as_str().unwrap_or("~").to_string();
+            let is_dir = body["is_dir"].as_bool().unwrap_or(false);
+            let size_hint = body["size"].as_u64().unwrap_or(0);
+            let conflict = crate::peer_fs::FileConflictPolicy::from_str_lossy(
+                body["conflict_policy"].as_str().unwrap_or("overwrite"),
+            );
+            let peer_host = state.resolved_peer_address(&host_id);
+            let peer_tok = state.current_peer_auth_token();
+            let ssh_target = state.resolved_ssh_target(&host_id).ok();
+            let task_id = state.transfers.start_task(
+                host_id,
+                direction,
+                local_path,
+                remote_path,
+                target_dir,
+                is_dir,
+                size_hint,
+                conflict,
+                peer_host,
+                peer_tok,
+                ssh_target,
+            );
+            Ok(json!({ "ok": true, "task_id": task_id, "tasks": state.transfers.list_tasks() }))
+        }
+
+        ("GET", "/api/transfer/tasks") => {
+            Ok(json!({ "ok": true, "tasks": state.transfers.list_tasks() }))
+        }
+
+        ("POST", "/api/transfer/cancel") => {
+            let task_id = body["task_id"].as_str().unwrap_or("");
+            let cancelled = state.transfers.cancel_task(task_id);
+            Ok(json!({ "ok": true, "cancelled": cancelled, "tasks": state.transfers.list_tasks() }))
+        }
+
+        ("POST", "/api/transfer/clear") => {
+            state.transfers.clear_finished();
+            Ok(json!({ "ok": true, "tasks": state.transfers.list_tasks() }))
+        }
+
         ("POST", "/api/transfer/upload") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let local_path = body["local_path"].as_str().unwrap_or("");
@@ -494,14 +539,28 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/sftp/list") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("~");
+            let peer_tok = state.current_peer_auth_token();
+            if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                if !peer_tok.is_empty() {
+                    if let Ok((cwd, entries)) = crate::peer_fs::peer_list_dir(&peer_ip, &peer_tok, remote_path).await {
+                        return Ok(json!({ "ok": true, "cwd": cwd, "entries": entries, "transport": "peer_agent" }));
+                    }
+                }
+            }
             let target = state.resolved_ssh_target(host_id)?;
             let (cwd, entries) = ssh_ops::sftp_list_dir(&target, remote_path).await?;
-            Ok(json!({ "ok": true, "cwd": cwd, "entries": entries }))
+            Ok(json!({ "ok": true, "cwd": cwd, "entries": entries, "transport": "ssh" }))
         }
 
         ("POST", "/api/sftp/mkdir") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("");
+            let peer_tok = state.current_peer_auth_token();
+            if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                if !peer_tok.is_empty() && crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, remote_path).await.is_ok() {
+                    return Ok(json!({ "ok": true }));
+                }
+            }
             let target = state.resolved_ssh_target(host_id)?;
             ssh_ops::sftp_mkdir(&target, remote_path).await?;
             Ok(json!({ "ok": true }))
@@ -510,6 +569,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/sftp/delete") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("");
+            let peer_tok = state.current_peer_auth_token();
+            if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                if !peer_tok.is_empty() && crate::peer_fs::peer_delete(&peer_ip, &peer_tok, remote_path).await.is_ok() {
+                    return Ok(json!({ "ok": true }));
+                }
+            }
             let target = state.resolved_ssh_target(host_id)?;
             ssh_ops::sftp_delete(&target, remote_path).await?;
             Ok(json!({ "ok": true }))
