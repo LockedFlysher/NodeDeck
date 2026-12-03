@@ -345,8 +345,32 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     }
                 }
             }
-            state.save_settings();
+            let launch_opt = body.get("launch_at_login").and_then(|v| v.as_bool());
+            let silent_opt = body.get("silent_start").and_then(|v| v.as_bool());
+            if launch_opt.is_some() || silent_opt.is_some() {
+                state.apply_startup_settings(launch_opt, silent_opt)?;
+            } else {
+                state.save_settings();
+            }
             Ok(json!({ "ok": true, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/window/show") => {
+            state.trigger_window_show();
+            Ok(json!({ "ok": true }))
+        }
+
+        ("GET", "/api/window/poll") => {
+            Ok(json!({
+                "ok": true,
+                "show": state.take_window_show(),
+                "quit": state.is_app_quit(),
+            }))
+        }
+
+        ("POST", "/api/app/quit") => {
+            state.trigger_app_quit();
+            Ok(json!({ "ok": true }))
         }
 
         ("POST", "/api/ops/terminal") => {

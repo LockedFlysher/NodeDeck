@@ -10,10 +10,48 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 CONF_DIR = Path.home() / ".config" / "nodedeck"
+
+
+def load_settings() -> dict:
+    try:
+        p = CONF_DIR / "settings.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def try_handoff_existing_instance(cli_silent: bool) -> bool:
+    port_file = CONF_DIR / "ui-port.txt"
+    try:
+        if not port_file.is_file():
+            return False
+        port = int(port_file.read_text(encoding="utf-8").strip())
+        if port <= 0:
+            return False
+        if cli_silent:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/window/poll", method="GET")
+        else:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/window/show", data=b"{}", method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+        with urllib.request.urlopen(req, timeout=0.7) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                if payload.get("ok") is True:
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def resolve_backend_bin() -> Path:
@@ -105,7 +143,23 @@ def start_backend() -> tuple[subprocess.Popen, str]:
     return proc, url
 
 
-def run_browser_fallback(proc: subprocess.Popen, url: str) -> int:
+def run_browser_fallback(proc: subprocess.Popen, url: str, start_silent: bool = False) -> int:
+    if start_silent:
+        try:
+            while proc.poll() is None:
+                try:
+                    with urllib.request.urlopen(f"{url}api/window/poll", timeout=0.6) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                        if data.get("quit"):
+                            return 0
+                        if data.get("show"):
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.35)
+        except KeyboardInterrupt:
+            return 0
+
     profile = CONF_DIR / "web-app"
     profile.mkdir(parents=True, exist_ok=True)
     for browser in ("chromium", "chromium-browser", "google-chrome", "microsoft-edge", "brave-browser"):
@@ -133,7 +187,7 @@ def run_browser_fallback(proc: subprocess.Popen, url: str) -> int:
     return 0
 
 
-def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
+def run_webkit_window(proc: subprocess.Popen, url: str, start_silent: bool = False) -> int:
     import gi
 
     gi.require_version("Gdk", "3.0")
@@ -148,7 +202,7 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
             continue
 
     if not webkit_loaded:
-        return run_browser_fallback(proc, url)
+        return run_browser_fallback(proc, url, start_silent=start_silent)
 
     from gi.repository import Gdk, GLib, Gtk, WebKit2
 
@@ -180,16 +234,8 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
         return False
 
     def _load_theme_pref() -> str:
-        try:
-            p = CONF_DIR / "settings.json"
-            if p.is_file():
-                d = json.loads(p.read_text(encoding="utf-8"))
-                t = str(d.get("theme") or "system").strip().lower()
-                if t in ("system", "light", "dark"):
-                    return t
-        except Exception:
-            pass
-        return "system"
+        t = str(load_settings().get("theme") or "system").strip().lower()
+        return t if t in ("system", "light", "dark") else "system"
 
     theme_pref = _load_theme_pref()
     initial_dark = (theme_pref == "dark") or (theme_pref == "system" and _detect_system_dark())
@@ -219,6 +265,7 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
     win.set_size_request(960, 640)
     win.set_position(Gtk.WindowPosition.CENTER)
 
+    icon_file = None
     for icon_cand in (
         APP_DIR / "nodedeck.png",
         Path("/opt/nodedeck/nodedeck.png"),
@@ -227,6 +274,7 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
         if icon_cand.is_file():
             try:
                 win.set_icon_from_file(str(icon_cand))
+                icon_file = str(icon_cand)
                 break
             except Exception:
                 pass
@@ -312,8 +360,84 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
 
     win.add(webview)
 
-    # Optional screenshot capture hook for visual verification
+    quitting = {"flag": False}
+
+    def _show_main_window():
+        try:
+            win.show_all()
+            win.deiconify()
+            win.present()
+        except Exception:
+            pass
+        return False
+
+    def _quit_app(*_args):
+        quitting["flag"] = True
+        try:
+            Gtk.main_quit()
+        except Exception:
+            pass
+        return False
+
+    # Setup native Linux system tray icon (AyatanaAppIndicator3 -> AppIndicator3 -> Gtk.StatusIcon)
+    tray_refs = []
+
+    def _build_tray_menu():
+        is_zh = str(load_settings().get("language") or "zh").lower() != "en"
+        menu = Gtk.Menu()
+        item_open = Gtk.MenuItem(label="打开 NodeDeck" if is_zh else "Open NodeDeck")
+        item_open.connect("activate", lambda _m: _show_main_window())
+        menu.append(item_open)
+        menu.append(Gtk.SeparatorMenuItem())
+        item_quit = Gtk.MenuItem(label="退出 NodeDeck" if is_zh else "Quit NodeDeck")
+        item_quit.connect("activate", lambda _m: _quit_app())
+        menu.append(item_quit)
+        menu.show_all()
+        return menu
+
+    def _init_tray():
+        for ns_name in ("AyatanaAppIndicator3", "AppIndicator3"):
+            try:
+                gi.require_version(ns_name, "0.1")
+                mod = __import__(f"gi.repository.{ns_name}", fromlist=[ns_name])
+                ind = mod.Indicator.new(
+                    "nodedeck",
+                    icon_file or "nodedeck",
+                    mod.IndicatorCategory.APPLICATION_STATUS,
+                )
+                ind.set_status(mod.IndicatorStatus.ACTIVE)
+                ind.set_title("NodeDeck")
+                menu = _build_tray_menu()
+                ind.set_menu(menu)
+                tray_refs.extend([ind, menu])
+                return
+            except Exception:
+                continue
+        try:
+            status_icon = Gtk.StatusIcon()
+            if icon_file:
+                status_icon.set_from_file(icon_file)
+            else:
+                status_icon.set_from_icon_name("nodedeck")
+            status_icon.set_tooltip_text("NodeDeck")
+            status_icon.set_visible(True)
+            status_icon.connect("activate", lambda _ic: _show_main_window())
+
+            def _on_popup(icon, button, activate_time):
+                menu = _build_tray_menu()
+                tray_refs.append(menu)
+                menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time)
+
+            status_icon.connect("popup-menu", _on_popup)
+            tray_refs.append(status_icon)
+        except Exception:
+            pass
+
     shot_path = os.environ.get("NODEDECK_SCREENSHOT", "").strip()
+    if not shot_path:
+        _init_tray()
+
+    # Optional screenshot capture hook for visual verification
     if shot_path:
         def _capture_snapshot():
             try:
@@ -326,7 +450,7 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
                         pb.savev(shot_path, "png", [], [])
             except Exception as exc:
                 print(f"Screenshot error: {exc}", file=sys.stderr)
-            Gtk.main_quit()
+            _quit_app()
             return False
 
         def _on_load_changed(_wv, load_event):
@@ -335,20 +459,66 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
 
         webview.connect("load-changed", _on_load_changed)
 
+    def _on_delete_event(_w, _event):
+        if not shot_path and not quitting["flag"] and bool(load_settings().get("silent_start", False)):
+            win.hide()
+            return True
+        return False
+
     def _on_destroy(_w):
+        quitting["flag"] = True
         Gtk.main_quit()
 
+    win.connect("delete-event", _on_delete_event)
     win.connect("destroy", _on_destroy)
-    win.show_all()
+
+    # Background single-instance & quit command poller (non-blocking)
+    def _poll_window_commands():
+        poll_url = f"{url}api/window/poll"
+        while not quitting["flag"]:
+            if proc.poll() is not None:
+                GLib.idle_add(_quit_app)
+                break
+            try:
+                with urllib.request.urlopen(poll_url, timeout=0.6) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                        if data.get("quit"):
+                            GLib.idle_add(_quit_app)
+                            break
+                        if data.get("show"):
+                            GLib.idle_add(_show_main_window)
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+    threading.Thread(target=_poll_window_commands, daemon=True).start()
+
     webview.load_uri(url)
+    if start_silent and not shot_path:
+        webview.show()
+    else:
+        win.show_all()
     Gtk.main()
     return 0
 
 
 def main() -> int:
+    cli_silent = ("--silent" in sys.argv) or ("--background" in sys.argv)
+    cli_show = "--show" in sys.argv
+    shot_path = os.environ.get("NODEDECK_SCREENSHOT", "").strip()
+
+    if not shot_path and try_handoff_existing_instance(cli_silent and not cli_show):
+        return 0
+
+    settings = load_settings()
+    start_silent = (not shot_path) and (not cli_show) and (
+        cli_silent or bool(settings.get("silent_start", False))
+    )
+
     proc, url = start_backend()
     try:
-        return run_webkit_window(proc, url)
+        return run_webkit_window(proc, url, start_silent=start_silent)
     finally:
         if proc.poll() is None:
             try:

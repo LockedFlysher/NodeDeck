@@ -11,12 +11,57 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "windows")]
+fn try_handoff_existing_instance(cli_silent: bool) -> bool {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+
+    let port_file = nodedeck_core::platform::default_platform_paths()
+        .state_dir
+        .join("ui-port.txt");
+    let Ok(raw) = std::fs::read_to_string(&port_file) else {
+        return false;
+    };
+    let Ok(port) = raw.trim().parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = if cli_silent {
+        "GET /api/window/poll HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    } else {
+        "POST /api/window/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    };
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.contains("200 OK") && (resp.contains("\"ok\":true") || resp.contains("\"ok\": true"))
+}
+
 fn main() {
     // Self-invoked OpenSSH SSH_ASKPASS responder: prints secret to stdout and exits immediately.
     if let Ok(secret) = std::env::var("NODEDECK_ASKPASS_SECRET") {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{secret}");
         let _ = out.flush();
+        return;
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    let cli_silent = args.iter().any(|a| a == "--silent" || a == "--background");
+    let cli_show = args.iter().any(|a| a == "--show");
+
+    #[cfg(target_os = "windows")]
+    if try_handoff_existing_instance(cli_silent && !cli_show) {
         return;
     }
 
@@ -34,6 +79,16 @@ fn main() {
     };
 
     state.ensure_mesh_daemon_running();
+
+    // Auto-resume local remote-desktop host if the user had enabled it before reboot/exit
+    if state.settings.lock().unwrap().auto_start_host {
+        let bg_host = Arc::clone(&state);
+        std::thread::spawn(move || {
+            if !bg_host.inspect_local_host().running {
+                let _ = bg_host.start_local_host(false);
+            }
+        });
+    }
 
     // Start localhost API server and background Mesh + Control Plane sync loop
     let port: u16 = rt.block_on(async {
@@ -63,10 +118,14 @@ fn main() {
     let _ = std::fs::write(&port_file, port.to_string());
 
     #[cfg(target_os = "windows")]
-    run_windows_webview(&url, &state);
+    {
+        let start_silent = !cli_show && (cli_silent || state.settings.lock().unwrap().silent_start);
+        run_windows_webview(&url, &state, start_silent);
+    }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = (cli_silent, cli_show);
         println!("NODEDECK_URL={url}");
         let _ = std::io::stdout().flush();
         rt.block_on(async {
@@ -96,10 +155,206 @@ fn main() {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_webview(url: &str, state: &Arc<AppState>) {
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    ShowWindow,
+    QuitApp,
+}
+
+#[cfg(target_os = "windows")]
+mod win_tray {
+    use super::UserEvent;
+    use crate::app_state::AppState;
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use tao::event_loop::EventLoopProxy;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+        TranslateMessage, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    const WM_TRAY_ICON: u32 = WM_APP + 1;
+    const CMD_OPEN: u32 = 1001;
+    const CMD_QUIT: u32 = 1002;
+
+    struct TrayCtx {
+        proxy: EventLoopProxy<UserEvent>,
+        state: Arc<AppState>,
+    }
+
+    static TRAY_CTX: OnceLock<TrayCtx> = OnceLock::new();
+    static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND) {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 32, 32, LR_SHARED);
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_ICON;
+        nid.hIcon = icon;
+        let tip = wide("NodeDeck");
+        let n = tip.len().min(nid.szTip.len());
+        nid.szTip[..n].copy_from_slice(&tip[..n]);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND) {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe extern "system" fn tray_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            add_tray_icon(hwnd);
+            return 0;
+        }
+        match msg {
+            WM_TRAY_ICON => {
+                let evt = (lparam as u32) & 0xFFFF;
+                match evt {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        if let Some(ctx) = TRAY_CTX.get() {
+                            let _ = ctx.proxy.send_event(UserEvent::ShowWindow);
+                        }
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let is_zh = TRAY_CTX
+                            .get()
+                            .map(|c| c.state.settings.lock().unwrap().language != "en")
+                            .unwrap_or(true);
+                        let lbl_open = wide(if is_zh { "打开 NodeDeck" } else { "Open NodeDeck" });
+                        let lbl_quit = wide(if is_zh { "退出 NodeDeck" } else { "Quit NodeDeck" });
+                        let hmenu = CreatePopupMenu();
+                        if !hmenu.is_null() {
+                            AppendMenuW(hmenu, MF_STRING, CMD_OPEN as usize, lbl_open.as_ptr());
+                            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                            AppendMenuW(hmenu, MF_STRING, CMD_QUIT as usize, lbl_quit.as_ptr());
+                            let mut pt = POINT { x: 0, y: 0 };
+                            GetCursorPos(&mut pt);
+                            SetForegroundWindow(hwnd);
+                            let cmd = TrackPopupMenu(
+                                hmenu,
+                                TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                                pt.x,
+                                pt.y,
+                                0,
+                                hwnd,
+                                std::ptr::null(),
+                            ) as u32;
+                            DestroyMenu(hmenu);
+                            if let Some(ctx) = TRAY_CTX.get() {
+                                if cmd == CMD_OPEN {
+                                    let _ = ctx.proxy.send_event(UserEvent::ShowWindow);
+                                } else if cmd == CMD_QUIT {
+                                    let _ = ctx.proxy.send_event(UserEvent::QuitApp);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_CLOSE => {
+                remove_tray_icon(hwnd);
+                PostQuitMessage(0);
+                0
+            }
+            WM_DESTROY => {
+                remove_tray_icon(hwnd);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn spawn(proxy: EventLoopProxy<UserEvent>, state: Arc<AppState>) {
+        let _ = TRAY_CTX.set(TrayCtx { proxy, state });
+        std::thread::spawn(|| unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("NodeDeckTrayWindowClass");
+            let tb_name = wide("TaskbarCreated");
+            TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(tb_name.as_ptr()), Ordering::Relaxed);
+
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(tray_wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+
+            let title = wide("NodeDeckTray");
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
+            add_tray_icon(hwnd);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            remove_tray_icon(hwnd);
+            TRAY_HWND.store(0, Ordering::SeqCst);
+        });
+    }
+
+    pub fn shutdown() {
+        let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::windows::WindowExtWindows;
     use tao::window::{Theme, WindowBuilder};
     use wry::WebViewBuilder;
@@ -115,10 +370,26 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
         _ => (30, 30, 30, 255),
     };
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let show_proxy = proxy.clone();
+    let quit_proxy = proxy.clone();
+    state.set_window_callbacks(
+        Box::new(move || {
+            let _ = show_proxy.send_event(UserEvent::ShowWindow);
+        }),
+        Box::new(move || {
+            let _ = quit_proxy.send_event(UserEvent::QuitApp);
+        }),
+    );
+
+    win_tray::spawn(proxy, Arc::clone(state));
+
     let window = WindowBuilder::new()
         .with_title("NodeDeck")
         .with_theme(win_theme)
+        .with_visible(!start_silent)
         .with_inner_size(LogicalSize::new(1240.0, 800.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .build(&event_loop)
@@ -156,6 +427,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
     let _webview = match webview_res {
         Ok(wv) => wv,
         Err(err) => {
+            win_tray::shutdown();
             // Graceful fallback to Edge App Mode if WebView2 fails to initialize
             let edge_profile = state.state_dir.join("edge-app");
             let _ = std::fs::create_dir_all(&edge_profile);
@@ -176,13 +448,38 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
     let state_ref = Arc::clone(state);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            state_ref.shutdown_all();
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::UserEvent(UserEvent::ShowWindow) => {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        SetForegroundWindow, ShowWindow, SW_RESTORE,
+                    };
+                    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            Event::UserEvent(UserEvent::QuitApp) => {
+                win_tray::shutdown();
+                state_ref.shutdown_all();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if state_ref.settings.lock().unwrap().silent_start {
+                    window.set_visible(false);
+                } else {
+                    win_tray::shutdown();
+                    state_ref.shutdown_all();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
         }
     });
 }

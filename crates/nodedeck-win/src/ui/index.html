@@ -523,9 +523,32 @@ select option { background: var(--select-opt-bg); color: var(--text); }
 .field input, .field select { width: 100%; }
 .form-row {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 7px 0; border-bottom: 1px solid var(--row-sep); font-size: 12.5px;
+  padding: 9px 0; border-bottom: 1px solid var(--row-sep); font-size: 12.5px;
 }
 .form-row:last-child { border-bottom: none; }
+.switch-row-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.switch-row-title { font-size: 12.5px; font-weight: 500; color: var(--text); }
+.switch-row-sub { font-size: 11px; color: var(--secondary); line-height: 1.4; }
+.nd-switch {
+  position: relative; display: inline-block; width: 34px; height: 20px; flex-shrink: 0; cursor: pointer;
+}
+.nd-switch input { opacity: 0; width: 0; height: 0; }
+.nd-switch-track {
+  position: absolute; inset: 0; border-radius: 999px;
+  background: var(--seg-bg); border: 1px solid var(--border);
+  transition: background .16s, border-color .16s;
+}
+.nd-switch-track::after {
+  content: ''; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px;
+  border-radius: 50%; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.35);
+  transition: transform .16s;
+}
+.nd-switch input:checked + .nd-switch-track {
+  background: var(--accent); border-color: var(--accent);
+}
+.nd-switch input:checked + .nd-switch-track::after {
+  transform: translateX(14px);
+}
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 </style>
@@ -596,6 +619,7 @@ select option { background: var(--select-opt-bg); color: var(--text); }
       <button class="sb-footer-btn" id="btnArch" title="技术原理与安全透明" style="color:var(--accent);"></button>
       <button class="sb-footer-btn" id="btnTheme" title="外观模式：跟随系统 / 浅色 / 深色"></button>
       <button class="sb-lang-pill" id="btnLang" title="中/EN">EN</button>
+      <button class="sb-footer-btn" id="btnSettings" title="设置、开机自启与静默启动"></button>
     </div>
   </aside>
 
@@ -641,6 +665,7 @@ const ICO = {
   memory: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 7V4M12 7V4M17 7V4M7 20v-3M12 20v-3M17 20v-3"/></svg>',
   drive: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="13" x2="22" y2="13"/><circle cx="7" cy="16" r="1" fill="currentColor"/></svg>',
   wave: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 12 6 12 9 4 15 20 18 12 22 12"/></svg>',
+  gear: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
 };
 
 // Mount static sidebar icons
@@ -653,6 +678,7 @@ document.getElementById('icoLocalHost').innerHTML = ICO.desktop;
 document.getElementById('icoChevron').innerHTML = ICO.chevronR;
 document.getElementById('icoClock').innerHTML = ICO.clock;
 document.getElementById('btnArch').innerHTML = ICO.shield;
+document.getElementById('btnSettings').innerHTML = ICO.gear;
 
 let S = null;
 let selectedHostId = null;
@@ -823,6 +849,7 @@ function routeCapsuleClass(badge) {
 function renderSidebar() {
   if (!S) return;
   document.getElementById('btnLang').textContent = lang() === 'zh' ? 'EN' : '中';
+  document.getElementById('btnSettings').title = lang() === 'zh' ? '设置、开机自启与静默启动' : 'Settings, Launch at Login & Silent Start';
   document.getElementById('searchInput').placeholder = t('searchPlaceholder');
   document.getElementById('btnSearchClear').classList.toggle('show', !!searchText);
 
@@ -2085,12 +2112,125 @@ function openArchitectureModal() {
   `);
 }
 
+function openSettingsModal() {
+  const s = S?.settings || {};
+  const isZh = lang() === 'zh';
+  const isLin = isLinuxHost();
+  const curTheme = (s.theme || 'system').toLowerCase();
+  const launchSub = isZh
+    ? (isLin ? '登录桌面时自动启动（写入 ~/.config/autostart/nodedeck.desktop）' : '登录 Windows 时自动启动（写入当前用户启动项注册表）')
+    : (isLin ? 'Start automatically on login (~/.config/autostart/nodedeck.desktop)' : 'Start automatically when signing in to Windows (HKCU Run)');
+  const silentSub = isZh
+    ? '启动时不弹出主窗口，最小化驻留系统托盘并在后台保持组网与本机被控在线；关闭窗口也会收起到托盘'
+    : 'Launch minimized to system tray without popping open the main window; closing the window hides to tray while keeping Mesh & Local Host active';
+
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? '通用设置与启动项' : 'Settings & Startup'}</span><button onclick="closeModal()">×</button></div>
+    <div class="card card-pad" style="margin-bottom:12px;">
+      <div class="form-row">
+        <div class="switch-row-meta">
+          <div class="switch-row-title">${isZh ? '开机自启动' : 'Launch at Login'}</div>
+          <div class="switch-row-sub">${launchSub}</div>
+        </div>
+        <label class="nd-switch">
+          <input type="checkbox" id="chkLaunchAtLogin" ${s.launch_at_login ? 'checked' : ''} onchange="toggleStartupSetting('launch_at_login', this.checked)" />
+          <span class="nd-switch-track"></span>
+        </label>
+      </div>
+      <div class="form-row">
+        <div class="switch-row-meta">
+          <div class="switch-row-title">${isZh ? '静默启动（驻留系统托盘）' : 'Silent Start (System Tray)'}</div>
+          <div class="switch-row-sub">${silentSub}</div>
+        </div>
+        <label class="nd-switch">
+          <input type="checkbox" id="chkSilentStart" ${s.silent_start ? 'checked' : ''} onchange="toggleStartupSetting('silent_start', this.checked)" />
+          <span class="nd-switch-track"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="card card-pad" style="margin-bottom:12px;">
+      <div class="form-row">
+        <span style="font-weight:500;">${isZh ? '外观模式' : 'Appearance'}</span>
+        <div class="seg-picker">
+          <button class="${curTheme === 'system' ? 'active' : ''}" onclick="setThemeFromModal('system')">${isZh ? '跟随系统' : 'System'}</button>
+          <button class="${curTheme === 'light' ? 'active' : ''}" onclick="setThemeFromModal('light')">${isZh ? '浅色' : 'Light'}</button>
+          <button class="${curTheme === 'dark' ? 'active' : ''}" onclick="setThemeFromModal('dark')">${isZh ? '深色' : 'Dark'}</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <span style="font-weight:500;">${isZh ? '界面语言' : 'Language'}</span>
+        <div class="seg-picker">
+          <button class="${isZh ? 'active' : ''}" onclick="setLangFromModal('zh')">简体中文</button>
+          <button class="${!isZh ? 'active' : ''}" onclick="setLangFromModal('en')">English</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-footer" style="justify-content:space-between;">
+      <button class="btn danger" onclick="quitAppNow()">${isZh ? '退出 NodeDeck' : 'Quit NodeDeck'}</button>
+      <button class="btn prominent" onclick="closeModal()">${t('close')}</button>
+    </div>
+  `);
+}
+
+async function toggleStartupSetting(key, checked) {
+  const isZh = lang() === 'zh';
+  try {
+    await api('/api/settings', { [key]: !!checked });
+    if (key === 'launch_at_login') {
+      showBanner(
+        checked
+          ? (isZh ? '已开启开机自启动' : 'Enabled Launch at Login')
+          : (isZh ? '已关闭开机自启动' : 'Disabled Launch at Login'),
+        'ok'
+      );
+    } else {
+      showBanner(
+        checked
+          ? (isZh ? '已开启静默启动（启动与关闭窗口将驻留系统托盘）' : 'Enabled Silent Start (stays in system tray)')
+          : (isZh ? '已关闭静默启动（启动时显示主窗口）' : 'Disabled Silent Start (opens main window on launch)'),
+        'ok'
+      );
+    }
+    openSettingsModal();
+  } catch (e) {
+    showBanner(e.message, 'err');
+    openSettingsModal();
+  }
+}
+
+async function setThemeFromModal(mode) {
+  try {
+    await api('/api/settings', { theme: mode });
+    applyTheme();
+    openSettingsModal();
+  } catch (e) { showBanner(e.message, 'err'); }
+}
+
+async function setLangFromModal(code) {
+  try {
+    await api('/api/settings', { language: code });
+    applyTheme();
+    renderSidebar();
+    renderMain();
+    openSettingsModal();
+  } catch (e) { showBanner(e.message, 'err'); }
+}
+
+async function quitAppNow() {
+  try {
+    await api('/api/app/quit', {});
+  } catch {}
+}
+
 // ---- Wire toolbar & boot ----
 document.getElementById('btnAccount').onclick = openAccountModal;
 document.getElementById('meshCard').onclick = openAccountModal;
 document.getElementById('btnAddHost').onclick = () => openHostEditor(null);
 document.getElementById('btnLocalHost').onclick = openLocalHostModal;
 document.getElementById('btnArch').onclick = openArchitectureModal;
+document.getElementById('btnSettings').onclick = openSettingsModal;
 document.getElementById('btnProbeAll').onclick = probeAll;
 document.getElementById('btnRefreshInterval').onclick = async () => {
   const steps = [0, 15, 30, 60, 120, 300];

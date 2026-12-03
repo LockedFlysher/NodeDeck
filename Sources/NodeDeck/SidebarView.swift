@@ -422,6 +422,13 @@ struct SidebarView: View {
                         set: { store.setLaunchAtLogin($0) }
                     )
                 )
+                Toggle(
+                    l10n.t("静默启动（驻留菜单栏）", "Silent Start (Menu Bar)"),
+                    isOn: Binding(
+                        get: { store.silentStart },
+                        set: { store.setSilentStart($0) }
+                    )
+                )
                 Divider()
                 Button(l10n.t("技术原理与安全说明…", "How It Works & Security…")) {
                     store.isShowingArchitectureGuide = true

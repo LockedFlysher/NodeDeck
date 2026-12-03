@@ -215,7 +215,7 @@ struct MenuBarPopoverView: View {
     private var footerSection: some View {
         VStack(spacing: 8) {
             HStack {
-                Label("Launch at Login", systemImage: "power.circle")
+                Label(l10n.t("开机自启动", "Launch at Login"), systemImage: "power.circle")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -231,12 +231,29 @@ struct MenuBarPopoverView: View {
                 .controlSize(.mini)
             }
 
+            HStack {
+                Label(l10n.t("静默启动（驻留菜单栏）", "Silent Start (Menu Bar)"), systemImage: "menubar.rectangle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { store.silentStart },
+                        set: { store.setSilentStart($0) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            }
+
             HStack(spacing: 8) {
                 Button {
                     onClosePopover?()
                     WindowCoordinator.shared.showMainWindow()
                 } label: {
-                    Label("Open Dashboard", systemImage: "macwindow")
+                    Label(l10n.t("打开主面板", "Open Dashboard"), systemImage: "macwindow")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -247,7 +264,7 @@ struct MenuBarPopoverView: View {
                     WindowCoordinator.shared.prepareForTermination()
                     store.shutdownAndQuit()
                 } label: {
-                    Label("Quit", systemImage: "xmark.circle")
+                    Label(l10n.t("退出", "Quit"), systemImage: "xmark.circle")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

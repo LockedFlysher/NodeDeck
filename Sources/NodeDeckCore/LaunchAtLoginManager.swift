@@ -35,8 +35,19 @@ public enum LaunchAtLoginManager {
         return (plist["RunAtLoad"] as? Bool) ?? false
     }
 
+    public static func isSilentEnabled(plistURL: URL = launchAgentPlistURL) -> Bool {
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let args = plist["ProgramArguments"] as? [String]
+        else {
+            return false
+        }
+        return args.contains("--background") || args.contains("--silent")
+    }
+
     public static func setEnabled(
         _ enabled: Bool,
+        silent: Bool = true,
         executablePath: String? = nil,
         plistURL: URL = launchAgentPlistURL
     ) throws {
@@ -46,9 +57,10 @@ public enum LaunchAtLoginManager {
             let exec = executablePath ?? resolvedExecutablePath()
             let logPath = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Logs/nodedeck-autostart.log").path
+            let programArguments = silent ? [exec, "--background"] : [exec]
             let dict: [String: Any] = [
                 "Label": agentLabel,
-                "ProgramArguments": [exec, "--background"],
+                "ProgramArguments": programArguments,
                 "RunAtLoad": true,
                 "KeepAlive": false,
                 "ProcessType": "Interactive",

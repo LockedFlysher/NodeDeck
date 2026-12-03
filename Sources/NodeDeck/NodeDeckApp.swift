@@ -12,7 +12,12 @@ final class WindowCoordinator: NSObject {
     private var preZoomFrame: NSRect?
 
     var launchedInBackground: Bool {
-        CommandLine.arguments.contains("--background")
+        if CommandLine.arguments.contains("--show") {
+            return false
+        }
+        return CommandLine.arguments.contains("--background")
+            || CommandLine.arguments.contains("--silent")
+            || UserDefaults.standard.bool(forKey: HostMonitor.silentStartKey)
     }
 
     func prepareForTermination() {

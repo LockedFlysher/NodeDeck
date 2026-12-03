@@ -13,6 +13,7 @@ use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -196,6 +197,12 @@ pub struct AppSettings {
     pub mesh_routing_mode: String, // "latency" | "quality"
     #[serde(default = "default_theme")]
     pub theme: String, // "system" | "light" | "dark"
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub silent_start: bool,
+    #[serde(default)]
+    pub auto_start_host: bool,
 }
 
 fn default_lang() -> String { "zh".into() }
@@ -210,6 +217,9 @@ impl Default for AppSettings {
             refresh_interval_secs: default_refresh(),
             mesh_routing_mode: default_routing_mode(),
             theme: default_theme(),
+            launch_at_login: false,
+            silent_start: false,
+            auto_start_host: false,
         }
     }
 }
@@ -267,6 +277,10 @@ pub struct AppState {
     pub active_stream_pid: Mutex<Option<u32>>,
     pub local_host_child: Mutex<Option<std::process::Child>>,
     pub last_stream_notice: Mutex<Option<StreamExitNotice>>,
+    pub pending_window_show: AtomicBool,
+    pub pending_app_quit: AtomicBool,
+    pub on_window_show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub on_app_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl AppState {
@@ -276,10 +290,12 @@ impl AppState {
         fs::create_dir_all(&state_dir)?;
         let identity = crypto::ensure_client_identity(&state_dir)?;
 
-        let settings: AppSettings = fs::read_to_string(state_dir.join("settings.json"))
+        let mut settings: AppSettings = fs::read_to_string(state_dir.join("settings.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Always reflect real OS autostart registration state on boot
+        settings.launch_at_login = read_os_launch_at_login();
 
         let account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
             .ok()
@@ -327,9 +343,76 @@ impl AppState {
             active_stream_pid: Mutex::new(None),
             local_host_child: Mutex::new(None),
             last_stream_notice: Mutex::new(None),
+            pending_window_show: AtomicBool::new(false),
+            pending_app_quit: AtomicBool::new(false),
+            on_window_show: Mutex::new(None),
+            on_app_quit: Mutex::new(None),
         });
         state.save_hosts();
         Ok(state)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_window_callbacks(
+        &self,
+        on_show: Box<dyn Fn() + Send + Sync>,
+        on_quit: Box<dyn Fn() + Send + Sync>,
+    ) {
+        *self.on_window_show.lock().unwrap() = Some(on_show);
+        *self.on_app_quit.lock().unwrap() = Some(on_quit);
+    }
+
+    pub fn trigger_window_show(&self) {
+        self.pending_window_show.store(true, Ordering::SeqCst);
+        if let Some(ref cb) = *self.on_window_show.lock().unwrap() {
+            cb();
+        }
+    }
+
+    pub fn take_window_show(&self) -> bool {
+        self.pending_window_show.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn trigger_app_quit(&self) {
+        self.pending_app_quit.store(true, Ordering::SeqCst);
+        if let Some(ref cb) = *self.on_app_quit.lock().unwrap() {
+            cb();
+        }
+    }
+
+    pub fn is_app_quit(&self) -> bool {
+        self.pending_app_quit.load(Ordering::SeqCst)
+    }
+
+    pub fn apply_startup_settings(
+        &self,
+        launch_at_login: Option<bool>,
+        silent_start: Option<bool>,
+    ) -> Result<()> {
+        let (target_launch, target_silent, need_os_sync) = {
+            let mut s = self.settings.lock().unwrap();
+            let mut sync = false;
+            if let Some(v) = silent_start {
+                if s.silent_start != v {
+                    s.silent_start = v;
+                    if s.launch_at_login {
+                        sync = true;
+                    }
+                }
+            }
+            if let Some(v) = launch_at_login {
+                s.launch_at_login = v;
+                sync = true;
+            }
+            (s.launch_at_login, s.silent_start, sync)
+        };
+
+        if need_os_sync {
+            let actual = apply_os_launch_at_login(target_launch, target_silent)?;
+            self.settings.lock().unwrap().launch_at_login = actual;
+        }
+        self.save_settings();
+        Ok(())
     }
 
     pub fn save_hosts(&self) {
@@ -1232,7 +1315,12 @@ $out = @{{
                     .stderr(Stdio::null())
                     .status();
                 std::thread::sleep(Duration::from_millis(700));
-                return Ok(self.inspect_local_host());
+                let st = self.inspect_local_host();
+                if st.running {
+                    self.settings.lock().unwrap().auto_start_host = true;
+                    self.save_settings();
+                }
+                return Ok(st);
             }
         }
 
@@ -1301,10 +1389,17 @@ $out = @{{
                 if log_tail.is_empty() { String::new() } else { format!(" ({log_tail})") }
             );
         }
-        Ok(self.inspect_local_host())
+        let st = self.inspect_local_host();
+        if st.running {
+            self.settings.lock().unwrap().auto_start_host = true;
+            self.save_settings();
+        }
+        Ok(st)
     }
 
     pub fn stop_local_host(&self) -> LocalHostStatus {
+        self.settings.lock().unwrap().auto_start_host = false;
+        self.save_settings();
         if let Some(mut ch) = self.local_host_child.lock().unwrap().take() {
             let _ = ch.kill();
             let _ = ch.wait();
@@ -2436,4 +2531,137 @@ fn count_synced_windows_ssh_keys() -> usize {
         }
     }
     keys.len()
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_REG_VALUE: &str = "NodeDeck";
+
+#[cfg(not(target_os = "windows"))]
+fn linux_autostart_desktop_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let tr = xdg.trim();
+        if !tr.is_empty() {
+            return Some(PathBuf::from(tr).join("autostart").join("nodedeck.desktop"));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".config").join("autostart").join("nodedeck.desktop"))
+}
+
+pub fn read_os_launch_at_login() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("reg.exe")
+            .args(["query", WINDOWS_RUN_REG_KEY, "/v", WINDOWS_RUN_REG_VALUE])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains(WINDOWS_RUN_REG_VALUE)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(path) = linux_autostart_desktop_path() else {
+            return false;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return false;
+        };
+        for line in raw.lines() {
+            let l = line.trim();
+            if l.eq_ignore_ascii_case("Hidden=true")
+                || l.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+            {
+                return false;
+            }
+        }
+        raw.lines().any(|l| l.trim().starts_with("Exec="))
+    }
+}
+
+pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if enabled {
+            let exe = std::env::current_exe().context("resolve NodeDeck.exe path")?;
+            let val = if silent {
+                format!("\"{}\" --silent", exe.display())
+            } else {
+                format!("\"{}\"", exe.display())
+            };
+            let out = std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    WINDOWS_RUN_REG_KEY,
+                    "/v",
+                    WINDOWS_RUN_REG_VALUE,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .output()
+                .context("run reg.exe add for Launch at Login")?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                bail!("注册表写入开机自启失败: {err}");
+            }
+        } else {
+            let _ = std::process::Command::new("reg.exe")
+                .args(["delete", WINDOWS_RUN_REG_KEY, "/v", WINDOWS_RUN_REG_VALUE, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .output();
+        }
+        Ok(read_os_launch_at_login())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let path = linux_autostart_desktop_path()
+            .ok_or_else(|| anyhow!("无法定位 ~/.config/autostart 目录"))?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).context("create ~/.config/autostart")?;
+            }
+            let launcher = if Path::new("/usr/local/bin/nodedeck").exists() {
+                "/usr/local/bin/nodedeck"
+            } else if Path::new("/usr/bin/nodedeck").exists() {
+                "/usr/bin/nodedeck"
+            } else {
+                "nodedeck"
+            };
+            let exec_line = if silent {
+                format!("{launcher} --silent")
+            } else {
+                launcher.to_string()
+            };
+            let content = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=NodeDeck\n\
+                 Comment=All-in-One SSH Workstation Manager, Built-in Remote Desktop Client & Host\n\
+                 Exec={exec_line}\n\
+                 Icon=nodedeck\n\
+                 Terminal=false\n\
+                 Hidden=false\n\
+                 X-GNOME-Autostart-enabled=true\n\
+                 StartupNotify=false\n"
+            );
+            fs::write(&path, content).context("write nodedeck.desktop autostart entry")?;
+        } else if path.exists() {
+            fs::remove_file(&path).context("remove nodedeck.desktop autostart entry")?;
+        }
+        Ok(read_os_launch_at_login())
+    }
 }

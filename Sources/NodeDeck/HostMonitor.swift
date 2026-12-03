@@ -44,8 +44,9 @@ final class HostMonitor: ObservableObject {
     @Published var isShowingAddMountSheet = false
     @Published var editingMountConfig: FolderMountConfig?
 
-    // Launch at Login state
+    // Launch at Login & Silent Start state
     @Published private(set) var launchAtLogin: Bool = false
+    @Published private(set) var silentStart: Bool = false
 
     // SSH Port Forwarding state
     @Published var portForwardConfigs: [SSHPortForwardConfig] = []
@@ -112,6 +113,7 @@ final class HostMonitor: ObservableObject {
     private static let streamResolutionKey = "nodedeck.streamResolution"
     private static let streamRefreshRateKey = "nodedeck.streamRefreshRate"
     static let pinnedAliasesKey = "nodedeck.pinnedAliases"
+    static let silentStartKey = "nodedeck.silentStart"
     let configURL: URL
     private let mountsURL: URL
     private var hasStarted = false
@@ -137,6 +139,11 @@ final class HostMonitor: ObservableObject {
         let storedPins = UserDefaults.standard.stringArray(forKey: Self.pinnedAliasesKey) ?? []
         self.pinnedAliases = Set(storedPins)
         self.launchAtLogin = LaunchAtLoginManager.isEnabled()
+        if UserDefaults.standard.object(forKey: Self.silentStartKey) != nil {
+            self.silentStart = UserDefaults.standard.bool(forKey: Self.silentStartKey)
+        } else {
+            self.silentStart = self.launchAtLogin && LaunchAtLoginManager.isSilentEnabled()
+        }
     }
 
     var selectedSnapshot: HostSnapshot? {
@@ -252,20 +259,46 @@ final class HostMonitor: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
-    // MARK: - Launch at Login
+    // MARK: - Launch at Login & Silent Start
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        let l10n = AppLocalization.shared
         do {
-            try LaunchAtLoginManager.setEnabled(enabled)
+            try LaunchAtLoginManager.setEnabled(enabled, silent: silentStart)
             launchAtLogin = LaunchAtLoginManager.isEnabled()
-            showFeedback(
-                .success,
-                enabled ? "Enabled Launch at Login (starts in Menu Bar)." : "Disabled Launch at Login."
-            )
+            let msg: String
+            if enabled {
+                msg = silentStart
+                    ? l10n.t("已开启开机自启动（静默常驻菜单栏）", "Enabled Launch at Login (starts silently in Menu Bar).")
+                    : l10n.t("已开启开机自启动", "Enabled Launch at Login.")
+            } else {
+                msg = l10n.t("已关闭开机自启动", "Disabled Launch at Login.")
+            }
+            showFeedback(.success, msg)
         } catch {
             launchAtLogin = LaunchAtLoginManager.isEnabled()
-            showFeedback(.error, "Launch at Login failed: \(error.localizedDescription)")
+            showFeedback(.error, l10n.t("设置开机自启动失败：\(error.localizedDescription)", "Launch at Login failed: \(error.localizedDescription)"))
         }
+    }
+
+    func setSilentStart(_ enabled: Bool) {
+        let l10n = AppLocalization.shared
+        silentStart = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.silentStartKey)
+        if launchAtLogin {
+            do {
+                try LaunchAtLoginManager.setEnabled(true, silent: enabled)
+            } catch {
+                showFeedback(.error, l10n.t("更新开机自启参数失败：\(error.localizedDescription)", "Failed to update Launch at Login mode: \(error.localizedDescription)"))
+                return
+            }
+        }
+        showFeedback(
+            .success,
+            enabled
+                ? l10n.t("已开启静默启动（启动时驻留菜单栏，不弹出主窗口）", "Enabled Silent Start (launches to Menu Bar without opening main window).")
+                : l10n.t("已关闭静默启动（启动时显示主窗口）", "Disabled Silent Start (opens main window on launch).")
+        )
     }
 
     // MARK: - Remote Desktop Targets

@@ -259,6 +259,7 @@ final class NodeDeckCoreTests: XCTestCase {
             plistURL: tempURL
         )
         XCTAssertTrue(LaunchAtLoginManager.isEnabled(plistURL: tempURL))
+        XCTAssertTrue(LaunchAtLoginManager.isSilentEnabled(plistURL: tempURL))
 
         let data = try Data(contentsOf: tempURL)
         let dict = try XCTUnwrap(
@@ -267,6 +268,23 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertEqual(
             dict["ProgramArguments"] as? [String],
             ["/Applications/NodeDeck.app/Contents/MacOS/NodeDeck", "--background"]
+        )
+
+        try LaunchAtLoginManager.setEnabled(
+            true,
+            silent: false,
+            executablePath: "/Applications/NodeDeck.app/Contents/MacOS/NodeDeck",
+            plistURL: tempURL
+        )
+        XCTAssertTrue(LaunchAtLoginManager.isEnabled(plistURL: tempURL))
+        XCTAssertFalse(LaunchAtLoginManager.isSilentEnabled(plistURL: tempURL))
+        let nonSilentData = try Data(contentsOf: tempURL)
+        let nonSilentDict = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: nonSilentData, format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(
+            nonSilentDict["ProgramArguments"] as? [String],
+            ["/Applications/NodeDeck.app/Contents/MacOS/NodeDeck"]
         )
 
         try LaunchAtLoginManager.setEnabled(false, plistURL: tempURL)
