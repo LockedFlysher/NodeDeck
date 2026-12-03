@@ -2,12 +2,15 @@ package com.nodedeck.android.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,27 +29,23 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -120,6 +119,7 @@ fun HostDetailScreen(
     val isMobile = platform == "ios" || platform == "android"
     val isWindows = platform.contains("win")
     val supportsSsh = !isSelf && !isMobile && (!isWindows || snapshot.metrics != null)
+    val supportsFiles = !isSelf && !isMobile && (supportsSsh || snapshot.fileAgentReachable)
 
     var selectedTab by remember(host.id) { mutableIntStateOf(if (isWindows && !supportsSsh) 1 else 0) }
     var showPairDialog by remember { mutableStateOf(false) }
@@ -129,59 +129,71 @@ fun HostDetailScreen(
     var accountActivateError by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background
+                ),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 title = {
-                    Column {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(host.alias, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (peerLink != null) {
-                                val badgeColor = when {
-                                    peerLink.isDirect -> NodeDeckColors.Online
-                                    peerLink.isTcpRelay -> NodeDeckColors.Offline
-                                    else -> NodeDeckColors.Warning
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = badgeColor.copy(alpha = 0.16f)
-                                ) {
-                                    Text(
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        HostPlatformAvatar(
+                            platform = platform,
+                            state = if (isSelf) HostConnectionState.ONLINE else snapshot.state,
+                            hasGpu = snapshot.metrics?.gpus?.isNotEmpty() == true,
+                            size = 34.dp
+                        )
+                        Column {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    host.alias,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (peerLink != null) {
+                                    val badgeColor = when {
+                                        peerLink.isDirect -> NodeDeckColors.Online
+                                        peerLink.isTcpRelay -> NodeDeckColors.Offline
+                                        else -> NodeDeckColors.Warning
+                                    }
+                                    BadgeChip(
                                         text = peerLink.transportBadge(),
-                                        color = badgeColor,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        containerColor = badgeColor.copy(alpha = 0.14f),
+                                        contentColor = badgeColor
                                     )
                                 }
                             }
+                            Text(
+                                text = if (supportsSsh) host.loginTarget else host.hostName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = host.loginTarget,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 },
                 actions = {
                     IconButton(onClick = { onEditHost(host) }) {
-                        Icon(Icons.Default.Edit, contentDescription = "Edit")
-                    }
-                    IconButton(onClick = { viewModel.refreshHost(host.id) }) {
-                        if (snapshot.state == HostConnectionState.CHECKING) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh")
-                        }
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "Edit",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             )
@@ -192,48 +204,44 @@ fun HostDetailScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (!supportsSsh && selectedTab == 2) {
+            if (!supportsFiles && selectedTab == 2) {
                 selectedTab = 1
             }
             if (!isSelf && !isMobile) {
-                TabRow(selectedTabIndex = selectedTab) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = {
-                            Text(
-                                text = AppLocalization.t("总览", "Overview", lang),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = {
-                            Text(
-                                text = if (supportsSsh) AppLocalization.t("远控与网络", "Remote", lang) else AppLocalization.t("远程桌面", "Remote Desktop", lang),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    )
-                    if (supportsSsh) {
-                        Tab(
-                            selected = selectedTab == 2,
-                            onClick = { selectedTab = 2 },
-                            text = {
-                                Text(
-                                    text = AppLocalization.t("终端与文件", "Files", lang),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .height(38.dp),
+                    shape = RoundedCornerShape(11.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        DetailSegmentTab(
+                            modifier = Modifier.weight(1f),
+                            label = AppLocalization.t("总览", "Overview", lang),
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 }
                         )
+                        DetailSegmentTab(
+                            modifier = Modifier.weight(1f),
+                            label = if (supportsSsh) AppLocalization.t("远控与网络", "Remote", lang) else AppLocalization.t("远程桌面", "Desktop", lang),
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 }
+                        )
+                        if (supportsFiles) {
+                            DetailSegmentTab(
+                                modifier = Modifier.weight(1f),
+                                label = if (supportsSsh) AppLocalization.t("终端与文件", "Files", lang) else AppLocalization.t("文件传输", "Files", lang),
+                                selected = selectedTab == 2,
+                                onClick = { selectedTab = 2 }
+                            )
+                        }
                     }
                 }
             }
@@ -242,9 +250,11 @@ fun HostDetailScreen(
                 0 -> OverviewTab(
                     snapshot = snapshot,
                     lang = lang,
-                    onRefresh = { viewModel.refreshHost(host.id) },
                     onEditHost = { onEditHost(host) },
-                    onOpenRemoteTab = { selectedTab = 1 }
+                    onOpenRemoteTab = { selectedTab = 1 },
+                    onOpenFiles = if (supportsFiles) {
+                        { onOpenSftp(host, snapshot.peerHomeDirectory ?: snapshot.metrics?.homeDirectory ?: "~") }
+                    } else null
                 )
                 1 -> RemoteAndNetworkTab(
                     host = host,
@@ -279,6 +289,7 @@ fun HostDetailScreen(
                 2 -> FilesAndToolsTab(
                     host = host,
                     snapshot = snapshot,
+                    supportsSsh = supportsSsh,
                     lang = lang,
                     onOpenTerminal = { onOpenTerminal(host) },
                     onOpenSftp = { path -> onOpenSftp(host, path) },
@@ -323,12 +334,42 @@ fun HostDetailScreen(
 }
 
 @Composable
+private fun DetailSegmentTab(
+    modifier: Modifier = Modifier,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+        shadowElevation = if (selected) 0.5.dp else 0.dp
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun OverviewTab(
     snapshot: HostSnapshot,
     lang: AppLanguage,
-    onRefresh: () -> Unit,
     onEditHost: () -> Unit,
-    onOpenRemoteTab: () -> Unit
+    onOpenRemoteTab: () -> Unit,
+    onOpenFiles: (() -> Unit)? = null
 ) {
     val metrics = snapshot.metrics
     LazyColumn(
@@ -344,9 +385,11 @@ private fun OverviewTab(
                 rawErr.contains("Auth cancel", ignoreCase = true) ||
                 rawErr.contains("USERAUTH", ignoreCase = true)
             item {
-                Card(
+                Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(15.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
@@ -354,12 +397,12 @@ private fun OverviewTab(
                     ) {
                         Text(
                             text = when {
-                                snapshot.state == HostConnectionState.CHECKING -> AppLocalization.t("正在探测节点与 SSH 状态…", "Probing node & SSH status…", lang)
-                                isPortRefused -> AppLocalization.t("目标电脑未激活主机 SSH（22 端口拒绝连接）", "Host SSH Not Activated (Port 22 Refused)", lang)
-                                isAuthFail -> AppLocalization.t("主机 SSH 需输入密码或同步密钥以激活性能面板", "Enter SSH Password to Activate Metrics", lang)
-                                snapshot.state == HostConnectionState.ONLINE -> AppLocalization.t("远程桌面在线 · 主机 SSH 尚未激活", "Remote Desktop Online · Host SSH Not Active", lang)
-                                snapshot.state == HostConnectionState.OFFLINE -> AppLocalization.t("节点离线或 SSH 未激活", "Node Offline or SSH Not Activated", lang)
-                                else -> AppLocalization.t("尚未激活主机 SSH 采集", "Host SSH Metrics Not Active Yet", lang)
+                                snapshot.state == HostConnectionState.CHECKING -> AppLocalization.t("正在后台静默探测节点状态…", "Probing node in background…", lang)
+                                isPortRefused -> AppLocalization.t("目标电脑未开启 SSH（22 端口未监听）", "Host SSH Not Active (Port 22 Closed)", lang)
+                                isAuthFail -> AppLocalization.t("SSH 需填写密码或密钥以展示性能面板", "Enter SSH Password/Key for Live Metrics", lang)
+                                snapshot.state == HostConnectionState.ONLINE -> AppLocalization.t("节点在线 · 远程能力就绪", "Node Online · Remote Ready", lang)
+                                snapshot.state == HostConnectionState.OFFLINE -> AppLocalization.t("节点当前离线（后台将自动重连监测）", "Node Offline (Auto-reconnecting)", lang)
+                                else -> AppLocalization.t("后台实时监测中", "Monitoring in Background", lang)
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
@@ -367,66 +410,76 @@ private fun OverviewTab(
                         Text(
                             text = when {
                                 isPortRefused -> AppLocalization.t(
-                                    "组网链路已通，但目标电脑未运行 SSH 服务（openssh-server）。请在目标电脑打开 NodeDeck，点击左侧栏「激活主机 SSH」并输入电脑管理员密码，完成后即可查看 CPU/GPU 性能面板、终端和文件。",
-                                    "Mesh is reachable, but port 22 is closed on the target PC. Open NodeDeck on that PC and click 'Activate Host SSH' (enter PC password once to install & start openssh-server), then tap Refresh.",
+                                    "组网链路已通，但目标电脑未开启 OpenSSH 服务。若已运行 NodeDeck 桌面端，可直接免 SSH 使用远程桌面与高速文件传输。",
+                                    "Mesh is reachable, but OpenSSH is not listening on port 22. Remote Desktop and Zero-SSH File Transfer remain available when NodeDeck desktop is running.",
                                     lang
                                 )
                                 isAuthFail -> AppLocalization.t(
-                                    "目标主机已开启 SSH，但需要输入该电脑的登录密码（或导入私钥）才能读取 CPU/GPU 性能指标、打开终端与 SFTP 文件。",
-                                    "SSH is reachable on this host, but requires your login password (or SSH key) to unlock live CPU/GPU metrics, terminal, and SFTP.",
+                                    "目标主机已开启 SSH，补充登录密码或私钥后即可解锁 CPU/GPU 性能监控与终端。",
+                                    "SSH is reachable on this host. Add your login password or SSH key to unlock live CPU/GPU metrics and terminal.",
                                     lang
                                 )
                                 snapshot.state == HostConnectionState.ONLINE -> AppLocalization.t(
-                                    "该设备远程桌面已就绪；如需查看 CPU/GPU 性能面板、终端和文件浏览，请点击下方「激活主机 SSH」填写登录密码。",
-                                    "Remote desktop is ready. To view live CPU/GPU metrics, terminal, and files, tap 'Activate Host SSH' below.",
+                                    "该设备已在线；可直接连接远程桌面或高速传输文件，配置 SSH 凭据后还可查看实时 CPU/GPU 指标。",
+                                    "This host is online. Stream Remote Desktop or transfer files now, or configure SSH credentials for live CPU/GPU metrics.",
                                     lang
                                 )
                                 else -> AppLocalization.t(
-                                    "查看性能面板需要目标电脑在线并开启 SSH。如尚未填写登录密码，请点击下方「激活主机 SSH」输入密码。",
-                                    "Live metrics require the target PC to be online with SSH enabled. Tap 'Activate Host SSH' to enter your SSH password.",
+                                    "后台每 12 秒自动静默检测节点状态，上线后将无感恢复在线并自动同步能力。",
+                                    "NodeDeck silently checks status in the background and restores online state automatically once reachable.",
                                     lang
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (rawErr.isNotBlank() && snapshot.state != HostConnectionState.CHECKING) {
+                        if (rawErr.isNotBlank() && snapshot.state != HostConnectionState.CHECKING && snapshot.state != HostConnectionState.ONLINE) {
                             Text(
                                 text = rawErr,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
-                        Button(
+                        if (snapshot.state == HostConnectionState.ONLINE || onOpenFiles != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (snapshot.state == HostConnectionState.ONLINE) {
+                                    Button(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onOpenRemoteTab
+                                    ) {
+                                        Icon(Icons.Default.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(AppLocalization.t("远程桌面", "Desktop", lang), maxLines = 1)
+                                    }
+                                }
+                                if (onOpenFiles != null) {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onOpenFiles
+                                    ) {
+                                        Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(AppLocalization.t("文件传输", "Files", lang), maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = onEditHost
                         ) {
                             Text(
                                 AppLocalization.t(
-                                    "激活主机 SSH（输入密码 / 配置私钥）",
-                                    "Activate Host SSH (Enter Password / Key)",
+                                    "配置 SSH 凭据（解锁性能监控 / 终端）",
+                                    "Configure SSH Credentials (Metrics / Terminal)",
                                     lang
-                                )
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (snapshot.state == HostConnectionState.ONLINE) {
-                                OutlinedButton(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = onOpenRemoteTab
-                                ) {
-                                    Text(AppLocalization.t("前往远控桌面", "Open Remote", lang))
-                                }
-                            }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = onRefresh
-                            ) {
-                                Text(AppLocalization.t("立即重试", "Retry Probe", lang))
-                            }
                         }
                     }
                 }
@@ -898,13 +951,16 @@ private fun RemoteAndNetworkTab(
 private fun FilesAndToolsTab(
     host: SSHHost,
     snapshot: HostSnapshot,
+    supportsSsh: Boolean,
     lang: AppLanguage,
     onOpenTerminal: () -> Unit,
     onOpenSftp: (String) -> Unit,
     onEditHost: () -> Unit,
     onDeleteHost: () -> Unit
 ) {
-    val home = snapshot.metrics?.homeDirectory?.ifBlank { "~" } ?: "~"
+    val home = snapshot.peerHomeDirectory?.ifBlank { null }
+        ?: snapshot.metrics?.homeDirectory?.ifBlank { null }
+        ?: "~"
     val candidateDirs = snapshot.metrics?.candidateDirectories.orEmpty()
 
     LazyColumn(
@@ -912,22 +968,41 @@ private fun FilesAndToolsTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            SectionCard(title = AppLocalization.t("交互式 SSH 终端", "Interactive SSH Terminal", lang)) {
-                Button(modifier = Modifier.fillMaxWidth(), onClick = onOpenTerminal) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(AppLocalization.t("打开 PTY 终端", "Open PTY Terminal", lang))
+        if (supportsSsh) {
+            item {
+                SectionCard(title = AppLocalization.t("交互式 SSH 终端", "Interactive SSH Terminal", lang)) {
+                    Button(modifier = Modifier.fillMaxWidth(), onClick = onOpenTerminal) {
+                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(AppLocalization.t("打开 PTY 终端", "Open PTY Terminal", lang))
+                    }
                 }
             }
         }
 
         item {
-            SectionCard(title = AppLocalization.t("SFTP 远程文件浏览", "SFTP File Browser", lang)) {
+            SectionCard(
+                title = AppLocalization.t("文件传输与浏览", "File Transfer & Browser", lang),
+                trailing = {
+                    if (snapshot.fileAgentReachable) {
+                        BadgeChip(
+                            text = AppLocalization.t("Mesh 零 SSH 直传", "Mesh Direct", lang),
+                            containerColor = NodeDeckColors.Online.copy(alpha = 0.14f),
+                            contentColor = NodeDeckColors.Online
+                        )
+                    } else {
+                        BadgeChip("SFTP", MaterialTheme.colorScheme.surfaceVariant)
+                    }
+                }
+            ) {
                 Button(modifier = Modifier.fillMaxWidth(), onClick = { onOpenSftp(home) }) {
-                    Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        if (snapshot.fileAgentReachable) Icons.Default.SwapHoriz else Icons.Default.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(Modifier.width(8.dp))
-                    Text("${AppLocalization.t("浏览主目录", "Browse Home", lang)} ($home)")
+                    Text("${AppLocalization.t("打开文件浏览器", "Open File Browser", lang)} ($home)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (candidateDirs.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
@@ -982,10 +1057,11 @@ private fun SectionCard(
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(15.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1017,7 +1093,7 @@ private fun KeyValueRow(key: String, value: String) {
 
 @Composable
 private fun MetricProgressRow(title: String, detail: String, fraction: Float, color: Color) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -1025,14 +1101,10 @@ private fun MetricProgressRow(title: String, detail: String, fraction: Float, co
             Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
             Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        LinearProgressIndicator(
-            progress = { fraction },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(7.dp)
-                .clip(RoundedCornerShape(4.dp)),
+        SmoothMetricBar(
+            fraction = fraction,
             color = color,
-            trackColor = MaterialTheme.colorScheme.surfaceVariant
+            height = 6.dp
         )
     }
 }

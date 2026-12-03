@@ -30,88 +30,99 @@ enum class AppThemeMode(val storageKey: String) {
 }
 
 object NodeDeckColors {
-    // 1:1 macOS Flagship Theme Tokens
-    val Accent = Color(0xFF148575)
-    val AccentLight = Color(0xFF1A9E8B)
-    val AccentContainerDark = Color(0xFF123D37)
-    val AccentContainerLight = Color(0xFFD2EFEA)
+    // 1:1 macOS / Windows / Linux Flagship Palette
+    val Accent = Color(0xFF0F7D6E)
+    val AccentLight = Color(0xFF1CB39D)
+    val AccentContainerDark = Color(0xFF103731)
+    val AccentContainerLight = Color(0xFFD6F2ED)
 
-    val Online = Color(0xFF299E5E)
-    val Offline = Color(0xFFC74045)
-    val Warning = Color(0xFFD6851F)
-    val GpuNvidia = Color(0xFF76B900)
-    val GpuAmd = Color(0xFFC7473D)
+    val Online = Color(0xFF22A05B)
+    val Offline = Color(0xFFD14348)
+    val Warning = Color(0xFFD98218)
+    val Cobalt = Color(0xFF3378CC)
+    val GpuNvidia = Color(0xFF6FAF08)
+    val GpuAmd = Color(0xFFC94A3E)
 
-    // Warm neutral charcoal (matches macOS/Windows/Linux Dark Mode)
-    val DarkBg = Color(0xFF1E1E1E)
-    val DarkSurface = Color(0xFF252527)
-    val DarkSurfaceVariant = Color(0xFF2C2C30)
-    val DarkOutline = Color(0xFF3A3A3F)
+    // Platform tint accents
+    val PlatformMac = Color(0xFF5E6AD2)
+    val PlatformWindows = Color(0xFF2B7CE9)
+    val PlatformLinux = Color(0xFF0F7D6E)
+    val PlatformMobile = Color(0xFFD98218)
 
-    // Crisp Apple-style Light Mode (matches macOS/Windows/Linux Light Mode)
-    val LightBg = Color(0xFFF5F5F7)
+    // Deep warm charcoal Dark Mode
+    val DarkBg = Color(0xFF131416)
+    val DarkSurface = Color(0xFF1C1E21)
+    val DarkSurfaceVariant = Color(0xFF26292E)
+    val DarkOutline = Color(0xFF31353C)
+
+    // Crisp Apple-style Light Mode
+    val LightBg = Color(0xFFF3F4F6)
     val LightSurface = Color(0xFFFFFFFF)
-    val LightSurfaceVariant = Color(0xFFEBEBEF)
-    val LightOutline = Color(0xFFD2D2D7)
+    val LightSurfaceVariant = Color(0xFFE8EAEE)
+    val LightOutline = Color(0xFFDFE2E8)
 }
 
 private val DarkColors = darkColorScheme(
     primary = NodeDeckColors.AccentLight,
-    onPrimary = Color(0xFFFFFFFF),
+    onPrimary = Color(0xFF042621),
     primaryContainer = NodeDeckColors.AccentContainerDark,
-    onPrimaryContainer = Color(0xFFC0F2EA),
-    secondary = Color(0xFF2E7ABF),
+    onPrimaryContainer = Color(0xFFC2F5EC),
+    secondary = Color(0xFF5698E8),
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = NodeDeckColors.AccentContainerDark,
-    onSecondaryContainer = Color(0xFFC0F2EA),
+    onSecondaryContainer = Color(0xFFC2F5EC),
     background = NodeDeckColors.DarkBg,
-    onBackground = Color(0xFFF2F2F4),
+    onBackground = Color(0xFFF3F4F6),
     surface = NodeDeckColors.DarkSurface,
-    onSurface = Color(0xFFF2F2F4),
+    onSurface = Color(0xFFF3F4F6),
     surfaceVariant = NodeDeckColors.DarkSurfaceVariant,
-    onSurfaceVariant = Color(0xFFA0A0A8),
+    onSurfaceVariant = Color(0xFF9CA3AF),
     outline = NodeDeckColors.DarkOutline,
-    error = Color(0xFFC73B40)
+    outlineVariant = Color(0xFF282B30),
+    error = Color(0xFFE05257)
 )
 
 private val LightColors = lightColorScheme(
     primary = NodeDeckColors.Accent,
     onPrimary = Color.White,
     primaryContainer = NodeDeckColors.AccentContainerLight,
-    onPrimaryContainer = Color(0xFF0A3630),
-    secondary = Color(0xFF2E7ABF),
+    onPrimaryContainer = Color(0xFF083831),
+    secondary = NodeDeckColors.Cobalt,
     onSecondary = Color.White,
     secondaryContainer = NodeDeckColors.AccentContainerLight,
-    onSecondaryContainer = Color(0xFF0A3630),
+    onSecondaryContainer = Color(0xFF083831),
     background = NodeDeckColors.LightBg,
-    onBackground = Color(0xFF1C1C1E),
+    onBackground = Color(0xFF141619),
     surface = NodeDeckColors.LightSurface,
-    onSurface = Color(0xFF1C1C1E),
+    onSurface = Color(0xFF141619),
     surfaceVariant = NodeDeckColors.LightSurfaceVariant,
-    onSurfaceVariant = Color(0xFF636366),
+    onSurfaceVariant = Color(0xFF5F6672),
     outline = NodeDeckColors.LightOutline,
-    error = Color(0xFFC73B40)
+    outlineVariant = Color(0xFFE6E8ED),
+    error = Color(0xFFD14348)
 )
 
 private val NodeDeckTypography = Typography(
     titleLarge = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 20.sp,
-        lineHeight = 26.sp
+        fontWeight = FontWeight.Bold,
+        fontSize = 19.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.2).sp
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp
+        fontSize = 15.5.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.1).sp
     ),
     titleSmall = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
-        lineHeight = 20.sp
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.5.sp,
+        lineHeight = 18.sp
     ),
     bodyMedium = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 20.sp
+        fontSize = 13.5.sp,
+        lineHeight = 19.sp
     ),
     bodySmall = TextStyle(
         fontSize = 12.sp,
@@ -124,8 +135,8 @@ private val NodeDeckTypography = Typography(
     ),
     labelSmall = TextStyle(
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
         fontFamily = FontFamily.Monospace
     )
 )

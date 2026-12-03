@@ -14,6 +14,7 @@ import com.nodedeck.android.core.HostConnectionState
 import com.nodedeck.android.core.HostFilter
 import com.nodedeck.android.core.HostSnapshot
 import com.nodedeck.android.core.LinuxHostProfile
+import com.nodedeck.android.core.PeerFileClient
 import com.nodedeck.android.core.PortForwardService
 import com.nodedeck.android.core.SSHAuthType
 import com.nodedeck.android.core.SSHHost
@@ -47,6 +48,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val sunshineClient = app.sunshineClient
     val hostProfileManager = app.hostProfileManager
     val controlPlaneClient = app.controlPlaneClient
+    val peerFileClient = PeerFileClient()
+
+    private val consecutiveOfflineMisses = mutableMapOf<String, Int>()
+    private val consecutiveFileAgentMisses = mutableMapOf<String, Int>()
+    private val pendingConfirmReprobes = mutableSetOf<String>()
+
+    fun currentPeerAuthToken(): String {
+        val cfg = store.loadMeshConfig()
+        return PeerFileClient.deriveAuthToken(cfg.networkName, cfg.networkSecret)
+    }
 
     private val _hosts = MutableStateFlow<List<SSHHost>>(emptyList())
     val hosts: StateFlow<List<SSHHost>> = _hosts.asStateFlow()
@@ -579,6 +590,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Fast TCP preflight on direct connections so Windows hosts without OpenSSH don't stall JSch
+        val peerAuthTok = currentPeerAuthToken()
+        val peerPing = if (peerAuthTok.isNotBlank() && probeAddr.isNotBlank()) {
+            peerFileClient.ping(probeAddr, peerAuthTok, timeoutMs = 1100)
+        } else null
+        val fileAgentReachable = peerPing != null
+        val peerHome = peerPing?.home?.takeIf { it.isNotBlank() } ?: cur.peerHomeDirectory
+
         val sshPortOpen = host.proxyJumpAlias.isNotBlank() || runCatching {
             withContext(Dispatchers.IO) {
                 java.net.Socket().use { s ->
@@ -602,6 +620,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 state = HostConnectionState.ONLINE,
                 metrics = metrics,
                 latencyMs = displayRtt,
+                fileAgentReachable = fileAgentReachable,
+                peerHomeDirectory = peerHome,
                 errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()
             )
@@ -631,21 +651,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 host = host,
                 state = HostConnectionState.ONLINE,
                 latencyMs = bestMs,
+                fileAgentReachable = fileAgentReachable,
+                peerHomeDirectory = peerHome,
                 errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()
             )
         }
 
-        // Multi-signal network reachability fallback: EasyTier Mesh peer or ICMP/TCP ping
-        val pingOk = meshPeer != null || runCatching {
+        // Multi-signal network reachability fallback: Zero-SSH File Agent, EasyTier Mesh peer, or ICMP ping
+        val pingOk = fileAgentReachable || meshPeer != null || runCatching {
             withContext(Dispatchers.IO) { java.net.InetAddress.getByName(probeAddr).isReachable(1200) }
         }.getOrDefault(false)
         if (pingOk) {
-            val meshLat = meshPeer?.latencyMs?.takeIf { it > 0.0 } ?: 1.0
+            val meshLat = meshPeer?.latencyMs?.takeIf { it > 0.0 } ?: cur.latencyMs ?: 1.0
             return cur.copy(
                 host = host,
                 state = HostConnectionState.ONLINE,
                 latencyMs = meshLat,
+                fileAgentReachable = fileAgentReachable,
+                peerHomeDirectory = peerHome,
                 errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()
             )
@@ -654,28 +678,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return cur.copy(
             host = host,
             state = HostConnectionState.OFFLINE,
-            latencyMs = displayRtt,
+            latencyMs = displayRtt.takeIf { it > 0.0 } ?: cur.latencyMs,
+            fileAgentReachable = false,
+            peerHomeDirectory = peerHome,
             errorMessage = err ?: "Offline",
             lastUpdatedMs = System.currentTimeMillis()
         )
     }
 
+    private fun commitSnapshot(hostId: String, candidate: HostSnapshot) {
+        var needsConfirmReprobe = false
+        _snapshots.update { map ->
+            val prev = map[hostId]
+            val wasOnline = prev?.state == HostConnectionState.ONLINE
+            val resolved = if (candidate.state == HostConnectionState.OFFLINE && wasOnline) {
+                val misses = (consecutiveOfflineMisses[hostId] ?: 0) + 1
+                consecutiveOfflineMisses[hostId] = misses
+                if (misses < 2) {
+                    needsConfirmReprobe = true
+                    prev!!.copy(
+                        host = candidate.host,
+                        lastUpdatedMs = candidate.lastUpdatedMs
+                    )
+                } else {
+                    consecutiveFileAgentMisses[hostId] = 0
+                    candidate.copy(metrics = candidate.metrics ?: prev?.metrics)
+                }
+            } else if (candidate.state == HostConnectionState.ONLINE) {
+                consecutiveOfflineMisses[hostId] = 0
+                val keptFileAgent = if (candidate.fileAgentReachable) {
+                    consecutiveFileAgentMisses[hostId] = 0
+                    true
+                } else if (prev?.fileAgentReachable == true) {
+                    val fMiss = (consecutiveFileAgentMisses[hostId] ?: 0) + 1
+                    consecutiveFileAgentMisses[hostId] = fMiss
+                    fMiss < 2
+                } else {
+                    false
+                }
+                candidate.copy(
+                    fileAgentReachable = keptFileAgent,
+                    metrics = candidate.metrics ?: prev?.metrics
+                )
+            } else {
+                consecutiveOfflineMisses[hostId] = 0
+                consecutiveFileAgentMisses[hostId] = 0
+                candidate
+            }
+            map + (hostId to resolved)
+        }
+        if (needsConfirmReprobe && pendingConfirmReprobes.add(hostId)) {
+            viewModelScope.launch {
+                delay(2_000L)
+                pendingConfirmReprobes.remove(hostId)
+                refreshHost(hostId)
+            }
+        }
+    }
+
     fun refreshHost(hostId: String) {
         val host = _hosts.value.firstOrNull { it.id == hostId } ?: return
         viewModelScope.launch {
+            // Never interrupt an already-known online or offline host into CHECKING ("pending").
             _snapshots.update { map ->
                 val cur = map[hostId] ?: HostSnapshot(host = host)
-                map + (hostId to cur.copy(host = host, state = HostConnectionState.CHECKING, errorMessage = null))
+                val nextState = if (cur.state == HostConnectionState.IDLE) HostConnectionState.CHECKING else cur.state
+                map + (hostId to cur.copy(host = host, state = nextState))
             }
             val current = _snapshots.value[hostId] ?: HostSnapshot(host = host)
             val updated = probeHostSnapshot(host, current)
-            _snapshots.update { map -> map + (hostId to updated) }
+            commitSnapshot(hostId, updated)
         }
     }
 
     fun refreshAllHosts() {
         val list = _hosts.value
         if (list.isEmpty()) return
+        if (_isRefreshingAll.value) return
         viewModelScope.launch {
             _isRefreshingAll.value = true
             try {
@@ -683,11 +762,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     launch {
                         _snapshots.update { map ->
                             val cur = map[host.id] ?: HostSnapshot(host = host)
-                            map + (host.id to cur.copy(host = host, state = HostConnectionState.CHECKING))
+                            val nextState = if (cur.state == HostConnectionState.IDLE) HostConnectionState.CHECKING else cur.state
+                            map + (host.id to cur.copy(host = host, state = nextState))
                         }
                         val current = _snapshots.value[host.id] ?: HostSnapshot(host = host)
                         val updated = probeHostSnapshot(host, current)
-                        _snapshots.update { map -> map + (host.id to updated) }
+                        commitSnapshot(host.id, updated)
                     }
                 }
                 jobs.forEach { it.join() }

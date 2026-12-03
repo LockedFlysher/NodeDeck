@@ -1,14 +1,17 @@
 package com.nodedeck.android
 
 import android.app.Activity
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,7 +38,7 @@ private sealed class AppScreen {
     data object Account : AppScreen()
     data class HostDetail(val hostId: String) : AppScreen()
     data class Terminal(val hostId: String, val returnToDetail: Boolean) : AppScreen()
-    data class Sftp(val hostId: String, val initialPath: String) : AppScreen()
+    data class Sftp(val hostId: String, val initialPath: String, val returnToDetail: Boolean) : AppScreen()
 }
 
 class MainActivity : ComponentActivity() {
@@ -79,6 +82,21 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.LIGHT -> false
                 AppThemeMode.DARK -> true
             }
+            LaunchedEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    }
+                )
+            }
+
             NodeDeckTheme(darkTheme = darkTheme) {
                 val hosts by viewModel.hosts.collectAsState()
                 val resolution by viewModel.streamResolution.collectAsState()
@@ -96,7 +114,7 @@ class MainActivity : ComponentActivity() {
                         is AppScreen.Account -> AppScreen.HostList
                         is AppScreen.HostDetail -> AppScreen.HostList
                         is AppScreen.Terminal -> if (s.returnToDetail) AppScreen.HostDetail(s.hostId) else AppScreen.HostList
-                        is AppScreen.Sftp -> AppScreen.HostDetail(s.hostId)
+                        is AppScreen.Sftp -> if (s.returnToDetail) AppScreen.HostDetail(s.hostId) else AppScreen.HostList
                     }
                 }
 
@@ -106,6 +124,7 @@ class MainActivity : ComponentActivity() {
                             viewModel = viewModel,
                             onSelectHost = { host -> screen = AppScreen.HostDetail(host.id) },
                             onQuickTerminal = { host -> screen = AppScreen.Terminal(host.id, returnToDetail = false) },
+                            onQuickFiles = { host -> screen = AppScreen.Sftp(host.id, "~", returnToDetail = false) },
                             onQuickStream = { host, sunshine ->
                                 startActivity(
                                     StreamActivity.createIntent(
@@ -148,7 +167,7 @@ class MainActivity : ComponentActivity() {
                             viewModel = viewModel,
                             onBack = { screen = AppScreen.HostList },
                             onOpenTerminal = { host -> screen = AppScreen.Terminal(host.id, returnToDetail = true) },
-                            onOpenSftp = { host, path -> screen = AppScreen.Sftp(host.id, path) },
+                            onOpenSftp = { host, path -> screen = AppScreen.Sftp(host.id, path, returnToDetail = true) },
                             onLaunchStream = { host, sunshine, res, rate ->
                                 startActivity(
                                     StreamActivity.createIntent(
@@ -195,7 +214,9 @@ class MainActivity : ComponentActivity() {
                                 allHosts = hosts,
                                 initialPath = s.initialPath,
                                 viewModel = viewModel,
-                                onBack = { screen = AppScreen.HostDetail(s.hostId) }
+                                onBack = {
+                                    screen = if (s.returnToDetail) AppScreen.HostDetail(s.hostId) else AppScreen.HostList
+                                }
                             )
                         }
                     }

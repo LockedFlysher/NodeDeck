@@ -1,6 +1,7 @@
 package com.nodedeck.android
 
 import com.nodedeck.android.core.ControlPlaneClient
+import com.nodedeck.android.core.PeerFileClient
 import com.nodedeck.android.core.RemoteMetricsParser
 import com.nodedeck.android.core.SshConfigParser
 import com.nodedeck.android.core.StreamQualityMath
@@ -17,7 +18,7 @@ class NodeDeckCoreTest {
 
     @Test
     fun testStreamRefreshRatesAndBitrateScaling() {
-        assertEquals(listOf(60, 120, 144, 165), StreamRefreshRate.entries.map { it.fps })
+        assertEquals(listOf(30, 60, 120, 144, 165), StreamRefreshRate.entries.map { it.fps })
         assertEquals(16500, StreamRefreshRate.HZ_165.clientRefreshRateX100)
 
         val b1080p60 = StreamQualityMath.recommendedBitrateKbps(1920, 1080, 60)
@@ -29,6 +30,15 @@ class NodeDeckCoreTest {
         assertTrue(b4k165 >= b1080p165)
         assertTrue(b4k165 <= 120_000)
         assertEquals(StreamResolutionPreset.UHD_4K, StreamResolutionPreset.fromDimensions(3840, 2160))
+    }
+
+    @Test
+    fun testPeerFileClientAuthTokenParityWithDesktop() {
+        val tok = PeerFileClient.deriveAuthToken("mesh-alpha", "s3cr3t")
+        assertEquals(64, tok.length)
+        assertEquals(tok, PeerFileClient.deriveAuthToken("  mesh-alpha ", " s3cr3t  "))
+        assertEquals("", PeerFileClient.deriveAuthToken("", "s3cr3t"))
+        assertEquals("", PeerFileClient.deriveAuthToken("mesh-alpha", ""))
     }
 
     @Test

@@ -144,6 +144,8 @@ data class HostSnapshot(
     val state: HostConnectionState = HostConnectionState.IDLE,
     val metrics: HostMetrics? = null,
     val latencyMs: Double? = null,
+    val fileAgentReachable: Boolean = false,
+    val peerHomeDirectory: String? = null,
     val errorMessage: String? = null,
     val lastUpdatedMs: Long? = null
 )

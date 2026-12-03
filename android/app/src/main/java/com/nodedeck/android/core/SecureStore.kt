@@ -97,7 +97,7 @@ class SecureStore(context: Context) {
         prefs.edit().putInt("stream_fps", rate.fps).apply()
     }
 
-    fun getRefreshIntervalSec(): Int = prefs.getInt("refresh_interval_sec", 30)
+    fun getRefreshIntervalSec(): Int = prefs.getInt("refresh_interval_sec", 12).coerceAtLeast(8)
 
     fun getTouchpadMode(): Boolean = prefs.getBoolean("stream_touchpad_mode", true)
 

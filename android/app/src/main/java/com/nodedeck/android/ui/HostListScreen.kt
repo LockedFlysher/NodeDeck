@@ -1,6 +1,10 @@
 package com.nodedeck.android.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,38 +23,41 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,9 +67,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nodedeck.android.core.AppLanguage
 import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.DisplayFormat
@@ -71,6 +84,7 @@ import com.nodedeck.android.core.HostSnapshot
 import com.nodedeck.android.core.SSHHost
 import com.nodedeck.android.core.SunshineHostConfig
 import com.nodedeck.android.mesh.MeshConnectionState
+import com.nodedeck.android.mesh.MeshPeerStatus
 import com.nodedeck.android.ui.theme.AppThemeMode
 import com.nodedeck.android.ui.theme.NodeDeckColors
 import kotlin.math.roundToInt
@@ -81,6 +95,7 @@ fun HostListScreen(
     viewModel: MainViewModel,
     onSelectHost: (SSHHost) -> Unit,
     onQuickTerminal: (SSHHost) -> Unit,
+    onQuickFiles: (SSHHost) -> Unit,
     onQuickStream: (SSHHost, SunshineHostConfig) -> Unit,
     onAddHost: () -> Unit,
     onImportSshConfig: () -> Unit,
@@ -96,7 +111,6 @@ fun HostListScreen(
     val pinnedAliases by viewModel.pinnedAliases.collectAsState()
     val filter by viewModel.filter.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
-    val isRefreshingAll by viewModel.isRefreshingAll.collectAsState()
     val feedback by viewModel.feedbackMessage.collectAsState()
     val accountSession by viewModel.accountSession.collectAsState()
     val meshSnapshot by viewModel.meshSnapshot.collectAsState()
@@ -110,6 +124,7 @@ fun HostListScreen(
     }
 
     val onlineCount = snapshots.values.count { it.state == HostConnectionState.ONLINE }
+    val gpuCount = snapshots.values.count { it.metrics?.gpus?.isNotEmpty() == true }
     val filteredHosts = remember(hosts, snapshots, pinnedAliases, filter, searchQuery) {
         hosts.filter { host ->
             val snap = snapshots[host.id]
@@ -131,102 +146,91 @@ fun HostListScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background
+                ),
                 title = {
-                    Column {
-                        Text(
-                            text = "NodeDeck",
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线", "online", lang)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                actions = {
-                    val meshOnline = meshSnapshot.state == MeshConnectionState.CONNECTED
-                    val meshConnecting = meshSnapshot.state == MeshConnectionState.CONNECTING
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (meshOnline) NodeDeckColors.Online.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.clickable(onClick = onOpenAccount)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(32.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            meshOnline -> NodeDeckColors.Online
-                                            meshConnecting -> NodeDeckColors.Warning
-                                            else -> MaterialTheme.colorScheme.outline
-                                        }
-                                    )
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Column {
                             Text(
-                                text = if (accountSession.isLoggedIn) {
-                                    accountSession.username
-                                } else {
-                                    AppLocalization.t("登录", "Sign In", lang)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (meshOnline) NodeDeckColors.Online else MaterialTheme.colorScheme.onSurface,
+                                text = "NodeDeck",
+                                style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (onlineCount > 0) NodeDeckColors.Online else MaterialTheme.colorScheme.outline)
+                                )
+                                Text(
+                                    text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线 · 实时监测", "online · live", lang)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
-                    Spacer(Modifier.width(4.dp))
-                    val badge = when (lang) {
+                },
+                actions = {
+                    val langBadge = when (lang) {
                         AppLanguage.SYSTEM -> "Auto"
                         AppLanguage.ZH_HANS -> "中"
                         AppLanguage.EN -> "EN"
                     }
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.clickable { viewModel.cycleLanguage() }
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { viewModel.cycleLanguage() }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        Box(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Default.Language,
-                                contentDescription = "Language",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(14.dp)
-                            )
                             Text(
-                                text = badge,
+                                text = langBadge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                softWrap = false
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
-                    IconButton(
-                        onClick = onCycleTheme,
-                        modifier = Modifier.size(34.dp)
-                    ) {
+                    IconButton(onClick = onCycleTheme, modifier = Modifier.size(34.dp)) {
                         Icon(
                             imageVector = when (themeMode) {
                                 AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
@@ -234,96 +238,129 @@ fun HostListScreen(
                                 AppThemeMode.DARK -> Icons.Default.DarkMode
                             },
                             contentDescription = "Appearance",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    IconButton(
-                        onClick = onOpenGuide,
-                        modifier = Modifier.size(38.dp)
-                    ) {
+                    IconButton(onClick = onOpenGuide, modifier = Modifier.size(34.dp)) {
                         Icon(
-                            Icons.Default.Security,
+                            Icons.Default.Shield,
                             contentDescription = "Architecture & Security",
-                            modifier = Modifier.size(20.dp)
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    IconButton(
-                        onClick = { viewModel.refreshAllHosts() },
-                        enabled = !isRefreshingAll,
-                        modifier = Modifier.size(38.dp)
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(end = 12.dp, start = 2.dp)
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable(onClick = onAddHost)
                     ) {
-                        if (isRefreshingAll) {
-                            CircularProgressIndicator(modifier = Modifier.size(17.dp), strokeWidth = 2.dp)
-                        } else {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = "Refresh All",
-                                modifier = Modifier.size(20.dp)
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add Host",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = onAddHost,
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "Add Host")
-            }
         }
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { viewModel.setSearchQuery(it) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                placeholder = { Text(AppLocalization.t("搜索节点别名、IP 或用户名…", "Search alias, IP, or user…", lang)) }
+            // 1. Account & Built-in Mesh Status Strip (1:1 macOS/Windows/Linux sidebar strip)
+            MeshAccountStrip(
+                loggedIn = accountSession.isLoggedIn,
+                username = accountSession.username,
+                virtualIp = accountSession.virtualIp,
+                meshState = meshSnapshot.state,
+                peerCount = meshSnapshot.peers.size,
+                lang = lang,
+                onClick = onOpenAccount
             )
 
-            Spacer(Modifier.height(8.dp))
+            // 2. Sleek Filled Search Bar
+            SleekSearchBar(
+                value = searchQuery,
+                onValueChange = { viewModel.setSearchQuery(it) },
+                placeholder = AppLocalization.t("搜索节点别名、IP 或用户名…", "Search alias, IP, or user…", lang)
+            )
 
+            // 3. Precision Segmented Filter Row + Compact Import Button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = filter == HostFilter.ALL,
-                    onClick = { viewModel.setFilter(HostFilter.ALL) },
-                    label = { Text("${AppLocalization.t("全部", "All", lang)} (${hosts.size})") }
-                )
-                FilterChip(
-                    selected = filter == HostFilter.ONLINE,
-                    onClick = { viewModel.setFilter(HostFilter.ONLINE) },
-                    label = { Text("${AppLocalization.t("在线", "Online", lang)} ($onlineCount)") }
-                )
-                FilterChip(
-                    selected = filter == HostFilter.GPU,
-                    onClick = { viewModel.setFilter(HostFilter.GPU) },
-                    label = { Text("GPU") }
-                )
-                Spacer(Modifier.weight(1f))
-                OutlinedButton(
-                    onClick = onImportSshConfig,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                 ) {
-                    Text(AppLocalization.t("导入配置", "Import", lang), style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        SegmentFilterItem(
+                            modifier = Modifier.weight(1f),
+                            label = "${AppLocalization.t("全部", "All", lang)} ${hosts.size}",
+                            selected = filter == HostFilter.ALL,
+                            onClick = { viewModel.setFilter(HostFilter.ALL) }
+                        )
+                        SegmentFilterItem(
+                            modifier = Modifier.weight(1f),
+                            label = "${AppLocalization.t("在线", "Online", lang)} $onlineCount",
+                            selected = filter == HostFilter.ONLINE,
+                            onClick = { viewModel.setFilter(HostFilter.ONLINE) }
+                        )
+                        SegmentFilterItem(
+                            modifier = Modifier.weight(1f),
+                            label = if (gpuCount > 0) "GPU $gpuCount" else "GPU",
+                            selected = filter == HostFilter.GPU,
+                            onClick = { viewModel.setFilter(HostFilter.GPU) }
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onImportSshConfig)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 11.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = AppLocalization.t("导入", "Import", lang),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-
+            // 4. Host List
             if (hosts.isEmpty()) {
                 EmptyHostsView(
                     lang = lang,
@@ -334,7 +371,7 @@ fun HostListScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 84.dp)
+                    contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
                     items(filteredHosts, key = { it.id }) { host ->
                         val snap = snapshots[host.id] ?: HostSnapshot(host = host)
@@ -342,21 +379,211 @@ fun HostListScreen(
                             it.hostAlias.equals(host.alias, ignoreCase = true) ||
                                 it.address.equals(host.hostName, ignoreCase = true)
                         }
+                        val peerLink = meshSnapshot.peers.firstOrNull {
+                            it.virtualIpv4.equals(host.hostName, ignoreCase = true) ||
+                                it.hostname.equals(host.alias, ignoreCase = true)
+                        }
+                        val isSelf = viewModel.isSelfHost(host)
+                        val platform = viewModel.resolvedPlatform(host)
+                        val isMobile = platform == "ios" || platform == "android"
+                        val isWindows = platform.contains("win")
+                        val supportsSsh = !isSelf && !isMobile && (!isWindows || snap.metrics != null)
+                        val supportsFiles = !isSelf && !isMobile && (supportsSsh || snap.fileAgentReachable)
+
                         HostCard(
                             host = host,
                             snapshot = snap,
                             sunshine = sunshine,
+                            peerLink = peerLink,
+                            platform = platform,
+                            isSelf = isSelf,
+                            supportsSsh = supportsSsh,
+                            supportsFiles = supportsFiles,
                             isPinned = pinnedAliases.contains(host.alias),
                             lang = lang,
                             onClick = { onSelectHost(host) },
                             onTogglePin = { viewModel.togglePinned(host.alias) },
-                            onRefresh = { viewModel.refreshHost(host.id) },
                             onTerminal = { onQuickTerminal(host) },
+                            onFiles = { onQuickFiles(host) },
                             onStream = sunshine?.let { cfg -> { onQuickStream(host, cfg) } }
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MeshAccountStrip(
+    loggedIn: Boolean,
+    username: String,
+    virtualIp: String,
+    meshState: MeshConnectionState,
+    peerCount: Int,
+    lang: AppLanguage,
+    onClick: () -> Unit
+) {
+    val meshOnline = meshState == MeshConnectionState.CONNECTED
+    val meshConnecting = meshState == MeshConnectionState.CONNECTING
+    val dotColor = when {
+        meshOnline -> NodeDeckColors.Online
+        meshConnecting -> NodeDeckColors.Warning
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (loggedIn) username else AppLocalization.t("登录账号 · 开启内置组网", "Sign In · Built-in Mesh", lang),
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (loggedIn && virtualIp.isNotBlank()) {
+                    Text(
+                        text = virtualIp,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (meshOnline) NodeDeckColors.Online.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = when {
+                        meshOnline -> AppLocalization.t("组网已连 · ${peerCount} 节点", "Mesh · $peerCount peers", lang)
+                        meshConnecting -> AppLocalization.t("连接中", "Connecting", lang)
+                        loggedIn -> AppLocalization.t("组网未启", "Mesh Off", lang)
+                        else -> "Local"
+                    },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (meshOnline) NodeDeckColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SleekSearchBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp),
+        shape = RoundedCornerShape(11.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(17.dp)
+            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (value.isNotEmpty()) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Clear",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { onValueChange("") }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentFilterItem(
+    modifier: Modifier = Modifier,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+        shadowElevation = if (selected) 0.5.dp else 0.dp
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -373,20 +600,28 @@ private fun EmptyHostsView(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.padding(24.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.Memory,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(56.dp)
-            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(60.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Memory,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
             Text(
-                text = AppLocalization.t("还没有添加计算节点", "No Compute Nodes Yet", lang),
+                text = AppLocalization.t("还没有计算节点", "No Compute Nodes Yet", lang),
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
                 text = AppLocalization.t(
-                    "添加 SSH 主机或直接粘贴 ~/.ssh/config，即可查看实时指标、打开终端、浏览 SFTP 并直连 Moonlight 远程桌面。",
-                    "Add an SSH host or paste ~/.ssh/config to inspect metrics, open PTY terminals, browse SFTP files, and stream remote desktops.",
+                    "登录账号自动同步所有组网设备，或手动添加 / 导入 SSH 配置即可使用远程桌面、终端与高速文件传输。",
+                    "Sign in to sync all mesh nodes automatically, or add/import SSH hosts for remote desktop, PTY terminal, and fast file transfer.",
                     lang
                 ),
                 style = MaterialTheme.typography.bodySmall,
@@ -395,13 +630,13 @@ private fun EmptyHostsView(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
                     onClick = onImportSshConfig,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp)
                 ) {
-                    Text(AppLocalization.t("粘贴 SSH Config", "Paste SSH Config", lang), maxLines = 1)
+                    Text(AppLocalization.t("粘贴 SSH Config", "Import Config", lang), maxLines = 1)
                 }
-                androidx.compose.material3.Button(
+                Button(
                     onClick = onAddHost,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
@@ -413,49 +648,140 @@ private fun EmptyHostsView(
 }
 
 @Composable
-private fun HostCard(
-    host: SSHHost,
-    snapshot: HostSnapshot,
-    sunshine: SunshineHostConfig?,
-    isPinned: Boolean,
-    lang: AppLanguage,
-    onClick: () -> Unit,
-    onTogglePin: () -> Unit,
-    onRefresh: () -> Unit,
-    onTerminal: () -> Unit,
-    onStream: (() -> Unit)?
+fun HostPlatformAvatar(
+    platform: String,
+    state: HostConnectionState,
+    hasGpu: Boolean = false,
+    size: Dp = 38.dp
 ) {
-    val dotColor = when (snapshot.state) {
+    val (icon: ImageVector, tint: Color) = when {
+        platform.contains("mac") -> Icons.Default.LaptopMac to NodeDeckColors.PlatformMac
+        platform.contains("win") -> Icons.Default.DesktopWindows to NodeDeckColors.PlatformWindows
+        platform == "ios" -> Icons.Default.PhoneIphone to NodeDeckColors.PlatformMobile
+        platform == "android" -> Icons.Default.PhoneAndroid to NodeDeckColors.PlatformMobile
+        hasGpu -> Icons.Default.Memory to NodeDeckColors.PlatformLinux
+        else -> Icons.Default.Dns to NodeDeckColors.PlatformLinux
+    }
+    val dotColor = when (state) {
         HostConnectionState.ONLINE -> NodeDeckColors.Online
         HostConnectionState.OFFLINE -> NodeDeckColors.Offline
         HostConnectionState.CHECKING -> NodeDeckColors.Warning
         HostConnectionState.IDLE -> MaterialTheme.colorScheme.outline
     }
 
-    Card(
+    Box(modifier = Modifier.size(size)) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            shape = RoundedCornerShape(10.dp),
+            color = tint.copy(alpha = 0.12f)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(size * 0.52f)
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(1.5.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+    }
+}
+
+@Composable
+private fun HostCard(
+    host: SSHHost,
+    snapshot: HostSnapshot,
+    sunshine: SunshineHostConfig?,
+    peerLink: MeshPeerStatus?,
+    platform: String,
+    isSelf: Boolean,
+    supportsSsh: Boolean,
+    supportsFiles: Boolean,
+    isPinned: Boolean,
+    lang: AppLanguage,
+    onClick: () -> Unit,
+    onTogglePin: () -> Unit,
+    onTerminal: () -> Unit,
+    onFiles: () -> Unit,
+    onStream: (() -> Unit)?
+) {
+    val isOnline = isSelf || snapshot.state == HostConnectionState.ONLINE
+    val routeLabel: String
+    val routeBg: Color
+    val routeFg: Color
+    when {
+        isSelf -> {
+            routeLabel = "Local"
+            routeBg = MaterialTheme.colorScheme.primaryContainer
+            routeFg = MaterialTheme.colorScheme.onPrimaryContainer
+        }
+        peerLink != null -> {
+            routeLabel = peerLink.transportBadge()
+            val c = when {
+                peerLink.isDirect -> NodeDeckColors.Online
+                peerLink.isTcpRelay -> NodeDeckColors.Offline
+                else -> NodeDeckColors.Warning
+            }
+            routeBg = c.copy(alpha = 0.13f)
+            routeFg = c
+        }
+        host.hostName.startsWith("10.99.") -> {
+            routeLabel = "Mesh"
+            routeBg = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+            routeFg = MaterialTheme.colorScheme.primary
+        }
+        else -> {
+            routeLabel = host.routeKind.shortBadge
+            routeBg = MaterialTheme.colorScheme.surfaceVariant
+            routeFg = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    }
+
+    val targetLine = if (isSelf || !supportsSsh) {
+        host.hostName
+    } else {
+        host.loginTarget + if (host.proxyJumpAlias.isNotBlank()) " via ${host.proxyJumpAlias}" else ""
+    }
+
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(15.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(15.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Header Row: Platform Avatar + Alias/Badges + RTT/Pin
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
+                HostPlatformAvatar(
+                    platform = platform,
+                    state = if (isSelf) HostConnectionState.ONLINE else snapshot.state,
+                    hasGpu = snapshot.metrics?.gpus?.isNotEmpty() == true
                 )
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
                             text = host.alias,
                             modifier = Modifier.weight(1f, fill = false),
@@ -463,108 +789,164 @@ private fun HostCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        BadgeChip(host.routeKind.shortBadge, MaterialTheme.colorScheme.surfaceVariant)
-                        if (sunshine != null) {
-                            BadgeChip("Remote", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                        BadgeChip(routeLabel, routeBg, routeFg)
+                        if (isSelf) {
+                            BadgeChip(
+                                AppLocalization.t("本设备", "This Device", lang),
+                                MaterialTheme.colorScheme.primaryContainer,
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            )
                         }
                     }
                     Text(
-                        text = host.loginTarget + if (host.proxyJumpAlias.isNotBlank()) " via ${host.proxyJumpAlias}" else "",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = targetLine,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                snapshot.latencyMs?.takeIf { snapshot.state == HostConnectionState.ONLINE }?.let { ms ->
-                    Text(
-                        text = DisplayFormat.latency(ms),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NodeDeckColors.Online
-                    )
-                }
-                IconButton(onClick = onTogglePin, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                        contentDescription = "Pin",
-                        tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
+                Column(horizontalAlignment = Alignment.End) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (isOnline && !isSelf && snapshot.latencyMs != null) {
+                            Text(
+                                text = DisplayFormat.latency(snapshot.latencyMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NodeDeckColors.Online,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        } else if (!isSelf && snapshot.state == HostConnectionState.OFFLINE) {
+                            Text(
+                                text = AppLocalization.t("离线", "Offline", lang),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NodeDeckColors.Offline
+                            )
+                        }
+                        IconButton(onClick = onTogglePin, modifier = Modifier.size(28.dp)) {
+                            Icon(
+                                imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = "Pin",
+                                tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
                 }
             }
 
-            // Metrics preview row
+            // Dot-free Sleek Capsule Metrics Row
             val m = snapshot.metrics
             if (m != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    MiniMetricBar(
+                    CompactMetricTile(
                         modifier = Modifier.weight(1f),
-                        label = "CPU ${m.cpuUsage.roundToInt()}%",
+                        label = "CPU",
+                        value = "${m.cpuUsage.roundToInt()}%",
                         fraction = (m.cpuUsage / 100.0).toFloat().coerceIn(0f, 1f),
                         color = MaterialTheme.colorScheme.primary
                     )
-                    MiniMetricBar(
+                    CompactMetricTile(
                         modifier = Modifier.weight(1f),
-                        label = "RAM ${(m.memoryFraction * 100).roundToInt()}%",
-                        fraction = m.memoryFraction.toFloat(),
+                        label = "RAM",
+                        value = "${(m.memoryFraction * 100).roundToInt()}%",
+                        fraction = m.memoryFraction.toFloat().coerceIn(0f, 1f),
                         color = MaterialTheme.colorScheme.secondary
                     )
                     m.gpus.firstOrNull()?.let { gpu ->
                         val gpuFrac = ((gpu.utilization ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f)
-                        MiniMetricBar(
+                        CompactMetricTile(
                             modifier = Modifier.weight(1f),
-                            label = if (gpu.isSleeping) "GPU Zzz" else "GPU ${(gpu.utilization ?: 0.0).roundToInt()}%",
+                            label = "GPU",
+                            value = if (gpu.isSleeping) "Zzz" else "${(gpu.utilization ?: 0.0).roundToInt()}%",
                             fraction = gpuFrac,
                             color = if (gpu.isAMD) NodeDeckColors.GpuAmd else NodeDeckColors.GpuNvidia
                         )
                     }
                 }
-            } else if (!snapshot.errorMessage.isNullOrBlank()) {
-                Text(
-                    text = snapshot.errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
-            // Quick Actions Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = onTerminal,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            // Sleek Compact Tonal Action Strip (No Refresh button!)
+            val hasAnyAction = onStream != null || supportsSsh || supportsFiles
+            if (!isSelf && hasAnyAction) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(AppLocalization.t("终端", "Terminal", lang), style = MaterialTheme.typography.labelMedium)
-                }
-                if (onStream != null) {
-                    androidx.compose.material3.Button(
-                        onClick = onStream,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Computer, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(AppLocalization.t("远程桌面", "Remote", lang), style = MaterialTheme.typography.labelMedium)
+                    if (onStream != null) {
+                        CompactActionPill(
+                            label = AppLocalization.t("远程桌面", "Desktop", lang),
+                            icon = Icons.Default.Computer,
+                            prominent = true,
+                            onClick = onStream
+                        )
                     }
-                }
-                Spacer(Modifier.weight(1f))
-                if (snapshot.state == HostConnectionState.CHECKING) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", modifier = Modifier.size(18.dp))
+                    if (supportsSsh) {
+                        CompactActionPill(
+                            label = AppLocalization.t("终端", "Terminal", lang),
+                            icon = Icons.Default.Terminal,
+                            prominent = false,
+                            onClick = onTerminal
+                        )
+                    }
+                    if (supportsFiles) {
+                        CompactActionPill(
+                            label = AppLocalization.t("文件", "Files", lang),
+                            icon = if (snapshot.fileAgentReachable) Icons.Default.SwapHoriz else Icons.Default.FolderOpen,
+                            prominent = false,
+                            accentHighlight = snapshot.fileAgentReachable,
+                            onClick = onFiles
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CompactActionPill(
+    label: String,
+    icon: ImageVector,
+    prominent: Boolean,
+    accentHighlight: Boolean = false,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        prominent -> MaterialTheme.colorScheme.primary
+        accentHighlight -> MaterialTheme.colorScheme.primary.copy(alpha = 0.11f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+    }
+    val fg = when {
+        prominent -> MaterialTheme.colorScheme.onPrimary
+        accentHighlight -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Surface(
+        modifier = Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(9.dp),
+        color = bg
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(imageVector = icon, contentDescription = null, tint = fg, modifier = Modifier.size(14.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (prominent) FontWeight.SemiBold else FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
@@ -583,6 +965,7 @@ fun BadgeChip(
             text = text,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
             color = contentColor,
             maxLines = 1,
             softWrap = false
@@ -591,22 +974,64 @@ fun BadgeChip(
 }
 
 @Composable
-private fun MiniMetricBar(
+fun SmoothMetricBar(
+    fraction: Float,
+    color: Color,
+    modifier: Modifier = Modifier,
+    height: Dp = 5.dp
+) {
+    val animFrac by animateFloatAsState(
+        targetValue = fraction.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 320),
+        label = "metricBar"
+    )
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        if (animFrac > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(animFrac.coerceAtLeast(0.03f))
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactMetricTile(
     modifier: Modifier = Modifier,
     label: String,
+    value: String,
     fraction: Float,
     color: Color
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-        LinearProgressIndicator(
-            progress = { fraction },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(5.dp)
-                .clip(RoundedCornerShape(3.dp)),
-            color = color,
-            trackColor = MaterialTheme.colorScheme.surfaceVariant
-        )
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Default),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
+        SmoothMetricBar(fraction = fraction, color = color, height = 4.5.dp)
     }
 }
