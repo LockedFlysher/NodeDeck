@@ -35,7 +35,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="user"
             android:theme="@style/Theme.NodeDeck.Stream"
             android:windowSoftInputMode="adjustNothing" />
 

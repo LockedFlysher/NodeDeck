@@ -3,6 +3,7 @@ package com.nodedeck.android.stream
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -35,14 +36,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -132,10 +136,15 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-enum class StreamOrientationMode(val activityOrientation: Int) {
-    LANDSCAPE(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE),
-    PORTRAIT(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT),
-    AUTO(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
+enum class StreamOrientationMode(val storageKey: String, val activityOrientation: Int) {
+    AUTO("auto", ActivityInfo.SCREEN_ORIENTATION_USER),
+    PORTRAIT("portrait", ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT),
+    LANDSCAPE("landscape", ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+
+    companion object {
+        fun fromKey(key: String?): StreamOrientationMode =
+            entries.firstOrNull { it.storageKey == key } ?: AUTO
+    }
 }
 
 private enum class SidebarTab {
@@ -251,10 +260,14 @@ class StreamActivity : ComponentActivity() {
     private var allHosts: List<SSHHost> = emptyList()
     private var launchAddress: String = ""
     private var launchHttpPort: Int = 47989
-    private val orientationModeState = mutableStateOf(StreamOrientationMode.LANDSCAPE)
+    private val orientationModeState = mutableStateOf(StreamOrientationMode.AUTO)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val uiPrefs = getSharedPreferences("nodedeck_ui_prefs", MODE_PRIVATE)
+        val savedOrientation = StreamOrientationMode.fromKey(uiPrefs.getString("stream_orientation", "auto"))
+        orientationModeState.value = savedOrientation
+        requestedOrientation = savedOrientation.activityOrientation
         configureImmersiveWindow()
 
         val app = NodeDeckApp.from(this)
@@ -294,6 +307,7 @@ class StreamActivity : ComponentActivity() {
                     orientationMode = orientationModeState.value,
                     onSelectOrientation = { mode ->
                         orientationModeState.value = mode
+                        uiPrefs.edit().putString("stream_orientation", mode.storageKey).apply()
                         requestedOrientation = mode.activityOrientation
                         hideSystemBars()
                     },
@@ -317,6 +331,11 @@ class StreamActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideSystemBars()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
@@ -336,7 +355,11 @@ class StreamActivity : ComponentActivity() {
     private fun configureImmersiveWindow() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -945,85 +968,15 @@ private fun StreamScreen(
             }
         )
 
-        // 3. Top-of-screen Transport & Telemetry HUD (always shows P2P vs UDP/TCP Relay at top; tap to expand/collapse full stats)
-        if (state is StreamConnectionState.Streaming) {
-            val rttColor = when {
-                stats.networkRttMs <= 35 -> NodeDeckColors.Online
-                stats.networkRttMs <= 80 -> NodeDeckColors.Warning
-                else -> NodeDeckColors.Offline
-            }
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp, start = 14.dp, end = 14.dp)
-                    .border(
-                        width = 1.dp,
-                        color = routeBadgeColor.copy(alpha = if (peerLink != null && !peerLink.isDirect) 0.65f else 0.35f),
-                        shape = RoundedCornerShape(999.dp)
-                    )
-                    .clickable { session.setShowHud(!showHud) },
-                shape = RoundedCornerShape(999.dp),
-                color = Color(0xBB0D1218)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(routeBadgeColor)
-                    )
-                    Text(
-                        text = routeBadgeText,
-                        color = routeBadgeColor,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    if (showHud) {
-                        Text(
-                            text = "${stats.fps}/${targetFps} FPS",
-                            color = NodeDeckColors.Online,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = String.format("%.1f Mbps", stats.bitrateMbps),
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Text(
-                            text = "${stats.resolution} · ${stats.codec.substringBefore(" ")}",
-                            color = Color(0xFFB8C7D4),
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    } else {
-                        Text(
-                            text = String.format("%.1f Mbps", stats.bitrateMbps),
-                            color = Color(0xFFD6E2EC),
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                    Text(
-                        text = "RTT ${stats.networkRttMs}ms",
-                        color = rttColor,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
-        // 4. Floating Zoom Indicator & 1-Tap Reset Pill
+        // 3. Floating Zoom Indicator & 1-Tap Reset Pill (forehead stays 100% clean during normal streaming)
         AnimatedVisibility(
             visible = state is StreamConnectionState.Streaming && (viewport.zoomScale > 1.02f || viewport.isPinching),
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(200)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 12.dp)
+                .displayCutoutPadding()
+                .padding(top = 10.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -1278,7 +1231,8 @@ private fun StreamScreen(
             ) {
                 Surface(
                     modifier = Modifier
-                        .width(356.dp)
+                        .fillMaxWidth(0.86f)
+                        .widthIn(max = 348.dp)
                         .fillMaxHeight()
                         .animateEnterExit(
                             enter = slideInHorizontally(tween(220)) { it },
@@ -1289,8 +1243,13 @@ private fun StreamScreen(
                     color = Color(0xF5111821),
                     tonalElevation = 12.dp
                 ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        // A. Compact Top Header (Host + Live Telemetry + HUD + Close)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .displayCutoutPadding()
+                            .navigationBarsPadding()
+                    ) {
+                        // A. Compact Top Header (Host + Live Telemetry + Close)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1328,17 +1287,6 @@ private fun StreamScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFF9EB3C2),
                                     maxLines = 1
-                                )
-                            }
-                            IconButton(
-                                onClick = { session.setShowHud(!showHud) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Speed,
-                                    contentDescription = "HUD",
-                                    tint = if (showHud) NodeDeckColors.AccentLight else Color(0xFF7D92A4),
-                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                             IconButton(
@@ -1478,12 +1426,16 @@ private fun StreamScreen(
                                                 }
                                             )
                                         } else {
+                                            val isCurrentlyPortrait = screenH > screenW
                                             ControlTileButton(
                                                 modifier = Modifier.weight(1f),
-                                                icon = Icons.Default.Speed,
-                                                label = AppLocalization.t("性能浮窗", "HUD", lang),
-                                                active = showHud,
-                                                onClick = { session.setShowHud(!showHud) }
+                                                icon = Icons.Default.ScreenRotation,
+                                                label = if (isCurrentlyPortrait) AppLocalization.t("切换横屏", "Landscape", lang) else AppLocalization.t("切换竖屏", "Portrait", lang),
+                                                active = orientationMode != StreamOrientationMode.AUTO,
+                                                onClick = {
+                                                    val next = if (isCurrentlyPortrait) StreamOrientationMode.LANDSCAPE else StreamOrientationMode.PORTRAIT
+                                                    onSelectOrientation(next)
+                                                }
                                             )
                                             ControlTileButton(
                                                 modifier = Modifier.weight(1f),
