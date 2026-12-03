@@ -2059,8 +2059,9 @@ $out = @{{
             *self.active_stream_pid.lock().unwrap() = Some(pid);
 
             let mut decoded_first_frame = false;
+            let mut decoder_initialized = false;
             let mut exited_early: Option<std::process::ExitStatus> = None;
-            let deadline = std::time::Instant::now() + Duration::from_millis(5500);
+            let deadline = std::time::Instant::now() + Duration::from_millis(8500);
             while std::time::Instant::now() < deadline {
                 if let Ok(Some(status)) = child.try_wait() {
                     exited_early = Some(status);
@@ -2071,11 +2072,17 @@ $out = @{{
                         decoded_first_frame = true;
                         break;
                     }
+                    if log_txt.contains("Enabled ") && log_txt.contains("decoder") {
+                        decoder_initialized = true;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
 
-            if decoded_first_frame {
+            // Never SIGKILL a live, healthy nodedeck-stream whose decoder initialized cleanly
+            // (protects against slower WAN/VideoToolbox startup or older nodedeck-stream builds);
+            // nodedeck-stream runs its own internal 12s zero-frame + IDR-recovery watchdog.
+            if decoded_first_frame || (exited_early.is_none() && decoder_initialized) {
                 verified_child = Some((child, pid));
                 break;
             }

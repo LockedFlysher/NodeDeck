@@ -62,6 +62,7 @@ static uint8_t *g_decode_buf = NULL;
 static size_t g_decode_buf_cap = 0;
 static bool g_has_new_frame = false;
 static bool g_has_submitted_idr = false;
+static int g_hw_consecutive_errors = 0;
 
 /* Live telemetry (updated under g_frame_mutex or on decode thread) */
 static uint32_t g_stat_frames = 0;
@@ -1062,7 +1063,38 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
     g_video_w = width;
     g_video_h = height;
     g_has_submitted_idr = false;
+    g_hw_consecutive_errors = 0;
     return 0;
+}
+
+static bool fallback_decoder_to_software(void) {
+    if (!g_codec || !g_codec_ctx) return false;
+    int w = g_video_w > 0 ? g_video_w : g_codec_ctx->width;
+    int h = g_video_h > 0 ? g_video_h : g_codec_ctx->height;
+    fprintf(stderr, "[nodedeck-stream] HW decoder (%s) failed repeatedly, falling back to SW\n", g_decoder_backend);
+    fflush(stderr);
+    avcodec_free_context(&g_codec_ctx);
+    if (g_hw_device_ctx) {
+        av_buffer_unref(&g_hw_device_ctx);
+    }
+    g_hw_pix_fmt = AV_PIX_FMT_NONE;
+    g_hw_consecutive_errors = 0;
+    snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
+    g_codec_ctx = avcodec_alloc_context3(g_codec);
+    if (!g_codec_ctx) return false;
+    g_codec_ctx->width = w;
+    g_codec_ctx->height = h;
+    g_codec_ctx->thread_count = 4;
+    g_codec_ctx->thread_type = FF_THREAD_SLICE;
+    g_codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    g_codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    if (avcodec_open2(g_codec_ctx, g_codec, NULL) < 0) {
+        avcodec_free_context(&g_codec_ctx);
+        return false;
+    }
+    g_has_submitted_idr = false;
+    g_hud_dirty = true;
+    return true;
 }
 
 static void video_cleanup(void) {
@@ -1112,6 +1144,13 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
     g_avpkt->size = (int)offset;
 
     if (avcodec_send_packet(g_codec_ctx, g_avpkt) < 0) {
+        if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+            g_hw_consecutive_errors++;
+            if (g_hw_consecutive_errors >= 6 && fallback_decoder_to_software()) {
+                return DR_NEED_IDR;
+            }
+        }
+        avcodec_flush_buffers(g_codec_ctx);
         g_has_submitted_idr = false;
         return DR_NEED_IDR;
     }
@@ -1121,10 +1160,15 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
         if (g_hw_pix_fmt != AV_PIX_FMT_NONE && g_avframe->format == g_hw_pix_fmt) {
             av_frame_unref(g_sw_frame);
             if (av_hwframe_transfer_data(g_sw_frame, g_avframe, 0) < 0) {
+                g_hw_consecutive_errors++;
+                if (g_hw_consecutive_errors >= 6 && fallback_decoder_to_software()) {
+                    return DR_NEED_IDR;
+                }
                 continue;
             }
             src = g_sw_frame;
         }
+        g_hw_consecutive_errors = 0;
 
         SDL_LockMutex(g_frame_mutex);
         g_stat_frames++;
@@ -1711,6 +1755,7 @@ int main(int argc, char **argv) {
 
     Uint32 last_stats_tick = SDL_GetTicks();
     int zero_frame_secs = 0;
+    int active_stall_secs = 0;
 
     while (g_running) {
         SDL_Event ev;
@@ -1919,7 +1964,12 @@ int main(int argc, char **argv) {
 
             if (g_total_decoded_frames == 0) {
                 zero_frame_secs++;
-                if (zero_frame_secs >= 8) {
+                if (zero_frame_secs == 3 || zero_frame_secs == 6 || zero_frame_secs == 9) {
+                    fprintf(stderr, "[nodedeck-stream] No initial frame after %ds, requesting IDR keyframe\n", zero_frame_secs);
+                    fflush(stderr);
+                    LiRequestIdrFrame();
+                }
+                if (zero_frame_secs >= 12) {
                     fprintf(stderr, "[nodedeck-stream] ERROR: No video frames received for %ds (UDP 47998 blocked or host session terminated)\n", zero_frame_secs);
                     fflush(stderr);
                     g_remote_terminated = true;
@@ -1928,6 +1978,16 @@ int main(int argc, char **argv) {
                 }
             } else {
                 zero_frame_secs = 0;
+                if (frames == 0) {
+                    active_stall_secs++;
+                    if (active_stall_secs == 2 || active_stall_secs == 5 || active_stall_secs == 9) {
+                        fprintf(stderr, "[nodedeck-stream] Video stall detected (%ds), requesting IDR keyframe\n", active_stall_secs);
+                        fflush(stderr);
+                        LiRequestIdrFrame();
+                    }
+                } else {
+                    active_stall_secs = 0;
+                }
             }
 
             if (g_show_stats_title) {
