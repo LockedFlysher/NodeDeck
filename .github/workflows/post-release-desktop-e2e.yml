@@ -64,11 +64,14 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64 pkg-config libssl-dev
           rustup target add x86_64-pc-windows-gnu
 
-      - name: Run nodedeck-core & nodedeck-win unit tests (Linux)
+      - name: Run nodedeck-core, Linux desktop engine & server isolation tests
         run: |
           cargo test --manifest-path crates/nodedeck-core/Cargo.toml
           cargo check --manifest-path crates/nodedeck-win/Cargo.toml
+          python3 server/test_isolation.py
 
       - name: Cross-check Windows x86_64 desktop engine
         run: |
+          mkdir -p .build/win-deps/x86_64/include
+          ln -sfn /usr/include/openssl .build/win-deps/x86_64/include/openssl
           cargo check --manifest-path crates/nodedeck-win/Cargo.toml --target x86_64-pc-windows-gnu

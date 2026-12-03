@@ -307,20 +307,24 @@ run_release_audit() {
 
   local out
   if out=$(python3 - "$REPO" "$tag" "$ROOT/artifacts" <<'PY'
-import hashlib, json, os, subprocess, sys, urllib.request
+import hashlib, json, os, subprocess, sys
 
 repo, tag, art_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-hdrs = {"Accept": "application/vnd.github+json", "User-Agent": "NodeDeck-PostRelease-E2E"}
+cfg_lines = ['header = "Accept: application/vnd.github+json"', 'header = "User-Agent: NodeDeck-PostRelease-E2E"']
 try:
     cred = subprocess.check_output(["git", "credential", "fill"], input=b"protocol=https\nhost=github.com\n\n", stderr=subprocess.DEVNULL).decode()
     for ln in cred.splitlines():
         if ln.startswith("password="):
-            hdrs["Authorization"] = "Bearer " + ln.split("=", 1)[1].strip()
+            cfg_lines.append('header = "Authorization: Bearer ' + ln.split("=", 1)[1].strip() + '"')
 except Exception:
     pass
 
-req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs)
-rel = json.loads(urllib.request.urlopen(req, timeout=20).read())
+raw = subprocess.check_output(
+    ["curl", "-sS", "-f", "--retry", "4", "--retry-all-errors", "--retry-delay", "2", "-K", "-", f"https://api.github.com/repos/{repo}/releases/tags/{tag}"],
+    input=("\n".join(cfg_lines) + "\n").encode(),
+    timeout=30,
+).decode()
+rel = json.loads(raw)
 assets = {a["name"]: a["size"] for a in rel.get("assets", [])}
 ver = tag.lstrip("v")
 
