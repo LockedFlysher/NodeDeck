@@ -49,8 +49,8 @@ while [[ $# -gt 0 ]]; do
     --all)
       RUN_MACOS=1
       WIN_HOSTS+=("DA48")
-      LINUX_SPECS+=("5090:~/nodedeck-build/artifacts/nodedeck_2.3.6_amd64.deb")
-      RELEASE_TAG="${RELEASE_TAG:-v2.3.6}"
+      LINUX_SPECS+=("5090:~/nodedeck-build/artifacts/nodedeck_2.3.7_amd64.deb")
+      RELEASE_TAG="${RELEASE_TAG:-v2.3.7}"
       shift
       ;;
     -h|--help)
@@ -257,7 +257,7 @@ run_linux_e2e() {
   local lhost="${spec%%:*}"
   local deb_path="${spec#*:}"
   if [[ "$deb_path" == "$lhost" ]]; then
-    deb_path="~/nodedeck_2.3.6_amd64.deb"
+    deb_path="~/nodedeck_2.3.7_amd64.deb"
   fi
   echo ""
   echo "=================================================================="

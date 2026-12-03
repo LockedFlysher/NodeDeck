@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to verify (e.g. v2.3.6)"
+        description: "Release tag to verify (e.g. v2.3.7)"
         required: true
-        default: "v2.3.6"
+        default: "v2.3.7"
 
 jobs:
   release-assets-and-desktop-unit-gate:
