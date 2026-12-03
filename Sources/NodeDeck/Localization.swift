@@ -21,10 +21,44 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    @MainActor
+    var menuTitle: String {
+        switch self {
+        case .system: return AppLocalization.shared.t("跟随系统", "System")
+        case .light: return AppLocalization.shared.t("浅色模式", "Light")
+        case .dark: return AppLocalization.shared.t("深色模式", "Dark")
+        }
+    }
+}
+
 @MainActor
 final class AppLocalization: ObservableObject {
     static let shared = AppLocalization()
     private static let storageKey = "nodedeck.language"
+    private static let appearanceKey = "nodedeck.appearance"
 
     @Published var language: AppLanguage {
         didSet {
@@ -32,9 +66,25 @@ final class AppLocalization: ObservableObject {
         }
     }
 
+    @Published var appearance: AppAppearance {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
+        }
+    }
+
     private init() {
         let saved = UserDefaults.standard.string(forKey: Self.storageKey) ?? AppLanguage.system.rawValue
         self.language = AppLanguage(rawValue: saved) ?? .system
+        let savedApp = UserDefaults.standard.string(forKey: Self.appearanceKey) ?? AppAppearance.system.rawValue
+        self.appearance = AppAppearance(rawValue: savedApp) ?? .system
+    }
+
+    func cycleAppearance() {
+        switch appearance {
+        case .system: appearance = .light
+        case .light: appearance = .dark
+        case .dark: appearance = .system
+        }
     }
 
     var isChinese: Bool {

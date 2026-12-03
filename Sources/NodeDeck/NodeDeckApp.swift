@@ -216,6 +216,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct NodeDeckApp: App {
     @NSApplicationDelegateAdaptor(NodeDeckAppDelegate.self) private var appDelegate
+    @ObservedObject private var l10n = AppLocalization.shared
 
     private var store: HostMonitor {
         appDelegate.store
@@ -225,6 +226,7 @@ struct NodeDeckApp: App {
         Window("NodeDeck", id: "main") {
             ContentView()
                 .environmentObject(store)
+                .preferredColorScheme(l10n.appearance.colorScheme)
                 .background(MainWindowAccessor())
                 .frame(minWidth: 740, minHeight: 520)
                 .onAppear {

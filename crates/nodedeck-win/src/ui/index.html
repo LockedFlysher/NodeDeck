@@ -45,7 +45,74 @@
   --radius-ctl: 7px;
   --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Ubuntu", "Cantarell", -apple-system, BlinkMacSystemFont, sans-serif;
   --mono: "Cascadia Code", "SF Mono", "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", Consolas, monospace;
+
+  /* Theme-aware surface overlays (Dark default) */
+  --hover-subtle: rgba(255, 255, 255, 0.05);
+  --hover-btn: rgba(255, 255, 255, 0.14);
+  --btn-bg: rgba(255, 255, 255, 0.08);
+  --btn-border: rgba(255, 255, 255, 0.11);
+  --capsule-bg: rgba(255, 255, 255, 0.07);
+  --row-sep: rgba(255, 255, 255, 0.045);
+  --tab-bar-bg: rgba(41, 41, 44, 0.78);
+  --modal-bg: #27272a;
+  --modal-border: rgba(255, 255, 255, 0.14);
+  --select-opt-bg: #252527;
+  --scroll-thumb: rgba(255, 255, 255, 0.14);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
+  --mesh-strip-bg: rgba(255, 255, 255, 0.035);
+  --mesh-strip-hover: rgba(255, 255, 255, 0.06);
+  color-scheme: dark;
 }
+
+/* 1:1 macOS Light Mode Theme Tokens */
+:root[data-theme="light"] {
+  --win-bg: #f5f5f7;
+  --sidebar-bg: #ebebef;
+  --card-bg: #ffffff;
+  --card-hover: #f2f2f6;
+  --input-bg: rgba(255, 255, 255, 0.94);
+  --seg-bg: rgba(0, 0, 0, 0.055);
+  --divider: rgba(0, 0, 0, 0.085);
+  --border: rgba(0, 0, 0, 0.12);
+  --text: #1c1c1e;
+  --secondary: rgba(28, 28, 30, 0.62);
+  --tertiary: rgba(28, 28, 30, 0.42);
+  --accent-hover: #107062;
+  --accent-soft: rgba(20, 133, 117, 0.13);
+  --accent-border: rgba(20, 133, 117, 0.34);
+
+  --hover-subtle: rgba(0, 0, 0, 0.045);
+  --hover-btn: rgba(0, 0, 0, 0.085);
+  --btn-bg: rgba(255, 255, 255, 0.88);
+  --btn-border: rgba(0, 0, 0, 0.12);
+  --capsule-bg: rgba(0, 0, 0, 0.06);
+  --row-sep: rgba(0, 0, 0, 0.06);
+  --tab-bar-bg: rgba(0, 0, 0, 0.055);
+  --modal-bg: #ffffff;
+  --modal-border: rgba(0, 0, 0, 0.12);
+  --select-opt-bg: #ffffff;
+  --scroll-thumb: rgba(0, 0, 0, 0.18);
+  --scroll-thumb-hover: rgba(0, 0, 0, 0.30);
+  --mesh-strip-bg: rgba(255, 255, 255, 0.68);
+  --mesh-strip-hover: rgba(255, 255, 255, 0.92);
+  color-scheme: light;
+}
+:root[data-theme="light"] .capsule.online,
+:root[data-theme="light"] .capsule.p2p { color: #197a47; }
+:root[data-theme="light"] .capsule.offline,
+:root[data-theme="light"] .capsule.tcp-relay { color: #b52b30; }
+:root[data-theme="light"] .capsule.relay { color: #a8620c; }
+:root[data-theme="light"] .capsule.lan { color: #1f5f9e; }
+:root[data-theme="light"] .capsule.accent { color: #0e7062; }
+:root[data-theme="light"] .tab-pill.active { background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+:root[data-theme="light"] .tab-pill.active .tab-badge { color: #0e7062; }
+:root[data-theme="light"] .seg-picker button.active { background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
+:root[data-theme="light"] .btn.danger { color: #b52b30; }
+:root[data-theme="light"] .banner { color: #156e3f; }
+:root[data-theme="light"] .banner.err { color: #b52b30; }
+:root[data-theme="light"] .banner.info { color: #1f5f9e; }
+:root[data-theme="light"] .modal-backdrop { background: rgba(0, 0, 0, 0.30); }
+:root[data-theme="light"] .modal { box-shadow: 0 20px 56px rgba(0,0,0,0.22); }
 
 * { box-sizing: border-box; }
 html, body {
@@ -60,8 +127,8 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
+::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
 
 .app { display: flex; height: 100vh; width: 100vw; background: var(--win-bg); }
 
@@ -96,18 +163,18 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--secondary); transition: background .12s, color .12s;
 }
-.sb-icon-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+.sb-icon-btn:hover { background: var(--hover-subtle); color: var(--text); }
 .sb-icon-btn.signed-in { color: var(--accent); }
 .sb-icon-btn svg { width: 15px; height: 15px; }
 
 /* Compact Mesh Status Strip under header when logged in or clickable */
 .sb-mesh-strip {
   margin: 0 14px 8px; padding: 6px 9px; border-radius: 7px;
-  background: rgba(255,255,255,0.035); border: 1px solid var(--divider);
+  background: var(--mesh-strip-bg); border: 1px solid var(--divider);
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   cursor: pointer; transition: background .12s, border-color .12s;
 }
-.sb-mesh-strip:hover { background: rgba(255,255,255,0.06); border-color: var(--accent-border); }
+.sb-mesh-strip:hover { background: var(--mesh-strip-hover); border-color: var(--accent-border); }
 .sb-mesh-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .sb-mesh-text { font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-mesh-ip { font-size: 10.5px; font-family: var(--mono); color: var(--secondary); }
@@ -168,7 +235,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   border: 1px solid transparent; cursor: pointer;
   transition: background .12s, border-color .12s;
 }
-.host-row:hover { background: rgba(255,255,255,0.045); }
+.host-row:hover { background: var(--hover-subtle); }
 .host-row.active {
   background: rgba(20, 133, 117, 0.16);
   border-color: rgba(20, 133, 117, 0.28);
@@ -197,7 +264,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   display: inline-flex; align-items: center; gap: 4px;
   padding: 2.5px 8px; border-radius: 999px;
   font-size: 11px; font-weight: 500; white-space: nowrap;
-  background: rgba(255,255,255,0.07); color: var(--secondary);
+  background: var(--capsule-bg); color: var(--secondary);
 }
 .capsule.compact { padding: 1px 5.5px; font-size: 9.5px; }
 .capsule.mono { font-family: var(--mono); font-weight: 600; }
@@ -215,7 +282,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   padding: 8px 12px; width: 100%; text-align: left;
   transition: background .12s;
 }
-.sb-local-host:hover { background: rgba(255,255,255,0.05); }
+.sb-local-host:hover { background: var(--hover-subtle); }
 .sb-local-label { flex: 1; font-size: 12px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Sidebar Footer (1:1 SidebarView.swift line 331) */
@@ -228,7 +295,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   font-size: 11px; color: var(--secondary); padding: 3px 6px; border-radius: 5px;
   transition: background .12s, color .12s;
 }
-.sb-footer-btn:hover { background: rgba(255,255,255,0.07); color: var(--text); }
+.sb-footer-btn:hover { background: var(--hover-subtle); color: var(--text); }
 .sb-lang-pill {
   font-size: 10px; font-weight: 600; color: var(--secondary);
   padding: 2px 6px; border-radius: 4px;
@@ -268,12 +335,12 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   height: 28px; padding: 0 11px; border-radius: 6px;
   font-size: 12.5px; font-weight: 500;
-  background: rgba(255,255,255,0.08); color: var(--text);
-  border: 1px solid rgba(255,255,255,0.11);
+  background: var(--btn-bg); color: var(--text);
+  border: 1px solid var(--btn-border);
   transition: transform .08s ease, background .12s, border-color .12s, filter .12s, opacity .12s;
   white-space: nowrap;
 }
-.btn:hover:not(:disabled) { background: rgba(255,255,255,0.14); }
+.btn:hover:not(:disabled) { background: var(--hover-btn); }
 .btn:active:not(:disabled) { transform: scale(0.965); filter: brightness(0.88); }
 .btn:disabled { opacity: 0.52; cursor: default; }
 .btn.prominent {
@@ -297,7 +364,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 .tab-bar {
   display: flex; align-items: center; gap: 5px;
   padding: 4px; border-radius: 9px;
-  background: rgba(41, 41, 44, 0.78); border: 1px solid var(--divider);
+  background: var(--tab-bar-bg); border: 1px solid var(--divider);
 }
 .tab-pill {
   display: inline-flex; align-items: center; gap: 6px;
@@ -368,7 +435,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   text-align: left; padding: 8px 14px; font-size: 11px; font-weight: 500;
   color: var(--secondary); border-bottom: 1px solid var(--divider);
 }
-.nd-table td { padding: 8px 14px; border-bottom: 1px solid rgba(255,255,255,0.045); }
+.nd-table td { padding: 8px 14px; border-bottom: 1px solid var(--row-sep); }
 .nd-table tr:last-child td { border-bottom: none; }
 .nd-table .num { text-align: right; font-family: var(--mono); }
 .cmd-cell {
@@ -381,7 +448,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 .info-panel-title { font-size: 12px; font-weight: 600; color: var(--secondary); padding: 10px 14px 8px; border-bottom: 1px solid var(--divider); }
 .info-kv {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 7px 14px; font-size: 12px; border-bottom: 1px solid rgba(255,255,255,0.04);
+  padding: 7px 14px; font-size: 12px; border-bottom: 1px solid var(--row-sep);
 }
 .info-kv:last-child { border-bottom: none; }
 .info-k { color: var(--secondary); flex-shrink: 0; }
@@ -418,7 +485,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 
 .row-item {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 9px 14px; border-bottom: 1px solid rgba(255,255,255,0.045);
+  padding: 9px 14px; border-bottom: 1px solid var(--row-sep);
 }
 .row-item:last-child { border-bottom: none; }
 
@@ -427,7 +494,7 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   border-radius: 6px; padding: 5px 9px; font-size: 12px; outline: none; color: var(--text);
 }
 .input:focus, select:focus { border-color: var(--accent); }
-select option { background: #252527; color: var(--text); }
+select option { background: var(--select-opt-bg); color: var(--text); }
 .mono { font-family: var(--mono); }
 .muted { color: var(--secondary); }
 
@@ -444,7 +511,7 @@ select option { background: #252527; color: var(--text); }
 .modal-backdrop.open { display: flex; }
 .modal {
   width: 500px; max-width: 92vw; max-height: 86vh; overflow-y: auto;
-  background: #27272a; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px;
+  background: var(--modal-bg); border: 1px solid var(--modal-border); border-radius: 12px;
   padding: 18px 20px; box-shadow: 0 24px 64px rgba(0,0,0,0.58);
 }
 .modal-hdr {
@@ -456,7 +523,7 @@ select option { background: #252527; color: var(--text); }
 .field input, .field select { width: 100%; }
 .form-row {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12.5px;
+  padding: 7px 0; border-bottom: 1px solid var(--row-sep); font-size: 12.5px;
 }
 .form-row:last-child { border-bottom: none; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
@@ -527,6 +594,7 @@ select option { background: #252527; color: var(--text); }
       </button>
       <div style="flex:1"></div>
       <button class="sb-footer-btn" id="btnArch" title="技术原理与安全透明" style="color:var(--accent);"></button>
+      <button class="sb-footer-btn" id="btnTheme" title="外观模式：跟随系统 / 浅色 / 深色"></button>
       <button class="sb-lang-pill" id="btnLang" title="中/EN">EN</button>
     </div>
   </aside>
@@ -566,6 +634,8 @@ const ICO = {
   folder: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
   file: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
   sun: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></svg>',
+  moon: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  themeAuto: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18" fill="currentColor" fill-opacity="0.35"/></svg>',
   key: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3"/></svg>',
   sliders: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
   memory: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 7V4M12 7V4M17 7V4M7 20v-3M12 20v-3M17 20v-3"/></svg>',
@@ -2029,8 +2099,41 @@ document.getElementById('btnRefreshInterval').onclick = async () => {
   await api('/api/settings', { refresh_interval_secs: next });
   renderSidebar();
 };
+const _mqlLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
+function applyTheme() {
+  const pref = (S?.settings?.theme || 'system').toLowerCase();
+  const sysLight = !!(_mqlLight && _mqlLight.matches);
+  const effective = pref === 'light' ? 'light' : (pref === 'dark' ? 'dark' : (sysLight ? 'light' : 'dark'));
+  document.documentElement.dataset.theme = effective;
+  const btn = document.getElementById('btnTheme');
+  if (btn) {
+    btn.innerHTML = pref === 'light' ? ICO.sun : (pref === 'dark' ? ICO.moon : ICO.themeAuto);
+    const lbl = lang() === 'zh'
+      ? (pref === 'light' ? '外观：浅色（点击切换）' : (pref === 'dark' ? '外观：深色（点击切换）' : '外观：跟随系统（点击切换）'))
+      : (pref === 'light' ? 'Appearance: Light' : (pref === 'dark' ? 'Appearance: Dark' : 'Appearance: System'));
+    btn.title = lbl;
+  }
+  try {
+    window.webkit?.messageHandlers?.theme?.postMessage(effective);
+  } catch {}
+}
+if (_mqlLight && _mqlLight.addEventListener) {
+  _mqlLight.addEventListener('change', () => applyTheme());
+}
+applyTheme();
+
+document.getElementById('btnTheme').onclick = async () => {
+  const order = ['system', 'light', 'dark'];
+  const cur = (S?.settings?.theme || 'system').toLowerCase();
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  try {
+    await api('/api/settings', { theme: next });
+    applyTheme();
+  } catch (e) { showBanner(e.message, 'err'); }
+};
 document.getElementById('btnLang').onclick = async () => {
   await api('/api/settings', { language: lang() === 'zh' ? 'en' : 'zh' });
+  applyTheme();
   renderSidebar(); renderMain();
 };
 document.getElementById('searchInput').oninput = e => { searchText = e.target.value; renderSidebar(); };
@@ -2044,6 +2147,7 @@ document.querySelectorAll('#filterSeg button').forEach(b => {
 async function boot() {
   try {
     S = await api('/api/state');
+    applyTheme();
     renderSidebar(); renderMain(); probeAll();
     setInterval(async () => {
       try { S = await api('/api/state'); renderSidebar(); } catch {}

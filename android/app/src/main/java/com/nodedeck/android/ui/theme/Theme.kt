@@ -12,65 +12,85 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
+enum class AppThemeMode(val storageKey: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark");
+
+    fun next(): AppThemeMode = when (this) {
+        SYSTEM -> LIGHT
+        LIGHT -> DARK
+        DARK -> SYSTEM
+    }
+
+    companion object {
+        fun fromKey(key: String?): AppThemeMode =
+            entries.firstOrNull { it.storageKey == key } ?: SYSTEM
+    }
+}
+
 object NodeDeckColors {
-    val Accent = Color(0xFF1F6F78)
-    val AccentLight = Color(0xFF39A3AE)
-    val AccentContainerDark = Color(0xFF123E44)
-    val AccentContainerLight = Color(0xFFD2EEF1)
+    // 1:1 macOS Flagship Theme Tokens
+    val Accent = Color(0xFF148575)
+    val AccentLight = Color(0xFF1A9E8B)
+    val AccentContainerDark = Color(0xFF123D37)
+    val AccentContainerLight = Color(0xFFD2EFEA)
 
-    val Online = Color(0xFF2ECC71)
-    val Offline = Color(0xFFE74C3C)
-    val Warning = Color(0xFFF39C12)
+    val Online = Color(0xFF299E5E)
+    val Offline = Color(0xFFC74045)
+    val Warning = Color(0xFFD6851F)
     val GpuNvidia = Color(0xFF76B900)
-    val GpuAmd = Color(0xFFED1C24)
+    val GpuAmd = Color(0xFFC7473D)
 
-    val DarkBg = Color(0xFF0E1318)
-    val DarkSurface = Color(0xFF161D24)
-    val DarkSurfaceVariant = Color(0xFF1E2730)
-    val DarkOutline = Color(0xFF2D3A46)
+    // Warm neutral charcoal (matches macOS/Windows/Linux Dark Mode)
+    val DarkBg = Color(0xFF1E1E1E)
+    val DarkSurface = Color(0xFF252527)
+    val DarkSurfaceVariant = Color(0xFF2C2C30)
+    val DarkOutline = Color(0xFF3A3A3F)
 
-    val LightBg = Color(0xFFF4F7F9)
+    // Crisp Apple-style Light Mode (matches macOS/Windows/Linux Light Mode)
+    val LightBg = Color(0xFFF5F5F7)
     val LightSurface = Color(0xFFFFFFFF)
-    val LightSurfaceVariant = Color(0xFFE9EFF3)
-    val LightOutline = Color(0xFFD0DBE2)
+    val LightSurfaceVariant = Color(0xFFEBEBEF)
+    val LightOutline = Color(0xFFD2D2D7)
 }
 
 private val DarkColors = darkColorScheme(
     primary = NodeDeckColors.AccentLight,
-    onPrimary = Color(0xFF042024),
+    onPrimary = Color(0xFFFFFFFF),
     primaryContainer = NodeDeckColors.AccentContainerDark,
-    onPrimaryContainer = Color(0xFFC0F0F5),
-    secondary = Color(0xFF64B5F6),
-    onSecondary = Color(0xFF082032),
+    onPrimaryContainer = Color(0xFFC0F2EA),
+    secondary = Color(0xFF2E7ABF),
+    onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = NodeDeckColors.AccentContainerDark,
-    onSecondaryContainer = Color(0xFFC0F0F5),
+    onSecondaryContainer = Color(0xFFC0F2EA),
     background = NodeDeckColors.DarkBg,
-    onBackground = Color(0xFFEBF2F7),
+    onBackground = Color(0xFFF2F2F4),
     surface = NodeDeckColors.DarkSurface,
-    onSurface = Color(0xFFEBF2F7),
+    onSurface = Color(0xFFF2F2F4),
     surfaceVariant = NodeDeckColors.DarkSurfaceVariant,
-    onSurfaceVariant = Color(0xFF9FB0BE),
+    onSurfaceVariant = Color(0xFFA0A0A8),
     outline = NodeDeckColors.DarkOutline,
-    error = Color(0xFFFF6B6B)
+    error = Color(0xFFC73B40)
 )
 
 private val LightColors = lightColorScheme(
     primary = NodeDeckColors.Accent,
     onPrimary = Color.White,
     primaryContainer = NodeDeckColors.AccentContainerLight,
-    onPrimaryContainer = Color(0xFF0A3237),
-    secondary = Color(0xFF2563EB),
+    onPrimaryContainer = Color(0xFF0A3630),
+    secondary = Color(0xFF2E7ABF),
     onSecondary = Color.White,
     secondaryContainer = NodeDeckColors.AccentContainerLight,
-    onSecondaryContainer = Color(0xFF0A3237),
+    onSecondaryContainer = Color(0xFF0A3630),
     background = NodeDeckColors.LightBg,
-    onBackground = Color(0xFF101920),
+    onBackground = Color(0xFF1C1C1E),
     surface = NodeDeckColors.LightSurface,
-    onSurface = Color(0xFF101920),
+    onSurface = Color(0xFF1C1C1E),
     surfaceVariant = NodeDeckColors.LightSurfaceVariant,
-    onSurfaceVariant = Color(0xFF536574),
+    onSurfaceVariant = Color(0xFF636366),
     outline = NodeDeckColors.LightOutline,
-    error = Color(0xFFD32F2F)
+    error = Color(0xFFC73B40)
 )
 
 private val NodeDeckTypography = Typography(

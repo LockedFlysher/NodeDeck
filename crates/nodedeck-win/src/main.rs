@@ -104,10 +104,21 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
     use tao::window::{Theme, WindowBuilder};
     use wry::WebViewBuilder;
 
+    let theme_pref = state.settings.lock().unwrap().theme.clone();
+    let win_theme = match theme_pref.as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None, // Follow Windows OS light/dark setting
+    };
+    let bg_rgba: (u8, u8, u8, u8) = match theme_pref.as_str() {
+        "light" => (245, 245, 247, 255),
+        _ => (30, 30, 30, 255),
+    };
+
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("NodeDeck")
-        .with_theme(Some(Theme::Dark))
+        .with_theme(win_theme)
         .with_inner_size(LogicalSize::new(1240.0, 800.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .build(&event_loop)
@@ -138,7 +149,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>) {
     let mut web_ctx = wry::WebContext::new(Some(user_data_dir));
 
     let webview_res = WebViewBuilder::with_web_context(&mut web_ctx)
-        .with_background_color((30, 30, 30, 255))
+        .with_background_color(bg_rgba)
         .with_url(url)
         .build(&window);
 

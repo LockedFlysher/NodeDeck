@@ -2,6 +2,7 @@
 """NodeDeck Linux Desktop Shell (Native GTK3 + WebKit2 hosting the unified 1:1 macOS/Windows UI)."""
 
 import atexit
+import json
 import os
 import shutil
 import signal
@@ -154,18 +155,64 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
     GLib.set_prgname("nodedeck")
     GLib.set_application_name("NodeDeck")
 
-    # Enforce dark window chrome to match macOS/Windows warm neutral charcoal (#1E1E1E)
-    settings = Gtk.Settings.get_default()
-    if settings is not None:
-        settings.set_property("gtk-application-prefer-dark-theme", True)
+    def _detect_system_dark() -> bool:
+        try:
+            r = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                capture_output=True, text=True, timeout=1.5, check=False,
+            )
+            out = (r.stdout or "").strip().lower()
+            if "prefer-dark" in out:
+                return True
+            if "default" in out or "prefer-light" in out:
+                return False
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                capture_output=True, text=True, timeout=1.5, check=False,
+            )
+            if "dark" in (r.stdout or "").lower():
+                return True
+        except Exception:
+            pass
+        return False
 
+    def _load_theme_pref() -> str:
+        try:
+            p = CONF_DIR / "settings.json"
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                t = str(d.get("theme") or "system").strip().lower()
+                if t in ("system", "light", "dark"):
+                    return t
+        except Exception:
+            pass
+        return "system"
+
+    theme_pref = _load_theme_pref()
+    initial_dark = (theme_pref == "dark") or (theme_pref == "system" and _detect_system_dark())
+
+    gtk_settings = Gtk.Settings.get_default()
     css_provider = Gtk.CssProvider()
-    css_provider.load_from_data(b"window { background-color: #1e1e1e; }")
     screen = Gdk.Screen.get_default()
     if screen is not None:
         Gtk.StyleContext.add_provider_for_screen(
             screen, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+
+    def _apply_gtk_theme(is_dark: bool, wv=None):
+        if gtk_settings is not None:
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", bool(is_dark))
+        bg_hex = "#1e1e1e" if is_dark else "#f5f5f7"
+        css_provider.load_from_data(f"window {{ background-color: {bg_hex}; }}".encode("ascii"))
+        if wv is not None:
+            rgba = Gdk.RGBA()
+            rgba.parse(bg_hex)
+            wv.set_background_color(rgba)
+
+    _apply_gtk_theme(initial_dark)
 
     win = Gtk.Window(title="NodeDeck")
     win.set_default_size(1240, 800)
@@ -191,10 +238,24 @@ def run_webkit_window(proc: subprocess.Popen, url: str) -> int:
     if os.environ.get("NODEDECK_DEBUG") == "1":
         wk_settings.set_enable_write_console_messages_to_stdout(True)
 
-    webview = WebKit2.WebView.new_with_settings(wk_settings)
-    bg = Gdk.RGBA()
-    bg.parse("#1e1e1e")
-    webview.set_background_color(bg)
+    ucm = WebKit2.UserContentManager()
+    webview = WebKit2.WebView.new_with_user_content_manager(ucm)
+    webview.set_settings(wk_settings)
+    _apply_gtk_theme(initial_dark, webview)
+
+    def _on_theme_msg(_mgr, js_res):
+        try:
+            val = js_res.get_js_value().to_string().strip().lower()
+            if val in ("dark", "light"):
+                _apply_gtk_theme(val == "dark", webview)
+        except Exception:
+            pass
+
+    try:
+        ucm.register_script_message_handler("theme")
+        ucm.connect("script-message-received::theme", _on_theme_msg)
+    except Exception:
+        pass
 
     # Keep native copy/paste inside text inputs, suppress noisy browser context menu elsewhere
     def _on_context_menu(_wv, _menu, _event, hit_test):

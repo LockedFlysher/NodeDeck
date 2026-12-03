@@ -156,6 +156,12 @@ struct HostListView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
+                    Picker(L("Appearance", "外观模式"), selection: $i18n.appearance) {
+                        ForEach(AppAppearance.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
                     Picker(L("Language", "语言"), selection: $i18n.language) {
                         ForEach(AppLanguage.allCases) { lang in
                             Text(lang.displayName).tag(lang)

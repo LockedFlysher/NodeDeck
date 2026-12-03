@@ -374,6 +374,16 @@ struct SidebarView: View {
             .help(l10n.t("技术原理与安全透明", "How It Works & Security Model"))
 
             Button {
+                l10n.cycleAppearance()
+            } label: {
+                Image(systemName: l10n.appearance.symbolName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(l10n.t("外观模式：\(l10n.appearance.menuTitle)（点击切换）", "Appearance: \(l10n.appearance.menuTitle)"))
+
+            Button {
                 l10n.toggleChineseEnglish()
             } label: {
                 Text(l10n.isChinese ? "EN" : "中")
@@ -394,6 +404,11 @@ struct SidebarView: View {
             .help(l10n.t("切换为 English", "Switch to 简体中文"))
 
             Menu {
+                Picker(l10n.t("外观模式", "Appearance"), selection: $l10n.appearance) {
+                    ForEach(AppAppearance.allCases) { mode in
+                        Text(mode.menuTitle).tag(mode)
+                    }
+                }
                 Picker(l10n.t("界面语言", "Language"), selection: $l10n.language) {
                     ForEach(AppLanguage.allCases) { lang in
                         Text(lang.menuTitle).tag(lang)

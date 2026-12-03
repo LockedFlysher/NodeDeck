@@ -27,6 +27,31 @@ enum AppLanguage: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum AppAppearance: String, CaseIterable, Identifiable, Codable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    @MainActor
+    var displayName: String {
+        switch self {
+        case .system: return L("Follow System", "跟随系统")
+        case .light: return L("Light", "浅色模式")
+        case .dark: return L("Dark", "深色模式")
+        }
+    }
+}
+
 @MainActor
 final class LocalizationStore: ObservableObject {
     static let shared = LocalizationStore()
@@ -37,9 +62,17 @@ final class LocalizationStore: ObservableObject {
         }
     }
 
+    @Published var appearance: AppAppearance {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: "nodedeck.ios.appearance")
+        }
+    }
+
     private init() {
         let raw = UserDefaults.standard.string(forKey: "nodedeck.ios.language") ?? AppLanguage.system.rawValue
         self.language = AppLanguage(rawValue: raw) ?? .system
+        let rawApp = UserDefaults.standard.string(forKey: "nodedeck.ios.appearance") ?? AppAppearance.system.rawValue
+        self.appearance = AppAppearance(rawValue: rawApp) ?? .system
     }
 
     var isChinese: Bool { language.isChinese }

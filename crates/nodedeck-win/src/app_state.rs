@@ -194,11 +194,14 @@ pub struct AppSettings {
     pub refresh_interval_secs: u64,
     #[serde(default = "default_routing_mode")]
     pub mesh_routing_mode: String, // "latency" | "quality"
+    #[serde(default = "default_theme")]
+    pub theme: String, // "system" | "light" | "dark"
 }
 
 fn default_lang() -> String { "zh".into() }
 fn default_refresh() -> u64 { 30 }
 fn default_routing_mode() -> String { "latency".into() }
+fn default_theme() -> String { "system".into() }
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -206,6 +209,7 @@ impl Default for AppSettings {
             language: default_lang(),
             refresh_interval_secs: default_refresh(),
             mesh_routing_mode: default_routing_mode(),
+            theme: default_theme(),
         }
     }
 }

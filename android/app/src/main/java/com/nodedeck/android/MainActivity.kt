@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,6 +27,7 @@ import com.nodedeck.android.ui.ImportSshConfigDialog
 import com.nodedeck.android.ui.MainViewModel
 import com.nodedeck.android.ui.SftpBrowserScreen
 import com.nodedeck.android.ui.TerminalScreen
+import com.nodedeck.android.ui.theme.AppThemeMode
 import com.nodedeck.android.ui.theme.NodeDeckTheme
 
 private sealed class AppScreen {
@@ -67,8 +69,17 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         ensureAlwaysOnMeshRunning()
 
+        val uiPrefs = getSharedPreferences("nodedeck_ui_prefs", MODE_PRIVATE)
         setContent {
-            NodeDeckTheme {
+            var themeMode by remember {
+                mutableStateOf(AppThemeMode.fromKey(uiPrefs.getString("theme_mode", "system")))
+            }
+            val darkTheme = when (themeMode) {
+                AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
+            NodeDeckTheme(darkTheme = darkTheme) {
                 val hosts by viewModel.hosts.collectAsState()
                 val resolution by viewModel.streamResolution.collectAsState()
                 val refreshRate by viewModel.streamRefreshRate.collectAsState()
@@ -114,7 +125,13 @@ class MainActivity : ComponentActivity() {
                             },
                             onImportSshConfig = { showImportDialog = true },
                             onOpenAccount = { screen = AppScreen.Account },
-                            onOpenGuide = { showGuideDialog = true }
+                            onOpenGuide = { showGuideDialog = true },
+                            themeMode = themeMode,
+                            onCycleTheme = {
+                                val next = themeMode.next()
+                                themeMode = next
+                                uiPrefs.edit().putString("theme_mode", next.storageKey).apply()
+                            }
                         )
                     }
 

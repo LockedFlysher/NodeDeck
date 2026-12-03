@@ -20,8 +20,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
@@ -68,6 +71,7 @@ import com.nodedeck.android.core.HostSnapshot
 import com.nodedeck.android.core.SSHHost
 import com.nodedeck.android.core.SunshineHostConfig
 import com.nodedeck.android.mesh.MeshConnectionState
+import com.nodedeck.android.ui.theme.AppThemeMode
 import com.nodedeck.android.ui.theme.NodeDeckColors
 import kotlin.math.roundToInt
 
@@ -81,7 +85,9 @@ fun HostListScreen(
     onAddHost: () -> Unit,
     onImportSshConfig: () -> Unit,
     onOpenAccount: () -> Unit,
-    onOpenGuide: () -> Unit
+    onOpenGuide: () -> Unit,
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    onCycleTheme: () -> Unit = {}
 ) {
     val lang by AppLocalization.language.collectAsState()
     val hosts by viewModel.hosts.collectAsState()
@@ -216,6 +222,20 @@ fun HostListScreen(
                                 softWrap = false
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = onCycleTheme,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = when (themeMode) {
+                                AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                                AppThemeMode.LIGHT -> Icons.Default.LightMode
+                                AppThemeMode.DARK -> Icons.Default.DarkMode
+                            },
+                            contentDescription = "Appearance",
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     IconButton(
                         onClick = onOpenGuide,
