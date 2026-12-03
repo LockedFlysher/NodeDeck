@@ -189,4 +189,47 @@ final class LiveStreamE2ETests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snap.idr, 1, "No IDR keyframe received from \(alias) (\(targetHost))")
         XCTAssertGreaterThanOrEqual(snap.total, 10, "Too few video frames received from \(alias) (\(snap.total))")
     }
+
+    /// Real macOS bidirectional file transfer E2E (list remote dir, mkdir, upload, download, verify bytes, cleanup).
+    /// Enable by setting NODEDECK_LIVE_FT_ALIAS=<ssh-alias> (e.g. 5090 or DA48).
+    func testMacOSLiveFileTransferE2E() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let alias = env["NODEDECK_LIVE_FT_ALIAS"], !alias.isEmpty else {
+            throw XCTSkip("Set NODEDECK_LIVE_FT_ALIAS=<ssh-alias> to run live macOS FileTransferService E2E.")
+        }
+        let hosts = (try? SSHConfigParser.discover()) ?? []
+        let host = hosts.first(where: { $0.alias == alias }) ?? SSHHost(alias: alias, hostName: "", user: "", port: 22)
+
+        // 1. List remote home directory
+        let (remoteHome, homeEntries) = try await FileTransferService.listRemoteDirectory(host: host, path: "~")
+        XCTAssertFalse(remoteHome.isEmpty, "Remote home cwd was empty for \(alias)")
+        XCTAssertGreaterThanOrEqual(homeEntries.count, 1, "Expected at least 1 entry in remote home on \(alias)")
+
+        // 2. Create a temporary remote directory & local sample payload (128 KB binary + UTF-8)
+        let tag = "nodedeck-ft-e2e-\(UUID().uuidString.prefix(8))"
+        let remoteTestDir = try await FileTransferService.createRemoteDirectory(host: host, parent: remoteHome, name: tag)
+        let localTmp = FileManager.default.temporaryDirectory.appendingPathComponent(tag)
+        try FileManager.default.createDirectory(at: localTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: localTmp) }
+
+        let payload = Data((0..<(64 * 1024)).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let uploadFile = localTmp.appendingPathComponent("probe.bin")
+        try payload.write(to: uploadFile)
+
+        // 3. Upload local -> remote
+        let remoteUploaded = try await FileTransferService.uploadItem(host: host, localPath: uploadFile.path, remoteDir: remoteTestDir)
+        let (_, listedAfterUpload) = try await FileTransferService.listRemoteDirectory(host: host, path: remoteTestDir)
+        XCTAssertTrue(listedAfterUpload.contains(where: { $0.name == "probe.bin" && $0.size == UInt64(payload.count) }),
+                      "Uploaded probe.bin not found with exact size on \(alias)")
+
+        // 4. Download remote -> local download subdir & verify exact byte identity
+        let dlDir = localTmp.appendingPathComponent("dl")
+        let downloadedPath = try await FileTransferService.downloadItem(host: host, remotePath: remoteUploaded, localDir: dlDir.path)
+        let downloadedData = try Data(contentsOf: URL(fileURLWithPath: downloadedPath))
+        XCTAssertEqual(downloadedData, payload, "Downloaded bytes did not match uploaded payload on \(alias)!")
+
+        // 5. Cleanup remote test directory
+        try await FileTransferService.deleteRemoteItem(host: host, path: remoteTestDir)
+        print("[macOS-FT-E2E] PASS alias=\(alias) remoteHome=\(remoteHome) entries=\(homeEntries.count) bytes=\(payload.count)")
+    }
 }

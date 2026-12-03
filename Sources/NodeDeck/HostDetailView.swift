@@ -93,6 +93,7 @@ struct HostDetailView: View {
 
                     case .workspace:
                         if snapshot.supportsWorkspace {
+                            fileTransferEntryCard
                             VSCodeSectionView(snapshot: snapshot)
                             MountSectionView(snapshot: snapshot)
                         } else {
@@ -196,6 +197,49 @@ struct HostDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var fileTransferEntryCard: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(AppTheme.accent.opacity(0.14))
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AppTheme.accent)
+            }
+            .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n.t("双栏文件互传", "Dual-Pane File Transfer"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(l10n.t(
+                    "左右分栏浏览本机与 \(snapshot.host.alias)，支持文件夹递归直传、拖拽上传与实时传输列表",
+                    "Browse local and \(snapshot.host.alias) side by side with recursive transfers, drag-and-drop, and transfer queue"
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                store.openFileTransfer(for: snapshot.host)
+            } label: {
+                Label(l10n.t("打开文件传输", "Open Transfer"), systemImage: "arrow.left.arrow.right")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(AppTheme.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(AppTheme.subtleBorder, lineWidth: 1)
+        )
     }
 
     private var hostHeader: some View {
@@ -398,7 +442,19 @@ struct HostDetailView: View {
                     "启动内置硬件加速远程桌面 (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)",
                     "Stream native hardware-accelerated desktop (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)"
                 ))
-            } else {
+            }
+
+            Button {
+                store.openFileTransfer(for: snapshot.host)
+            } label: {
+                Label(l10n.t("文件传输", "File Transfer"), systemImage: "arrow.left.arrow.right")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(l10n.t("打开本地与远程双栏文件互传窗口", "Open dual-pane file transfer window"))
+
+            if store.sunshineConfig(for: snapshot.host) == nil {
                 Button {
                     TerminalLauncher.copyCommand(for: snapshot.host)
                     didCopyCommand = true

@@ -455,6 +455,42 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
+        ("POST", "/api/fs/list") => {
+            let local_path = body["path"].as_str().unwrap_or("~").to_string();
+            let (cwd, home, entries) = tokio::task::spawn_blocking(move || ssh_ops::local_list_dir(&local_path)).await??;
+            Ok(json!({ "ok": true, "cwd": cwd, "home": home, "entries": entries }))
+        }
+
+        ("POST", "/api/fs/mkdir") => {
+            let local_path = body["path"].as_str().unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || ssh_ops::local_mkdir(&local_path)).await??;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/fs/delete") => {
+            let local_path = body["path"].as_str().unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || ssh_ops::local_delete(&local_path)).await??;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/transfer/upload") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let local_path = body["local_path"].as_str().unwrap_or("");
+            let remote_dir = body["remote_dir"].as_str().unwrap_or("~");
+            let target = state.resolved_ssh_target(host_id)?;
+            let remote_full = ssh_ops::sftp_transfer_upload(&target, local_path, remote_dir).await?;
+            Ok(json!({ "ok": true, "remote_path": remote_full }))
+        }
+
+        ("POST", "/api/transfer/download") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let remote_path = body["remote_path"].as_str().unwrap_or("");
+            let local_dir = body["local_dir"].as_str().unwrap_or("~");
+            let target = state.resolved_ssh_target(host_id)?;
+            let local_dst = ssh_ops::sftp_transfer_download(&target, remote_path, local_dir).await?;
+            Ok(json!({ "ok": true, "local_path": local_dst.to_string_lossy() }))
+        }
+
         ("POST", "/api/sftp/list") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("~");

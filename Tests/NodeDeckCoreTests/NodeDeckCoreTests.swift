@@ -291,6 +291,39 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertFalse(LaunchAtLoginManager.isEnabled(plistURL: tempURL))
     }
 
+    func testFileTransferLocalFSAndCrossPlatformPathMath() throws {
+        XCTAssertEqual(FileTransferService.parentPath(of: "/Users/mac/Desktop/pics"), "/Users/mac/Desktop")
+        XCTAssertEqual(FileTransferService.parentPath(of: "/Users"), "/")
+        XCTAssertEqual(FileTransferService.parentPath(of: "/"), "/")
+        XCTAssertEqual(FileTransferService.parentPath(of: #"C:\Users\ds\Desktop\图片"#), #"C:\Users\ds\Desktop"#)
+        XCTAssertEqual(FileTransferService.parentPath(of: #"C:\Users"#), #"C:\"#)
+        XCTAssertEqual(FileTransferService.parentPath(of: #"C:\"#), #"C:\"#)
+        XCTAssertEqual(FileTransferService.joinPath("/home/user", "test.txt"), "/home/user/test.txt")
+        XCTAssertEqual(FileTransferService.joinPath(#"C:\Users\admin"#, "a.png"), #"C:\Users\admin\a.png"#)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NodeDeckFTTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sub = try FileTransferService.createLocalDirectory(parent: tmpDir.path, name: "alpha")
+        let sampleFile = URL(fileURLWithPath: tmpDir.path).appendingPathComponent("hello.txt")
+        try "nodedeck-transfer-check".data(using: .utf8)?.write(to: sampleFile)
+
+        let (cwd, entries) = try FileTransferService.listLocalDirectory(at: tmpDir.path)
+        XCTAssertFalse(cwd.isEmpty)
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertTrue(entries[0].isDirectory)
+        XCTAssertEqual(entries[0].name, "alpha")
+        XCTAssertFalse(entries[1].isDirectory)
+        XCTAssertEqual(entries[1].name, "hello.txt")
+        XCTAssertEqual(entries[1].size, 23)
+
+        try FileTransferService.deleteLocalItem(at: sub)
+        let (_, entriesAfter) = try FileTransferService.listLocalDirectory(at: tmpDir.path)
+        XCTAssertEqual(entriesAfter.count, 1)
+    }
+
     func testVSCodeWorkspaceParsingAndHostMatching() throws {
         let hostAlpha = SSHHost(
             alias: "alpha-gpu",

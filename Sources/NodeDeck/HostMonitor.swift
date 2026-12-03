@@ -259,6 +259,20 @@ final class HostMonitor: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
+    func openFileTransfer(for host: SSHHost) {
+        let localName = accountSession.deviceName.isEmpty
+            ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
+            : accountSession.deviceName
+        let localIP = accountSession.virtualIp
+        let remoteIP = host.hostName
+        FileTransferWindowController.shared.openWindow(
+            for: host,
+            localDeviceName: localName,
+            localIP: localIP,
+            remoteIP: remoteIP
+        )
+    }
+
     // MARK: - Launch at Login & Silent Start
 
     func setLaunchAtLogin(_ enabled: Bool) {

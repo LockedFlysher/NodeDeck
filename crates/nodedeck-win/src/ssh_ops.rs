@@ -1014,81 +1014,57 @@ else exit 1; fi
     Ok(stdout)
 }
 
-// ---- SFTP over SSH (works reliably with Windows OpenSSH, ProxyJump, and password/key auth) ----
+// ---- Local Filesystem + Cross-OS SFTP/SCP File Transfer (POSIX & Windows OpenSSH) ----
 
-pub async fn sftp_list_dir(target: &SshTarget, remote_path: &str) -> Result<(String, Vec<SftpEntry>)> {
-    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
-    let py = format!(r#"
-import base64, json, os, stat
-req = base64.b64decode('{p_b64}').decode()
-target = os.path.expanduser(req or '~')
-target = os.path.abspath(target)
-items = []
-for name in sorted(os.listdir(target), key=lambda x: x.lower()):
-    full = os.path.join(target, name)
-    try:
-        st = os.stat(full)
-        items.append({{
-            'name': name,
-            'path': full,
-            'is_dir': stat.S_ISDIR(st.st_mode),
-            'size': st.st_size,
-            'modified': int(st.st_mtime)
-        }})
-    except Exception:
-        pass
-items.sort(key=lambda x: (not x['is_dir'], x['name'].lower()))
-print(json.dumps({{'cwd': target, 'entries': items}}))
-"#);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
-    let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
-    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
-    if code != 0 {
-        bail!("SFTP list failed: {}", stderr.trim());
-    }
-    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
-    let v: serde_json::Value = serde_json::from_str(last)?;
-    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or(remote_path).to_string();
-    let entries: Vec<SftpEntry> = serde_json::from_value(v.get("entries").cloned().unwrap_or_default())?;
-    Ok((cwd, entries))
+fn is_windows_remote_path(p: &str) -> bool {
+    let b = p.trim().as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || p.contains('\\')
 }
 
-pub async fn sftp_mkdir(target: &SshTarget, remote_path: &str) -> Result<()> {
-    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
-    let cmd = format!("python3 -c \"import base64,os; os.makedirs(os.path.expanduser(base64.b64decode('{p_b64}').decode()), exist_ok=True)\"");
-    let (code, _, stderr) = run_ssh_command(target, &cmd, None, 10).await?;
-    if code != 0 {
-        bail!("mkdir failed: {}", stderr.trim());
+fn encode_ps_utf16le_b64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    Ok(())
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-pub async fn sftp_delete(target: &SshTarget, remote_path: &str) -> Result<()> {
-    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
-    let cmd = format!("python3 -c \"import base64,os,shutil; p=os.path.expanduser(base64.b64decode('{p_b64}').decode()); shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)\"");
-    let (code, _, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
-    if code != 0 {
-        bail!("delete failed: {}", stderr.trim());
+fn join_remote_path(dir: &str, name: &str) -> String {
+    let d = dir.trim();
+    if is_windows_remote_path(d) {
+        let sep = if d.contains('\\') { '\\' } else { '/' };
+        if d.ends_with('\\') || d.ends_with('/') {
+            format!("{d}{name}")
+        } else {
+            format!("{d}{sep}{name}")
+        }
+    } else if d.is_empty() || d == "/" {
+        format!("/{name}")
+    } else if d.ends_with('/') {
+        format!("{d}{name}")
+    } else {
+        format!("{d}/{name}")
     }
-    Ok(())
 }
 
-pub async fn sftp_download_to_downloads(target: &SshTarget, remote_path: &str) -> Result<PathBuf> {
-    let file_name = Path::new(remote_path)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download.bin".to_string());
-    let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
-    std::fs::create_dir_all(&dl_dir)?;
-    let local_dst = dl_dir.join(&file_name);
+fn normalize_scp_remote_path(path: &str) -> String {
+    if is_windows_remote_path(path) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
 
+fn build_scp_command(target: &SshTarget) -> Command {
     let mut cmd = Command::new(scp_binary());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
+        "-r",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=10",
     ]);
     if !target.password.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
@@ -1109,21 +1085,268 @@ pub async fn sftp_download_to_downloads(target: &SshTarget, remote_path: &str) -
     if !target.proxy_jump.is_empty() {
         cmd.args(["-J", &target.proxy_jump]);
     }
-    cmd.arg(format!("{}:{remote_path}", ssh_destination(target)));
-    cmd.arg(&local_dst);
+    cmd
+}
+
+pub fn local_list_dir(req_path: &str) -> Result<(String, String, Vec<SftpEntry>)> {
+    let home_pb = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home_str = home_pb.to_string_lossy().into_owned();
+    let trimmed = req_path.trim();
+
+    #[cfg(target_os = "windows")]
+    if trimmed == "__DRIVES__" {
+        let mut drives = Vec::new();
+        for ch in b'A'..=b'Z' {
+            let root = format!("{}:\\", ch as char);
+            if Path::new(&root).exists() {
+                drives.push(SftpEntry {
+                    name: root.clone(),
+                    path: root,
+                    is_dir: true,
+                    size: 0,
+                    modified: 0,
+                });
+            }
+        }
+        return Ok(("__DRIVES__".to_string(), home_str, drives));
+    }
+
+    let target_pb = if trimmed.is_empty() || trimmed == "~" {
+        home_pb.clone()
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        home_pb.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let canonical = std::fs::canonicalize(&target_pb).unwrap_or(target_pb);
+    let mut cwd_str = canonical.to_string_lossy().into_owned();
+    // Strip Windows extended-length prefix \\?\ for clean UI display & scp compatibility
+    if let Some(stripped) = cwd_str.strip_prefix(r"\\?\") {
+        cwd_str = stripped.to_string();
+    }
+
+    let mut entries = Vec::new();
+    let read_dir = std::fs::read_dir(&cwd_str)
+        .with_context(|| format!("读取本地目录失败: {cwd_str}"))?;
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == ".DS_Store" || name == "desktop.ini" || name == "NTUSER.DAT" {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut full = item.path().to_string_lossy().into_owned();
+        if let Some(stripped) = full.strip_prefix(r"\\?\") {
+            full = stripped.to_string();
+        }
+        entries.push(SftpEntry {
+            name,
+            path: full,
+            is_dir,
+            size,
+            modified,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok((cwd_str, home_str, entries))
+}
+
+pub fn local_mkdir(path: &str) -> Result<()> {
+    let p = path.trim();
+    if p.is_empty() {
+        bail!("目录路径不能为空");
+    }
+    std::fs::create_dir_all(p).with_context(|| format!("创建本地文件夹失败: {p}"))?;
+    Ok(())
+}
+
+pub fn local_delete(path: &str) -> Result<()> {
+    let p = Path::new(path.trim());
+    if !p.exists() {
+        return Ok(());
+    }
+    if p.is_dir() {
+        std::fs::remove_dir_all(p).with_context(|| format!("删除本地文件夹失败: {}", p.display()))?;
+    } else {
+        std::fs::remove_file(p).with_context(|| format!("删除本地文件失败: {}", p.display()))?;
+    }
+    Ok(())
+}
+
+pub async fn sftp_list_dir(target: &SshTarget, remote_path: &str) -> Result<(String, Vec<SftpEntry>)> {
+    let req = if remote_path.trim().is_empty() { "~" } else { remote_path.trim() };
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(req.as_bytes());
+
+    if !is_windows_remote_path(req) {
+        let py = format!(r#"
+import base64, json, os, stat
+req = base64.b64decode('{p_b64}').decode('utf-8')
+target = os.path.abspath(os.path.expanduser(req or '~'))
+items = []
+for name in sorted(os.listdir(target), key=lambda x: x.lower()):
+    full = os.path.join(target, name)
+    try:
+        st = os.stat(full)
+        is_d = stat.S_ISDIR(st.st_mode)
+        items.append({{
+            'name': name,
+            'path': full,
+            'is_dir': is_d,
+            'size': 0 if is_d else int(st.st_size),
+            'modified': int(st.st_mtime)
+        }})
+    except Exception:
+        pass
+items.sort(key=lambda x: (not x['is_dir'], x['name'].lower()))
+print(json.dumps({{'cwd': target, 'entries': items}}, ensure_ascii=False))
+"#);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
+        let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
+        let (code, stdout, _) = run_ssh_command(target, &cmd, None, 12).await?;
+        if code == 0 {
+            if let Some(last) = stdout.lines().rev().find(|l| l.trim().starts_with('{')) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(last) {
+                    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or(req).to_string();
+                    let entries: Vec<SftpEntry> =
+                        serde_json::from_value(v.get("entries").cloned().unwrap_or_default())
+                            .unwrap_or_default();
+                    return Ok((cwd, entries));
+                }
+            }
+        }
+    }
+
+    // PowerShell fallback for Windows OpenSSH remote hosts (e.g. Windows without python3)
+    let ps = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $req = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}'))\n\
+         if ([string]::IsNullOrWhiteSpace($req) -or $req -eq '~') {{ $target = $HOME }} else {{ $target = $req }}\n\
+         $resolved = (Resolve-Path -LiteralPath $target).Path\n\
+         $items = @()\n\
+         Get-ChildItem -LiteralPath $resolved -Force -ErrorAction SilentlyContinue | ForEach-Object {{\n\
+           $isDir = $_.PSIsContainer\n\
+           $epoch = [int64]($_.LastWriteTimeUtc - [datetime]'1970-01-01T00:00:00Z').TotalSeconds\n\
+           $sz = if ($isDir) {{ 0 }} else {{ [int64]$_.Length }}\n\
+           $items += [ordered]@{{ name=$_.Name; path=$_.FullName; is_dir=$isDir; size=$sz; modified=$epoch }}\n\
+         }}\n\
+         $items = @($items | Sort-Object @{{Expression={{-not $_.is_dir}}}}, @{{Expression={{$_.name.ToLower()}}}})\n\
+         @{{ cwd=$resolved; entries=$items }} | ConvertTo-Json -Depth 4 -Compress"
+    );
+    let enc = encode_ps_utf16le_b64(&ps);
+    let cmd = format!("powershell -NoProfile -NonInteractive -EncodedCommand {enc}");
+    let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 15).await?;
+    if code != 0 {
+        bail!("读取远端目录失败: {}", stderr.trim());
+    }
+    let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
+    let v: serde_json::Value = serde_json::from_str(last)?;
+    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or(req).to_string();
+    let entries: Vec<SftpEntry> = serde_json::from_value(v.get("entries").cloned().unwrap_or_default())?;
+    Ok((cwd, entries))
+}
+
+pub async fn sftp_mkdir(target: &SshTarget, remote_path: &str) -> Result<()> {
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
+    if !is_windows_remote_path(remote_path) {
+        let cmd = format!("python3 -c \"import base64,os; os.makedirs(os.path.expanduser(base64.b64decode('{p_b64}').decode()), exist_ok=True)\"");
+        let (code, _, _) = run_ssh_command(target, &cmd, None, 10).await?;
+        if code == 0 {
+            return Ok(());
+        }
+    }
+    let ps = format!("$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}')); New-Item -ItemType Directory -Force -Path $p | Out-Null");
+    let enc = encode_ps_utf16le_b64(&ps);
+    let (code, _, stderr) = run_ssh_command(target, &format!("powershell -NoProfile -NonInteractive -EncodedCommand {enc}"), None, 12).await?;
+    if code != 0 {
+        bail!("mkdir failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn sftp_delete(target: &SshTarget, remote_path: &str) -> Result<()> {
+    let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_path.as_bytes());
+    if !is_windows_remote_path(remote_path) {
+        let cmd = format!("python3 -c \"import base64,os,shutil; p=os.path.expanduser(base64.b64decode('{p_b64}').decode()); shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)\"");
+        let (code, _, _) = run_ssh_command(target, &cmd, None, 12).await?;
+        if code == 0 {
+            return Ok(());
+        }
+    }
+    let ps = format!("$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}')); Remove-Item -LiteralPath $p -Recurse -Force");
+    let enc = encode_ps_utf16le_b64(&ps);
+    let (code, _, stderr) = run_ssh_command(target, &format!("powershell -NoProfile -NonInteractive -EncodedCommand {enc}"), None, 15).await?;
+    if code != 0 {
+        bail!("delete failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn sftp_transfer_download(target: &SshTarget, remote_path: &str, local_dir: &str) -> Result<PathBuf> {
+    let trimmed = remote_path.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    let file_name = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin")
+        .to_string();
+    let dst_dir = PathBuf::from(local_dir.trim());
+    std::fs::create_dir_all(&dst_dir)?;
+    let local_dst = dst_dir.join(&file_name);
+
+    let mut cmd = build_scp_command(target);
+    let remote_norm = normalize_scp_remote_path(remote_path);
+    cmd.arg(format!("{}:{remote_norm}", ssh_destination(target)));
+    cmd.arg(&dst_dir);
     let out = cmd.output().await?;
     if !out.status.success() {
-        bail!("Download failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("下载失败: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(local_dst)
 }
 
+pub async fn sftp_transfer_upload(target: &SshTarget, local_path: &str, remote_dir: &str) -> Result<String> {
+    let src = Path::new(local_path.trim());
+    if !src.exists() {
+        bail!("本地文件不存在: {local_path}");
+    }
+    let name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let remote_full = join_remote_path(remote_dir, &name);
+
+    let mut cmd = build_scp_command(target);
+    cmd.arg(src);
+    let remote_dir_norm = normalize_scp_remote_path(remote_dir);
+    cmd.arg(format!("{}:{remote_dir_norm}", ssh_destination(target)));
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        bail!("上传失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(remote_full)
+}
+
+pub async fn sftp_download_to_downloads(target: &SshTarget, remote_path: &str) -> Result<PathBuf> {
+    let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    sftp_transfer_download(target, remote_path, &dl_dir.to_string_lossy()).await
+}
+
 pub async fn sftp_upload_bytes(target: &SshTarget, remote_dir: &str, filename: &str, bytes: &[u8]) -> Result<String> {
-    let remote_full = if remote_dir.ends_with('/') {
-        format!("{remote_dir}{filename}")
-    } else {
-        format!("{remote_dir}/{filename}")
-    };
+    let remote_full = join_remote_path(remote_dir, filename);
     let p_b64 = base64::engine::general_purpose::STANDARD.encode(remote_full.as_bytes());
     let cmd = format!(
         "python3 -c \"import base64,os,sys; p=os.path.expanduser(base64.b64decode('{p_b64}').decode()); open(p,'wb').write(sys.stdin.buffer.read())\""
