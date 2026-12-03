@@ -1714,8 +1714,27 @@ $out = @{{
         } else {
             host.custom_bitrate_kbps.clamp(2_000, 100_000)
         };
-        if route_badge.to_lowercase().contains("relay") && host.auto_bitrate {
-            bitrate = bitrate.min(18_000);
+        if host.auto_bitrate {
+            let lower_badge = route_badge.to_lowercase();
+            let mesh_match = if addr.starts_with("10.99.") {
+                let peers = self.mesh_peers.lock().unwrap().clone();
+                match_peer_transport(&peers, &addr, Some(&host.alias)).cloned()
+            } else {
+                None
+            };
+            if let Some(mp) = mesh_match {
+                let lat = mp.latency_ms.unwrap_or(0.0);
+                let loss = mp.loss_rate_pct.unwrap_or(0.0);
+                if !mp.is_p2p {
+                    bitrate = bitrate.min(if mp.is_tcp_relay() { 5_000 } else { 8_000 });
+                } else if loss >= 5.0 || lat >= 80.0 {
+                    bitrate = bitrate.min(8_000);
+                } else if lat >= 22.0 {
+                    bitrate = bitrate.min(12_000);
+                }
+            } else if lower_badge.contains("relay") {
+                bitrate = bitrate.min(8_000);
+            }
         }
 
         let chosen_app = app_title.unwrap_or("Desktop");

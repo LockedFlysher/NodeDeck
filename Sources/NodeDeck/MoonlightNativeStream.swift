@@ -703,7 +703,6 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var targetFPS: Int = 60
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
-    @Published var showPerformanceHUD: Bool = false
     @Published var swapCmdToCtrl: Bool = false
     @Published var relativeMouseEnabled: Bool = false
     private static let clipboardAutoSyncKey = "nodedeck.clipboardAutoSync"
@@ -722,6 +721,7 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var clipboardStatusMessage: String?
 
     var onStreamConfigChanged: ((Int, Int, Int) -> Void)?
+    var onWindowTitleUpdate: ((String) -> Void)?
 
     private let pipeline = MoonlightMediaPipeline()
     var displayLayer: AVSampleBufferDisplayLayer { pipeline.displayLayer }
@@ -757,8 +757,31 @@ final class MoonlightStreamSession: ObservableObject {
                 enriched.transportRoute = resolved.label
                 enriched.transportKind = resolved.kind
                 self.stats = enriched
+                self.pushLiveWindowTitle()
             }
         }
+    }
+
+    private func pushLiveWindowTitle() {
+        let base = "NodeDeck — \(streamTitle)"
+        guard state == .streaming else {
+            onWindowTitleUpdate?(base)
+            return
+        }
+        var parts: [String] = [base]
+        if !stats.transportRoute.isEmpty {
+            parts.append(stats.transportRoute)
+        }
+        parts.append("\(stats.fps)/\(targetFPS) fps")
+        parts.append(String(format: "%.1f Mbps", stats.bitrateMbps))
+        if stats.networkRttMs > 0 {
+            parts.append("\(stats.networkRttMs)ms")
+        }
+        if !stats.resolution.isEmpty && stats.resolution != "—" {
+            let shortCodec = stats.codec.replacingOccurrences(of: " (VideoToolbox)", with: "")
+            parts.append("\(stats.resolution) \(shortCodec)")
+        }
+        onWindowTitleUpdate?(parts.joined(separator: " · "))
     }
 
     private static func resolveTransportRoute(
@@ -774,7 +797,11 @@ final class MoonlightStreamSession: ObservableObject {
             } else {
                 kind = .udpRelay
             }
-            return (mesh.shortBadge, kind)
+            var label = mesh.shortBadge
+            if let loss = mesh.lossRatePct, loss >= 3.0 {
+                label += " (loss \(Int(loss.rounded()))%)"
+            }
+            return (label, kind)
         }
         let addr = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if addr == "127.0.0.1" || addr == "::1" || addr == "localhost" {
@@ -874,13 +901,34 @@ final class MoonlightStreamSession: ObservableObject {
                 self.streamTitle = "\(hostAlias ?? address) · \(launched.appTitle)"
                 self.state = .connecting("Starting native Moonlight stream (\(width)×\(height) @ \(fps)Hz)…")
 
+                var effectiveBitrateKbps = resolvedBitrateKbps
+                if bitrateKbps == nil && address.hasPrefix("10.99.") {
+                    let meshNow = await Task.detached(priority: .userInitiated) {
+                        let peers = EmbeddedEasyTierManager.fetchLivePeerTransports()
+                        return EmbeddedEasyTierManager.matchPeerTransport(peers: peers, address: address, alias: hostAlias)
+                    }.value
+                    if let meshNow {
+                        self.liveMeshTransport = meshNow
+                        let lat = meshNow.latencyMs ?? 0
+                        let loss = meshNow.lossRatePct ?? 0
+                        if !meshNow.isP2P {
+                            effectiveBitrateKbps = min(effectiveBitrateKbps, meshNow.isTcpRelay ? 5_000 : 8_000)
+                        } else if loss >= 5.0 || lat >= 80.0 {
+                            effectiveBitrateKbps = min(effectiveBitrateKbps, 8_000)
+                        } else if lat >= 22.0 {
+                            // Cross-ISP WAN P2P broadband uplink headroom cap (prevents 30+ Mbps bufferbloat)
+                            effectiveBitrateKbps = min(effectiveBitrateKbps, 12_000)
+                        }
+                    }
+                }
+
                 let started = try await startLimelightConnection(
                     generation: myGen,
                     session: launched,
                     width: width,
                     height: height,
                     fps: fps,
-                    bitrateKbps: resolvedBitrateKbps
+                    bitrateKbps: effectiveBitrateKbps
                 )
                 guard started, !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
 
@@ -2036,26 +2084,6 @@ private struct MoonlightStreamContentView: View {
                 )
                     .ignoresSafeArea()
 
-                // Top-of-stream live transport badge (always visible while streaming: P2P vs UDP/TCP Relay)
-                if session.state == .streaming {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            if session.showPerformanceHUD {
-                                performanceHUDPill
-                                    .onTapGesture { session.showPerformanceHUD = false }
-                            } else {
-                                compactTransportTopBadge
-                                    .onTapGesture { session.showPerformanceHUD = true }
-                            }
-                            Spacer()
-                        }
-                        Spacer()
-                    }
-                    .padding(.top, 10)
-                    .padding(.horizontal, 14)
-                }
-
                 // Connection / Disconnection center overlay
                 switch session.state {
                 case .idle, .streaming:
@@ -2188,18 +2216,13 @@ private struct MoonlightStreamContentView: View {
                 .buttonStyle(.plain)
             }
 
-            // Performance Monitor Block (inside floating panel + pin toggle)
+            // Performance Monitor Block (inside floating panel; live telemetry also shown in window titlebar)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label(l10n.t("性能监测", "Telemetry"), systemImage: "gauge.with.dots.needle.67percent")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
-                    Toggle(l10n.t("常驻浮窗", "Pin HUD"), isOn: $session.showPerformanceHUD)
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.8))
                 }
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
@@ -2417,76 +2440,6 @@ private struct MoonlightStreamContentView: View {
         }
     }
 
-    private var transportBadgeColor: Color {
-        switch session.stats.transportKind {
-        case .p2pUdp: return .green
-        case .p2pTcp: return .teal
-        case .udpRelay: return .orange
-        case .tcpRelay: return .red
-        case .direct: return .green
-        }
-    }
-
-    private var compactTransportTopBadge: some View {
-        let isRelayWarn = session.stats.transportKind == .tcpRelay || session.stats.transportKind == .udpRelay
-        return HStack(spacing: 6) {
-            if session.stats.transportKind == .tcpRelay {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.red)
-            } else {
-                Circle().fill(transportBadgeColor).frame(width: 7, height: 7)
-            }
-            Text(session.stats.transportRoute)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(isRelayWarn ? transportBadgeColor : .white)
-            if session.stats.networkRttMs > 0 {
-                Text("· \(session.stats.networkRttMs)ms")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-            Text(String(format: "· %.1f Mbps", session.stats.bitrateMbps))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.78))
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 5)
-        .background(Color.black.opacity(0.64), in: Capsule(style: .continuous))
-        .overlay(Capsule().stroke(transportBadgeColor.opacity(isRelayWarn ? 0.65 : 0.35), lineWidth: 1))
-        .help(l10n.t("点击展开/收起完整性能浮窗", "Click to expand/collapse full telemetry HUD"))
-    }
-
-    private var performanceHUDPill: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 5) {
-                Circle().fill(transportBadgeColor).frame(width: 7, height: 7)
-                Text(session.stats.transportRoute)
-                    .fontWeight(.bold)
-                    .foregroundStyle(transportBadgeColor)
-            }
-            Text("·")
-            Text("\(session.stats.fps)/\(session.targetFPS) fps")
-            Text("·")
-            Text(String(format: "%.1f Mbps", session.stats.bitrateMbps))
-            Text("·")
-            Text(session.stats.resolution)
-            if session.stats.networkRttMs > 0 {
-                Text("·")
-                Text("RTT \(session.stats.networkRttMs)ms")
-            }
-            if session.stats.hostLatencyMs > 0 {
-                Text("·")
-                Text(String(format: "Enc %.1fms", session.stats.hostLatencyMs))
-            }
-        }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.66), in: Capsule(style: .continuous))
-        .overlay(Capsule().stroke(transportBadgeColor.opacity(0.45), lineWidth: 1))
-    }
-
     private var statusColor: Color {
         switch session.state {
         case .streaming: return .green
@@ -2527,6 +2480,9 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         win.title = "NodeDeck — \(hostAlias ?? address)"
+        newSession.onWindowTitleUpdate = { [weak win] newTitle in
+            win?.title = newTitle
+        }
         win.backgroundColor = .black
         win.center()
         win.delegate = self

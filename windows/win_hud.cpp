@@ -301,41 +301,19 @@ void nd_win_hud_render(
         Font *f_cap    = make_font(L"Microsoft YaHei UI", L"Segoe UI", 10.5f * sc, FontStyleRegular);
         Font *f_val    = make_font(L"Cascadia Code", L"Consolas", 11.5f * sc, FontStyleBold);
 
-        /* ---- 1. Top-Center Frosted Transport Pill ---- */
-        {
-            char route_utf8[96];
-            if (st->route_kind == 4) {
-                snprintf(route_utf8, sizeof(route_utf8), "! %s", st->route_label ? st->route_label : "TCP Relay");
-            } else {
-                snprintf(route_utf8, sizeof(route_utf8), "%s", st->route_label ? st->route_label : "Direct");
-            }
-            WBuf w_route = utf8_to_wbuf(route_utf8);
-
-            char rest_utf8[192];
-            if (st->toast_active && !st->menu_open && st->toast_text && st->toast_text[0]) {
-                snprintf(rest_utf8, sizeof(rest_utf8), " \xC2\xB7 %s", st->toast_text);
-            } else if (st->hud_expanded) {
-                snprintf(rest_utf8, sizeof(rest_utf8),
-                    " \xC2\xB7 %d/%d FPS \xC2\xB7 %.1f Mbps \xC2\xB7 %dx%d \xC2\xB7 %s \xC2\xB7 %ums",
-                    st->measured_fps, st->target_fps, st->measured_mbps,
-                    st->video_w, st->video_h, st->decoder_backend ? st->decoder_backend : "SW", st->measured_rtt);
-            } else if (st->measured_rtt > 0) {
-                snprintf(rest_utf8, sizeof(rest_utf8), " \xC2\xB7 %ums \xC2\xB7 %.1f Mbps", st->measured_rtt, st->measured_mbps);
-            } else {
-                snprintf(rest_utf8, sizeof(rest_utf8), " \xC2\xB7 %.1f Mbps", st->measured_mbps);
-            }
-            WBuf w_rest = utf8_to_wbuf(rest_utf8);
+        /* ---- 1. Transient Action Toast only (live telemetry lives cleanly in window titlebar — zero permanent top HUD) ---- */
+        if (st->toast_active && !st->menu_open && st->toast_text && st->toast_text[0]) {
+            WBuf w_toast = utf8_to_wbuf(st->toast_text);
 
             Bitmap measure_bmp(1, 1, PixelFormat32bppARGB);
             Graphics mg(&measure_bmp);
             mg.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-            REAL wr = measure_w(mg, w_route.s, f_pill);
-            REAL wt = measure_w(mg, w_rest.s, f_pill_m);
+            REAL wt = measure_w(mg, w_toast.s, f_pill);
 
             REAL pad_x = 12.0f * sc;
             REAL dot_d = 7.0f * sc;
             REAL dot_gap = 7.0f * sc;
-            REAL pill_w = pad_x * 2.0f + dot_d + dot_gap + wr + wt + 4.0f * sc;
+            REAL pill_w = pad_x * 2.0f + dot_d + dot_gap + wt + 4.0f * sc;
             REAL pill_h = 26.0f * sc;
             int margin = (int)std::ceil(8.0f * sc);
             int tex_w = (int)std::ceil(pill_w) + margin * 2;
@@ -352,20 +330,20 @@ void nd_win_hud_render(
             g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
             g.Clear(Color(0, 0, 0, 0));
 
-            bool prs = (st->pressed_btn == WBTN_PILL) && pt_in_rect(st->mouse_px, st->mouse_py, L->pill_rect);
             draw_soft_rounded_shadow(g, (REAL)margin, (REAL)margin, pill_w, pill_h, pill_h * 0.5f, sc);
-            fill_rounded_rect(g, (REAL)margin, (REAL)margin, pill_w, pill_h, pill_h * 0.5f,
-                prs ? Color(225, 42, 44, 50) : Color(195, 24, 25, 30));
+            fill_rounded_rect(g, (REAL)margin, (REAL)margin, pill_w, pill_h, pill_h * 0.5f, Color(195, 24, 25, 30));
             stroke_rounded_rect(g, (REAL)margin + 0.5f, (REAL)margin + 0.5f, pill_w - 1.0f, pill_h - 1.0f, pill_h * 0.5f,
                 Color(relay_warn ? 165 : 72, accent.GetR(), accent.GetG(), accent.GetB()), 1.0f);
 
             SolidBrush dot_br(accent);
             g.FillEllipse(&dot_br, (REAL)margin + pad_x, (REAL)margin + (pill_h - dot_d) * 0.5f, dot_d, dot_d);
             REAL tx = (REAL)margin + pad_x + dot_d + dot_gap;
-            draw_text_left(g, w_route.s, f_pill, tx, (REAL)margin, wr + 4.0f * sc, pill_h, relay_warn ? accent : Color(255, 244, 246, 250));
-            draw_text_left(g, w_rest.s, f_pill_m, tx + wr, (REAL)margin, wt + 6.0f * sc, pill_h, Color(215, 226, 232, 240));
+            draw_text_left(g, w_toast.s, f_pill, tx, (REAL)margin, wt + 6.0f * sc, pill_h, Color(255, 244, 246, 250));
 
             upload_bitmap_to_widget(renderer, bmp, &g_tex_pill);
+        } else {
+            L->pill_rect = {0, 0, 0, 0};
+            g_draw_pill = {0, 0, 0, 0};
         }
 
         /* ---- 2. 1:1 macOS & iPad 44pt Edge-Docked Floating Orb ---- */
@@ -521,16 +499,8 @@ void nd_win_hud_render(
 
             REAL cp = 10.0f * sc;
             REAL sw_w = 34.0f * sc, sw_h = 19.0f * sc;
-            draw_text_left(g, zh ? L"性能监测" : L"Telemetry", f_btn, ix + cp, cur_y + 7.0f * sc, 110.0f * sc, sw_h, Color(240, 244, 246, 250));
-
-            REAL pin_lbl_w = 64.0f * sc;
-            REAL sw_x = ix + iw - cp - sw_w;
-            REAL sw_y = cur_y + 7.0f * sc;
-            L->btn_hud_rect = { px + (int)(sw_x - pin_lbl_w - bx), py + (int)(sw_y - by), (int)std::ceil(sw_w + pin_lbl_w), (int)std::ceil(sw_h) };
-            bool hud_hov = pt_in_rect(st->mouse_px, st->mouse_py, L->btn_hud_rect);
-            bool hud_prs = (st->pressed_btn == WBTN_PIN_HUD) && hud_hov;
-            draw_text_right(g, zh ? L"常驻浮窗" : L"Pin HUD", f_cap, sw_x - pin_lbl_w, sw_y, pin_lbl_w - 6.0f * sc, sw_h, Color(185, 220, 224, 234));
-            draw_ios_switch(g, sw_x, sw_y, sw_w, sw_h, st->hud_expanded, hud_hov, hud_prs, sc);
+            draw_text_left(g, zh ? L"性能监测" : L"Telemetry", f_btn, ix + cp, cur_y + 7.0f * sc, 160.0f * sc, sw_h, Color(240, 244, 246, 250));
+            L->btn_hud_rect = {0, 0, 0, 0};
 
             REAL col1 = ix + cp;
             REAL col2 = ix + iw * 0.5f + 4.0f * sc;

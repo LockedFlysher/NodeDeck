@@ -432,52 +432,26 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
 
     SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
 
-    /* 1. Top-Center Compact Transport Pill (1:1 macOS compactTransportTopBadge / performanceHUDPill) */
+    /* 1. Transient Action Toast only (live telemetry lives cleanly in the native window titlebar — zero permanent top HUD) */
     bool toast_active = g_hud_toast[0] != '\0' && SDL_GetTicks() < g_hud_toast_until;
-    char rest[192];
+    g_pill_rect = (SDL_Rect){0, 0, 0, 0};
     if (toast_active && !g_menu_open) {
-        snprintf(rest, sizeof(rest), " | %s", g_hud_toast);
-    } else if (g_hud_expanded) {
-        snprintf(
-            rest, sizeof(rest),
-            " | %d/%d fps | %.1f Mbps | %dx%d | %s | %ums",
-            g_measured_fps, g_target_fps, g_measured_mbps,
-            g_video_w, g_video_h, g_decoder_backend, g_measured_rtt
-        );
-    } else if (g_measured_rtt > 0) {
-        snprintf(rest, sizeof(rest), " | %ums | %.1f Mbps", g_measured_rtt, g_measured_mbps);
-    } else {
-        snprintf(rest, sizeof(rest), " | %.1f Mbps", g_measured_mbps);
+        int pad_x = (int)(12 * sc);
+        int pad_y = (int)(5 * sc);
+        int dot_r = (int)(3.5f * sc);
+        if (dot_r < 3) dot_r = 3;
+        int dot_gap = (int)(6 * sc);
+        int w_txt = hud_measure_text(g_hud_toast, ts);
+        int pill_w = pad_x * 2 + (dot_r * 2 + dot_gap) + w_txt;
+        int pill_h = text_h + pad_y * 2;
+        int pill_x = (out_w - pill_w) / 2;
+        int pill_y = (int)(10 * sc);
+        g_pill_rect = (SDL_Rect){ pill_x, pill_y, pill_w, pill_h };
+        hud_fill_rounded_rect(g_renderer, g_pill_rect, pill_h / 2, bg_pill);
+        hud_draw_rounded_border(g_renderer, g_pill_rect, pill_h / 2, border_pill);
+        hud_fill_circle(g_renderer, pill_x + pad_x + dot_r, pill_y + pill_h / 2, dot_r, accent);
+        hud_draw_text(g_renderer, pill_x + pad_x + dot_r * 2 + dot_gap, pill_y + (pill_h - text_h) / 2, g_hud_toast, ts, white);
     }
-
-    char prefix[72];
-    if (rkind == ROUTE_TCP_RELAY) {
-        snprintf(prefix, sizeof(prefix), "! %s", route_buf);
-    } else {
-        snprintf(prefix, sizeof(prefix), "%s", route_buf);
-    }
-
-    int pad_x = (int)(11 * sc);
-    int pad_y = (int)(5 * sc);
-    int dot_r = (int)(3.5f * sc);
-    if (dot_r < 3) dot_r = 3;
-    int dot_gap = (int)(6 * sc);
-    int w_pref = hud_measure_text(prefix, ts);
-    int w_rest = hud_measure_text(rest, ts);
-    int pill_w = pad_x * 2 + (dot_r * 2 + dot_gap) + w_pref + w_rest;
-    int pill_h = text_h + pad_y * 2;
-    int pill_x = (out_w - pill_w) / 2;
-    int pill_y = (int)(10 * sc);
-    g_pill_rect = (SDL_Rect){ pill_x, pill_y, pill_w, pill_h };
-
-    bool pill_prs = (g_pressed_btn == HUD_BTN_PILL) && hud_pt_in_rect(g_mouse_px, g_mouse_py, g_pill_rect);
-    hud_fill_rounded_rect(g_renderer, g_pill_rect, pill_h / 2, pill_prs ? (SDL_Color){ 30, 34, 42, 220 } : bg_pill);
-    hud_draw_rounded_border(g_renderer, g_pill_rect, pill_h / 2, border_pill);
-    hud_fill_circle(g_renderer, pill_x + pad_x + dot_r, pill_y + pill_h / 2, dot_r, accent);
-    int tx = pill_x + pad_x + dot_r * 2 + dot_gap;
-    int ty = pill_y + (pill_h - text_h) / 2;
-    hud_draw_text(g_renderer, tx, ty, prefix, ts, relay_warn ? accent : white);
-    hud_draw_text(g_renderer, tx + w_pref, ty, rest, ts, muted);
 
     /* 2. Edge-Docked Half-Hidden Draggable 44pt Floating Orb */
     int orb_d = (int)(44 * sc);
@@ -604,12 +578,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     hud_draw_text(g_renderer, cx1, cy_in + ((int)(18 * sc) - text_h) / 2, "Telemetry", ts, white);
 
     int sw_w = (int)(32 * sc), sw_h = (int)(18 * sc);
-    int pin_lbl_w = hud_measure_text("Pin HUD", ts_sm);
-    g_btn_hud_rect = (SDL_Rect){ ix + iw - (int)(10 * sc) - sw_w - pin_lbl_w - (int)(6 * sc), cy_in, sw_w + pin_lbl_w + (int)(6 * sc), sw_h };
-    bool hud_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_hud_rect);
-    bool hud_prs = (g_pressed_btn == HUD_BTN_PIN_HUD) && hud_hov;
-    hud_draw_text(g_renderer, g_btn_hud_rect.x, cy_in + (sw_h - text_h_sm) / 2, "Pin HUD", ts_sm, muted);
-    draw_macos_toggle(ix + iw - (int)(10 * sc) - sw_w, cy_in, sw_w, sw_h, g_hud_expanded, hud_hov, hud_prs);
+    g_btn_hud_rect = (SDL_Rect){0, 0, 0, 0};
 
     int row1_y = cy_in + (int)(24 * sc);
     int row2_y = row1_y + (int)(26 * sc);
