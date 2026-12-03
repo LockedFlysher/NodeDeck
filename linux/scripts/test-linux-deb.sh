@@ -190,16 +190,38 @@ try:
         post("/api/forwards/toggle", {"id": rule_id})
         post("/api/forwards/delete", {"id": rule_id})
 
-    # 4. Live Remote Desktop Stream Launch E2E (if graphical display is set)
+    # 4. Live Remote Desktop Stream Launch E2E (MUST decode real video frames & stay alive — zero fake success!)
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-        # Prefer a Linux/macOS paired peer
         pair_host, _ = paired_hosts[0]
-        print(f"  Testing live stream launch -> {pair_host['alias']} ...")
+        print(f"  Testing live stream launch -> {pair_host['alias']} (requiring real FIRST_FRAME_DECODED) ...")
+        stream_log = os.path.expanduser("~/.config/nodedeck/stream-last.log")
         c_st, r_st = post("/api/stream/start", {"host_id": pair_host["id"]}, timeout=25)
         assert c_st == 200 and r_st.get("ok"), f"FAIL stream/start on {pair_host['alias']}: {c_st} {r_st}"
-        print(f"  PASS stream/start on {pair_host['alias']}: {r_st.get('message')}")
-        time.sleep(1.0)
+        got_frame = False
+        log_txt = ""
+        for _ in range(30):
+            if os.path.isfile(stream_log):
+                log_txt = open(stream_log, "r", encoding="utf-8", errors="ignore").read()
+                if "FIRST_FRAME_DECODED" in log_txt:
+                    got_frame = True
+                    break
+            alive = subprocess.run(["pgrep", "-f", "nodedeck-stream"], capture_output=True).returncode == 0
+            if not alive:
+                break
+            time.sleep(0.25)
+        # Keep alive 3 more seconds to verify zero early crash/disconnect
+        if got_frame:
+            time.sleep(3.0)
+            still_alive = subprocess.run(["pgrep", "-f", "nodedeck-stream"], capture_output=True).returncode == 0
+            log_txt = open(stream_log, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(stream_log) else log_txt
+        else:
+            still_alive = False
         subprocess.run(["pkill", "-TERM", "-f", "nodedeck-stream"], check=False)
+        assert got_frame, f"FAIL: nodedeck-stream did NOT decode any video frame on {pair_host['alias']}!\nstream-last.log:\n{log_txt}"
+        assert still_alive, f"FAIL: nodedeck-stream crashed/exited within 3s of first frame on {pair_host['alias']}!\nstream-last.log:\n{log_txt}"
+        frame_line = next((ln for ln in log_txt.splitlines() if "FIRST_FRAME_DECODED" in ln), "")
+        stats_line = next((ln for ln in reversed(log_txt.splitlines()) if "STATS " in ln), "")
+        print(f"  PASS REAL VIDEO STREAM on {pair_host['alias']}: {frame_line} | {stats_line}")
     else:
         print("  SKIP live SDL2 window launch (no DISPLAY/WAYLAND_DISPLAY set); Sunshine pairing already verified.")
 

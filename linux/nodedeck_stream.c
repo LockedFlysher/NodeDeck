@@ -65,6 +65,7 @@ static bool g_has_submitted_idr = false;
 
 /* Live telemetry (updated under g_frame_mutex or on decode thread) */
 static uint32_t g_stat_frames = 0;
+static uint64_t g_total_decoded_frames = 0;
 static uint64_t g_stat_bytes = 0;
 static int g_video_w = 1920, g_video_h = 1080;
 
@@ -1158,6 +1159,12 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
 
         SDL_LockMutex(g_frame_mutex);
         g_stat_frames++;
+        g_total_decoded_frames++;
+        if (g_total_decoded_frames == 1) {
+            fprintf(stderr, "[nodedeck-stream] FIRST_FRAME_DECODED %dx%d backend=%s\n",
+                    src->width, src->height, g_decoder_backend);
+            fflush(stderr);
+        }
         g_stat_bytes += (uint64_t)decodeUnit->fullLength;
         g_video_w = src->width;
         g_video_h = src->height;
@@ -1271,7 +1278,13 @@ static void conn_terminated(int errorCode) {
     g_remote_terminated = true;
     g_terminated_code = errorCode;
     fprintf(stderr, "[nodedeck-stream] Stream terminated by remote/network (code %d)\n", errorCode);
+    fflush(stderr);
     g_running = false;
+}
+
+static void stage_failed(int stage, int errorCode) {
+    fprintf(stderr, "[nodedeck-stream] Stage %s (%d) failed: %d\n", LiGetStageName(stage), stage, errorCode);
+    fflush(stderr);
 }
 
 static int hex_to_bytes(const char *hex, uint8_t *out, size_t max_len) {
@@ -1670,8 +1683,14 @@ int main(int argc, char **argv) {
     streamConfig.fps = fps;
     streamConfig.clientRefreshRateX100 = fps * 100;
     streamConfig.bitrate = bitrate;
-    streamConfig.packetSize = 1392;
-    streamConfig.streamingRemotely = STREAM_CFG_AUTO;
+    if (strncmp(host, "10.99.", 6) == 0) {
+        /* EasyTier mesh TUN MTU is 1360; cap RTP payload to 1024 to prevent UDP IP fragmentation & packet loss */
+        streamConfig.packetSize = 1024;
+        streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
+    } else {
+        streamConfig.packetSize = 1392;
+        streamConfig.streamingRemotely = STREAM_CFG_AUTO;
+    }
     streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     if (strcmp(codec_pref, "h264") == 0) {
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
@@ -1711,15 +1730,18 @@ int main(int argc, char **argv) {
     CONNECTION_LISTENER_CALLBACKS cl = {0};
     LiInitializeConnectionCallbacks(&cl);
     cl.connectionTerminated = conn_terminated;
+    cl.stageFailed = stage_failed;
 
     int rc = LiStartConnection(&serverInfo, &streamConfig, &cl, &dr, &ar, NULL, 0, NULL, 0);
     if (rc != 0) {
         fprintf(stderr, "LiStartConnection failed: %d\n", rc);
+        fflush(stderr);
         SDL_Quit();
         return 3;
     }
 
     Uint32 last_stats_tick = SDL_GetTicks();
+    int zero_frame_secs = 0;
 
     while (g_running) {
         SDL_Event ev;
@@ -1922,6 +1944,22 @@ int main(int argc, char **argv) {
             g_measured_mbps = ((double)bytes * 8.0) / (sec * 1000000.0);
             g_measured_rtt = rtt;
             g_hud_dirty = true;
+            fprintf(stderr, "[nodedeck-stream] STATS fps=%d mbps=%.1f rtt=%u backend=%s frames=%llu\n",
+                    g_measured_fps, g_measured_mbps, rtt, g_decoder_backend, (unsigned long long)frames);
+            fflush(stderr);
+
+            if (g_total_decoded_frames == 0) {
+                zero_frame_secs++;
+                if (zero_frame_secs >= 8) {
+                    fprintf(stderr, "[nodedeck-stream] ERROR: No video frames received for %ds (UDP 47998 blocked or host session terminated)\n", zero_frame_secs);
+                    fflush(stderr);
+                    g_remote_terminated = true;
+                    g_terminated_code = -100;
+                    g_running = false;
+                }
+            } else {
+                zero_frame_secs = 0;
+            }
 
             if (g_show_stats_title) {
                 char rtmp[64];

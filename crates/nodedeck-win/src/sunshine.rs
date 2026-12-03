@@ -255,10 +255,21 @@ pub async fn launch_stream(
 
     let mtls = build_mtls_client(identity, 20)?;
 
-    // Always cancel stale busy session before /launch so requested resolution/FPS takes effect cleanly
+    // Always cancel stale busy session before /launch so requested resolution/FPS takes effect cleanly.
+    // macOS Sunshine (ScreenCaptureKit + VideoToolbox) needs ~800ms to tear down cleanly before a fresh /launch.
     if info.current_game != 0 {
         cancel_session(identity, address, info.https_port).await;
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Wait until Sunshine actually finishes tearing down the prior session (up to 3.2s)
+        // plus a short settle pause so macOS ScreenCaptureKit + ENet sockets close cleanly.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(cur) = fetch_server_info(identity, address, http_port, 3, false).await {
+                if cur.current_game == 0 {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(450)).await;
     }
 
     let mut rikey = [0u8; 16];
@@ -280,26 +291,28 @@ pub async fn launch_stream(
 
     let launch_url = format!("https://{address}:{}/launch?{qs}", info.https_port);
     let mut xml = mtls.get(&launch_url).send().await?.text().await?;
-    let mut ok = xml_tag(&xml, "gamesession").as_deref() == Some("1")
-        || xml_tag(&xml, "resume").as_deref() == Some("1")
-        || xml_tag(&xml, "sessionUrl0").is_some();
+    let mut rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
 
-    if !ok {
+    if rtsp_opt.is_none() {
+        // Retry once after explicit /cancel in case host was still tearing down a previous session
+        cancel_session(identity, address, info.https_port).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        xml = mtls.get(&launch_url).send().await?.text().await?;
+        rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
+    }
+
+    if rtsp_opt.is_none() {
         let resume_url = format!("https://{address}:{}/resume?{qs}", info.https_port);
         xml = mtls.get(&resume_url).send().await?.text().await?;
-        ok = xml_tag(&xml, "gamesession").as_deref() == Some("1")
-            || xml_tag(&xml, "resume").as_deref() == Some("1")
-            || xml_tag(&xml, "sessionUrl0").is_some();
+        rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
     }
 
-    if !ok {
+    let Some(rtsp_url) = rtsp_opt else {
         let msg = xml_root_attr(&xml, "status_message")
-            .unwrap_or_else(|| "Sunshine declined stream launch.".to_string());
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Sunshine declined stream launch (no RTSP session URL returned).".to_string());
         bail!("{msg}");
-    }
-
-    let rtsp_url = xml_tag(&xml, "sessionUrl0")
-        .unwrap_or_else(|| format!("rtsp://{address}:{}", http_port + 21));
+    };
 
     Ok(LaunchResult {
         address: address.to_string(),

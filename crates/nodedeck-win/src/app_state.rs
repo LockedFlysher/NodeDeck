@@ -1069,6 +1069,12 @@ if (Test-Path $keysStage) {{
 }}
 
 # 3. Open Windows Firewall rules for OpenSSH, Sunshine Remote Desktop, and EasyTier Mesh
+# Remove any stale Windows Defender Block rules for sunshine.exe / nodedeck-host.exe (Block overrides Allow!)
+try {{
+    Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {{
+        $_.Program -like '*sunshine.exe' -or $_.Program -like '*nodedeck-host.exe'
+    }} | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Action -eq 'Block' }} | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}} catch {{}}
 $fwRules = @(
     @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports='22' }},
     @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports='47984,47989,48010' }},
@@ -1562,21 +1568,10 @@ $out = @{{
         }
 
         let chosen_app = app_title.unwrap_or("Desktop");
-        let launched = sunshine::launch_stream(
-            &self.identity,
-            &addr,
-            host.http_port,
-            chosen_app,
-            width,
-            height,
-            fps,
-        )
-        .await?;
-
         let route_file = self.state_dir.join("stream_route.txt");
         let _ = fs::write(&route_file, &route_badge);
         let exit_file = self.state_dir.join("stream_exit.json");
-        let _ = fs::remove_file(&exit_file);
+        let stream_log_path = self.state_dir.join("stream-last.log");
 
         // Optional privacy screen before launch
         let ssh_target = host.ssh_target(Some(&addr));
@@ -1585,76 +1580,175 @@ $out = @{{
         }
 
         let ui_lang = self.settings.lock().unwrap().language.clone();
-        let mut cmd = std::process::Command::new(&stream_bin);
-        cmd.args([
-            "--host", &launched.address,
-            "--alias", &host.alias,
-            "--appver", &launched.app_version,
-            "--gfever", &launched.gfe_version,
-            "--rtsp", &launched.rtsp_session_url,
-            "--rikey", &launched.rikey_hex,
-            "--rikeyid", &launched.rikey_id.to_string(),
-            "--width", &width.to_string(),
-            "--height", &height.to_string(),
-            "--fps", &fps.to_string(),
-            "--bitrate", &bitrate.to_string(),
-            "--codec-support", &launched.server_codec_mode_support.to_string(),
-            "--codec", &host.codec,
-            "--hwaccel", &host.hwaccel,
-            "--remote-os", &host.platform,
-            "--lang", &ui_lang,
-            "--route", &route_badge,
-            "--route-file", &route_file.to_string_lossy(),
-            "--exit-file", &exit_file.to_string_lossy(),
-        ]);
-        let stream_log_path = self.state_dir.join("stream-last.log");
-        let log_file_out = fs::File::create(&stream_log_path).ok();
-        let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
-        cmd.stdin(Stdio::null());
-        if let Some(f) = log_file_out {
-            cmd.stdout(Stdio::from(f));
-        } else {
-            cmd.stdout(Stdio::null());
-        }
-        if let Some(f) = log_file_err {
-            cmd.stderr(Stdio::from(f));
-        } else {
-            cmd.stderr(Stdio::null());
-        }
-        if let Some(dir) = stream_bin.parent() {
-            cmd.current_dir(dir);
-        }
-        let mut child = cmd.spawn().context("launch nodedeck-stream")?;
-        let pid = child.id();
-        *self.active_stream_pid.lock().unwrap() = Some(pid);
 
-        // Brief crash guard: detect immediate startup failure (missing display, codec/RTSP error)
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        if let Ok(Some(status)) = child.try_wait() {
+        // Real verification guard (ZERO FAKE SUCCESS!):
+        // Attempt up to 2 launches: if attempt 1 exits early or receives 0 decoded frames within 5.5s
+        // (e.g. remote host had a preemption/ENet race), cleanly cancel & retry once before failing.
+        let mut verified_child: Option<(std::process::Child, u32)> = None;
+        let mut last_attempt_err: Option<String> = None;
+
+        for attempt in 0..2 {
+            if attempt > 0 {
+                sunshine::cancel_session(&self.identity, &addr, host.https_port).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            let launched = match sunshine::launch_stream(
+                &self.identity,
+                &addr,
+                host.http_port,
+                chosen_app,
+                width,
+                height,
+                fps,
+            )
+            .await
+            {
+                Ok(l) => l,
+                Err(e) => {
+                    let raw = e.to_string();
+                    let low = raw.to_lowercase();
+                    if low.contains("no valid sunshine /serverinfo")
+                        || low.contains("timed out")
+                        || low.contains("connection refused")
+                    {
+                        let is_win = host.platform.to_lowercase().contains("win");
+                        if is_win {
+                            bail!(
+                                "无法连接 {} ({}:{})：目标 Windows 主机的远程桌面服务未启动，或 Windows 防火墙拦截了 47989/47984 端口。请在目标 Windows 电脑的 NodeDeck 中点击「一键激活 Windows 全功能」。",
+                                host.alias, addr, host.http_port
+                            );
+                        } else {
+                            bail!(
+                                "无法连接 {} ({}:{})：目标主机的远程桌面服务（nodedeck-host / Sunshine）未响应或端口被拦截。",
+                                host.alias, addr, host.http_port
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+
+            let _ = fs::remove_file(&exit_file);
+            let mut cmd = std::process::Command::new(&stream_bin);
+            cmd.args([
+                "--host", &launched.address,
+                "--alias", &host.alias,
+                "--appver", &launched.app_version,
+                "--gfever", &launched.gfe_version,
+                "--rtsp", &launched.rtsp_session_url,
+                "--rikey", &launched.rikey_hex,
+                "--rikeyid", &launched.rikey_id.to_string(),
+                "--width", &width.to_string(),
+                "--height", &height.to_string(),
+                "--fps", &fps.to_string(),
+                "--bitrate", &bitrate.to_string(),
+                "--codec-support", &launched.server_codec_mode_support.to_string(),
+                "--codec", &host.codec,
+                "--hwaccel", &host.hwaccel,
+                "--remote-os", &host.platform,
+                "--lang", &ui_lang,
+                "--route", &route_badge,
+                "--route-file", &route_file.to_string_lossy(),
+                "--exit-file", &exit_file.to_string_lossy(),
+            ]);
+            let log_file_out = fs::File::create(&stream_log_path).ok();
+            let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
+            cmd.stdin(Stdio::null());
+            if let Some(f) = log_file_out {
+                cmd.stdout(Stdio::from(f));
+            } else {
+                cmd.stdout(Stdio::null());
+            }
+            if let Some(f) = log_file_err {
+                cmd.stderr(Stdio::from(f));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+            if let Some(dir) = stream_bin.parent() {
+                cmd.current_dir(dir);
+            }
+            let mut child = cmd.spawn().context("launch nodedeck-stream")?;
+            let pid = child.id();
+            *self.active_stream_pid.lock().unwrap() = Some(pid);
+
+            let mut decoded_first_frame = false;
+            let mut exited_early: Option<std::process::ExitStatus> = None;
+            let deadline = std::time::Instant::now() + Duration::from_millis(5500);
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    exited_early = Some(status);
+                    break;
+                }
+                if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
+                    if log_txt.contains("FIRST_FRAME_DECODED") {
+                        decoded_first_frame = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            if decoded_first_frame {
+                verified_child = Some((child, pid));
+                break;
+            }
+
+            // Failed to decode any video frame — clean up this wedged/exited process before retry or error
+            if exited_early.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             if *self.active_stream_pid.lock().unwrap() == Some(pid) {
                 *self.active_stream_pid.lock().unwrap() = None;
             }
-            if !status.success() {
-                let tail = fs::read_to_string(&stream_log_path)
-                    .ok()
-                    .map(|s| {
-                        s.lines()
-                            .rev()
-                            .take(6)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    })
-                    .unwrap_or_default();
-                bail!(
-                    "nodedeck-stream exited immediately ({}){}",
+
+            if let Ok(raw) = fs::read_to_string(&exit_file) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if v.get("remote_terminated").and_then(|b| b.as_bool()).unwrap_or(false) {
+                        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
+                        let (zh, en) = explain_stream_termination(code, &host.alias);
+                        last_attempt_err = Some(if ui_lang == "en" { en } else { zh });
+                        continue;
+                    }
+                }
+            }
+            let tail = fs::read_to_string(&stream_log_path)
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+                .unwrap_or_default();
+            if let Some(status) = exited_early {
+                last_attempt_err = Some(format!(
+                    "远程桌面启动失败（进程退出 {}）{}",
                     status,
                     if tail.is_empty() { String::new() } else { format!(": {tail}") }
-                );
+                ));
+            } else {
+                last_attempt_err = Some(format!(
+                    "远程桌面（{}）已建立连接但未收到任何视频帧（UDP 47998 受阻或远端会话冲突）{}",
+                    host.alias,
+                    if tail.is_empty() { String::new() } else { format!(" [{tail}]") }
+                ));
             }
         }
+
+        let Some((mut child, pid)) = verified_child else {
+            if host.privacy_screen && !ssh_target.user.is_empty() {
+                let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+            }
+            bail!(
+                "{}",
+                last_attempt_err.unwrap_or_else(|| format!("远程桌面（{}）未能成功出帧", host.alias))
+            );
+        };
 
         // Background task: sync clipboard <-> remote SSH while stream runs, update route file, surface forced-disconnect reason, and restore privacy screen on exit
         let state_arc = Arc::clone(self);
@@ -1766,10 +1860,7 @@ $out = @{{
             }
         });
 
-        Ok(format!(
-            "Streaming {} ({}x{} @ {}Hz)",
-            host.alias, width, height, fps
-        ))
+        Ok(format!("已连接 {}（{}x{} @ {}Hz · 画面已出帧）", host.alias, width, height, fps))
     }
 
     pub fn upsert_host_record(&self, rec: HostRecord, write_to_ssh_config: bool) -> HostRecord {
