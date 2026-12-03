@@ -1161,11 +1161,56 @@ final class MoonlightStreamSession: ObservableObject {
         isStopping = false
     }
 
+    static func explainTerminationReason(errorCode: Int32) -> String {
+        switch errorCode {
+        case 0:
+            return L(
+                "远程桌面会话已被远端结束（可能被其他设备接管连接，或远端桌面服务已停止/重启）。",
+                "Remote session ended by host (another device may have taken over the session, or the remote host stopped/restarted)."
+            )
+        case -1:
+            return L(
+                "与远端主机的控制通道已断开（可能是网络波动、组网重连，或会话被其他设备抢占）。",
+                "Lost control connection to host (network drop, mesh reconnect, or session taken over by another device)."
+            )
+        case -100:
+            return L(
+                "未收到远端视频流数据（UDP 47998 视频端口可能被防火墙拦截，或链路丢包严重，错误码 -100）。",
+                "No video traffic received from host (UDP 47998 may be blocked or severe packet loss, error -100)."
+            )
+        case -101:
+            return L(
+                "未能解出完整视频帧（中继拥塞或远端无可用显示器/编码器异常，错误码 -101）。建议降低分辨率或帧率后重试。",
+                "No decodable video frame received (relay congestion or remote display/encoder issue, error -101). Try lowering resolution or FPS."
+            )
+        case -102:
+            return L(
+                "远端主机在建立画面后意外中止了串流（编码器异常、无可用屏幕或会话被其他设备抢占，错误码 -102）。",
+                "Host unexpectedly terminated the stream right after start (encoder error, no display, or preempted, error -102)."
+            )
+        case -103:
+            return L(
+                "远端正在播放受 DRM 版权保护的内容，系统禁止捕获该画面（错误码 -103）。",
+                "Stream stopped because the host is displaying DRM-protected content (error -103)."
+            )
+        case -104:
+            return L(
+                "远端视频帧格式/色彩空间转换失败（建议在远端切换编码器或关闭 HDR，错误码 -104）。",
+                "Remote host failed to convert video frame format (try changing encoder or disabling HDR, error -104)."
+            )
+        default:
+            return L(
+                "远程桌面连接意外中断（错误码 \(errorCode)），请检查网络或远端主机状态后重连。",
+                "Remote desktop connection terminated unexpectedly (error \(errorCode)). Check network or host status and reconnect."
+            )
+        }
+    }
+
     func handleRemoteTermination(errorCode: Int32) {
         let gen = activeGeneration
         guard LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
         LimelightLifecycle.shared.setInputAllowed(false)
-        let msg = errorCode == 0 ? nil : "Stream terminated (error \(errorCode))."
+        let msg = Self.explainTerminationReason(errorCode: errorCode)
         state = .disconnected(msg)
         Task.detached(priority: .userInitiated) {
             await LimelightLifecycle.shared.stopConnection()
@@ -2023,12 +2068,15 @@ private struct MoonlightStreamContentView: View {
                         Image(systemName: "display.trianglebadge.exclamationmark")
                             .font(.system(size: 32))
                             .foregroundStyle(.secondary)
-                        Text(reason ?? "Stream disconnected")
-                            .font(.callout)
+                        Text(L("远程桌面已断开", "Stream Disconnected"))
+                            .font(.headline)
                             .foregroundStyle(.white)
+                        Text(reason ?? L("连接已结束", "Stream disconnected"))
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.85))
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                        Button("Close Window", action: onClose)
+                            .frame(maxWidth: 440)
+                        Button(L("关闭窗口", "Close Window"), action: onClose)
                             .buttonStyle(.borderedProminent)
                     }
                     .padding(24)

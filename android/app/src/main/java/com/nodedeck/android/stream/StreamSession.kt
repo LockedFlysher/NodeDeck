@@ -569,7 +569,49 @@ class StreamSession(
 
     override fun onConnectionTerminated(errorCode: Int) {
         if (_switchingDisplay.value) return
-        val reason = if (errorCode == 0) null else "Stream terminated (error $errorCode)"
+        val lang = com.nodedeck.android.core.AppLocalization.language.value
+        val reason = when (errorCode) {
+            0 -> com.nodedeck.android.core.AppLocalization.t(
+                "远程桌面会话已被远端结束（可能被其他设备接管连接，或远端桌面服务已停止/重启）。",
+                "Remote session ended by host (another device may have taken over the session, or the remote host stopped/restarted).",
+                lang
+            )
+            -1 -> com.nodedeck.android.core.AppLocalization.t(
+                "与远端主机的控制通道已断开（可能是网络波动、组网重连，或会话被其他设备抢占）。",
+                "Lost control connection to host (network drop, mesh reconnect, or session taken over by another device).",
+                lang
+            )
+            -100 -> com.nodedeck.android.core.AppLocalization.t(
+                "未收到远端视频流数据（UDP 47998 可能被防火墙拦截或丢包严重，错误码 -100）。",
+                "No video traffic received from host (UDP 47998 may be blocked or severe packet loss, error -100).",
+                lang
+            )
+            -101 -> com.nodedeck.android.core.AppLocalization.t(
+                "未能解出完整视频帧（中继拥塞或远端无可用显示器/编码器异常，错误码 -101）。建议降低分辨率或帧率后重试。",
+                "No decodable video frame received (relay congestion or remote display/encoder issue, error -101). Try lowering resolution or FPS.",
+                lang
+            )
+            -102 -> com.nodedeck.android.core.AppLocalization.t(
+                "远端主机在建立画面后意外中止了串流（编码器异常、无可用屏幕或会话被抢占，错误码 -102）。",
+                "Host unexpectedly terminated the stream right after start (encoder error, no display, or preempted, error -102).",
+                lang
+            )
+            -103 -> com.nodedeck.android.core.AppLocalization.t(
+                "远端正在播放受 DRM 版权保护的内容，系统禁止捕获该画面（错误码 -103）。",
+                "Stream stopped because the host is displaying DRM-protected content (error -103).",
+                lang
+            )
+            -104 -> com.nodedeck.android.core.AppLocalization.t(
+                "远端视频帧格式/色彩空间转换失败（建议在远端切换编码器或关闭 HDR，错误码 -104）。",
+                "Remote host failed to convert video frame format (try changing encoder or disabling HDR, error -104).",
+                lang
+            )
+            else -> com.nodedeck.android.core.AppLocalization.t(
+                "远程桌面连接意外中断（错误码 $errorCode），请检查网络或远端主机状态后重连。",
+                "Remote desktop connection terminated unexpectedly (error $errorCode). Check network or host status and reconnect.",
+                lang
+            )
+        }
         _state.value = StreamConnectionState.Disconnected(reason)
     }
 }

@@ -2144,14 +2144,29 @@ document.querySelectorAll('#filterSeg button').forEach(b => {
   b.onclick = () => { hostFilter = b.dataset.filter; renderSidebar(); };
 });
 
+let lastSeenStreamNoticeId = 0;
+function checkStreamExitNotice() {
+  const n = S?.last_stream_notice;
+  if (n && n.id && n.id > lastSeenStreamNoticeId) {
+    lastSeenStreamNoticeId = n.id;
+    const msg = lang() === 'zh' ? n.message_zh : n.message_en;
+    if (msg) showBanner(msg, 'err');
+  }
+}
+
 async function boot() {
   try {
     S = await api('/api/state');
+    if (S?.last_stream_notice?.id) lastSeenStreamNoticeId = S.last_stream_notice.id;
     applyTheme();
     renderSidebar(); renderMain(); probeAll();
     setInterval(async () => {
-      try { S = await api('/api/state'); renderSidebar(); } catch {}
-    }, 5000);
+      try {
+        S = await api('/api/state');
+        checkStreamExitNotice();
+        renderSidebar();
+      } catch {}
+    }, 3000);
   } catch (e) {
     document.getElementById('mainPane').innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
   }

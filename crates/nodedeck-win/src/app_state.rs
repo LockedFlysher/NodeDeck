@@ -229,6 +229,15 @@ pub struct MeshOverview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamExitNotice {
+    pub id: u64,
+    pub host_alias: String,
+    pub code: i32,
+    pub message_zh: String,
+    pub message_en: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullStatePayload {
     pub host_platform: String,
     pub hosts: Vec<HostRecord>,
@@ -240,6 +249,7 @@ pub struct FullStatePayload {
     pub settings: AppSettings,
     pub state_dir: String,
     pub client_unique_id: String,
+    pub last_stream_notice: Option<StreamExitNotice>,
 }
 
 pub struct AppState {
@@ -256,6 +266,7 @@ pub struct AppState {
     pub mesh_daemon_pid: Mutex<Option<u32>>,
     pub active_stream_pid: Mutex<Option<u32>>,
     pub local_host_child: Mutex<Option<std::process::Child>>,
+    pub last_stream_notice: Mutex<Option<StreamExitNotice>>,
 }
 
 impl AppState {
@@ -315,6 +326,7 @@ impl AppState {
             mesh_daemon_pid: Mutex::new(None),
             active_stream_pid: Mutex::new(None),
             local_host_child: Mutex::new(None),
+            last_stream_notice: Mutex::new(None),
         });
         state.save_hosts();
         Ok(state)
@@ -408,6 +420,7 @@ impl AppState {
             settings,
             state_dir: self.state_dir.to_string_lossy().into_owned(),
             client_unique_id: self.identity.unique_id.clone(),
+            last_stream_notice: self.last_stream_notice.lock().unwrap().clone(),
         }
     }
 
@@ -1562,6 +1575,8 @@ $out = @{{
 
         let route_file = self.state_dir.join("stream_route.txt");
         let _ = fs::write(&route_file, &route_badge);
+        let exit_file = self.state_dir.join("stream_exit.json");
+        let _ = fs::remove_file(&exit_file);
 
         // Optional privacy screen before launch
         let ssh_target = host.ssh_target(Some(&addr));
@@ -1590,6 +1605,7 @@ $out = @{{
             "--lang", &ui_lang,
             "--route", &route_badge,
             "--route-file", &route_file.to_string_lossy(),
+            "--exit-file", &exit_file.to_string_lossy(),
         ]);
         let stream_log_path = self.state_dir.join("stream-last.log");
         let log_file_out = fs::File::create(&stream_log_path).ok();
@@ -1640,18 +1656,24 @@ $out = @{{
             }
         }
 
-        // Background task: sync Win32 clipboard <-> remote SSH while stream runs, update route file, and restore privacy screen on exit
+        // Background task: sync clipboard <-> remote SSH while stream runs, update route file, surface forced-disconnect reason, and restore privacy screen on exit
         let state_arc = Arc::clone(self);
         let host_clone = host.clone();
         let addr_clone = addr.clone();
+        let exit_file_clone = exit_file.clone();
         tokio::spawn(async move {
             let mut last_local_clip = ssh_ops::get_windows_clipboard_text().unwrap_or_default();
             let mut last_remote_clip = String::new();
             let mut initialized_remote = false;
+            let mut exit_status: Option<std::process::ExitStatus> = None;
 
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
+                    Ok(Some(st)) => {
+                        exit_status = Some(st);
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(None) => {}
                 }
                 // Update live route file for floating HUD
@@ -1697,6 +1719,47 @@ $out = @{{
 
             if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
                 *state_arc.active_stream_pid.lock().unwrap() = None;
+            }
+            // Check whether the stream was terminated by remote/network rather than user close
+            if let Ok(raw) = fs::read_to_string(&exit_file_clone) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if v.get("remote_terminated").and_then(|b| b.as_bool()).unwrap_or(false) {
+                        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
+                        let (zh, en) = explain_stream_termination(code, &host_clone.alias);
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(1);
+                        *state_arc.last_stream_notice.lock().unwrap() = Some(StreamExitNotice {
+                            id: now_ms,
+                            host_alias: host_clone.alias.clone(),
+                            code,
+                            message_zh: zh,
+                            message_en: en,
+                        });
+                    }
+                }
+            } else if let Some(st) = exit_status {
+                if !st.success() {
+                    let code = st.code().unwrap_or(-1);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(1);
+                    *state_arc.last_stream_notice.lock().unwrap() = Some(StreamExitNotice {
+                        id: now_ms,
+                        host_alias: host_clone.alias.clone(),
+                        code,
+                        message_zh: format!(
+                            "远程桌面（{}）异常退出（进程退出码 {}），请查看 stream-last.log 或重试连接。",
+                            host_clone.alias, code
+                        ),
+                        message_en: format!(
+                            "Remote desktop ({}) exited unexpectedly (exit code {}). Check stream-last.log or reconnect.",
+                            host_clone.alias, code
+                        ),
+                    });
+                }
             }
             if host_clone.privacy_screen && !ssh_target.user.is_empty() {
                 let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
@@ -1788,6 +1851,43 @@ $out = @{{
     pub fn shutdown_all(&self) {
         self.forwards_sup.stop_all();
         self.stop_mesh_daemon();
+    }
+}
+
+fn explain_stream_termination(error_code: i32, alias: &str) -> (String, String) {
+    match error_code {
+        0 => (
+            format!("远程桌面（{alias}）已被远端结束：可能被其他设备接管连接，或远端桌面服务已停止/重启。"),
+            format!("Remote desktop ({alias}) ended by host: another device may have taken over the session, or the remote host stopped/restarted."),
+        ),
+        -1 => (
+            format!("远程桌面（{alias}）控制通道已断开：可能是网络波动、组网重连，或会话被其他设备抢占。"),
+            format!("Remote desktop ({alias}) lost control connection: network drop, mesh reconnect, or session taken over by another device."),
+        ),
+        -100 => (
+            format!("远程桌面（{alias}）未收到视频流数据（UDP 47998 可能被防火墙拦截或丢包严重，错误码 -100）。"),
+            format!("Remote desktop ({alias}) received no video traffic (UDP 47998 blocked or severe packet loss, error -100)."),
+        ),
+        -101 => (
+            format!("远程桌面（{alias}）未能解出完整视频帧（中继拥塞或远端无可用显示器/编码器异常，错误码 -101），建议降低分辨率或帧率。"),
+            format!("Remote desktop ({alias}) received no decodable video frame (relay congestion or remote display/encoder issue, error -101). Try lowering resolution or FPS."),
+        ),
+        -102 => (
+            format!("远程桌面（{alias}）在建立画面后意外中止（编码器异常、无可用屏幕或会话被抢占，错误码 -102）。"),
+            format!("Remote desktop ({alias}) terminated right after start (encoder error, no display, or preempted, error -102)."),
+        ),
+        -103 => (
+            format!("远程桌面（{alias}）已退出：远端正在播放受 DRM 版权保护内容，系统禁止捕获（错误码 -103）。"),
+            format!("Remote desktop ({alias}) stopped: host is displaying DRM-protected content (error -103)."),
+        ),
+        -104 => (
+            format!("远程桌面（{alias}）视频帧格式转换失败（建议在远端切换编码器或关闭 HDR，错误码 -104）。"),
+            format!("Remote desktop ({alias}) frame conversion failed (try switching encoder or disabling HDR on host, error -104)."),
+        ),
+        _ => (
+            format!("远程桌面（{alias}）意外中断（错误码 {error_code}），请检查网络或远端主机状态后重连。"),
+            format!("Remote desktop ({alias}) terminated unexpectedly (error {error_code}). Check network or host status and reconnect."),
+        ),
     }
 }
 

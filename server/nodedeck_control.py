@@ -34,9 +34,33 @@ BIND_HOST = os.environ.get("NODEDECK_BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("NODEDECK_PORT", "18443"))
 DEFAULT_SUBNET = os.environ.get("NODEDECK_DEFAULT_SUBNET", "10.99.0.0/24")
 DEVICE_ONLINE_TTL_SEC = int(os.environ.get("NODEDECK_DEVICE_TTL_SEC", "120"))
+SESSION_TTL_SEC = int(os.environ.get("NODEDECK_SESSION_TTL_SEC", str(90 * 86400)))
+AUTH_RATE_WINDOW_SEC = int(os.environ.get("NODEDECK_AUTH_RATE_WINDOW_SEC", "300"))
+AUTH_RATE_MAX_FAILURES = int(os.environ.get("NODEDECK_AUTH_RATE_MAX_FAILURES", "20"))
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
+UNIQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 DB_LOCK = threading.RLock()
+AUTH_FAILURES: dict[str, list[float]] = {}
+
+
+def _check_auth_rate_limit(client_ip: str) -> bool:
+    now = time.monotonic()
+    with DB_LOCK:
+        stamps = [t for t in AUTH_FAILURES.get(client_ip, []) if (now - t) <= AUTH_RATE_WINDOW_SEC]
+        if stamps:
+            AUTH_FAILURES[client_ip] = stamps
+        else:
+            AUTH_FAILURES.pop(client_ip, None)
+        return len(stamps) < AUTH_RATE_MAX_FAILURES
+
+
+def _record_auth_failure(client_ip: str) -> None:
+    now = time.monotonic()
+    with DB_LOCK:
+        stamps = [t for t in AUTH_FAILURES.get(client_ip, []) if (now - t) <= AUTH_RATE_WINDOW_SEC]
+        stamps.append(now)
+        AUTH_FAILURES[client_ip] = stamps
 
 
 def get_db() -> sqlite3.Connection:
@@ -550,6 +574,11 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         sess = conn.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
         if sess is None:
             return None
+        now = int(time.time())
+        if SESSION_TTL_SEC > 0 and (now - int(sess["last_used_at"])) > SESSION_TTL_SEC:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            return None
         user = conn.execute("SELECT * FROM users WHERE id = ?", (sess["user_id"],)).fetchone()
         if user is None:
             return None
@@ -559,7 +588,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         ).fetchone()
         if dev is None:
             return None
-        conn.execute("UPDATE sessions SET last_used_at = ? WHERE token = ?", (int(time.time()), token))
+        conn.execute("UPDATE sessions SET last_used_at = ? WHERE token = ?", (now, token))
         return user, dev, token
 
     def do_GET(self) -> None:
@@ -614,6 +643,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._handle_heartbeat(body)
         elif path == "/api/v1/devices/activate":
             self._handle_activate_device(body)
+        elif path == "/api/v1/devices/revoke":
+            self._handle_revoke_device(body)
         elif path == "/api/v1/certs/register":
             self._handle_cert_register(body)
         elif path == "/api/v1/ssh-keys/register":
@@ -628,6 +659,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def _handle_register(self, body: dict[str, Any]) -> None:
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed authentication attempts; try again later"})
+            return
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
         invite = str(body.get("invite_code") or "").strip()
@@ -636,6 +671,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Registration is disabled on this server"})
             return
         if not hmac.compare_digest(invite, INVITE_CODE):
+            _record_auth_failure(client_ip)
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid invite code"})
             return
         if not USERNAME_RE.match(username):
@@ -678,6 +714,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def _handle_login(self, body: dict[str, Any]) -> None:
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed login attempts; try again later"})
+            return
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
         if not username or not password:
@@ -689,6 +729,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             try:
                 user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
                 if user is None or not verify_password(password, user["password_salt"], user["password_hash"]):
+                    _record_auth_failure(client_ip)
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid username or password"})
                     return
                 now = int(time.time())
@@ -742,8 +783,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
     def _handle_cert_register(self, body: dict[str, Any]) -> None:
         cert_pem = str(body.get("cert_pem") or "").strip()
         unique_id = str(body.get("unique_id") or "").strip()
-        if "BEGIN CERTIFICATE" not in cert_pem or not unique_id:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid cert_pem and unique_id required"})
+        if (
+            len(cert_pem) > 8192
+            or not cert_pem.startswith("-----BEGIN CERTIFICATE-----")
+            or not cert_pem.endswith("-----END CERTIFICATE-----")
+            or not UNIQUE_ID_RE.match(unique_id)
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid X.509 cert_pem and unique_id required"})
             return
 
         with DB_LOCK:
@@ -809,6 +855,36 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 )
                 conn.commit()
                 self._send_json(HTTPStatus.OK, {"ok": True})
+            finally:
+                conn.close()
+
+    def _handle_revoke_device(self, body: dict[str, Any]) -> None:
+        target_id = str(body.get("device_id") or "").strip()
+        if not target_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id required"})
+            return
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, _, _ = auth
+                target = conn.execute(
+                    "SELECT id, device_id FROM devices WHERE user_id = ? AND device_id = ?",
+                    (user["id"], target_id),
+                ).fetchone()
+                if target is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found in this account"})
+                    return
+                conn.execute("DELETE FROM sessions WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
+                conn.execute("DELETE FROM client_certs WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
+                conn.execute("DELETE FROM ssh_keys WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
+                conn.execute("DELETE FROM device_commands WHERE user_id = ? AND target_device_id = ?", (user["id"], target_id))
+                conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (target["id"], user["id"]))
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "revoked_device_id": target_id})
             finally:
                 conn.close()
 

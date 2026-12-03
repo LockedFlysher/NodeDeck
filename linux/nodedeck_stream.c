@@ -1263,8 +1263,14 @@ static void audio_decode_and_play(char *sampleData, int sampleLength) {
     }
 }
 
+static volatile bool g_remote_terminated = false;
+static int g_terminated_code = 0;
+static char g_exit_file[512] = "";
+
 static void conn_terminated(int errorCode) {
-    fprintf(stderr, "[nodedeck-stream] Stream terminated (code %d)\n", errorCode);
+    g_remote_terminated = true;
+    g_terminated_code = errorCode;
+    fprintf(stderr, "[nodedeck-stream] Stream terminated by remote/network (code %d)\n", errorCode);
     g_running = false;
 }
 
@@ -1586,6 +1592,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--lang") == 0) { g_lang_zh = (strcmp(argv[++i], "en") != 0); }
         else if (strcmp(argv[i], "--route") == 0) { route_label = argv[++i]; }
         else if (strcmp(argv[i], "--route-file") == 0) { snprintf(g_route_file, sizeof(g_route_file), "%s", argv[++i]); }
+        else if (strcmp(argv[i], "--exit-file") == 0) { snprintf(g_exit_file, sizeof(g_exit_file), "%s", argv[++i]); }
     }
 
     if (!host || !rtsp || !rikey_hex) {
@@ -1933,6 +1940,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (g_exit_file[0] != '\0') {
+        FILE *ef = fopen(g_exit_file, "wb");
+        if (ef) {
+            fprintf(ef, "{\"remote_terminated\":%s,\"code\":%d}\n",
+                    g_remote_terminated ? "true" : "false", g_terminated_code);
+            fclose(ef);
+        }
+    }
     if (route_thr) {
         SDL_WaitThread(route_thr, NULL);
     }
