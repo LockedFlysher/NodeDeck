@@ -120,6 +120,10 @@
 5. **键盘注入铁律**：软键盘或文本输入的 ASCII 字符必须转换为标准 Win32 VK 按键序列（`LiSendKeyboardEvent2`，Shift 字符串行包裹 `VK_LSHIFT`），禁止对普通英文/符号走 `LiSendUtf8TextEvent`（会导致 Linux `Ctrl+Shift+U` 异常注入乱码）；仅中文/Emoji 等非 ASCII 走 UTF-8 通道。
 6. **指针坐标铁律**：绝对鼠标坐标映射必须使用解码器实际呈现尺寸（`CMVideoFormatDescriptionGetPresentationDimensions`），严禁仅用请求分辨率估算黑边；坐标严格限制在 `0 ... (width - 1)` / `0 ... (height - 1)`；竖屏软键盘抬升画面时，`videoLayer.frame` 与坐标映射矩形必须同源一致。
 7. **Linux 构建基线铁律**：通用 Linux Release 产物必须在 Ubuntu 22.04 LTS（glibc 2.35）环境构建并采用 `rustls`，禁止直接将高版本滚动/新 LTS 宿主机的动态链接产物当作通用发行包发布。
+8. **发布前实机端到端控制回归铁律（Mandatory Pre-Release E2E Gate）**：任何端（尤其是 Linux `.deb` / Windows `.msi`）在上传 GitHub Release 前，**严禁仅凭“编译通过”或“UI 打开截屏”放行**，必须真实通过全链路控制测试：
+   - **Linux `.deb`**：构建脚本 `linux/build-deb.sh` 自动执行 Stage 1（包结构审计 + 隔离 `HOME` 下旧版 `moonlight/client.crt` 证书无损迁移校验 + API/UI 加载检验）；**发布前必须额外在真实 Linux 宿主机执行 `RUN_LIVE_E2E=1` 或 `bash linux/scripts/test-linux-deb.sh <deb> --live`**，验证多主机实时探测、至少一台远端主机 `sunshine_paired=true`（mTLS 配对有效）、SFTP 文件列举、远端编码器读取、SSH `-L` 端口转发真实监听、远程桌面串流启动存活不崩溃、以及 GTK3+WebKit2 界面渲染无报错。
+   - **终端启动器兼容**：Linux 端打开 SSH 终端必须兼容 Ubuntu 25.04+/GNOME 47+ 默认的 `ptyxis`（使用 `ptyxis --new-window -- ssh ...`，禁止向 `ptyxis` 传 `-e`）以及 `gnome-terminal`/`konsole`/`xfce4-terminal`/`alacritty`/`kitty`/`xterm`。
+   - **无管道死锁约束**：桌面壳启动后端子进程时，严禁保留未消费的 `stdout`/`stderr` PIPE，串流子进程日志必须重定向至独立日志文件（`stream-last.log`）。
 
 ---
 

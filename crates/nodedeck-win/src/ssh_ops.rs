@@ -1175,23 +1175,39 @@ pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let candidates: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e"]),
+        // Note: on Ubuntu 25.04+ / GNOME 47+, `/usr/bin/x-terminal-emulator` points to `ptyxis`,
+        // which rejects `-e` and requires `--new-window -- <cmd...>`. Check ptyxis & modern terminals first.
+        let xte_is_ptyxis = std::fs::canonicalize("/usr/bin/x-terminal-emulator")
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .map(|n| n.contains("ptyxis"))
+            .unwrap_or(false);
+
+        let mut candidates: Vec<(&str, &[&str])> = vec![
+            ("ptyxis", &["--new-window", "--"]),
             ("gnome-terminal", &["--"]),
             ("konsole", &["-e"]),
             ("xfce4-terminal", &["-e"]),
             ("alacritty", &["-e"]),
             ("kitty", &[]),
-            ("xterm", &["-e"]),
         ];
+        if !xte_is_ptyxis {
+            candidates.push(("x-terminal-emulator", &["-e"]));
+        }
+        candidates.push(("xterm", &["-e"]));
+
         for (term, prefix) in candidates {
             let mut cmd = std::process::Command::new(term);
-            cmd.args(*prefix).args(&ssh_args);
+            cmd.args(prefix)
+                .args(&ssh_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if cmd.spawn().is_ok() {
                 return Ok(());
             }
         }
-        bail!("No supported terminal emulator found (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, alacritty, kitty, xterm)")
+        bail!("No supported terminal emulator found (tried ptyxis, gnome-terminal, konsole, xfce4-terminal, alacritty, kitty, x-terminal-emulator, xterm)")
     }
 }
 

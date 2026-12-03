@@ -242,7 +242,7 @@ pub async fn launch_stream(
 ) -> Result<LaunchResult> {
     let info = fetch_server_info(identity, address, http_port, 8, true).await?;
     if info.pair_verified && !info.pair_status {
-        bail!("Host is not paired with this Windows client. Please complete SSH or PIN pairing first.");
+        bail!("Host is not paired with this client. Please complete SSH or PIN pairing first.");
     }
 
     let apps = fetch_app_list(identity, address, info.https_port).await?;

@@ -411,3 +411,12 @@ dpkg-deb -Zxz --build "$STAGE" "$DEB_PATH"
 echo "Built self-contained All-in-One package: $DEB_PATH"
 ls -lh "$DEB_PATH"
 dpkg-deb -I "$DEB_PATH" | grep -E 'Package:|Version:|Architecture:|Depends:'
+
+# Mandatory pre-release self-test gate (Stage 1 always runs; pass RUN_LIVE_E2E=1 for Stage 2 real-peer control E2E)
+if [[ "${SKIP_E2E_TEST:-0}" != "1" && -x "$ROOT/linux/scripts/test-linux-deb.sh" ]]; then
+  if [[ "${RUN_LIVE_E2E:-0}" == "1" ]]; then
+    bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH" --live
+  else
+    bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH"
+  fi
+fi

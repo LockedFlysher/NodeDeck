@@ -39,18 +39,30 @@ pub fn ensure_client_identity(state_dir: &Path) -> Result<ClientIdentity> {
     let key_path = state_dir.join("client.key");
     let uid_path = state_dir.join("uniqueid.txt");
 
-    // Seamlessly migrate legacy Linux Moonlight identity (~/.config/nodedeck/moonlight/*)
-    // so existing Linux .deb users retain all paired Sunshine hosts on upgrade.
-    if !cert_path.is_file() || !key_path.is_file() {
-        let legacy_dir = state_dir.join("moonlight");
-        let legacy_cert = legacy_dir.join("client.pem");
-        let legacy_key = legacy_dir.join("key.pem");
+    // Seamlessly migrate legacy Linux Moonlight identity (~/.config/nodedeck/moonlight/client.crt + client.key + uniqueid.txt)
+    // so existing Linux .deb users retain all paired Sunshine hosts on upgrade (even if an earlier build
+    // created an unpaired client.pem before this migration marker existed).
+    let legacy_dir = state_dir.join("moonlight");
+    let migrated_marker = state_dir.join(".moonlight_identity_migrated");
+    if !migrated_marker.is_file() {
+        let legacy_cert = [legacy_dir.join("client.crt"), legacy_dir.join("client.pem")]
+            .into_iter()
+            .find(|p| p.is_file());
+        let legacy_key = [legacy_dir.join("client.key"), legacy_dir.join("key.pem")]
+            .into_iter()
+            .find(|p| p.is_file());
         let legacy_uid = legacy_dir.join("uniqueid.txt");
-        if legacy_cert.is_file() && legacy_key.is_file() {
-            let _ = fs::copy(&legacy_cert, &cert_path);
-            let _ = fs::copy(&legacy_key, &key_path);
-            if legacy_uid.is_file() && !uid_path.is_file() {
-                let _ = fs::copy(&legacy_uid, &uid_path);
+        if let (Some(lc), Some(lk)) = (legacy_cert, legacy_key) {
+            if fs::copy(&lc, &cert_path).is_ok() && fs::copy(&lk, &key_path).is_ok() {
+                if legacy_uid.is_file() {
+                    let _ = fs::copy(&legacy_uid, &uid_path);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+                }
+                let _ = fs::write(&migrated_marker, "1");
             }
         }
     }

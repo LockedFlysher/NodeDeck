@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -30,10 +31,13 @@ def resolve_backend_bin() -> Path:
 
 def start_backend() -> tuple[subprocess.Popen, str]:
     backend = resolve_backend_bin()
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = CONF_DIR / "desktop-backend.log"
+    log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         [str(backend)],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=log_fh,
         text=True,
         bufsize=1,
     )
@@ -48,6 +52,10 @@ def start_backend() -> tuple[subprocess.Popen, str]:
                     proc.kill()
                 except Exception:
                     pass
+        try:
+            log_fh.close()
+        except Exception:
+            pass
 
     atexit.register(_cleanup)
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -71,14 +79,28 @@ def start_backend() -> tuple[subprocess.Popen, str]:
             url = line.split("=", 1)[1].strip()
             break
     if not url:
+        _cleanup()
         err_out = ""
         try:
-            if proc.stderr:
-                err_out = proc.stderr.read().strip()
+            err_out = log_path.read_text(encoding="utf-8", errors="ignore").strip()[-500:]
         except Exception:
             pass
-        _cleanup()
         raise RuntimeError(f"Failed to start NodeDeck UI server. {err_out}")
+
+    # Continuously drain backend stdout so the pipe buffer can never fill and deadlock
+    def _drain_stdout():
+        try:
+            assert proc.stdout is not None
+            for extra in proc.stdout:
+                try:
+                    log_fh.write(extra)
+                    log_fh.flush()
+                except Exception:
+                    break
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain_stdout, daemon=True).start()
     return proc, url
 
 

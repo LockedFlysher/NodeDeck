@@ -665,6 +665,27 @@ impl AppState {
             .await?;
 
         let updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
+
+        // Ensure this device's active Moonlight client certificate is registered with Control Plane
+        // so all peer hosts automatically trust it for zero-PIN streaming (including after upgrades).
+        let my_cert_norm = self.identity.cert_pem.trim();
+        let already_registered = updated.client_certs.iter().any(|c| {
+            c.unique_id.eq_ignore_ascii_case(&self.identity.unique_id)
+                || c.cert_pem.trim() == my_cert_norm
+        });
+        if !already_registered && !my_cert_norm.is_empty() {
+            let _ = self
+                .cp
+                .register_client_cert(
+                    &updated.server_url,
+                    &updated.token,
+                    &updated.device.device_name,
+                    &self.identity.unique_id,
+                    &self.identity.cert_pem,
+                )
+                .await;
+        }
+
         {
             let mut h = self.hosts.lock().unwrap();
             merge_account_devices(&mut h, &updated);
@@ -744,7 +765,13 @@ impl AppState {
 
     pub fn inspect_local_host(&self) -> LocalHostStatus {
         let bin = resolve_local_host_exe();
-        let conf_path = self.state_dir.join("host.conf");
+        let conf_path = [
+            self.state_dir.join("host.conf"),
+            self.state_dir.join("host").join("host.conf"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| self.state_dir.join("host.conf"));
         let cfg = fs::read_to_string(&conf_path)
             .map(|s| parse_host_conf(&s))
             .unwrap_or_default();
@@ -1351,10 +1378,11 @@ $out = @{{
             return Ok(snap);
         }
 
-        // Prefer reachable direct LAN address if Sunshine answers fast (<800ms)
+        // Prefer reachable direct LAN address if Sunshine answers fast
         let mut sun_info = None;
         for cand in host.candidate_addresses() {
-            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &cand, host.http_port, 2, true).await {
+            let tout = if cand == host.virtual_ip { 4 } else { 2 };
+            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &cand, host.http_port, tout, true).await {
                 active_addr = cand.clone();
                 if cand != host.virtual_ip {
                     route_badge = "LAN".to_string();
@@ -1380,7 +1408,7 @@ $out = @{{
                 match ssh_ops::collect_full_metrics(&ssh_target).await {
                     Ok(m) => {
                         if sun_info.is_none() && m.sunshine_running && m.sunshine_port > 0 && m.sunshine_port != host.http_port {
-                            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &active_addr, m.sunshine_port, 2, true).await {
+                            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &active_addr, m.sunshine_port, 4, true).await {
                                 sun_info = Some(info);
                                 let mut hs = self.hosts.lock().unwrap();
                                 if let Some(rec) = hs.iter_mut().find(|x| x.id == host_id) {
@@ -1559,12 +1587,54 @@ $out = @{{
             "--route", &route_badge,
             "--route-file", &route_file.to_string_lossy(),
         ]);
+        let stream_log_path = self.state_dir.join("stream-last.log");
+        let log_file_out = fs::File::create(&stream_log_path).ok();
+        let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
+        cmd.stdin(Stdio::null());
+        if let Some(f) = log_file_out {
+            cmd.stdout(Stdio::from(f));
+        } else {
+            cmd.stdout(Stdio::null());
+        }
+        if let Some(f) = log_file_err {
+            cmd.stderr(Stdio::from(f));
+        } else {
+            cmd.stderr(Stdio::null());
+        }
         if let Some(dir) = stream_bin.parent() {
             cmd.current_dir(dir);
         }
-        let mut child = cmd.spawn().context("launch nodedeck-stream.exe")?;
+        let mut child = cmd.spawn().context("launch nodedeck-stream")?;
         let pid = child.id();
         *self.active_stream_pid.lock().unwrap() = Some(pid);
+
+        // Brief crash guard: detect immediate startup failure (missing display, codec/RTSP error)
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            if *self.active_stream_pid.lock().unwrap() == Some(pid) {
+                *self.active_stream_pid.lock().unwrap() = None;
+            }
+            if !status.success() {
+                let tail = fs::read_to_string(&stream_log_path)
+                    .ok()
+                    .map(|s| {
+                        s.lines()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                bail!(
+                    "nodedeck-stream exited immediately ({}){}",
+                    status,
+                    if tail.is_empty() { String::new() } else { format!(": {tail}") }
+                );
+            }
+        }
 
         // Background task: sync Win32 clipboard <-> remote SSH while stream runs, update route file, and restore privacy screen on exit
         let state_arc = Arc::clone(self);
