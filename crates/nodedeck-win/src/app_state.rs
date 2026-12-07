@@ -985,8 +985,8 @@ impl AppState {
                 "activate_host",
             )
             .await?;
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(800)).await;
+        for _ in 0..26 {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
             if let Ok(st) = self
                 .cp
                 .get_command_status(&acct.server_url, &acct.token, act.command_id)
@@ -1001,7 +1001,7 @@ impl AppState {
                 }
             }
         }
-        Ok("Wake signal sent.".to_string())
+        Ok("Wake signal sent (waiting for target heartbeat).".to_string())
     }
 
     // ---- Local Host (`host/sunshine.exe` on Windows, `/opt/nodedeck/host/bin/nodedeck-host` on Linux) ----

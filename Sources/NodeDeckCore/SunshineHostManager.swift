@@ -35,6 +35,7 @@ public final class SunshineHostManager: @unchecked Sendable {
 
     private let lock = NSLock()
     private var managedProcess: Process?
+    private var pendingCertReloadAfterStream = false
 
     private init() {}
 
@@ -259,13 +260,85 @@ public final class SunshineHostManager: @unchecked Sendable {
         return proc.processIdentifier
     }
 
-    /// Injects authenticated account clients' public Moonlight X.509 certificates into local
-    /// macOS NodeDeckHost's `host_state.json` so same-account devices pair automatically.
+    /// Wakes the macOS display and keeps the system awake briefly using Apple's `caffeinate -u`.
+    /// Called when handling remote `activate_host` wake signals so ScreenCaptureKit / CoreGraphics can capture frames.
+    public func wakeDisplayAndPreventSleep(seconds: Int = 15) {
+        let clamped = max(3, min(seconds, 120))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        proc.arguments = ["-u", "-d", "-i", "-t", String(clamped)]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+    }
+
+    /// Waits until local `nodedeck-host` TCP port is actually accepting connections (bounded by `timeoutSeconds`).
+    public func waitUntilListening(port: UInt16 = 47989, timeoutSeconds: Double = 16.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(max(0.5, timeoutSeconds))
+        while Date() < deadline {
+            if Self.isLocalPortOpen(port) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return Self.isLocalPortOpen(port)
+    }
+
+    /// Best-effort synchronous check for whether local `nodedeck-host` currently has an active streaming session.
+    /// Prevents background certificate sync from killing an active remote desktop session mid-stream.
+    public func hasActiveStreamSession(port: UInt16 = 47989) -> Bool {
+        guard Self.isLocalPortOpen(port),
+              let url = URL(string: "http://127.0.0.1:\(port)/serverinfo") else {
+            return false
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var active = false
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.6
+        cfg.timeoutIntervalForResource = 0.8
+        let session = URLSession(configuration: cfg)
+        let task = session.dataTask(with: url) { data, _, _ in
+            defer { sem.signal() }
+            guard let data, let xml = String(data: data, encoding: .utf8) else { return }
+            if let r1 = xml.range(of: "<currentgame>"),
+               let r2 = xml.range(of: "</currentgame>", range: r1.upperBound..<xml.endIndex) {
+                let val = xml[r1.upperBound..<r2.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty && val != "0" {
+                    active = true
+                }
+            }
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 0.85)
+        session.invalidateAndCancel()
+        return active
+    }
+
+    /// If a certificate update was deferred to avoid interrupting an active stream, applies the reload once idle.
+    public func flushPendingReloadIfIdle() {
+        let needsReload = lock.withLock { pendingCertReloadAfterStream }
+        guard needsReload else { return }
+        guard currentState() == .running else {
+            lock.withLock { pendingCertReloadAfterStream = false }
+            return
+        }
+        guard !hasActiveStreamSession() else { return }
+        lock.withLock { pendingCertReloadAfterStream = false }
+        stopHost()
+        usleep(400_000)
+        _ = try? startHost()
+    }
+
+    /// Pure merge helper: injects all unique client certificates into `host_state.json` without
+    /// deleting sibling devices that share the same `deviceName` (e.g. dual-boot Linux + Windows laptops).
+    /// Returns `true` ONLY when at least one new certificate was added.
     @discardableResult
-    public func syncAccountClientCertificates(_ certs: [ControlPlaneClientCert]) -> Bool {
+    public static func mergeClientCertificates(
+        into stateURL: URL,
+        certs: [ControlPlaneClientCert]
+    ) -> Bool {
         guard !certs.isEmpty else { return false }
-        _ = try? Self.ensureDefaultConfig()
-        let stateURL = Self.hostConfigDirectoryURL.appendingPathComponent("host_state.json")
 
         var state: [String: Any] = [:]
         if let data = try? Data(contentsOf: stateURL),
@@ -277,20 +350,42 @@ public final class SunshineHostManager: @unchecked Sendable {
             root["uniqueid"] = UUID().uuidString.uppercased()
         }
         var devices = (root["named_devices"] as? [[String: Any]]) ?? []
-        var existingCerts = Set(devices.compactMap { ($0["cert"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) })
+        var existingCerts = Set(
+            devices.compactMap { ($0["cert"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        var usedNames = Set(
+            devices.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
 
         var changed = false
         for cert in certs {
             let pem = cert.certPem.trimmingCharacters(in: .whitespacesAndNewlines)
             guard pem.contains("BEGIN CERTIFICATE"), !existingCerts.contains(pem) else { continue }
-            let devName = cert.deviceName.isEmpty ? "NodeDeck-Client" : cert.deviceName
-            devices.removeAll { ($0["name"] as? String) == devName }
+
+            let baseName = cert.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "NodeDeck-Client"
+                : cert.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var finalName = baseName
+            if usedNames.contains(finalName) {
+                let suffix = cert.deviceId.isEmpty
+                    ? String(UUID().uuidString.prefix(8))
+                    : cert.deviceId
+                finalName = "\(baseName) (\(suffix))"
+            }
+
+            let entryUUID = cert.uniqueId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? UUID().uuidString.uppercased()
+                : cert.uniqueId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+
             devices.append([
-                "name": devName,
-                "uuid": UUID().uuidString.uppercased(),
+                "name": finalName,
+                "uuid": entryUUID,
                 "cert": pem + "\n"
             ])
             existingCerts.insert(pem)
+            usedNames.insert(finalName)
             changed = true
         }
 
@@ -298,15 +393,36 @@ public final class SunshineHostManager: @unchecked Sendable {
         root["named_devices"] = devices
         state["root"] = root
 
+        try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let outData = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys]) {
             try? outData.write(to: stateURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
         }
+        return true
+    }
+
+    /// Injects authenticated account clients' public Moonlight X.509 certificates into local
+    /// macOS NodeDeckHost's `host_state.json` so same-account devices pair automatically.
+    /// Never removes same-name sibling certs (fixes dual-boot restart ping-pong) and defers reload
+    /// if a streaming session is currently active.
+    @discardableResult
+    public func syncAccountClientCertificates(_ certs: [ControlPlaneClientCert]) -> Bool {
+        guard !certs.isEmpty else { return false }
+        _ = try? Self.ensureDefaultConfig()
+        let stateURL = Self.hostConfigDirectoryURL.appendingPathComponent("host_state.json")
+
+        let changed = Self.mergeClientCertificates(into: stateURL, certs: certs)
+        guard changed else { return false }
 
         if currentState() == .running {
-            stopHost()
-            usleep(400_000)
-            _ = try? startHost()
+            if hasActiveStreamSession() {
+                lock.withLock { pendingCertReloadAfterStream = true }
+            } else {
+                lock.withLock { pendingCertReloadAfterStream = false }
+                stopHost()
+                usleep(400_000)
+                _ = try? startHost()
+            }
         }
         return true
     }

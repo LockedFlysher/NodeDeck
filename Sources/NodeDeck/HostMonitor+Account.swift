@@ -41,7 +41,7 @@ extension HostMonitor {
     func startAccountHeartbeatLoop() {
         Task { [weak self] in
             while let self {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard self.accountSession.isLoggedIn else { break }
                 await self.syncAccountState(silent: true)
             }
@@ -221,33 +221,36 @@ extension HostMonitor {
         }
 
         // Auto-authorize same-account clients' Moonlight public certs into local macOS NodeDeckHost
-        var certsChanged = false
+        // (syncAccountClientCertificates already handles safe reload when certs change, and defers reload if streaming).
         if !response.clientCerts.isEmpty {
-            certsChanged = SunshineHostManager.shared.syncAccountClientCertificates(response.clientCerts)
+            _ = SunshineHostManager.shared.syncAccountClientCertificates(response.clientCerts)
         }
+        SunshineHostManager.shared.flushPendingReloadIfIdle()
 
         // Execute remote account activation / cert-sync commands from same-account phone/PC (zero SSH, zero PIN)
         if !response.pendingCommands.isEmpty && !token.isEmpty {
             for cmd in response.pendingCommands where cmd.action == "activate_host" || cmd.action == "sync_certs" {
+                var hostReady = SunshineHostManager.shared.currentState() == .running
                 if cmd.action == "activate_host" {
-                    if SunshineHostManager.shared.currentState() != .running {
-                        _ = try? SunshineHostManager.shared.startHost()
-                    } else if certsChanged {
-                        SunshineHostManager.shared.stopHost()
-                        try? await Task.sleep(nanoseconds: 350_000_000)
+                    // Actively wake macOS display & prevent immediate sleep so ScreenCaptureKit/CoreGraphics can stream
+                    SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 20)
+                    if !hostReady {
                         _ = try? SunshineHostManager.shared.startHost()
                     }
+                    // Wait until port 47989 is genuinely listening before ACKing done (covers VideoToolbox probe time)
+                    hostReady = await SunshineHostManager.shared.waitUntilListening(port: 47989, timeoutSeconds: 16.0)
                     refreshLocalSunshineHostState()
                 }
                 await controlPlaneClient.ackCommand(
                     serverUrl: session.serverUrl,
                     token: token,
                     commandId: cmd.id,
-                    status: "done",
+                    status: hostReady ? "done" : "failed",
                     result: [
-                        "sunshine_enabled": SunshineHostManager.shared.currentState() == .running,
+                        "sunshine_enabled": hostReady,
                         "sunshine_http_port": 47989,
-                        "sunshine_https_port": 47984
+                        "sunshine_https_port": 47984,
+                        "error": hostReady ? "" : "macOS nodedeck-host did not listen on port 47989 within timeout"
                     ]
                 )
             }

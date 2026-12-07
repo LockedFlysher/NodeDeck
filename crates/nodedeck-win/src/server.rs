@@ -296,6 +296,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/host/wake") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let msg = state.wake_remote_host(host_id).await?;
+            let _ = state.probe_host(host_id).await;
             Ok(json!({ "ok": true, "message": msg, "state": state.snapshot() }))
         }
 

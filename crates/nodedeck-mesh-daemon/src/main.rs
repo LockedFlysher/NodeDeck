@@ -582,26 +582,34 @@ async fn handle_certs_keys_and_commands(
             }
         }
     }
-    let (_, sun_http, sun_https) = detect_local_sunshine(state_dir);
-    for cmd in pending {
-        if cmd.action == "activate_host" || cmd.action == "sync_certs" {
-            #[cfg(target_os = "linux")]
-            let _ = nodedeck_core::platform::linux::reload_user_sunshine(cmd.action == "activate_host");
-            #[cfg(target_os = "windows")]
-            let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, cmd.action == "activate_host");
-            let _ = cp
-                .ack_command(
-                    &sess.server_url,
-                    &sess.token,
-                    cmd.id,
-                    "done",
-                    json!({
-                        "sunshine_enabled": true,
-                        "sunshine_http_port": sun_http,
-                        "sunshine_https_port": sun_https,
-                    }),
-                )
-                .await;
+    #[cfg(target_os = "macos")]
+    let _ = pending;
+    // On macOS, NodeDeck.app runs inside the user's Aqua GUI session (with Screen Recording TCC)
+    // and is the sole owner of `activate_host` / `sync_certs` commands so the root mesh daemon
+    // must not swallow and prematurely ACK them.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (_, sun_http, sun_https) = detect_local_sunshine(state_dir);
+        for cmd in pending {
+            if cmd.action == "activate_host" || cmd.action == "sync_certs" {
+                #[cfg(target_os = "linux")]
+                let _ = nodedeck_core::platform::linux::reload_user_sunshine(cmd.action == "activate_host");
+                #[cfg(target_os = "windows")]
+                let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, cmd.action == "activate_host");
+                let _ = cp
+                    .ack_command(
+                        &sess.server_url,
+                        &sess.token,
+                        cmd.id,
+                        "done",
+                        json!({
+                            "sunshine_enabled": true,
+                            "sunshine_http_port": sun_http,
+                            "sunshine_https_port": sun_https,
+                        }),
+                    )
+                    .await;
+            }
         }
     }
 }

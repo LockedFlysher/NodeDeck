@@ -219,7 +219,8 @@ def sync_client_certs_to_sunshine(target_user: str, client_certs: list[dict[str,
     if not root.get("uniqueid"):
         root["uniqueid"] = str(uuid.uuid4()).upper()
     devices: list[dict[str, Any]] = root.setdefault("named_devices", [])
-    existing_certs = {str(d.get("cert", "")).strip() for d in devices}
+    existing_certs = {str(d.get("cert", "")).strip() for d in devices if d.get("cert")}
+    used_names = {str(d.get("name", "")).strip() for d in devices if d.get("name")}
 
     changed = False
     for c in client_certs:
@@ -228,15 +229,17 @@ def sync_client_certs_to_sunshine(target_user: str, client_certs: list[dict[str,
             continue
         if cert_pem in existing_certs:
             continue
-        dev_name = str(c.get("device_name") or "NodeDeck-Client")
+        base_name = str(c.get("device_name") or "NodeDeck-Client").strip() or "NodeDeck-Client"
+        dev_id = str(c.get("device_id") or "").strip()
         uid = str(c.get("unique_id") or secrets.token_hex(8))
-        devices = [d for d in devices if d.get("name") != dev_name]
+        final_name = f"{base_name} ({dev_id or uid[:8]})" if base_name in used_names else base_name
         devices.append({
-            "name": dev_name,
+            "name": final_name,
             "uuid": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"nodedeck-cp-{uid}")).upper(),
             "cert": cert_pem + "\n",
         })
         existing_certs.add(cert_pem)
+        used_names.add(final_name)
         changed = True
 
     if not changed:

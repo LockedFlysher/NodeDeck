@@ -945,4 +945,47 @@ final class NodeDeckCoreTests: XCTestCase {
         let dlBytes = try Data(contentsOf: URL(fileURLWithPath: dl1.finalPath))
         XCTAssertEqual(dlBytes, payload)
     }
+
+    func testMergeClientCertificatesPreservesDualBootSameDeviceNameWithoutPingPong() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nodedeck-cert-merge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let stateURL = tmpDir.appendingPathComponent("host_state.json")
+        let certsJSON = """
+        [
+          {
+            "device_id": "linux-mechrevo-123bf499",
+            "device_name": "mechrevo",
+            "unique_id": "466a6fc9ec88e821",
+            "cert_pem": "-----BEGIN CERTIFICATE-----\\nLINUXCERTDATA\\n-----END CERTIFICATE-----"
+          },
+          {
+            "device_id": "windows-mechrevo-582dcf72",
+            "device_name": "mechrevo",
+            "unique_id": "c79b5bd9234b8d97",
+            "cert_pem": "-----BEGIN CERTIFICATE-----\\nWINDOWSCERTDATA\\n-----END CERTIFICATE-----"
+          }
+        ]
+        """
+        let certs = try JSONDecoder().decode([ControlPlaneClientCert].self, from: Data(certsJSON.utf8))
+
+        // First merge must add BOTH certs despite sharing device_name == "mechrevo"
+        let firstChanged = SunshineHostManager.mergeClientCertificates(into: stateURL, certs: certs)
+        XCTAssertTrue(firstChanged)
+
+        // Second & third merges with identical input MUST be idempotent (changed == false, zero restart ping-pong!)
+        XCTAssertFalse(SunshineHostManager.mergeClientCertificates(into: stateURL, certs: certs))
+        XCTAssertFalse(SunshineHostManager.mergeClientCertificates(into: stateURL, certs: Array(certs.reversed())))
+
+        let savedData = try Data(contentsOf: stateURL)
+        let savedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: savedData) as? [String: Any])
+        let root = try XCTUnwrap(savedObj["root"] as? [String: Any])
+        let devices = try XCTUnwrap(root["named_devices"] as? [[String: Any]])
+        XCTAssertEqual(devices.count, 2)
+        let savedCerts = Set(devices.compactMap { ($0["cert"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) })
+        XCTAssertTrue(savedCerts.contains("-----BEGIN CERTIFICATE-----\nLINUXCERTDATA\n-----END CERTIFICATE-----"))
+        XCTAssertTrue(savedCerts.contains("-----BEGIN CERTIFICATE-----\nWINDOWSCERTDATA\n-----END CERTIFICATE-----"))
+    }
 }
