@@ -131,7 +131,7 @@ fn main() {
                         probe_bg.probe_all_hosts().await;
                     });
                 }
-                if tick % 10 == 0 {
+                if tick % 3 == 0 {
                     let _ = bg.sync_account_now().await;
                 }
             }

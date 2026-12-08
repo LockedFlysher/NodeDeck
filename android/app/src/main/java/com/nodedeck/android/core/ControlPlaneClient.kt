@@ -39,6 +39,8 @@ data class ControlPlaneDevice(
     @SerialName("sunshine_http_port") val sunshineHttpPort: Int = 47989,
     @SerialName("sunshine_https_port") val sunshineHttpsPort: Int = 47984,
     @SerialName("sunshine_enabled") val sunshineEnabled: Boolean = false,
+    @SerialName("lan_ips") val lanIps: List<String> = emptyList(),
+    @SerialName("mac_addresses") val macAddresses: List<String> = emptyList(),
     val online: Boolean = false,
     @SerialName("last_seen") val lastSeen: Long = 0L
 )

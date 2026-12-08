@@ -1,8 +1,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
-    discover_lan_ips, fetch_live_peer_transports, load_routing_mode, match_peer_transport,
-    parse_host_conf, parse_ssh_config, recommended_bitrate_kbps, resolve_state_file_path,
+    discover_lan_ips, fetch_live_peer_transports, load_routing_mode, lookup_arp_mac_for_ips,
+    match_peer_transport, normalize_mac_list, parse_host_conf, parse_ssh_config,
+    recommended_bitrate_kbps, resolve_state_file_path, send_wol_magic_packets,
     sync_client_certs_to_state, upsert_ssh_host, write_host_conf, AccountSession,
     ControlPlaneClient, HostConfPatch, MeshPeerTransport, SshHost,
     DEFAULT_CONTROL_PLANE_URL,
@@ -36,6 +37,10 @@ pub struct HostRecord {
     pub virtual_ip: String,
     #[serde(default)]
     pub lan_ip: String,
+    #[serde(default)]
+    pub lan_ips: Vec<String>,
+    #[serde(default)]
+    pub mac_addresses: Vec<String>,
     #[serde(default)]
     pub ssh_user: String,
     #[serde(default = "default_ssh_port")]
@@ -909,6 +914,7 @@ impl AppState {
             )
             .await?;
 
+        let pending_commands = resp.pending_commands.clone();
         let updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
 
         // Ensure this device's active Moonlight client certificate is registered with Control Plane
@@ -941,6 +947,68 @@ impl AppState {
         self.refresh_peer_file_server_auth();
         self.sync_local_host_certs_from_account(&updated);
         self.refresh_mesh_peers();
+
+        // Keep local display awake while an active remote stream is running so monitor power-off doesn't stall capture.
+        #[cfg(target_os = "windows")]
+        if lh.running && nodedeck_core::platform::windows::has_active_stream_session(lh.port) {
+            nodedeck_core::platform::windows::pulse_keep_display_awake();
+        }
+        #[cfg(target_os = "linux")]
+        if lh.running && nodedeck_core::platform::linux::has_active_stream_session(lh.port) {
+            nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+        }
+
+        // Execute pending remote `activate_host` / `sync_certs` directly in the interactive GUI session
+        // so display-wake APIs (`SetThreadExecutionState`, `SendInput`, `xset dpms`, D-Bus) work reliably.
+        if !pending_commands.is_empty() && !updated.token.is_empty() {
+            let sun_http = lh.port;
+            let sun_https = lh.port.saturating_sub(5).max(1);
+            for cmd in &pending_commands {
+                if cmd.action != "activate_host" && cmd.action != "sync_certs" {
+                    continue;
+                }
+                let is_activate = cmd.action == "activate_host";
+                let state_dir = self.state_dir.clone();
+                let host_ready = if is_activate {
+                    tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "windows")]
+                        {
+                            nodedeck_core::platform::windows::activate_local_sunshine(&state_dir, sun_http)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = &state_dir;
+                            nodedeck_core::platform::linux::activate_user_sunshine(sun_http)
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        {
+                            let _ = (&state_dir, sun_http);
+                            true
+                        }
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    self.inspect_local_host().running
+                };
+
+                let _ = self
+                    .cp
+                    .ack_command(
+                        &updated.server_url,
+                        &updated.token,
+                        cmd.id,
+                        if host_ready || !is_activate { "done" } else { "failed" },
+                        serde_json::json!({
+                            "sunshine_enabled": host_ready,
+                            "sunshine_http_port": sun_http,
+                            "sunshine_https_port": sun_https,
+                            "error": if host_ready || !is_activate { "" } else { "Local host did not listen on streaming port within timeout" },
+                        }),
+                    )
+                    .await;
+            }
+        }
         Ok(())
     }
 
@@ -976,9 +1044,53 @@ impl AppState {
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow!("Sign in to your account to wake remote hosts."))?;
+
+        // 1. Collect all candidate LAN IPs & MAC addresses (Control Plane + cached host + live OS ARP cache)
+        //    and immediately broadcast Wake-on-LAN magic packets to wake S3/Modern-Standby hosts on the same LAN.
+        let mut target_lan_ips: Vec<String> = host.lan_ips.clone();
+        if !host.lan_ip.is_empty() && !target_lan_ips.contains(&host.lan_ip) {
+            target_lan_ips.push(host.lan_ip.clone());
+        }
+        let mut raw_macs: Vec<String> = host.mac_addresses.clone();
+        if let Some(dev) = acct.devices.iter().find(|d| {
+            (!host.device_id.is_empty() && d.device_id == host.device_id)
+                || (!host.virtual_ip.is_empty() && d.virtual_ip == host.virtual_ip)
+                || d.device_name.eq_ignore_ascii_case(&host.alias)
+        }) {
+            for ip in &dev.lan_ips {
+                if !ip.is_empty() && !target_lan_ips.contains(ip) {
+                    target_lan_ips.push(ip.clone());
+                }
+            }
+            raw_macs.extend(dev.mac_addresses.iter().cloned());
+        }
+        if !target_lan_ips.is_empty() {
+            let ips_for_arp = target_lan_ips.clone();
+            let arp_macs = tokio::task::spawn_blocking(move || lookup_arp_mac_for_ips(&ips_for_arp))
+                .await
+                .unwrap_or_default();
+            raw_macs.extend(arp_macs);
+        }
+        let macs = normalize_mac_list(&raw_macs);
+        let wol_sent = if !macs.is_empty() {
+            let m_clone = macs.clone();
+            let ips_clone = target_lan_ips.clone();
+            tokio::task::spawn_blocking(move || send_wol_magic_packets(&m_clone, &ips_clone))
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
         if host.device_id.is_empty() {
+            if wol_sent > 0 {
+                return Ok(format!("Wake-on-LAN magic packet broadcast to {wol_sent} MAC(s)."));
+            }
             bail!("Host is not linked to a Control Plane device.");
         }
+
+        // 2. Dispatch Control Plane `activate_host` so once the host is awake (or if merely display-off),
+        //    it wakes its display, starts/verifies the streaming host on port 47989, and ACKs.
         let act = self
             .cp
             .activate_device(
@@ -989,8 +1101,15 @@ impl AppState {
                 "activate_host",
             )
             .await?;
-        for _ in 0..26 {
+
+        for attempt in 0..30 {
             tokio::time::sleep(Duration::from_millis(1000)).await;
+            // Send a second WoL burst at t=3s in case the NIC missed the first broadcast during sleep transition
+            if attempt == 2 && !macs.is_empty() {
+                let m_clone = macs.clone();
+                let ips_clone = target_lan_ips.clone();
+                let _ = tokio::task::spawn_blocking(move || send_wol_magic_packets(&m_clone, &ips_clone)).await;
+            }
             if let Ok(st) = self
                 .cp
                 .get_command_status(&acct.server_url, &acct.token, act.command_id)
@@ -998,14 +1117,22 @@ impl AppState {
             {
                 let s = st.status.to_lowercase();
                 if s == "done" || s == "completed" || s == "success" {
-                    return Ok("Remote host activated.".to_string());
+                    return Ok(if wol_sent > 0 {
+                        "Remote host woken (WoL + display wake) & ready.".to_string()
+                    } else {
+                        "Remote host woken & display activated.".to_string()
+                    });
                 }
                 if s == "failed" || s == "error" {
                     bail!(st.error.unwrap_or_else(|| "Remote activation failed".into()));
                 }
             }
         }
-        Ok("Wake signal sent (waiting for target heartbeat).".to_string())
+        Ok(if wol_sent > 0 {
+            format!("WoL ({wol_sent} MAC) & remote wake signal sent (waiting for host to resume).")
+        } else {
+            "Wake signal sent (waiting for target heartbeat).".to_string()
+        })
     }
 
     // ---- Local Host (`host/sunshine.exe` on Windows, `/opt/nodedeck/host/bin/nodedeck-host` on Linux) ----
@@ -2553,6 +2680,8 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
                 hostname: sh.hostname,
                 virtual_ip: String::new(),
                 lan_ip: String::new(),
+                lan_ips: Vec::new(),
+                mac_addresses: Vec::new(),
                 ssh_user: sh.user,
                 ssh_port: sh.port,
                 ssh_password: String::new(),
@@ -2603,8 +2732,25 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 existing.http_port = dev.sunshine_http_port;
                 existing.https_port = dev.sunshine_https_port;
             }
+            if !dev.lan_ips.is_empty() {
+                existing.lan_ips = dev.lan_ips.clone();
+                if existing.lan_ip.is_empty() {
+                    existing.lan_ip = dev.lan_ips[0].clone();
+                }
+            }
+            let mut merged_macs = existing.mac_addresses.clone();
+            merged_macs.extend(dev.mac_addresses.iter().cloned());
+            if !existing.lan_ips.is_empty() {
+                merged_macs.extend(lookup_arp_mac_for_ips(&existing.lan_ips));
+            }
+            existing.mac_addresses = normalize_mac_list(&merged_macs);
             existing.platform = dev.platform.clone();
         } else {
+            let mut initial_macs = dev.mac_addresses.clone();
+            if !dev.lan_ips.is_empty() {
+                initial_macs.extend(lookup_arp_mac_for_ips(&dev.lan_ips));
+            }
+            let initial_macs = normalize_mac_list(&initial_macs);
             hosts.push(HostRecord {
                 id: if dev.device_id.is_empty() {
                     format!("dev-{}", dev.device_name.to_lowercase())
@@ -2614,7 +2760,9 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 alias: dev.device_name.clone(),
                 hostname: dev.virtual_ip.clone(),
                 virtual_ip: dev.virtual_ip.clone(),
-                lan_ip: String::new(),
+                lan_ip: dev.lan_ips.first().cloned().unwrap_or_default(),
+                lan_ips: dev.lan_ips.clone(),
+                mac_addresses: initial_macs,
                 ssh_user: dev.ssh_user.clone(),
                 ssh_port: if dev.ssh_port > 0 { dev.ssh_port } else { 22 },
                 ssh_password: String::new(),

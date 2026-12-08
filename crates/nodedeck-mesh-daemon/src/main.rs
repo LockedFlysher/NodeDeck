@@ -12,6 +12,7 @@ use nodedeck_core::{
     load_routing_mode, parse_host_conf, resolve_state_file_path, sync_client_certs_to_state,
     AccountSession, ControlPlaneClient, ControlPlaneSshKey, DEFAULT_CONTROL_PLANE_URL,
 };
+#[cfg(not(target_os = "macos"))]
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
@@ -571,15 +572,21 @@ async fn handle_certs_keys_and_commands(
     if !sess.client_certs.is_empty() {
         let state_file = resolve_state_file_path(state_dir);
         if let Ok(true) = sync_client_certs_to_state(&state_file, &sess.client_certs) {
+            let (sun_on, sun_http, _) = detect_local_sunshine(state_dir);
             #[cfg(target_os = "linux")]
-            let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
+            {
+                if sun_on && !nodedeck_core::platform::linux::has_active_stream_session(sun_http) {
+                    let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
+                }
+            }
             #[cfg(target_os = "windows")]
             {
-                let (sun_on, _, _) = detect_local_sunshine(state_dir);
-                if sun_on {
+                if sun_on && !nodedeck_core::platform::windows::has_active_stream_session(sun_http) {
                     let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, true);
                 }
             }
+            #[cfg(target_os = "macos")]
+            let _ = (sun_on, sun_http);
         }
     }
     #[cfg(target_os = "macos")]
@@ -590,22 +597,42 @@ async fn handle_certs_keys_and_commands(
     #[cfg(not(target_os = "macos"))]
     {
         let (_, sun_http, sun_https) = detect_local_sunshine(state_dir);
+        // Keep display awake while an active remote stream is running so monitor power-off doesn't stall capture.
+        #[cfg(target_os = "windows")]
+        if nodedeck_core::platform::windows::has_active_stream_session(sun_http) {
+            nodedeck_core::platform::windows::pulse_keep_display_awake();
+        }
+        #[cfg(target_os = "linux")]
+        if nodedeck_core::platform::linux::has_active_stream_session(sun_http) {
+            nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+        }
+
         for cmd in pending {
             if cmd.action == "activate_host" || cmd.action == "sync_certs" {
+                let is_activate = cmd.action == "activate_host";
                 #[cfg(target_os = "linux")]
-                let _ = nodedeck_core::platform::linux::reload_user_sunshine(cmd.action == "activate_host");
+                let host_ready = if is_activate {
+                    nodedeck_core::platform::linux::activate_user_sunshine(sun_http)
+                } else {
+                    nodedeck_core::platform::linux::is_local_port_open(sun_http)
+                };
                 #[cfg(target_os = "windows")]
-                let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, cmd.action == "activate_host");
+                let host_ready = if is_activate {
+                    nodedeck_core::platform::windows::activate_local_sunshine(state_dir, sun_http)
+                } else {
+                    nodedeck_core::platform::windows::is_local_port_open(sun_http)
+                };
                 let _ = cp
                     .ack_command(
                         &sess.server_url,
                         &sess.token,
                         cmd.id,
-                        "done",
+                        if host_ready || !is_activate { "done" } else { "failed" },
                         json!({
-                            "sunshine_enabled": true,
+                            "sunshine_enabled": host_ready,
                             "sunshine_http_port": sun_http,
                             "sunshine_https_port": sun_https,
+                            "error": if host_ready || !is_activate { "" } else { "Local host did not listen on streaming port within timeout" },
                         }),
                     )
                     .await;

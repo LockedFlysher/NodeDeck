@@ -59,6 +59,10 @@ pub struct ControlPlaneDevice {
     pub sunshine_https_port: u16,
     #[serde(default)]
     pub sunshine_enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lan_ips: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mac_addresses: Vec<String>,
     #[serde(default)]
     pub online: bool,
     #[serde(default)]
@@ -258,6 +262,8 @@ impl AccountSession {
                 sunshine_http_port: 47989,
                 sunshine_https_port: 47984,
                 sunshine_enabled: true,
+                lan_ips: Vec::new(),
+                mac_addresses: Vec::new(),
                 online: true,
                 last_seen: 0,
             },

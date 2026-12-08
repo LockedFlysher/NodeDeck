@@ -1010,4 +1010,30 @@ final class NodeDeckCoreTests: XCTestCase {
         ]
         XCTAssertEqual(AppUpdaterCore.selectMacOSAsset(from: assets)?.name, "NodeDeck-macos-arm64-v2.3.10.zip")
     }
+
+    func testWakeOnLanParsingMagicPacketAndArp() throws {
+        let macBytes = try XCTUnwrap(WakeOnLan.parseMac("aa-bb-cc-dd-ee-02"))
+        XCTAssertEqual(WakeOnLan.formatMac(macBytes), "AA:BB:CC:DD:EE:02")
+        XCTAssertNil(WakeOnLan.parseMac("00:00:00:00:00:00"))
+        XCTAssertNil(WakeOnLan.parseMac("ff:ff:ff:ff:ff:ff"))
+        XCTAssertNil(WakeOnLan.parseMac("01:00:5e:00:00:01"))
+
+        let pkt = WakeOnLan.buildMagicPacket(macBytes: macBytes)
+        XCTAssertEqual(pkt.count, 102)
+        XCTAssertEqual(Array(pkt.prefix(6)), [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+        for i in 0..<16 {
+            let start = 6 + i * 6
+            XCTAssertEqual(Array(pkt[start..<(start + 6)]), macBytes)
+        }
+
+        let arpText = "? (192.168.1.88) at 4:d4:c4:1:2:3 on en0 ifscope [ethernet]\n? (192.168.1.1) at aa:bb:cc:dd:ee:04 on en0\n"
+        XCTAssertEqual(WakeOnLan.parseArpOutput(arpText, matchingIps: ["192.168.1.88"]), ["04:D4:C4:01:02:03"])
+        XCTAssertEqual(
+            WakeOnLan.broadcastTargets(forLanIps: ["192.168.31.12", "192.168.31.99", "127.0.0.1"]),
+            ["255.255.255.255", "192.168.31.255"]
+        )
+        // Verify local macOS NIC discovery returns valid formatted MAC(s)
+        let localMacs = WakeOnLan.discoverLocalMacAddresses()
+        XCTAssertFalse(localMacs.isEmpty, "Expected at least one en* MAC on macOS")
+    }
 }

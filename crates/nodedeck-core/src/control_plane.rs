@@ -51,6 +51,7 @@ impl ControlPlaneClient {
         ssh_user: &str,
         lan_ips: &[String],
     ) -> Result<ControlPlaneStateResponse, ControlPlaneError> {
+        let mac_addresses = crate::wol::discover_local_mac_addresses();
         let payload = json!({
             "username": username,
             "password": password,
@@ -62,6 +63,7 @@ impl ControlPlaneClient {
             "ssh_user": ssh_user,
             "ssh_port": 22,
             "lan_ips": lan_ips,
+            "mac_addresses": mac_addresses,
         });
         self.post_json(server_url, "/api/v1/auth/register", &payload, None)
             .await
@@ -79,6 +81,7 @@ impl ControlPlaneClient {
         ssh_user: &str,
         lan_ips: &[String],
     ) -> Result<ControlPlaneStateResponse, ControlPlaneError> {
+        let mac_addresses = crate::wol::discover_local_mac_addresses();
         let payload = json!({
             "username": username,
             "password": password,
@@ -89,6 +92,7 @@ impl ControlPlaneClient {
             "ssh_user": ssh_user,
             "ssh_port": 22,
             "lan_ips": lan_ips,
+            "mac_addresses": mac_addresses,
         });
         self.post_json(server_url, "/api/v1/auth/login", &payload, None)
             .await
@@ -109,6 +113,7 @@ impl ControlPlaneClient {
         sunshine_enabled: bool,
         lan_ips: &[String],
     ) -> Result<ControlPlaneStateResponse, ControlPlaneError> {
+        let mac_addresses = crate::wol::discover_local_mac_addresses();
         let payload = json!({
             "device_name": device_name,
             "platform": platform,
@@ -119,6 +124,7 @@ impl ControlPlaneClient {
             "sunshine_https_port": sunshine_https_port,
             "sunshine_enabled": sunshine_enabled,
             "lan_ips": lan_ips,
+            "mac_addresses": mac_addresses,
         });
         self.post_json(server_url, "/api/v1/devices/heartbeat", &payload, Some(token))
             .await

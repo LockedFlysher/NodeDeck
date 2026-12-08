@@ -595,6 +595,7 @@ struct HostRecord: Identifiable, Codable, Hashable, Sendable {
     var address: String
     var virtualIP: String
     var lanIPs: [String]
+    var macAddresses: [String]?
     var httpPort: Int
     var httpsPort: Int
     var hasCustomPort: Bool?
@@ -628,6 +629,7 @@ struct HostRecord: Identifiable, Codable, Hashable, Sendable {
         address: String,
         virtualIP: String = "",
         lanIPs: [String] = [],
+        macAddresses: [String]? = nil,
         httpPort: Int = 47989,
         httpsPort: Int = 47984,
         hasCustomPort: Bool? = nil,
@@ -660,6 +662,7 @@ struct HostRecord: Identifiable, Codable, Hashable, Sendable {
         self.address = address
         self.virtualIP = virtualIP
         self.lanIPs = lanIPs
+        self.macAddresses = macAddresses
         self.httpPort = httpPort
         self.httpsPort = httpsPort
         self.hasCustomPort = hasCustomPort

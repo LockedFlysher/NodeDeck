@@ -1349,16 +1349,30 @@ final class AppStore: ObservableObject {
         guard account.isLoggedIn else {
             throw ControlPlaneError.serverError(L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
         }
+
+        // 1. Fire LAN Wake-on-LAN magic packets for S3/Modern-Standby hosts on the same Wi-Fi/LAN
+        let matchedDev = accountDevices.first {
+            (host.deviceId != nil && $0.deviceId == host.deviceId)
+                || (!host.virtualIP.isEmpty && $0.virtualIp == host.virtualIP)
+                || $0.deviceName.caseInsensitiveCompare(host.alias) == .orderedSame
+        }
+        let targetLanIps = Array(Set(host.lanIPs + (matchedDev?.lanIps ?? [])))
+        let wolMacs = Array(Set((host.macAddresses ?? []) + (matchedDev?.macAddresses ?? [])))
+        let wolSent = wolMacs.isEmpty ? 0 : WakeOnLan.sendMagicPackets(macAddresses: wolMacs, lanIps: targetLanIps)
+
         let act = try await controlPlane.activateDevice(
             serverUrl: account.serverUrl,
             token: account.token,
-            targetDeviceId: host.deviceId ?? "",
+            targetDeviceId: host.deviceId ?? matchedDev?.deviceId ?? "",
             targetName: host.alias,
             targetIp: host.virtualIP,
             action: "activate_host"
         )
-        for _ in 0..<12 {
+        for attempt in 0..<24 {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if attempt == 2 && !wolMacs.isEmpty {
+                WakeOnLan.sendMagicPackets(macAddresses: wolMacs, lanIps: targetLanIps)
+            }
             if let status = try? await controlPlane.getCommandStatus(
                 serverUrl: account.serverUrl,
                 token: account.token,
@@ -1377,14 +1391,18 @@ final class AppStore: ObservableObject {
                     if let updated = hosts.first(where: { $0.id == host.id }) {
                         await probeHost(updated)
                     }
-                    return L("Remote host activated & paired!", "远端被控端已激活并完成配对！")
+                    return wolSent > 0
+                        ? L("Host woken (WoL + display) & ready!", "主机已唤醒（WoL + 亮屏）并就绪！")
+                        : L("Remote host activated & paired!", "远端被控端已激活并完成配对！")
                 } else if status.status == "failed" || status.status == "error" {
                     throw ControlPlaneError.serverError(status.error ?? "Activation failed")
                 }
             }
         }
         await probeHost(host)
-        return L("Activation command sent.", "已下发远程唤醒指令。")
+        return wolSent > 0
+            ? L("WoL & wake signal sent (waiting for host to resume).", "已广播 WoL 魔术包并下发唤醒指令，等待主机恢复。")
+            : L("Activation command sent.", "已下发远程唤醒指令。")
     }
 
     private func uploadClientCertIfNeeded(force: Bool) async {
@@ -1450,6 +1468,9 @@ final class AppStore: ObservableObject {
                 hosts[idx].alias = dev.deviceName
                 hosts[idx].virtualIP = dev.virtualIp
                 hosts[idx].lanIPs = dev.lanIps
+                if !dev.macAddresses.isEmpty {
+                    hosts[idx].macAddresses = Array(Set((hosts[idx].macAddresses ?? []) + dev.macAddresses)).sorted()
+                }
                 if hosts[idx].address.isEmpty || hosts[idx].source == .synced {
                     hosts[idx].address = preferredAddr
                 }
@@ -1474,6 +1495,7 @@ final class AppStore: ObservableObject {
                     address: preferredAddr,
                     virtualIP: dev.virtualIp,
                     lanIPs: dev.lanIps,
+                    macAddresses: dev.macAddresses.isEmpty ? nil : dev.macAddresses,
                     httpPort: dev.sunshineHttpPort,
                     httpsPort: dev.sunshineHttpsPort,
                     sshUser: dev.sshUser,

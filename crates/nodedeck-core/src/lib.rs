@@ -11,6 +11,7 @@ pub mod platform;
 pub mod ssh;
 pub mod stream_math;
 pub mod sunshine;
+pub mod wol;
 
 pub use control_plane::{ControlPlaneClient, ControlPlaneError};
 pub use mesh::{
@@ -24,4 +25,8 @@ pub use stream_math::{recommended_bitrate_kbps, StreamRefreshRate, StreamResolut
 pub use sunshine::{
     parse_host_conf, parse_server_info_xml, resolve_state_file_path, sync_client_certs_to_state,
     write_host_conf, HostConfPatch, SunshineServerInfo,
+};
+pub use wol::{
+    build_magic_packet, discover_local_mac_addresses, lookup_arp_mac_for_ips, normalize_mac_list,
+    parse_mac, send_wol_magic_packets,
 };

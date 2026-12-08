@@ -25,6 +25,7 @@ import com.nodedeck.android.core.SshConfigParser
 import com.nodedeck.android.core.StreamRefreshRate
 import com.nodedeck.android.core.StreamResolutionPreset
 import com.nodedeck.android.core.SunshineHostConfig
+import com.nodedeck.android.core.WakeOnLan
 import com.nodedeck.android.mesh.MeshConfig
 import com.nodedeck.android.mesh.MeshConfigCodec
 import com.nodedeck.android.mesh.MeshConnectionState
@@ -981,11 +982,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     certPem = certPem
                 )
 
-                // 2. Dispatch activate_host command to target PC under the same account (zero SSH, zero sudo, zero PIN)
+                // 2. Broadcast LAN Wake-on-LAN magic packets (for S3/Modern-Standby hosts on the same LAN)
                 val matchedDev = _accountDevices.value.firstOrNull {
                     it.virtualIp.equals(host.hostName, ignoreCase = true) ||
                         it.deviceName.equals(host.alias, ignoreCase = true)
                 }
+                val wolMacs = matchedDev?.macAddresses.orEmpty()
+                val wolLanIps = matchedDev?.lanIps.orEmpty()
+                if (wolMacs.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        WakeOnLan.sendMagicPackets(wolMacs, wolLanIps)
+                    }
+                }
+
+                // 3. Dispatch activate_host command to target PC under the same account (zero SSH, zero sudo, zero PIN)
                 val act = controlPlaneClient.activateDevice(
                     serverUrl = sess.serverUrl,
                     token = sess.token,
@@ -1000,9 +1010,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var httpsPort = if (act.targetDevice.sunshineHttpsPort > 0) act.targetDevice.sunshineHttpsPort else (httpPort - 5).coerceAtLeast(1)
                 var completed = false
 
-                // 3. Wait up to 16 seconds for the target PC's background heartbeat agent to apply cert + start host
-                for (attempt in 0 until 16) {
+                // 4. Wait up to 24 seconds for the target PC to resume from sleep/display-off, wake display & start host
+                for (attempt in 0 until 24) {
                     delay(1_000L)
+                    if (attempt == 2 && wolMacs.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            WakeOnLan.sendMagicPackets(wolMacs, wolLanIps)
+                        }
+                    }
                     val st = runCatching {
                         controlPlaneClient.getCommandStatus(sess.serverUrl, sess.token, act.commandId)
                     }.getOrNull()

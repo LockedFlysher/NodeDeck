@@ -103,6 +103,7 @@ def init_db() -> None:
                     sunshine_https_port INTEGER NOT NULL DEFAULT 47984,
                     sunshine_enabled INTEGER NOT NULL DEFAULT 0,
                     lan_ips TEXT NOT NULL DEFAULT '[]',
+                    mac_addresses TEXT NOT NULL DEFAULT '[]',
                     last_seen INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     UNIQUE(user_id, device_id),
@@ -154,6 +155,10 @@ def init_db() -> None:
                     ON device_commands(user_id, target_device_id, status);
                 """
             )
+            # Safe idempotent migration for existing databases lacking mac_addresses
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            if "mac_addresses" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN mac_addresses TEXT NOT NULL DEFAULT '[]'")
             conn.commit()
         finally:
             conn.close()
@@ -207,6 +212,31 @@ def allocate_virtual_ip(
     raise RuntimeError("No available virtual IPv4 addresses in user subnet")
 
 
+def normalize_mac_addresses(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = str(item or "").strip().upper().replace("-", ":")
+        hex_only = s.replace(":", "")
+        if len(hex_only) != 12:
+            continue
+        try:
+            b = bytes.fromhex(hex_only)
+        except ValueError:
+            continue
+        if b == b"\x00" * 6 or b == b"\xff" * 6 or (b[0] & 1) != 0:
+            continue
+        norm = ":".join(f"{x:02X}" for x in b)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+        if len(out) >= 8:
+            break
+    return out
+
+
 def upsert_device(
     conn: sqlite3.Connection,
     user: sqlite3.Row,
@@ -230,6 +260,8 @@ def upsert_device(
     sunshine_enabled = 1 if bool(payload.get("sunshine_enabled", False)) else 0
     lan_ips = payload.get("lan_ips")
     lan_ips_json = json.dumps(lan_ips if isinstance(lan_ips, list) else [])
+    mac_addresses = normalize_mac_addresses(payload.get("mac_addresses"))
+    mac_addresses_json = json.dumps(mac_addresses)
     preferred_ip = str(payload.get("preferred_ip") or "").strip() or None
 
     existing = conn.execute(
@@ -244,13 +276,13 @@ def upsert_device(
             INSERT INTO devices (
                 user_id, device_id, device_name, platform, role, virtual_ip,
                 ssh_user, ssh_port, sunshine_http_port, sunshine_https_port,
-                sunshine_enabled, lan_ips, last_seen, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                sunshine_enabled, lan_ips, mac_addresses, last_seen, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, device_id, device_name, platform, role, vip,
                 ssh_user, ssh_port, sunshine_http_port, sunshine_https_port,
-                sunshine_enabled, lan_ips_json, now, now,
+                sunshine_enabled, lan_ips_json, mac_addresses_json, now, now,
             ),
         )
     else:
@@ -266,6 +298,7 @@ def upsert_device(
                 sunshine_https_port = ?,
                 sunshine_enabled = ?,
                 lan_ips = ?,
+                mac_addresses = CASE WHEN ? != '[]' THEN ? ELSE mac_addresses END,
                 last_seen = ?
             WHERE id = ?
             """,
@@ -273,7 +306,9 @@ def upsert_device(
                 device_name, platform, role,
                 ssh_user, ssh_user, ssh_port,
                 sunshine_http_port, sunshine_https_port,
-                sunshine_enabled, lan_ips_json, now,
+                sunshine_enabled, lan_ips_json,
+                mac_addresses_json, mac_addresses_json,
+                now,
                 existing["id"],
             ),
         )
@@ -288,6 +323,7 @@ def upsert_device(
 
 def format_device(row: sqlite3.Row, prefix_len: int, now: int) -> dict[str, Any]:
     last_seen = int(row["last_seen"])
+    raw_macs = row["mac_addresses"] if "mac_addresses" in row.keys() else "[]"
     return {
         "device_id": row["device_id"],
         "device_name": row["device_name"],
@@ -301,6 +337,7 @@ def format_device(row: sqlite3.Row, prefix_len: int, now: int) -> dict[str, Any]
         "sunshine_https_port": int(row["sunshine_https_port"]),
         "sunshine_enabled": bool(row["sunshine_enabled"]),
         "lan_ips": json.loads(row["lan_ips"] or "[]"),
+        "mac_addresses": json.loads(raw_macs or "[]"),
         "last_seen": last_seen,
         "online": (now - last_seen) <= DEVICE_ONLINE_TTL_SEC,
     }

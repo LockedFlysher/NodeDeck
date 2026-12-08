@@ -21,6 +21,8 @@ public struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
     public let sunshineHttpPort: Int
     public let sunshineHttpsPort: Int
     public let sunshineEnabled: Bool
+    public let lanIps: [String]
+    public let macAddresses: [String]
     public let online: Bool
     public let lastSeen: Int64
 
@@ -36,8 +38,29 @@ public struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
         case sunshineHttpPort = "sunshine_http_port"
         case sunshineHttpsPort = "sunshine_https_port"
         case sunshineEnabled = "sunshine_enabled"
+        case lanIps = "lan_ips"
+        case macAddresses = "mac_addresses"
         case online
         case lastSeen = "last_seen"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "controller"
+        virtualIp = try c.decodeIfPresent(String.self, forKey: .virtualIp) ?? ""
+        virtualCidr = try c.decodeIfPresent(String.self, forKey: .virtualCidr) ?? ""
+        sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser) ?? ""
+        sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 22
+        sunshineHttpPort = try c.decodeIfPresent(Int.self, forKey: .sunshineHttpPort) ?? 47989
+        sunshineHttpsPort = try c.decodeIfPresent(Int.self, forKey: .sunshineHttpsPort) ?? 47984
+        sunshineEnabled = try c.decodeIfPresent(Bool.self, forKey: .sunshineEnabled) ?? false
+        lanIps = try c.decodeIfPresent([String].self, forKey: .lanIps) ?? []
+        macAddresses = try c.decodeIfPresent([String].self, forKey: .macAddresses) ?? []
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+        lastSeen = try c.decodeIfPresent(Int64.self, forKey: .lastSeen) ?? 0
     }
 }
 
@@ -272,7 +295,8 @@ public final class ControlPlaneClient: Sendable {
             "sunshine_http_port": cap.httpPort,
             "sunshine_https_port": cap.httpsPort,
             "sunshine_enabled": cap.sunshineEnabled,
-            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs()
+            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs(),
+            "mac_addresses": WakeOnLan.discoverLocalMacAddresses()
         ]
         return try await postJSON(serverUrl: serverUrl, path: "/api/v1/auth/register", payload: payload, token: nil)
     }
@@ -297,7 +321,8 @@ public final class ControlPlaneClient: Sendable {
             "sunshine_http_port": cap.httpPort,
             "sunshine_https_port": cap.httpsPort,
             "sunshine_enabled": cap.sunshineEnabled,
-            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs()
+            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs(),
+            "mac_addresses": WakeOnLan.discoverLocalMacAddresses()
         ]
         return try await postJSON(serverUrl: serverUrl, path: "/api/v1/auth/login", payload: payload, token: nil)
     }
@@ -318,7 +343,8 @@ public final class ControlPlaneClient: Sendable {
             "sunshine_http_port": cap.httpPort,
             "sunshine_https_port": cap.httpsPort,
             "sunshine_enabled": cap.sunshineEnabled,
-            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs(excludingSubnetOf: meshIpv4)
+            "lan_ips": EmbeddedEasyTierManager.discoverLanIPs(excludingSubnetOf: meshIpv4),
+            "mac_addresses": WakeOnLan.discoverLocalMacAddresses()
         ]
         return try await postJSON(serverUrl: serverUrl, path: "/api/v1/devices/heartbeat", payload: payload, token: token)
     }

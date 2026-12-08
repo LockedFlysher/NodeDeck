@@ -118,6 +118,122 @@ def discover_lan_ips(mesh_ipv4: str = "") -> list[str]:
     return sorted(ips)
 
 
+def discover_local_mac_addresses() -> list[str]:
+    """Discover physical LAN/Wi-Fi MAC addresses from /sys/class/net for Wake-on-LAN."""
+    skip_prefixes = ("lo", "et", "tun", "tap", "utun", "wg", "tailscale", "docker", "br-", "veth", "virbr", "zt", "easytier")
+    net_dir = Path("/sys/class/net")
+    if not net_dir.is_dir():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in sorted(net_dir.iterdir()):
+        name = entry.name
+        if name.startswith(skip_prefixes):
+            continue
+        if not (entry / "device").exists():
+            continue
+        addr_file = entry / "address"
+        if not addr_file.is_file():
+            continue
+        raw = addr_file.read_text(encoding="utf-8", errors="ignore").strip().upper()
+        hex_only = raw.replace(":", "").replace("-", "")
+        if len(hex_only) != 12:
+            continue
+        try:
+            b = bytes.fromhex(hex_only)
+        except ValueError:
+            continue
+        if b == b"\x00" * 6 or b == b"\xff" * 6 or (b[0] & 1) != 0:
+            continue
+        norm = ":".join(f"{x:02X}" for x in b)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out[:8]
+
+
+def is_local_port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.35):
+            return True
+    except OSError:
+        return False
+
+
+def wait_until_listening(port: int, timeout_secs: float = 14.0) -> bool:
+    deadline = time.time() + max(0.5, timeout_secs)
+    while time.time() < deadline:
+        if is_local_port_open(port):
+            return True
+        time.sleep(0.25)
+    return is_local_port_open(port)
+
+
+def has_active_stream_session(port: int = 47989) -> bool:
+    if not is_local_port_open(port):
+        return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/serverinfo", timeout=0.6) as resp:
+            xml = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r"<currentgame>\s*([^<]+?)\s*</currentgame>", xml)
+        if m and m.group(1).strip() not in ("", "0"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wake_display_and_prevent_sleep(target_user: str, seconds: int = 30) -> None:
+    """Wake X11 / Wayland display (DPMS + GNOME/KDE D-Bus) and briefly inhibit idle sleep."""
+    clamped = max(5, min(int(seconds), 120))
+    try:
+        pw = pwd.getpwnam(target_user)
+        uid = pw.pw_uid
+        home = pw.pw_dir
+    except KeyError:
+        uid = os.getuid()
+        home = str(Path.home())
+
+    dbus_addr = f"unix:path=/run/user/{uid}/bus"
+    xauth = os.path.join(home, ".Xauthority")
+
+    def run_as_user(cmd: list[str], extra_env: dict[str, str], detach: bool = False) -> None:
+        env_pairs = [f"{k}={v}" for k, v in extra_env.items()]
+        full_cmd = ["env"] + env_pairs + cmd
+        if os.geteuid() == 0 and uid > 0:
+            full_cmd = ["runuser", "-u", target_user, "--"] + full_cmd
+        try:
+            if detach:
+                subprocess.Popen(full_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.run(full_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+        except Exception:
+            pass
+
+    for disp in (":0", ":1"):
+        x_env = {"DISPLAY": disp, "XAUTHORITY": xauth}
+        run_as_user(["xset", "-display", disp, "dpms", "force", "on"], x_env)
+        run_as_user(["xset", "-display", disp, "s", "reset"], x_env)
+
+    dbus_env = {"DBUS_SESSION_BUS_ADDRESS": dbus_addr}
+    for dest, path, method, arg in (
+        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver.SimulateUserActivity", None),
+        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver.SetActive", "boolean:false"),
+        ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver.SimulateUserActivity", None),
+        ("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver.SimulateUserActivity", None),
+    ):
+        call = ["dbus-send", "--session", "--type=method_call", f"--dest={dest}", path, method]
+        if arg:
+            call.append(arg)
+        run_as_user(call, dbus_env)
+
+    run_as_user(
+        ["systemd-inhibit", "--what=idle:sleep", "--who=NodeDeck", "--why=Remote desktop wake", "--mode=block", "sleep", str(clamped)],
+        dbus_env,
+        detach=True,
+    )
+
+
 def detect_sunshine_config(target_user: str) -> tuple[bool, int, int, Path | None, Path | None]:
     """Detect local nodedeck-host / sunshine port, config dir, and exact file_state path."""
     try:
@@ -254,8 +370,9 @@ def sync_client_certs_to_sunshine(target_user: str, client_certs: list[dict[str,
     except Exception:
         pass
 
-    # Reload user's sunshine/nodedeck-host service gently
-    reload_user_sunshine(target_user)
+    # Reload user's sunshine/nodedeck-host service gently (never kill an active stream!)
+    if not has_active_stream_session():
+        reload_user_sunshine(target_user)
     return True
 
 
@@ -484,20 +601,23 @@ def process_pending_commands(
                 )
                 continue
             reloaded = sync_client_certs_to_sunshine(target_user, client_certs) if client_certs else False
+            host_ready = is_local_port_open(http_port)
             if action == "activate_host":
-                running = subprocess.run(["pgrep", "-x", "nodedeck-host"], capture_output=True).returncode == 0
-                if not running or not reloaded:
+                wake_display_and_prevent_sleep(target_user, seconds=30)
+                if not host_ready and not reloaded:
                     reload_user_sunshine(target_user, start_if_stopped=True)
+                host_ready = wait_until_listening(http_port, timeout_secs=14.0)
             api_request(
                 server_url,
                 "POST",
                 f"/api/v1/commands/{cmd_id}/ack",
                 payload={
-                    "status": "done",
+                    "status": "done" if (host_ready or action != "activate_host") else "failed",
                     "result": {
-                        "sunshine_enabled": True,
+                        "sunshine_enabled": host_ready,
                         "sunshine_http_port": http_port,
                         "sunshine_https_port": https_port,
+                        "error": "" if (host_ready or action != "activate_host") else f"nodedeck-host did not listen on port {http_port} within timeout",
                     },
                 },
                 token=token,
@@ -644,6 +764,7 @@ def cmd_auth(args: argparse.Namespace, is_register: bool) -> int:
         "sunshine_https_port": https_port,
         "sunshine_enabled": sunshine_enabled,
         "lan_ips": discover_lan_ips(),
+        "mac_addresses": discover_local_mac_addresses(),
     }
     if args.preferred_ip:
         body["preferred_ip"] = args.preferred_ip
@@ -749,6 +870,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                     "sunshine_https_port": https_port,
                     "sunshine_enabled": sunshine_enabled,
                     "lan_ips": lan_ips,
+                    "mac_addresses": discover_local_mac_addresses(),
                 },
                 token=sess["token"],
             )
@@ -837,6 +959,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                             "sunshine_https_port": https_port,
                             "sunshine_enabled": sunshine_enabled,
                             "lan_ips": now_ips,
+                            "mac_addresses": discover_local_mac_addresses(),
                         },
                         token=latest["token"],
                     )
@@ -844,6 +967,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                     hb["server_url"] = latest["server_url"]
                     hb["ssh_user"] = ssh_user
                     save_session(state_dir, hb)
+                    if sunshine_enabled and has_active_stream_session(http_port):
+                        wake_display_and_prevent_sleep(ssh_user, seconds=35)
                     if sunshine_enabled and hb.get("client_certs"):
                         sync_client_certs_to_sunshine(ssh_user, hb["client_certs"])
                     if hb.get("pending_commands"):

@@ -25,6 +25,7 @@ struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
     let sunshineHttpsPort: Int
     let sunshineEnabled: Bool
     let lanIps: [String]
+    let macAddresses: [String]
     let online: Bool
     let lastSeen: Int64
 
@@ -41,6 +42,7 @@ struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
         case sunshineHttpsPort = "sunshine_https_port"
         case sunshineEnabled = "sunshine_enabled"
         case lanIps = "lan_ips"
+        case macAddresses = "mac_addresses"
         case online
         case lastSeen = "last_seen"
     }
@@ -59,8 +61,86 @@ struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
         sunshineHttpsPort = try c.decodeIfPresent(Int.self, forKey: .sunshineHttpsPort) ?? 47984
         sunshineEnabled = try c.decodeIfPresent(Bool.self, forKey: .sunshineEnabled) ?? false
         lanIps = try c.decodeIfPresent([String].self, forKey: .lanIps) ?? []
+        macAddresses = try c.decodeIfPresent([String].self, forKey: .macAddresses) ?? []
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
         lastSeen = try c.decodeIfPresent(Int64.self, forKey: .lastSeen) ?? 0
+    }
+}
+
+enum WakeOnLan {
+    static func parseMac(_ input: String) -> [UInt8]? {
+        let hex = input.trimmingCharacters(in: .whitespacesAndNewlines).filter { $0.isHexDigit }
+        guard hex.count == 12 else { return nil }
+        var bytes: [UInt8] = []
+        var idx = hex.startIndex
+        for _ in 0..<6 {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let v = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            bytes.append(v)
+            idx = next
+        }
+        if bytes.allSatisfy({ $0 == 0x00 }) || bytes.allSatisfy({ $0 == 0xFF }) || (bytes[0] & 0x01) != 0 {
+            return nil
+        }
+        return bytes
+    }
+
+    static func buildMagicPacket(macBytes: [UInt8]) -> Data {
+        var data = Data(capacity: 102)
+        data.append(contentsOf: [UInt8](repeating: 0xFF, count: 6))
+        for _ in 0..<16 {
+            data.append(contentsOf: macBytes)
+        }
+        return data
+    }
+
+    @discardableResult
+    static func sendMagicPackets(macAddresses: [String], lanIps: [String] = []) -> Int {
+        var seenMacs = Set<String>()
+        var targets: [String] = ["255.255.255.255"]
+        var seenTargets: Set<String> = ["255.255.255.255"]
+        for raw in lanIps + ControlPlaneClient.discoverLanIPs() {
+            let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+            guard parts.count == 4, let a = UInt8(parts[0]), let b = UInt8(parts[1]), let c = UInt8(parts[2]), UInt8(parts[3]) != nil else { continue }
+            if a == 127 || (a == 169 && b == 254) || a == 0 { continue }
+            let bcast = "\(a).\(b).\(c).255"
+            if seenTargets.insert(bcast).inserted { targets.append(bcast) }
+        }
+
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return 0 }
+        defer { Darwin.close(fd) }
+        var enable: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enable, socklen_t(MemoryLayout<Int32>.size))
+
+        var sentCount = 0
+        for raw in macAddresses {
+            guard let bytes = parseMac(raw) else { continue }
+            let norm = bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+            guard seenMacs.insert(norm).inserted else { continue }
+            let packet = buildMagicPacket(macBytes: bytes)
+            var anyOk = false
+            for ip in targets {
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { continue }
+                for port: UInt16 in [9, 7] {
+                    addr.sin_port = port.bigEndian
+                    let sent = packet.withUnsafeBytes { rawBuf -> ssize_t in
+                        guard let base = rawBuf.baseAddress else { return -1 }
+                        return withUnsafePointer(to: &addr) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                    if sent == 102 { anyOk = true }
+                }
+            }
+            if anyOk { sentCount += 1 }
+        }
+        return sentCount
     }
 }
 

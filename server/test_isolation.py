@@ -112,9 +112,17 @@ def main():
         st, _ = req(base, "POST", f"/api/v1/commands/{cmd_id}/ack", {"status": "done"}, tok_a2)
         assert st == 200
 
-        # 7. Heartbeat device_id spoofing check: a1 sending device_id="alice-mac" must ONLY update a1
-        st, hb = req(base, "POST", "/api/v1/devices/heartbeat", {"device_id": "alice-mac", "device_name": "spoof-attempt"}, tok_a1)
+        # 7. Heartbeat device_id spoofing check + MAC address persistence/normalization
+        st, hb = req(base, "POST", "/api/v1/devices/heartbeat", {
+            "device_id": "alice-mac",
+            "device_name": "spoof-attempt",
+            "mac_addresses": ["aa-bb-cc-dd-ee-01", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "AA:BB:CC:DD:EE:01"],
+        }, tok_a1)
         assert st == 200 and hb["device"]["device_id"] == "dev-shared-id"
+        assert hb["device"]["mac_addresses"] == ["AA:BB:CC:DD:EE:01"], f"Bad MAC normalization: {hb['device']}"
+        # Empty mac_addresses in subsequent heartbeat must preserve existing stored MACs
+        st, hb2 = req(base, "POST", "/api/v1/devices/heartbeat", {"device_name": "alice-workstation", "mac_addresses": []}, tok_a1)
+        assert st == 200 and hb2["device"]["mac_addresses"] == ["AA:BB:CC:DD:EE:01"], "Stored MACs must not be wiped by empty list!"
 
         # 8. Cross-user revoke blocked; same-user revoke invalidates target token + certs + SSH keys
         st, _ = req(base, "POST", "/api/v1/devices/revoke", {"device_id": "alice-mac"}, tok_b1)

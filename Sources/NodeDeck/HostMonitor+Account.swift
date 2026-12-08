@@ -48,6 +48,34 @@ extension HostMonitor {
         }
     }
 
+    private static let cachedDeviceMacsKey = "nodedeck.cachedDeviceMacs"
+
+    private func loadCachedDeviceMacs() -> [String: [String]] {
+        (UserDefaults.standard.dictionary(forKey: Self.cachedDeviceMacsKey) as? [String: [String]]) ?? [:]
+    }
+
+    private func cacheDeviceMacs(from devices: [ControlPlaneDevice]) {
+        var cache = loadCachedDeviceMacs()
+        var changed = false
+        for dev in devices {
+            let key = dev.deviceId.isEmpty ? dev.deviceName.lowercased() : dev.deviceId
+            guard !key.isEmpty else { continue }
+            var combined = cache[key] ?? []
+            combined.append(contentsOf: dev.macAddresses)
+            if !dev.lanIps.isEmpty {
+                combined.append(contentsOf: WakeOnLan.lookupArpMacs(forIps: dev.lanIps))
+            }
+            let norm = WakeOnLan.normalizeMacList(combined)
+            if !norm.isEmpty && norm != cache[key] {
+                cache[key] = norm
+                changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(cache, forKey: Self.cachedDeviceMacsKey)
+        }
+    }
+
     func activateDeviceViaAccount(for host: SSHHost) async throws -> SunshineHostConfig {
         guard accountSession.isLoggedIn else {
             throw ControlPlaneError.serverError("Not signed in to a NodeDeck account")
@@ -61,9 +89,33 @@ extension HostMonitor {
                 certPem: pub.certPem
             )
         }
+
+        // 1. Broadcast Wake-on-LAN magic packets for S3/Modern-Standby hosts on the same LAN
+        let matchedDev = accountDevices.first {
+            $0.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame
+                || $0.deviceName.caseInsensitiveCompare(host.alias) == .orderedSame
+        }
+        let targetLanIps = matchedDev?.lanIps ?? []
+        var wolMacs = matchedDev?.macAddresses ?? []
+        let macCache = loadCachedDeviceMacs()
+        if let devId = matchedDev?.deviceId, let cached = macCache[devId] {
+            wolMacs.append(contentsOf: cached)
+        }
+        if let cachedByName = macCache[host.alias.lowercased()] {
+            wolMacs.append(contentsOf: cachedByName)
+        }
+        if !targetLanIps.isEmpty {
+            wolMacs.append(contentsOf: WakeOnLan.lookupArpMacs(forIps: targetLanIps))
+        }
+        let normalizedWolMacs = WakeOnLan.normalizeMacList(wolMacs)
+        if !normalizedWolMacs.isEmpty {
+            WakeOnLan.sendMagicPackets(macAddresses: normalizedWolMacs, lanIps: targetLanIps)
+        }
+
         let act = try await controlPlaneClient.activateDevice(
             serverUrl: accountSession.serverUrl,
             token: accountSession.token,
+            targetDeviceId: matchedDev?.deviceId ?? "",
             targetName: host.alias,
             targetIp: host.hostName,
             action: "activate_host"
@@ -72,8 +124,11 @@ extension HostMonitor {
         var httpsPort = act.targetDevice?.sunshineHttpsPort ?? max(1, httpPort - 5)
         let addr = act.targetDevice?.virtualIp.isEmpty == false ? act.targetDevice!.virtualIp : host.hostName
 
-        for _ in 0..<15 {
+        for attempt in 0..<26 {
             try await Task.sleep(nanoseconds: 1_000_000_000)
+            if attempt == 2 && !normalizedWolMacs.isEmpty {
+                WakeOnLan.sendMagicPackets(macAddresses: normalizedWolMacs, lanIps: targetLanIps)
+            }
             if let st = try? await controlPlaneClient.getCommandStatus(
                 serverUrl: accountSession.serverUrl,
                 token: accountSession.token,
@@ -192,6 +247,7 @@ extension HostMonitor {
         )
         accountSession = session
         accountDevices = response.devices
+        cacheDeviceMacs(from: response.devices)
         configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(session)
         _ = try? EmbeddedEasyTierManager.writeRuntimeToml(for: session)
@@ -226,6 +282,10 @@ extension HostMonitor {
             _ = SunshineHostManager.shared.syncAccountClientCertificates(response.clientCerts)
         }
         SunshineHostManager.shared.flushPendingReloadIfIdle()
+        // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture.
+        if SunshineHostManager.shared.currentState() == .running && SunshineHostManager.shared.hasActiveStreamSession() {
+            SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
+        }
 
         // Execute remote account activation / cert-sync commands from same-account phone/PC (zero SSH, zero PIN)
         if !response.pendingCommands.isEmpty && !token.isEmpty {
@@ -233,7 +293,7 @@ extension HostMonitor {
                 var hostReady = SunshineHostManager.shared.currentState() == .running
                 if cmd.action == "activate_host" {
                     // Actively wake macOS display & prevent immediate sleep so ScreenCaptureKit/CoreGraphics can stream
-                    SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 20)
+                    SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
                     if !hostReady {
                         _ = try? SunshineHostManager.shared.startHost()
                     }

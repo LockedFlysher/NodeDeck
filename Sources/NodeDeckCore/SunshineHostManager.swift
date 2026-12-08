@@ -260,13 +260,13 @@ public final class SunshineHostManager: @unchecked Sendable {
         return proc.processIdentifier
     }
 
-    /// Wakes the macOS display and keeps the system awake briefly using Apple's `caffeinate -u`.
-    /// Called when handling remote `activate_host` wake signals so ScreenCaptureKit / CoreGraphics can capture frames.
-    public func wakeDisplayAndPreventSleep(seconds: Int = 15) {
+    /// Wakes the macOS display (promoting Dark Wake to Full Wake) and keeps system/display/disk awake briefly.
+    /// Called when handling remote `activate_host` wake signals or during active remote streams.
+    public func wakeDisplayAndPreventSleep(seconds: Int = 30) {
         let clamped = max(3, min(seconds, 120))
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        proc.arguments = ["-u", "-d", "-i", "-t", String(clamped)]
+        proc.arguments = ["-u", "-d", "-i", "-m", "-t", String(clamped)]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
