@@ -6,6 +6,7 @@ mod peer_fs;
 mod server;
 mod ssh_ops;
 mod sunshine;
+mod updater;
 
 use app_state::AppState;
 use std::io::Write;
@@ -106,6 +107,16 @@ fn main() {
             let init_probe = Arc::clone(&bg);
             tokio::spawn(async move {
                 init_probe.probe_all_hosts().await;
+            });
+
+            // Silent GitHub Release update check (8s after startup, then every 4 hours)
+            let upd_bg = Arc::clone(&bg);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                loop {
+                    let _ = upd_bg.updater.check_latest(false).await;
+                    tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
+                }
             });
 
             let mut tick: u64 = 0;

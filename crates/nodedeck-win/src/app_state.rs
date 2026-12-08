@@ -262,6 +262,7 @@ pub struct FullStatePayload {
     pub state_dir: String,
     pub client_unique_id: String,
     pub last_stream_notice: Option<StreamExitNotice>,
+    pub update: crate::updater::UpdateSnapshot,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -372,6 +373,7 @@ pub struct AppState {
     pub on_app_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub peer_server: Mutex<Option<crate::peer_fs::PeerFileServerHandle>>,
     pub transfers: Arc<crate::peer_fs::TransferManager>,
+    pub updater: Arc<crate::updater::UpdateManager>,
 }
 
 impl AppState {
@@ -443,6 +445,7 @@ impl AppState {
             on_app_quit: Mutex::new(None),
             peer_server: Mutex::new(None),
             transfers: Arc::new(crate::peer_fs::TransferManager::default()),
+            updater: crate::updater::UpdateManager::new(),
         });
         state.save_hosts();
         Ok(state)
@@ -644,6 +647,7 @@ impl AppState {
             state_dir: self.state_dir.to_string_lossy().into_owned(),
             client_unique_id: self.identity.unique_id.clone(),
             last_stream_notice: self.last_stream_notice.lock().unwrap().clone(),
+            update: self.updater.snapshot(),
         }
     }
 

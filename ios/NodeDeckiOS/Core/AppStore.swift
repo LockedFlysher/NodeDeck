@@ -22,6 +22,7 @@ final class AppStore: ObservableObject {
     @Published var activeStream: ActiveStreamTarget?
     @Published var isPreparingStream = false
     @Published var streamPrepStatus: String?
+    @Published var updateState: AppUpdateState = .idle
     @Published var refreshIntervalSeconds: Int = 12 {
         didSet {
             let clamped = max(8, refreshIntervalSeconds)
@@ -50,6 +51,7 @@ final class AppStore: ObservableObject {
     private var heartbeatTask: Task<Void, Never>?
     private var autoRefreshTask: Task<Void, Never>?
     private var feedbackDismissTask: Task<Void, Never>?
+    private var updateDownloadTask: Task<Void, Never>?
     private var certRegisteredForToken: String?
     private var sshKeyRegisteredForToken: String?
     private var meshTriggeredHostIds = Set<String>()
@@ -133,6 +135,78 @@ final class AppStore: ObservableObject {
 
         startBackgroundLoop()
         restartMetricsAutoRefresh()
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await self?.checkForUpdates(userInitiated: false)
+        }
+    }
+
+    func checkForUpdates(userInitiated: Bool) {
+        Task {
+            await performUpdateCheck(userInitiated: userInitiated)
+        }
+    }
+
+    private func performUpdateCheck(userInitiated: Bool) async {
+        guard !updateState.isBusy else { return }
+        if userInitiated || updateState == .idle {
+            updateState = .checking
+        }
+        do {
+            let current = AppUpdaterCore.currentAppVersion()
+            if let info = try await AppUpdaterCore.checkLatestRelease(currentVersion: current) {
+                updateState = .available(info)
+            } else {
+                updateState = .upToDate(currentVersion: current)
+            }
+        } catch {
+            if userInitiated {
+                updateState = .error(error.localizedDescription)
+            } else if case .checking = updateState {
+                updateState = .idle
+            }
+        }
+    }
+
+    func downloadUpdate() {
+        guard let info = updateState.availableInfo, !updateState.isBusy else { return }
+        updateDownloadTask?.cancel()
+        updateState = .downloading(info, bytesReceived: 0, totalBytes: info.assetSizeBytes)
+        updateDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let ipaURL = try await AppUpdaterCore.downloadAndVerifyIPA(
+                    info: info,
+                    onProgress: { [weak self] received, total in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if case .downloading = self.updateState {
+                                self.updateState = .downloading(info, bytesReceived: received, totalBytes: total)
+                            }
+                        }
+                    },
+                    onVerifying: { [weak self] in
+                        Task { @MainActor in
+                            self?.updateState = .verifying(info)
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.updateState = .readyToInstall(info, ipaURL: ipaURL)
+            } catch is CancellationError {
+                self.updateState = .available(info)
+            } catch {
+                self.updateState = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelUpdateDownload() {
+        updateDownloadTask?.cancel()
+        updateDownloadTask = nil
+        if let info = updateState.availableInfo {
+            updateState = .available(info)
+        }
     }
 
     deinit {

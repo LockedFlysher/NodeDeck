@@ -1,0 +1,554 @@
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const REPO_OWNER: &str = "LockedFlysher";
+pub const REPO_NAME: &str = "NodeDeck";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhAsset {
+    pub name: String,
+    pub size: u64,
+    pub browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSnapshot {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub state: String, // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "installing" | "error"
+    pub release_title: String,
+    pub release_notes: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub expected_sha256: String,
+    pub bytes_received: u64,
+    pub total_bytes: u64,
+    pub message: String,
+}
+
+impl Default for UpdateSnapshot {
+    fn default() -> Self {
+        Self {
+            current_version: normalize_version(CURRENT_VERSION),
+            latest_version: String::new(),
+            has_update: false,
+            state: "idle".to_string(),
+            release_title: String::new(),
+            release_notes: String::new(),
+            release_url: format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest"),
+            asset_name: String::new(),
+            download_url: String::new(),
+            expected_sha256: String::new(),
+            bytes_received: 0,
+            total_bytes: 0,
+            message: String::new(),
+        }
+    }
+}
+
+pub fn normalize_version(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(|c| c == 'v' || c == 'V')
+        .to_string()
+}
+
+pub fn parse_version_components(raw: &str) -> Vec<u64> {
+    let base = normalize_version(raw);
+    let core = base.split('-').next().unwrap_or("");
+    core.split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let a = parse_version_components(candidate);
+    let b = parse_version_components(current);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+pub fn parse_sha256_sums(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next() else { continue };
+        let Some(rest) = parts.next() else { continue };
+        let hash_lc = hash.trim().to_ascii_lowercase();
+        let fname = rest.trim().trim_start_matches('*');
+        if hash_lc.len() == 64 && !fname.is_empty() {
+            map.insert(fname.to_string(), hash_lc);
+        }
+    }
+    map
+}
+
+pub fn select_platform_asset<'a>(assets: &'a [GhAsset], platform: &str) -> Option<&'a GhAsset> {
+    if platform.eq_ignore_ascii_case("windows") {
+        assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("nodedeck-windows") && n.ends_with(".msi")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
+            })
+    } else {
+        assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("nodedeck_") && n.ends_with("_amd64.deb")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            })
+    }
+}
+
+pub struct UpdateManager {
+    http: reqwest::Client,
+    snapshot: Mutex<UpdateSnapshot>,
+    cancel_flag: AtomicBool,
+}
+
+impl UpdateManager {
+    pub fn new() -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(1800))
+            .user_agent(format!("NodeDeck/{}", normalize_version(CURRENT_VERSION)))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Arc::new(Self {
+            http,
+            snapshot: Mutex::new(UpdateSnapshot::default()),
+            cancel_flag: AtomicBool::new(false),
+        })
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    pub fn cancel_download(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn check_latest(&self, user_initiated: bool) -> Result<UpdateSnapshot> {
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            if matches!(s.state.as_str(), "downloading" | "verifying" | "installing") {
+                return Ok(s.clone());
+            }
+            if user_initiated || s.state == "idle" {
+                s.state = "checking".to_string();
+                s.message.clear();
+            }
+        }
+
+        let api_url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+        let resp = match self
+            .http
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Unable to reach GitHub Releases: {e}");
+                let mut s = self.snapshot.lock().unwrap();
+                if user_initiated {
+                    s.state = "error".to_string();
+                    s.message = msg.clone();
+                } else if s.state == "checking" {
+                    s.state = "idle".to_string();
+                }
+                return Err(anyhow!(msg));
+            }
+        };
+
+        if !resp.status().is_success() {
+            let msg = format!("GitHub Releases API returned HTTP {}", resp.status().as_u16());
+            let mut s = self.snapshot.lock().unwrap();
+            if user_initiated {
+                s.state = "error".to_string();
+                s.message = msg.clone();
+            } else if s.state == "checking" {
+                s.state = "idle".to_string();
+            }
+            bail!(msg);
+        }
+
+        let release: GhRelease = resp.json().await.context("parse GitHub Release JSON")?;
+        if release.draft {
+            let mut s = self.snapshot.lock().unwrap();
+            s.state = "up_to_date".to_string();
+            s.has_update = false;
+            return Ok(s.clone());
+        }
+
+        let current = normalize_version(CURRENT_VERSION);
+        let latest = normalize_version(&release.tag_name);
+        if !is_newer_version(&latest, &current) {
+            let mut s = self.snapshot.lock().unwrap();
+            s.current_version = current;
+            s.latest_version = latest;
+            s.has_update = false;
+            s.state = "up_to_date".to_string();
+            s.release_url = release.html_url;
+            s.message.clear();
+            return Ok(s.clone());
+        }
+
+        let platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let Some(asset) = select_platform_asset(&release.assets, platform) else {
+            let msg = format!("No compatible {platform} package found in v{latest}.");
+            let mut s = self.snapshot.lock().unwrap();
+            if user_initiated {
+                s.state = "error".to_string();
+                s.message = msg.clone();
+            } else {
+                s.state = "idle".to_string();
+            }
+            bail!(msg);
+        };
+
+        let mut expected_sha = String::new();
+        if let Some(sums_asset) = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        {
+            if let Ok(r) = self
+                .http
+                .get(&sums_asset.browser_download_url)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(txt) = r.text().await {
+                        if let Some(h) = parse_sha256_sums(&txt).get(&asset.name) {
+                            expected_sha = h.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut s = self.snapshot.lock().unwrap();
+        s.current_version = current;
+        s.latest_version = latest.clone();
+        s.has_update = true;
+        s.state = "available".to_string();
+        s.release_title = release
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("NodeDeck v{latest}"));
+        s.release_notes = release.body.unwrap_or_default();
+        s.release_url = release.html_url;
+        s.asset_name = asset.name.clone();
+        s.download_url = asset.browser_download_url.clone();
+        s.expected_sha256 = expected_sha;
+        s.bytes_received = 0;
+        s.total_bytes = asset.size;
+        s.message.clear();
+        Ok(s.clone())
+    }
+
+    pub async fn start_download_and_install(
+        self: &Arc<Self>,
+        on_request_quit: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        let info = {
+            let mut s = self.snapshot.lock().unwrap();
+            if !s.has_update || s.download_url.is_empty() {
+                bail!("No pending update available.");
+            }
+            if matches!(s.state.as_str(), "downloading" | "verifying" | "installing") {
+                return Ok(());
+            }
+            s.state = "downloading".to_string();
+            s.bytes_received = 0;
+            s.message.clear();
+            s.clone()
+        };
+
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = mgr.run_download_and_install_inner(info, on_request_quit).await {
+                let mut s = mgr.snapshot.lock().unwrap();
+                if mgr.cancel_flag.load(Ordering::SeqCst) {
+                    s.state = "available".to_string();
+                    s.bytes_received = 0;
+                    s.message.clear();
+                } else {
+                    s.state = "error".to_string();
+                    s.message = err.to_string();
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn run_download_and_install_inner(
+        &self,
+        info: UpdateSnapshot,
+        on_request_quit: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        let work_dir = std::env::temp_dir().join(format!("nodedeck-update-{}", info.latest_version));
+        fs::create_dir_all(&work_dir).context("create update staging directory")?;
+        let pkg_path = work_dir.join(&info.asset_name);
+
+        let mut resp = self
+            .http
+            .get(&info.download_url)
+            .send()
+            .await
+            .context("download update package")?;
+        if !resp.status().is_success() {
+            bail!("Download failed (HTTP {})", resp.status().as_u16());
+        }
+        let total = resp.content_length().unwrap_or(info.total_bytes);
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            if total > 0 {
+                s.total_bytes = total;
+            }
+        }
+
+        let mut file = File::create(&pkg_path).context("create temp package file")?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+
+        while let Some(chunk) = resp.chunk().await.context("read download chunk")? {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = fs::remove_file(&pkg_path);
+                bail!("cancelled");
+            }
+            file.write_all(&chunk).context("write update chunk")?;
+            hasher.update(&chunk);
+            received += chunk.len() as u64;
+            let mut s = self.snapshot.lock().unwrap();
+            s.bytes_received = received;
+        }
+        file.flush()?;
+        drop(file);
+
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            s.state = "verifying".to_string();
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if !info.expected_sha256.is_empty()
+            && !actual_sha.eq_ignore_ascii_case(&info.expected_sha256)
+        {
+            let _ = fs::remove_file(&pkg_path);
+            bail!(
+                "SHA-256 verification failed (expected {}..., got {}...)",
+                &info.expected_sha256[..info.expected_sha256.len().min(12)],
+                &actual_sha[..actual_sha.len().min(12)]
+            );
+        }
+
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            s.state = "installing".to_string();
+            s.message = "Launching installer…".to_string();
+        }
+
+        launch_platform_installer(&pkg_path, &on_request_quit)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_platform_installer(
+    pkg_path: &PathBuf,
+    on_request_quit: &(impl Fn() + Send + Sync + 'static),
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("NodeDeck.exe"));
+    let script_path = pkg_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("nodedeck-apply-update.cmd");
+
+    let script = format!(
+        "@echo off\r\n\
+         ping 127.0.0.1 -n 3 >nul\r\n\
+         taskkill /F /IM NodeDeck.exe >nul 2>&1\r\n\
+         taskkill /F /IM nodedeck-stream.exe >nul 2>&1\r\n\
+         taskkill /F /IM sunshine.exe >nul 2>&1\r\n\
+         msiexec.exe /i \"{msi}\" /passive /norestart\r\n\
+         if exist \"%ProgramFiles%\\NodeDeck\\NodeDeck.exe\" (\r\n\
+           start \"\" \"%ProgramFiles%\\NodeDeck\\NodeDeck.exe\" --show\r\n\
+         ) else if exist \"{cur}\" (\r\n\
+           start \"\" \"{cur}\" --show\r\n\
+         )\r\n\
+         del /f /q \"%~f0\" >nul 2>&1\r\n",
+        msi = pkg_path.display(),
+        cur = current_exe.display()
+    );
+    fs::write(&script_path, script).context("write Windows update script")?;
+
+    std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", "/MIN", &script_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("launch Windows MSI updater")?;
+
+    std::thread::sleep(Duration::from_millis(300));
+    on_request_quit();
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_platform_installer(
+    pkg_path: &PathBuf,
+    on_request_quit: &(impl Fn() + Send + Sync + 'static),
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let has_pkexec = std::process::Command::new("sh")
+        .args(["-c", "command -v pkexec >/dev/null 2>&1"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !has_pkexec {
+        bail!(
+            "Downloaded & verified {}. Run `sudo dpkg -i '{}'` in terminal to complete installation.",
+            pkg_path.display(),
+            pkg_path.display()
+        );
+    }
+
+    let script_path = pkg_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+        .join("nodedeck-apply-update.sh");
+    let deb_escaped = pkg_path.to_string_lossy().replace('\'', "'\\''");
+    let self_escaped = script_path.to_string_lossy().replace('\'', "'\\''");
+
+    let script = format!(
+        "#!/bin/sh\n\
+         sleep 0.6\n\
+         pkexec sh -c \"dpkg -i '{deb}' || apt-get install -f -y\"\n\
+         RC=$?\n\
+         if [ \"$RC\" -eq 0 ]; then\n\
+           systemctl --user try-restart nodedeck-host.service >/dev/null 2>&1 || true\n\
+           nohup nodedeck >/dev/null 2>&1 &\n\
+         fi\n\
+         rm -f '{self_script}'\n",
+        deb = deb_escaped,
+        self_script = self_escaped
+    );
+    fs::write(&script_path, script).context("write Linux update script")?;
+    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+
+    std::process::Command::new("sh")
+        .args(["-c", &format!("nohup '{}' >/dev/null 2>&1 &", self_escaped)])
+        .spawn()
+        .context("launch Linux pkexec deb updater")?;
+
+    let _ = on_request_quit;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_two_digit_patch() {
+        assert!(is_newer_version("v2.3.10", "2.3.9"));
+        assert!(is_newer_version("2.4.0", "2.3.9"));
+        assert!(is_newer_version("3.0.0", "2.9.9"));
+        assert!(!is_newer_version("v2.3.9", "2.3.9"));
+        assert!(!is_newer_version("2.3.8", "2.3.9"));
+    }
+
+    #[test]
+    fn sha256sums_parser_extracts_exact_filename_hashes() {
+        let sample = "\
+b2df5802b0ad38e11b450af59f0e6ed0066c83f1cc7f337192cbdeaac4c61237  NodeDeck-windows-x86_64-v2.3.9.msi
+e89e30421eb7479c5a5ba1a40260f6e3883f951ca9ee7ae2297f31c760e5dbc1 *nodedeck_2.3.9_amd64.deb
+";
+        let map = parse_sha256_sums(sample);
+        assert_eq!(
+            map.get("NodeDeck-windows-x86_64-v2.3.9.msi").map(String::as_str),
+            Some("b2df5802b0ad38e11b450af59f0e6ed0066c83f1cc7f337192cbdeaac4c61237")
+        );
+        assert_eq!(
+            map.get("nodedeck_2.3.9_amd64.deb").map(String::as_str),
+            Some("e89e30421eb7479c5a5ba1a40260f6e3883f951ca9ee7ae2297f31c760e5dbc1")
+        );
+    }
+
+    #[test]
+    fn platform_asset_selector_matches_msi_and_deb() {
+        let assets = vec![
+            GhAsset { name: "NodeDeck-macos-arm64-v2.3.10.zip".into(), size: 1, browser_download_url: "u1".into() },
+            GhAsset { name: "NodeDeck-windows-x86_64-v2.3.10.msi".into(), size: 2, browser_download_url: "u2".into() },
+            GhAsset { name: "nodedeck_2.3.10_amd64.deb".into(), size: 3, browser_download_url: "u3".into() },
+        ];
+        assert_eq!(select_platform_asset(&assets, "windows").map(|a| a.name.as_str()), Some("NodeDeck-windows-x86_64-v2.3.10.msi"));
+        assert_eq!(select_platform_asset(&assets, "linux").map(|a| a.name.as_str()), Some("nodedeck_2.3.10_amd64.deb"));
+    }
+}

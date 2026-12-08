@@ -589,6 +589,27 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "remote_path": remote_full }))
         }
 
+        ("POST", "/api/update/check") => {
+            let upd = state.updater.check_latest(true).await?;
+            Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/update/install") => {
+            let st_quit = Arc::clone(state);
+            state
+                .updater
+                .start_download_and_install(move || {
+                    st_quit.trigger_app_quit();
+                })
+                .await?;
+            Ok(json!({ "ok": true, "update": state.updater.snapshot(), "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/update/cancel") => {
+            state.updater.cancel_download();
+            Ok(json!({ "ok": true, "update": state.updater.snapshot(), "state": state.snapshot() }))
+        }
+
         _ => Err(anyhow::anyhow!("Unknown API endpoint: {method} {path}")),
     }
 }

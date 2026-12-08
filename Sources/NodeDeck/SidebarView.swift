@@ -36,6 +36,11 @@ struct SidebarView: View {
 
             hostList
 
+            if let updateInfo = store.updateState.availableInfo {
+                Divider()
+                updateQuickBar(info: updateInfo)
+            }
+
             Divider()
             localHostQuickBar
             Divider()
@@ -287,6 +292,42 @@ struct SidebarView: View {
         }
     }
 
+    private func updateQuickBar(info: ReleaseUpdateInfo) -> some View {
+        Button {
+            store.isShowingUpdateSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.accent)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(l10n.t("发现新版本 v\(info.latestVersion)", "Update Ready · v\(info.latestVersion)"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppTheme.accent)
+                        .lineLimit(1)
+                    if case .downloading(_, let rec, let tot) = store.updateState, tot > 0 {
+                        Text(l10n.t("下载中 \(Int((Double(rec) / Double(tot) * 100).rounded()))%…", "Downloading \(Int((Double(rec) / Double(tot) * 100).rounded()))%…"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(l10n.t("点击一键更新", "Click for 1-click update"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AppTheme.accent.opacity(0.75))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(AppTheme.accent.opacity(0.08))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var localHostQuickBar: some View {
         let running = store.localSunshineHostState == .running
         let needsPerm = running && (!store.localHostPermissions.screenRecording || store.localHostPermissions.lastLogHint == "TCC_DENIED")
@@ -404,6 +445,9 @@ struct SidebarView: View {
                     )
                 )
                 Divider()
+                Button(l10n.t("检查更新… (v\(AppUpdaterCore.currentAppVersion()))", "Check for Updates… (v\(AppUpdaterCore.currentAppVersion()))")) {
+                    store.checkForUpdates(userInitiated: true)
+                }
                 Button(l10n.t("技术原理与安全说明…", "How It Works & Security…")) {
                     store.isShowingArchitectureGuide = true
                 }

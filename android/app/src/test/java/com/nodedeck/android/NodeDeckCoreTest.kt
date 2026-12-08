@@ -207,4 +207,27 @@ class NodeDeckCoreTest {
         assertEquals(48089, st.result.sunshineHttpPort)
         assertEquals(48084, st.result.sunshineHttpsPort)
     }
+
+    @Test
+    fun testAppUpdaterSemverSha256AndAndroidAssetSelection() {
+        assertTrue(com.nodedeck.android.core.AppUpdater.isNewerVersion("v2.3.10", "2.3.9"))
+        assertTrue(com.nodedeck.android.core.AppUpdater.isNewerVersion("2.4.0", "2.3.9"))
+        assertEquals(false, com.nodedeck.android.core.AppUpdater.isNewerVersion("v2.3.9", "2.3.9"))
+        assertEquals(false, com.nodedeck.android.core.AppUpdater.isNewerVersion("2.3.8", "2.3.9"))
+
+        val sums = """
+            924a687c42765ed2876c8acba5aef1cd047dcf543764aa0ab042c012ec2e320f  NodeDeck-android-arm64-v2.3.9.apk
+            93309d5fa339132fd1a2317a6c6e31c9bd805f597a53fab0a8c98ad4bd956507 *NodeDeck-ios-arm64-v2.3.9.ipa
+        """.trimIndent()
+        val parsed = com.nodedeck.android.core.AppUpdater.parseSha256Sums(sums)
+        assertEquals("924a687c42765ed2876c8acba5aef1cd047dcf543764aa0ab042c012ec2e320f", parsed["NodeDeck-android-arm64-v2.3.9.apk"])
+        assertEquals("93309d5fa339132fd1a2317a6c6e31c9bd805f597a53fab0a8c98ad4bd956507", parsed["NodeDeck-ios-arm64-v2.3.9.ipa"])
+
+        val assets = listOf(
+            com.nodedeck.android.core.ReleaseAssetInfo("NodeDeck-macos-arm64-v2.3.10.zip", 1, "u1"),
+            com.nodedeck.android.core.ReleaseAssetInfo("NodeDeck-android-arm64-v2.3.10.apk", 2, "u2"),
+            com.nodedeck.android.core.ReleaseAssetInfo("NodeDeck-ios-arm64-v2.3.10.ipa", 3, "u3")
+        )
+        assertEquals("NodeDeck-android-arm64-v2.3.10.apk", com.nodedeck.android.core.AppUpdater.selectAndroidAsset(assets)?.name)
+    }
 }

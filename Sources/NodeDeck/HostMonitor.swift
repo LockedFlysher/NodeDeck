@@ -88,6 +88,12 @@ final class HostMonitor: ObservableObject {
     @Published var isShowingAccountSheet = false
     let controlPlaneClient = ControlPlaneClient()
 
+    // One-click GitHub Release Auto-Updater state
+    @Published var updateState: AppUpdateState = .idle
+    @Published var isShowingUpdateSheet = false
+    private var updateCheckLoopTask: Task<Void, Never>?
+    private var updateInstallTask: Task<Void, Never>?
+
     @Published var feedback: ActionFeedback?
 
     @Published var refreshInterval: Double {
@@ -240,6 +246,99 @@ final class HostMonitor: ObservableObject {
             reloadConfiguration()
             configureAutoRefresh()
         }
+        startUpdateCheckLoop()
+    }
+
+    func startUpdateCheckLoop() {
+        updateCheckLoopTask?.cancel()
+        updateCheckLoopTask = Task { [weak self] in
+            // Wait briefly after launch so startup stays snappy
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            while !Task.isCancelled {
+                guard let self else { break }
+                if !self.updateState.isBusy {
+                    await self.performUpdateCheck(userInitiated: false)
+                }
+                // Check silently every 4 hours
+                try? await Task.sleep(nanoseconds: 4 * 3_600_000_000_000)
+            }
+        }
+    }
+
+    func checkForUpdates(userInitiated: Bool) {
+        if userInitiated {
+            isShowingUpdateSheet = true
+        }
+        Task { [weak self] in
+            await self?.performUpdateCheck(userInitiated: userInitiated)
+        }
+    }
+
+    private func performUpdateCheck(userInitiated: Bool) async {
+        if userInitiated || updateState == .idle {
+            updateState = .checking
+        }
+        do {
+            let current = AppUpdaterCore.currentAppVersion()
+            if let info = try await AppUpdaterCore.checkLatestRelease(currentVersion: current) {
+                updateState = .available(info)
+            } else {
+                updateState = .upToDate(currentVersion: current, checkedAt: Date())
+            }
+        } catch {
+            if userInitiated {
+                updateState = .error(error.localizedDescription)
+            } else if case .checking = updateState {
+                updateState = .idle
+            }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard let info = updateState.availableInfo, !updateState.isBusy else { return }
+        updateInstallTask?.cancel()
+        updateState = .downloading(info, bytesReceived: 0, totalBytes: info.assetSizeBytes)
+        updateInstallTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stagedApp = try await AppUpdaterCore.downloadAndStageMacOSUpdate(
+                    info: info,
+                    onProgress: { [weak self] received, total in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if case .downloading = self.updateState {
+                                self.updateState = .downloading(info, bytesReceived: received, totalBytes: total)
+                            }
+                        }
+                    },
+                    onStageChanged: { [weak self] stage in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if stage == "verifying" {
+                                self.updateState = .verifying(info)
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.updateState = .installing(info)
+                try AppUpdaterCore.spawnMacOSReplaceAndRelaunch(stagedAppURL: stagedApp)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                self.shutdownAndQuit()
+            } catch is CancellationError {
+                self.updateState = .available(info)
+            } catch {
+                self.updateState = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelUpdateDownload() {
+        updateInstallTask?.cancel()
+        updateInstallTask = nil
+        if let info = updateState.availableInfo {
+            updateState = .available(info)
+        }
     }
 
     func stop() {
@@ -247,10 +346,14 @@ final class HostMonitor: ObservableObject {
         refreshTask?.cancel()
         autoRefreshTask?.cancel()
         feedbackDismissTask?.cancel()
+        updateCheckLoopTask?.cancel()
+        updateInstallTask?.cancel()
         scanTask = nil
         refreshTask = nil
         autoRefreshTask = nil
         feedbackDismissTask = nil
+        updateCheckLoopTask = nil
+        updateInstallTask = nil
         PortForwardManager.shared.stopAll()
         MoonlightStreamWindowController.shared.closeCurrentWindow()
         syncPortForwardSnapshots()

@@ -10,6 +10,7 @@ struct HostListView: View {
     @State private var searchText = ""
     @State private var showingKeysAndImport = false
     @State private var showingGuide = false
+    @State private var showingUpdateSheet = false
 
     private var filteredHosts: [HostRecord] {
         let base = store.sortedHosts
@@ -38,6 +39,34 @@ struct HostListView: View {
         List(selection: $store.selectedHostId) {
             Section {
                 accountHeaderButton
+            }
+
+            if let updInfo = store.updateState.availableInfo {
+                Section {
+                    Button {
+                        showingUpdateSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(AppTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("Update Ready · v\(updInfo.latestVersion)", "发现新版本 v\(updInfo.latestVersion)"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(AppTheme.accent)
+                                Text(L("Tap to download verified IPA", "点击一键下载校验并导入安装"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AppTheme.accent)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             Section {
@@ -162,6 +191,18 @@ struct HostListView: View {
                     Divider()
 
                     Button {
+                        showingUpdateSheet = true
+                        if store.updateState.availableInfo == nil && !store.updateState.isBusy {
+                            store.checkForUpdates(userInitiated: true)
+                        }
+                    } label: {
+                        Label(
+                            L("Check for Updates (v\(AppUpdaterCore.currentAppVersion()))", "检查更新 (v\(AppUpdaterCore.currentAppVersion()))"),
+                            systemImage: "arrow.down.circle"
+                        )
+                    }
+
+                    Button {
                         showingGuide = true
                     } label: {
                         Label(L("About NodeDeck", "关于 NodeDeck"), systemImage: "info.circle")
@@ -183,6 +224,9 @@ struct HostListView: View {
         }
         .sheet(isPresented: $showingGuide) {
             ArchitectureGuideSheet()
+        }
+        .sheet(isPresented: $showingUpdateSheet) {
+            UpdateSheet()
         }
     }
 

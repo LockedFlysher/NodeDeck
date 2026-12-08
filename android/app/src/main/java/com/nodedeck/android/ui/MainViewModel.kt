@@ -7,6 +7,8 @@ import com.nodedeck.android.NodeDeckApp
 import com.nodedeck.android.core.AccountSession
 import com.nodedeck.android.core.AppLanguage
 import com.nodedeck.android.core.AppLocalization
+import com.nodedeck.android.core.AppUpdateState
+import com.nodedeck.android.core.AppUpdater
 import com.nodedeck.android.core.ControlPlaneClient
 import com.nodedeck.android.core.ControlPlaneDevice
 import com.nodedeck.android.core.ControlPlaneStateResponse
@@ -107,6 +109,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val meshSnapshot: StateFlow<MeshRuntimeSnapshot> = MeshRuntimeController.snapshot
 
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+    private var updateDownloadJob: Job? = null
+
     private val refreshSemaphore = Semaphore(4)
     private var autoRefreshJob: Job? = null
     private var accountHeartbeatJob: Job? = null
@@ -123,6 +129,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             startAccountHeartbeatLoop()
         }
         restartAutoRefreshLoop()
+        viewModelScope.launch {
+            delay(5_000L)
+            checkForUpdates(userInitiated = false)
+        }
+    }
+
+    fun currentVersionName(): String = AppUpdater.currentAppVersion(app)
+
+    fun checkForUpdates(userInitiated: Boolean = true) {
+        if (_updateState.value.isBusy) return
+        viewModelScope.launch {
+            if (userInitiated || _updateState.value is AppUpdateState.Idle) {
+                _updateState.value = AppUpdateState.Checking
+            }
+            try {
+                val cur = AppUpdater.currentAppVersion(app)
+                val info = AppUpdater.checkLatestRelease(cur)
+                _updateState.value = if (info != null) {
+                    AppUpdateState.Available(info)
+                } else {
+                    AppUpdateState.UpToDate(cur)
+                }
+            } catch (e: Exception) {
+                if (userInitiated) {
+                    _updateState.value = AppUpdateState.Error(e.message ?: "Update check failed")
+                } else if (_updateState.value is AppUpdateState.Checking) {
+                    _updateState.value = AppUpdateState.Idle
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownloadAndInstall() {
+        val current = _updateState.value
+        if (current is AppUpdateState.ReadyToInstall) {
+            installDownloadedApk()
+            return
+        }
+        val info = current.availableInfo ?: return
+        if (current.isBusy) return
+        updateDownloadJob?.cancel()
+        _updateState.value = AppUpdateState.Downloading(info, 0L, info.assetSizeBytes)
+        updateDownloadJob = viewModelScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadAndVerifyApk(
+                    context = app,
+                    info = info,
+                    onProgress = { received, total ->
+                        _updateState.value = AppUpdateState.Downloading(info, received, total)
+                    },
+                    onVerifying = {
+                        _updateState.value = AppUpdateState.Verifying(info)
+                    }
+                )
+                _updateState.value = AppUpdateState.ReadyToInstall(info, apkFile)
+                val launched = AppUpdater.triggerApkInstall(app, apkFile)
+                if (!launched) {
+                    _feedbackMessage.value = AppLocalization.t(
+                        "请在系统设置中允许 NodeDeck 安装应用，返回后点击「立即安装」即可升级",
+                        "Enable 'Install unknown apps' for NodeDeck, then return and tap Install"
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _updateState.value = AppUpdateState.Available(info)
+            } catch (e: Exception) {
+                _updateState.value = AppUpdateState.Error(e.message ?: "Download failed")
+            }
+        }
+    }
+
+    fun installDownloadedApk() {
+        val st = _updateState.value as? AppUpdateState.ReadyToInstall ?: return
+        val launched = AppUpdater.triggerApkInstall(app, st.apkFile)
+        if (!launched) {
+            _feedbackMessage.value = AppLocalization.t(
+                "请在系统设置中允许 NodeDeck 安装应用，返回后再次点击安装",
+                "Enable 'Install unknown apps' for NodeDeck, then tap Install again"
+            )
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        val info = _updateState.value.availableInfo
+        if (info != null) {
+            _updateState.value = AppUpdateState.Available(info)
+        }
     }
 
     private fun observeMeshPeersForRefresh() {

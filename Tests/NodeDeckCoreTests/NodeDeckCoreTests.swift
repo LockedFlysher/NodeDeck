@@ -988,4 +988,26 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertTrue(savedCerts.contains("-----BEGIN CERTIFICATE-----\nLINUXCERTDATA\n-----END CERTIFICATE-----"))
         XCTAssertTrue(savedCerts.contains("-----BEGIN CERTIFICATE-----\nWINDOWSCERTDATA\n-----END CERTIFICATE-----"))
     }
+
+    func testAppUpdaterSemverChecksumAndMacOSAssetSelection() {
+        XCTAssertTrue(AppUpdaterCore.isNewerVersion("v2.3.10", than: "2.3.9"))
+        XCTAssertTrue(AppUpdaterCore.isNewerVersion("2.4.0", than: "2.3.9"))
+        XCTAssertFalse(AppUpdaterCore.isNewerVersion("v2.3.9", than: "2.3.9"))
+        XCTAssertFalse(AppUpdaterCore.isNewerVersion("2.3.8", than: "2.3.9"))
+
+        let sums = """
+        12d3619c9722ae767c0f0690c928a38c36c166ceacc1c2166c8afa6f21674cc0  NodeDeck-macos-arm64-v2.3.9.zip
+        924a687c42765ed2876c8acba5aef1cd047dcf543764aa0ab042c012ec2e320f *NodeDeck-android-arm64-v2.3.9.apk
+        """
+        let parsed = AppUpdaterCore.parseSHA256Sums(sums)
+        XCTAssertEqual(parsed["NodeDeck-macos-arm64-v2.3.9.zip"], "12d3619c9722ae767c0f0690c928a38c36c166ceacc1c2166c8afa6f21674cc0")
+        XCTAssertEqual(parsed["NodeDeck-android-arm64-v2.3.9.apk"], "924a687c42765ed2876c8acba5aef1cd047dcf543764aa0ab042c012ec2e320f")
+
+        let assets = [
+            GitHubReleaseAsset(name: "NodeDeck-windows-x86_64-v2.3.10.msi", size: 100, browserDownloadUrl: "https://example.com/win.msi"),
+            GitHubReleaseAsset(name: "NodeDeck-macos-arm64-v2.3.10.zip", size: 200, browserDownloadUrl: "https://example.com/mac.zip"),
+            GitHubReleaseAsset(name: "NodeDeck-ios-arm64-v2.3.10.ipa", size: 300, browserDownloadUrl: "https://example.com/ios.ipa"),
+        ]
+        XCTAssertEqual(AppUpdaterCore.selectMacOSAsset(from: assets)?.name, "NodeDeck-macos-arm64-v2.3.10.zip")
+    }
 }

@@ -43,12 +43,15 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -56,13 +59,21 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalUriHandler
+import com.nodedeck.android.core.AppUpdateState
+import com.nodedeck.android.core.AppUpdater
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,6 +125,8 @@ fun HostListScreen(
     val feedback by viewModel.feedbackMessage.collectAsState()
     val accountSession by viewModel.accountSession.collectAsState()
     val meshSnapshot by viewModel.meshSnapshot.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(feedback) {
@@ -242,6 +255,33 @@ fun HostListScreen(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    IconButton(
+                        onClick = {
+                            showUpdateDialog = true
+                            if (updateState.availableInfo == null && !updateState.isBusy) {
+                                viewModel.checkForUpdates(userInitiated = true)
+                            }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.SystemUpdateAlt,
+                                contentDescription = "Check for Updates",
+                                tint = if (updateState.availableInfo != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            if (updateState.availableInfo != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(NodeDeckColors.Online)
+                                )
+                            }
+                        }
+                    }
                     IconButton(onClick = onOpenGuide, modifier = Modifier.size(34.dp)) {
                         Icon(
                             Icons.Default.Shield,
@@ -289,6 +329,16 @@ fun HostListScreen(
                 lang = lang,
                 onClick = onOpenAccount
             )
+
+            // 1b. One-click GitHub Release Update Banner (shown automatically when a newer release exists)
+            updateState.availableInfo?.let { info ->
+                UpdateBannerStrip(
+                    updateState = updateState,
+                    latestVersion = info.latestVersion,
+                    lang = lang,
+                    onClick = { showUpdateDialog = true }
+                )
+            }
 
             // 2. Sleek Filled Search Bar
             SleekSearchBar(
@@ -411,6 +461,18 @@ fun HostListScreen(
                 }
             }
         }
+    }
+
+    if (showUpdateDialog) {
+        UpdateDialog(
+            currentVersion = viewModel.currentVersionName(),
+            updateState = updateState,
+            lang = lang,
+            onDismiss = { showUpdateDialog = false },
+            onCheckAgain = { viewModel.checkForUpdates(userInitiated = true) },
+            onStartUpdate = { viewModel.startUpdateDownloadAndInstall() },
+            onCancelDownload = { viewModel.cancelUpdateDownload() }
+        )
     }
 }
 
@@ -556,6 +618,7 @@ private fun SleekSearchBar(
             }
         }
     }
+
 }
 
 @Composable
@@ -645,6 +708,7 @@ private fun EmptyHostsView(
             }
         }
     }
+
 }
 
 @Composable
@@ -905,6 +969,7 @@ private fun HostCard(
             }
         }
     }
+
 }
 
 @Composable
@@ -1034,4 +1099,252 @@ private fun CompactMetricTile(
         }
         SmoothMetricBar(fraction = fraction, color = color, height = 4.5.dp)
     }
+}
+
+@Composable
+private fun UpdateBannerStrip(
+    updateState: AppUpdateState,
+    latestVersion: String,
+    lang: AppLanguage,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.SystemUpdateAlt,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val title = when (updateState) {
+                    is AppUpdateState.Downloading -> {
+                        val pct = if (updateState.totalBytes > 0) {
+                            ((updateState.bytesReceived * 100) / updateState.totalBytes).coerceIn(0, 100)
+                        } else 0
+                        AppLocalization.t("正在下载新版本 v$latestVersion ($pct%)", "Downloading v$latestVersion ($pct%)", lang)
+                    }
+                    is AppUpdateState.Verifying -> AppLocalization.t("正在校验 SHA-256…", "Verifying SHA-256…", lang)
+                    is AppUpdateState.ReadyToInstall -> AppLocalization.t("v$latestVersion 已就绪 · 点击立即安装", "v$latestVersion ready · Tap to install", lang)
+                    else -> AppLocalization.t("发现新版本 v$latestVersion · 一键更新", "Update available · v$latestVersion", lang)
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpdateDialog(
+    currentVersion: String,
+    updateState: AppUpdateState,
+    lang: AppLanguage,
+    onDismiss: () -> Unit,
+    onCheckAgain: () -> Unit,
+    onStartUpdate: () -> Unit,
+    onCancelDownload: () -> Unit
+) {
+    val uriHandler = LocalUriHandler.current
+    val info = updateState.availableInfo
+    AlertDialog(
+        onDismissRequest = { if (!updateState.isBusy) onDismiss() },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(AppLocalization.t("软件更新", "Software Update", lang))
+                Text(
+                    text = AppLocalization.t("当前版本：v$currentVersion", "Current: v$currentVersion", lang),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (updateState) {
+                    is AppUpdateState.Idle, is AppUpdateState.Checking -> {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = AppLocalization.t("正在检查 GitHub 最新 Release…", "Checking GitHub Releases…", lang),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    is AppUpdateState.UpToDate -> {
+                        Text(
+                            text = AppLocalization.t("✓ 已是最新版本 (v${updateState.currentVersion})", "✓ Up to date (v${updateState.currentVersion})", lang),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NodeDeckColors.Online
+                        )
+                        Text(
+                            text = AppLocalization.t(
+                                "NodeDeck 会在启动时自动检测 GitHub 最新 Release，发布新版本后提供一键下载安装。",
+                                "NodeDeck automatically checks GitHub Releases on launch for one-tap updates.",
+                                lang
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    is AppUpdateState.Error -> {
+                        Text(
+                            text = updateState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    is AppUpdateState.Available,
+                    is AppUpdateState.Downloading,
+                    is AppUpdateState.Verifying,
+                    is AppUpdateState.ReadyToInstall -> {
+                        if (info != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = info.releaseTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "v${info.currentVersion} → v${info.latestVersion}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (info.releaseNotes.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                ) {
+                                    Text(
+                                        text = info.releaseNotes.take(1200),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                            when (updateState) {
+                                is AppUpdateState.Downloading -> {
+                                    val frac = if (updateState.totalBytes > 0) {
+                                        (updateState.bytesReceived.toFloat() / updateState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    } else 0f
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Text(
+                                        text = "${DisplayFormat.bytes(updateState.bytesReceived.coerceAtLeast(0))} / ${DisplayFormat.bytes(updateState.totalBytes.coerceAtLeast(0))} (${(frac * 100).roundToInt()}%)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                is AppUpdateState.Verifying -> {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    Text(
+                                        text = AppLocalization.t("正在校验 APK 的 SHA-256 完整性…", "Verifying APK SHA-256…", lang),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                is AppUpdateState.ReadyToInstall -> {
+                                    Text(
+                                        text = AppLocalization.t("✓ 已通过 SHA-256 校验，点击「立即安装」拉起系统升级。", "✓ SHA-256 verified. Tap Install to upgrade.", lang),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NodeDeckColors.Online
+                                    )
+                                }
+                                else -> {
+                                    Text(
+                                        text = AppLocalization.t(
+                                            "安装包：${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})" +
+                                                if (!info.expectedSha256.isNullOrBlank()) " · 自动 SHA-256 校验" else "",
+                                            "Package: ${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})",
+                                            lang
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = {
+                        runCatching { uriHandler.openUri(info?.releaseUrl ?: AppUpdater.RELEASES_PAGE_URL) }
+                    }
+                ) {
+                    Text("GitHub")
+                }
+                if (updateState is AppUpdateState.Downloading) {
+                    TextButton(onClick = onCancelDownload) {
+                        Text(AppLocalization.t("取消", "Cancel", lang))
+                    }
+                } else if (!updateState.isBusy) {
+                    TextButton(onClick = onDismiss) {
+                        Text(AppLocalization.t("关闭", "Close", lang))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (updateState) {
+                is AppUpdateState.Available -> {
+                    Button(onClick = onStartUpdate) {
+                        Text(AppLocalization.t("一键下载更新", "Download & Install", lang))
+                    }
+                }
+                is AppUpdateState.ReadyToInstall -> {
+                    Button(onClick = onStartUpdate) {
+                        Text(AppLocalization.t("立即安装", "Install Now", lang))
+                    }
+                }
+                is AppUpdateState.Downloading, is AppUpdateState.Verifying -> Unit
+                else -> {
+                    OutlinedButton(onClick = onCheckAgain, enabled = !updateState.isBusy) {
+                        Text(AppLocalization.t("重新检查", "Check Again", lang))
+                    }
+                }
+            }
+        }
+    )
 }
