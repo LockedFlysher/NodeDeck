@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-win"
-version = "2.3.9"
+version = "2.3.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
