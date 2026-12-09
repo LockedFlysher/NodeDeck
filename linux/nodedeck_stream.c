@@ -1712,8 +1712,11 @@ int main(int argc, char **argv) {
     } else if (strcmp(codec_pref, "av1") == 0 && avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
     } else {
+        /* Auto mode: advertise HEVC + H.264 universally; only advertise AV1 if a software fallback
+           decoder (libdav1d) is compiled in, because FFmpeg's built-in `av1` decoder is HW-only
+           and fails with zero frames on GPUs/headless modes without hardware AV1 decode. */
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
-        if (avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
+        if (avcodec_find_decoder_by_name("libdav1d") != NULL) {
             streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
         }
     }
