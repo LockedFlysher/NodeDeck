@@ -1,6 +1,6 @@
-cf447be56086377a0d8667019dd636a56835ccff505d5ecdfa283e94f21f0db0  NodeDeck-macos-arm64-v2.3.10.zip
-eb87eaa3ca52b9f4def3484bd6205e858ca33b859bd99ecd7035b5187c2d5df7  NodeDeck-windows-x86_64-v2.3.10.msi
-5a1b94cdbe279d741107fb660908a6232321c38b86a23969fe4c04cfd5dd020f  nodedeck_2.3.10_amd64.deb
-6f65b0a9115e1b2cab0aa79df548739ad04e2f76e6c69a66d727dd31b000480d  nodedeck-mesh-daemon-linux-amd64
-d99e7e664fabb3000e32a9c1d728a29c631bcdf18e0a8c621be2e10cfc5547af  NodeDeck-android-arm64-v2.3.10.apk
-1852132996ce1f5b59113205a6ba61cc6ab7af9538ffa05715918e3413563a7b  NodeDeck-ios-arm64-v2.3.10.ipa
+5f44bee2da780f78058125ad52b759c394644e95069aa6ef33fb1a6e3d87bb09  NodeDeck-macos-arm64-v2.3.11.zip
+aa322ff8dcdb1b3723ed235d7ceff21373e2527ca10659bc887c258a789806b6  NodeDeck-windows-x86_64-v2.3.11.msi
+91cd4403737fd9e930cfaa1e5a26ad73abd0102248aa4a3af83a3f71dcd4794e  nodedeck_2.3.11_amd64.deb
+a273535ff5e180671aade6a6657194c00a77c479bb55d5bc1fd4fa8fabc075c9  nodedeck-mesh-daemon-linux-amd64
+d16c1f93286254e0d0b7ebc2d86f005c383aa08c902ebe9b1302cae9397458fb  NodeDeck-android-arm64-v2.3.11.apk
+fb55c4b94309467fc9cbb27f83145cb9c1c80d0fb1f18004d8fc2dd2acb6481d  NodeDeck-ios-arm64-v2.3.11.ipa
