@@ -226,7 +226,7 @@ final class SunshineClient: @unchecked Sendable {
         let appVersion = meta.firstText("appversion") ?? primary.firstText("appversion") ?? "7.1.431.0"
         let gfeVersion = meta.firstText("GfeVersion") ?? primary.firstText("GfeVersion") ?? "3.23.0.74"
         let httpsPort = httpsPortOverride ?? Int(meta.firstText("HttpsPort") ?? "") ?? Int(primary.firstText("HttpsPort") ?? "") ?? httpsGuess
-        let currentGame = Int(primary.firstText("currentgame") ?? meta.firstText("currentgame") ?? "") ?? 0
+        let currentGame = Self.effectiveCurrentGame(from: primary)
         let codecSupport = Int(meta.firstText("ServerCodecModeSupport") ?? primary.firstText("ServerCodecModeSupport") ?? "") ?? 0
 
         // Sunshine ALWAYS returns PairStatus=0 on plain HTTP; only HTTPS mutual TLS reflects real pair state.
@@ -261,6 +261,31 @@ final class SunshineClient: @unchecked Sendable {
         )
     }
 
+    /// Validates Sunshine / GameStream XML `<root status_code="...">` matching official `moonlight-qt`.
+    static func parseResponseStatus(_ xml: String) -> (statusCode: Int, statusMessage: String) {
+        let root = SimpleXMLParser.parse(xml)
+        let code = Int(root.attributes["status_code"] ?? "") ?? -1
+        let rawMsg = (root.attributes["status_message"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let errCode = (root.firstText("sunshine_error_code") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = (root.firstText("sunshine_error_hint") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var msg = rawMsg
+        if !errCode.isEmpty && !msg.contains(errCode) {
+            msg = msg.isEmpty ? errCode : "[\(errCode)] \(msg)"
+        }
+        if !hint.isEmpty && !msg.contains(hint) {
+            msg = msg.isEmpty ? hint : "\(msg) (\(hint))"
+        }
+        return (code, msg)
+    }
+
+    private static func effectiveCurrentGame(from root: SimpleXMLNode) -> Int {
+        let state = (root.firstText("state") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !state.isEmpty && !state.hasSuffix("_SERVER_BUSY") {
+            return 0
+        }
+        return Int(root.firstText("currentgame") ?? "") ?? 0
+    }
+
     func fetchAppList(address: String, httpsPort: Int = 47984) async throws -> [SunshineApp] {
         let (_, _, uniqueId, session) = try ensureIdentity()
         let xml = try await requestXML(
@@ -272,6 +297,10 @@ final class SunshineClient: @unchecked Sendable {
             query: ["uniqueid": uniqueId, "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")],
             timeout: 8
         )
+        let (code, msg) = Self.parseResponseStatus(xml)
+        if code != 200 {
+            throw SunshineError.launchFailed(msg.isEmpty ? "Sunshine /applist failed (status_code=\(code))." : msg)
+        }
         let root = SimpleXMLParser.parse(xml)
         return root.children(named: "App").compactMap { node in
             guard let idStr = node.firstText("ID"), let id = Int(idStr),
@@ -290,7 +319,10 @@ final class SunshineClient: @unchecked Sendable {
         fps: Int = 60
     ) async throws -> SunshineLaunchSession {
         let (_, _, uniqueId, session) = try ensureIdentity()
-        let info = try await fetchServerInfo(address: address, httpPort: httpPort, timeout: 8, checkPairStatus: false)
+        let info = try await fetchServerInfo(address: address, httpPort: httpPort, timeout: 8, checkPairStatus: true)
+        if info.pairVerified && !info.pairStatus {
+            throw SunshineError.pairingFailed("Host \(address) is not paired with this device.")
+        }
         let apps = try await fetchAppList(address: address, httpsPort: info.httpsPort)
 
         let targetApp = apps.first(where: { $0.title.caseInsensitiveCompare(preferredAppTitle) == .orderedSame })
@@ -303,7 +335,7 @@ final class SunshineClient: @unchecked Sendable {
         let rikey = Self.randomBytes(count: 16)
         let rikeyId = Int32.random(in: 1...Int32.max)
 
-        if info.currentGame != 0 {
+        func cancelAndWait() async {
             _ = try? await requestXML(
                 session: session,
                 scheme: "https",
@@ -316,25 +348,37 @@ final class SunshineClient: @unchecked Sendable {
                 ],
                 timeout: 6
             )
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            for _ in 0..<8 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if let cur = try? await fetchServerInfo(address: address, httpPort: httpPort, timeout: 3, checkPairStatus: false),
+                   cur.currentGame == 0 {
+                    return
+                }
+            }
         }
 
-        let query: [String: String] = [
-            "uniqueid": uniqueId,
-            "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-            "appid": String(app.id),
-            "mode": "\(width)x\(height)x\(fps)",
-            "additionalStates": "1",
-            "sops": "0",
-            "rikey": Self.toHex(rikey),
-            "rikeyid": String(rikeyId),
-            "localAudioPlayMode": "0",
-            "surroundAudioInfo": "196610",
-            "remoteControllersBitmap": "0",
-            "gcmap": "0",
-            "gcpersist": "0",
-            "corever": "1"
-        ]
+        if info.currentGame != 0 {
+            await cancelAndWait()
+        }
+
+        func makeQuery() -> [String: String] {
+            [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "appid": String(app.id),
+                "mode": "\(width)x\(height)x\(fps)",
+                "additionalStates": "1",
+                "sops": "0",
+                "rikey": Self.toHex(rikey),
+                "rikeyid": String(rikeyId),
+                "localAudioPlayMode": "0",
+                "surroundAudioInfo": "196610",
+                "remoteControllersBitmap": "0",
+                "gcmap": "0",
+                "gcpersist": "0",
+                "corever": "1"
+            ]
+        }
 
         var xml = try await requestXML(
             session: session,
@@ -342,27 +386,51 @@ final class SunshineClient: @unchecked Sendable {
             address: address,
             port: info.httpsPort,
             path: "/launch",
-            query: query,
+            query: makeQuery(),
             timeout: 20
         )
+        var (statusCode, statusMessage) = Self.parseResponseStatus(xml)
 
-        var root = SimpleXMLParser.parse(xml)
-        var launched = root.firstText("gamesession") == "1" || root.firstText("resume") == "1" || root.firstText("sessionUrl0") != nil
-        if !launched {
+        // Official paved path: ONLY retry after /cancel if Sunshine explicitly reports status_code=400
+        // ("An app is already running"). Never mask 503 (encoder/display failure), 403, or 401!
+        if statusCode == 400 && statusMessage.localizedCaseInsensitiveContains("already running") {
+            await cancelAndWait()
             xml = try await requestXML(
                 session: session,
                 scheme: "https",
                 address: address,
                 port: info.httpsPort,
-                path: "/resume",
-                query: query,
+                path: "/launch",
+                query: makeQuery(),
                 timeout: 20
             )
-            root = SimpleXMLParser.parse(xml)
-            launched = root.firstText("gamesession") == "1" || root.firstText("resume") == "1" || root.firstText("sessionUrl0") != nil
+            (statusCode, statusMessage) = Self.parseResponseStatus(xml)
+            if statusCode == 400 && statusMessage.localizedCaseInsensitiveContains("already running") {
+                xml = try await requestXML(
+                    session: session,
+                    scheme: "https",
+                    address: address,
+                    port: info.httpsPort,
+                    path: "/resume",
+                    query: makeQuery(),
+                    timeout: 20
+                )
+                (statusCode, statusMessage) = Self.parseResponseStatus(xml)
+            }
         }
 
-        var sessionURL = root.firstText("sessionUrl0") ?? "rtsp://\(address):\(httpPort + 21)"
+        guard statusCode == 200 else {
+            let detail = statusMessage.isEmpty
+                ? "Sunshine declined stream launch (status_code=\(statusCode))."
+                : "Sunshine error (\(statusCode)): \(statusMessage)"
+            throw SunshineError.launchFailed(detail)
+        }
+
+        let root = SimpleXMLParser.parse(xml)
+        var sessionURL = root.firstText("sessionUrl0")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if sessionURL.isEmpty {
+            throw SunshineError.launchFailed("Sunshine returned HTTP 200 without RTSP sessionUrl0.")
+        }
         // When streaming through in-process EasyTier no-tun port forward on 127.0.0.1,
         // rewrite RTSP URL host to 127.0.0.1 while keeping Sunshine's exact RTSP port.
         if address == "127.0.0.1", var comps = URLComponents(string: sessionURL) {
@@ -370,10 +438,6 @@ final class SunshineClient: @unchecked Sendable {
             if let rewritten = comps.string {
                 sessionURL = rewritten
             }
-        }
-        guard launched else {
-            let msg = root.attributes["status_message"] ?? "Sunshine declined stream launch."
-            throw SunshineError.launchFailed(msg)
         }
 
         return SunshineLaunchSession(

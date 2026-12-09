@@ -181,6 +181,27 @@ class SunshineClient(
         }
     }
 
+    private fun parseResponseStatus(root: Element): Pair<Int, String> {
+        val code = root.getAttribute("status_code").toIntOrNull() ?: -1
+        val rawMsg = root.getAttribute("status_message").trim()
+        val errCode = root.firstText("sunshine_error_code")?.trim().orEmpty()
+        val hint = root.firstText("sunshine_error_hint")?.trim().orEmpty()
+        var msg = rawMsg
+        if (errCode.isNotEmpty() && !msg.contains(errCode)) {
+            msg = if (msg.isEmpty()) errCode else "[$errCode] $msg"
+        }
+        if (hint.isNotEmpty() && !msg.contains(hint)) {
+            msg = if (msg.isEmpty()) hint else "$msg ($hint)"
+        }
+        return code to msg
+    }
+
+    private fun effectiveCurrentGame(root: Element): Int {
+        val state = root.firstText("state")?.trim().orEmpty()
+        if (state.isNotEmpty() && !state.endsWith("_SERVER_BUSY")) return 0
+        return root.firstText("currentgame")?.toIntOrNull() ?: 0
+    }
+
     suspend fun fetchServerInfo(address: String, httpPort: Int = 47989): SunshineServerInfo =
         withContext(Dispatchers.IO) {
             val id = ensureIdentity()
@@ -201,7 +222,7 @@ class SunshineClient(
                 gfeVersion = root.firstText("GfeVersion") ?: "3.23.0.74",
                 httpsPort = root.firstText("HttpsPort")?.toIntOrNull() ?: httpsPortGuess,
                 pairStatus = root.firstText("PairStatus") == "1",
-                currentGame = root.firstText("currentgame")?.toIntOrNull() ?: 0,
+                currentGame = effectiveCurrentGame(root),
                 serverCodecModeSupport = root.firstText("ServerCodecModeSupport")?.toIntOrNull() ?: 0
             )
         }
@@ -219,6 +240,10 @@ class SunshineClient(
                 10_000
             )
             val root = parseXml(xml)
+            val (code, msg) = parseResponseStatus(root)
+            if (code != 200) {
+                throw IllegalStateException(msg.ifBlank { "Sunshine /applist failed (status_code=$code)" })
+            }
             val apps = mutableListOf<SunshineApp>()
             val nodes = root.getElementsByTagName("App")
             for (i in 0 until nodes.length) {
@@ -248,41 +273,64 @@ class SunshineClient(
 
         val rikey = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val rikeyId = (SecureRandom().nextInt() and 0x7FFFFFFF).coerceAtLeast(1)
-        val actionPath = if (info.currentGame == app.id && info.currentGame != 0) "/resume" else "/launch"
 
-        val xml = requestXml(
-            id,
-            "https",
-            address,
-            info.httpsPort,
-            actionPath,
-            mapOf(
-                "uniqueid" to id.uniqueId,
-                "uuid" to UUID.randomUUID().toString().replace("-", ""),
-                "appid" to app.id.toString(),
-                "mode" to "${width}x${height}x$fps",
-                "additionalStates" to "1",
-                "sops" to "0",
-                "rikey" to toHex(rikey),
-                "rikeyid" to rikeyId.toString(),
-                "localAudioPlayMode" to "0",
-                "surroundAudioInfo" to "196610",
-                "remoteControllersBitmap" to "0",
-                "gcmap" to "0",
-                "gcpersist" to "0",
-                "corever" to "1"
-            ),
-            20_000
+        suspend fun cancelAndWait() {
+            cancelSession(address, info.httpsPort)
+            repeat(8) {
+                kotlinx.coroutines.delay(300L)
+                val cur = runCatching { fetchServerInfo(address, httpPort) }.getOrNull()
+                if (cur != null && cur.currentGame == 0) return
+            }
+        }
+
+        if (info.currentGame != 0) {
+            cancelAndWait()
+        }
+
+        fun makeParams(): Map<String, String> = mapOf(
+            "uniqueid" to id.uniqueId,
+            "uuid" to UUID.randomUUID().toString().replace("-", ""),
+            "appid" to app.id.toString(),
+            "mode" to "${width}x${height}x$fps",
+            "additionalStates" to "1",
+            "sops" to "0",
+            "rikey" to toHex(rikey),
+            "rikeyid" to rikeyId.toString(),
+            "localAudioPlayMode" to "0",
+            "surroundAudioInfo" to "196610",
+            "remoteControllersBitmap" to "0",
+            "gcmap" to "0",
+            "gcpersist" to "0",
+            "corever" to "1"
         )
 
-        val root = parseXml(xml)
-        val sessionUrl = root.firstText("sessionUrl0") ?: "rtsp://$address:48010"
-        val launched = root.firstText("gamesession") == "1" ||
-            root.firstText("resume") == "1" ||
-            root.firstText("sessionUrl0") != null
-        if (!launched) {
-            val msg = root.getAttribute("status_message").ifBlank { "Sunshine declined stream launch" }
-            throw IllegalStateException(msg)
+        var root = parseXml(requestXml(id, "https", address, info.httpsPort, "/launch", makeParams(), 20_000))
+        var (statusCode, statusMsg) = parseResponseStatus(root)
+
+        // Official paved path: ONLY retry after /cancel on explicit status_code=400 ("already running").
+        // Never mask 503 (encoder/display unavailable), 403 (encryption), or 401!
+        if (statusCode == 400 && statusMsg.contains("already running", ignoreCase = true)) {
+            cancelAndWait()
+            root = parseXml(requestXml(id, "https", address, info.httpsPort, "/launch", makeParams(), 20_000))
+            val retryStatus = parseResponseStatus(root)
+            statusCode = retryStatus.first
+            statusMsg = retryStatus.second
+            if (statusCode == 400 && statusMsg.contains("already running", ignoreCase = true)) {
+                root = parseXml(requestXml(id, "https", address, info.httpsPort, "/resume", makeParams(), 20_000))
+                val resumeStatus = parseResponseStatus(root)
+                statusCode = resumeStatus.first
+                statusMsg = resumeStatus.second
+            }
+        }
+
+        if (statusCode != 200) {
+            val detail = statusMsg.ifBlank { "Sunshine declined stream launch (status_code=$statusCode)" }
+            throw IllegalStateException("Sunshine error ($statusCode): $detail")
+        }
+
+        val sessionUrl = root.firstText("sessionUrl0")?.trim().orEmpty()
+        if (sessionUrl.isEmpty()) {
+            throw IllegalStateException("Sunshine returned HTTP 200 without RTSP sessionUrl0")
         }
 
         SunshineLaunchSession(

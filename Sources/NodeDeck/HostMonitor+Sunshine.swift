@@ -116,12 +116,12 @@ extension HostMonitor {
             mode: .physicalDesktop,
             display: ":99",
             basePort: pairedPort,
-            encoder: "nvenc",
+            encoder: "auto",
             cudaDeviceIndex: "0",
             drmRenderNode: "/dev/dri/renderD128",
             virtualAudioSink: false,
             clipboardSync: true,
-            autoReconcileOnStart: true
+            autoReconcileOnStart: false
         )
     }
 

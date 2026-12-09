@@ -1036,4 +1036,22 @@ final class NodeDeckCoreTests: XCTestCase {
         let localMacs = WakeOnLan.discoverLocalMacAddresses()
         XCTAssertFalse(localMacs.isEmpty, "Expected at least one en* MAC on macOS")
     }
+
+    func testSunshineResponseStatusPreservesExact503EncoderError() {
+        let xml503 = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <root status_code="503" status_message="The configured video encoder is not available on this system."><sunshine_error_code>CONFIGURED_ENCODER_UNAVAILABLE</sunshine_error_code><sunshine_error_hint>Set the video encoder to Auto.</sunshine_error_hint><gamesession>0</gamesession></root>
+        """
+        let parsed = SunshineClient.parseResponseStatus(xml503)
+        XCTAssertEqual(parsed.statusCode, 503)
+        XCTAssertTrue(parsed.statusMessage.contains("CONFIGURED_ENCODER_UNAVAILABLE"))
+        XCTAssertTrue(parsed.statusMessage.contains("The configured video encoder is not available"))
+        XCTAssertTrue(parsed.statusMessage.contains("Set the video encoder to Auto."))
+
+        let xml200 = """
+        <root status_code="200"><sessionUrl0>rtspenc://10.99.0.2:49010</sessionUrl0><gamesession>1</gamesession></root>
+        """
+        let ok = SunshineClient.parseResponseStatus(xml200)
+        XCTAssertEqual(ok.statusCode, 200)
+    }
 }

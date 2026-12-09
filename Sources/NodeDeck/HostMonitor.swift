@@ -1095,10 +1095,8 @@ final class HostMonitor: ObservableObject {
                     apply(result, to: &snapshot)
                     snapshots[alias] = snapshot
                     if snapshot.state == .online && snapshot.sshReachable && !snapshot.isCurrentDevice {
-                        let onlineHost = snapshot.host
                         Task {
                             await self.autoMountOnlineHostsIfNeeded()
-                            await self.reconcileHostProfileIfNeeded(for: onlineHost)
                         }
                     }
                 }

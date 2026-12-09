@@ -477,7 +477,7 @@ struct LinuxHostProfile: Identifiable, Codable, Equatable, Sendable {
         drmRenderNode: String = "auto",
         virtualAudioSink: Bool = false,
         clipboardSync: Bool = true,
-        autoReconcileOnStart: Bool = true
+        autoReconcileOnStart: Bool = false
     ) {
         self.id = id
         self.hostAlias = hostAlias

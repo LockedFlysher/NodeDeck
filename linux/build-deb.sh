@@ -272,19 +272,21 @@ EOF
     cat > "$STAGE/usr/lib/systemd/user/nodedeck-host.service" <<'EOF'
 [Unit]
 Description=NodeDeck Built-in Remote Desktop Host (Sunshine)
-After=graphical-session.target pipewire-pulse.service
+StartLimitIntervalSec=500
+StartLimitBurst=5
+After=graphical-session.target xdg-desktop-autostart.target xdg-desktop-portal.service pipewire-pulse.service
 
 [Service]
 Type=simple
 PassEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR PULSE_SERVER
-Environment=DISPLAY=:0
 ExecStartPre=/opt/nodedeck/init-host-conf.sh
+ExecStartPre=/bin/sleep 3
 ExecStart=/opt/nodedeck/host/bin/nodedeck-host %h/.config/nodedeck/host.conf
 Restart=on-failure
-RestartSec=3
+RestartSec=5s
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
   else
     echo "WARNING: BUNDLE_HOST=1 set, but $HOST_SRC_DIR/bin/nodedeck-host not found; building client-only .deb."

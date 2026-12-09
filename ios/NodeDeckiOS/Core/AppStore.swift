@@ -933,7 +933,7 @@ final class AppStore: ObservableObject {
             drmRenderNode: "auto",
             virtualAudioSink: false,
             clipboardSync: true,
-            autoReconcileOnStart: true
+            autoReconcileOnStart: false
         )
     }
 

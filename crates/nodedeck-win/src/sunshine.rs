@@ -107,6 +107,47 @@ fn parse_apps_xml(xml: &str) -> Vec<SunshineAppItem> {
     out
 }
 
+/// Validates Sunshine / GameStream XML `<root status_code="...">` matching official
+/// `moonlight-qt` `NvHTTP::verifyResponseStatus`. Returns `(status_code, detailed_message)`
+/// preserving Sunshine's exact error message plus optional `<sunshine_error_code>` / `<sunshine_error_hint>`.
+pub fn parse_response_status(xml: &str) -> (i32, String) {
+    let code = xml_root_attr(xml, "status_code")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(-1);
+    let raw_msg = xml_root_attr(xml, "status_message").unwrap_or_default();
+    let err_code = xml_tag(xml, "sunshine_error_code").unwrap_or_default();
+    let hint = xml_tag(xml, "sunshine_error_hint").unwrap_or_default();
+    let mut msg = raw_msg.trim().to_string();
+    if !err_code.is_empty() && !msg.contains(&err_code) {
+        msg = if msg.is_empty() {
+            err_code
+        } else {
+            format!("[{err_code}] {msg}")
+        };
+    }
+    if !hint.is_empty() && !msg.contains(&hint) {
+        msg = if msg.is_empty() {
+            hint
+        } else {
+            format!("{msg} ({hint})")
+        };
+    }
+    (code, msg)
+}
+
+/// Official `moonlight-qt` `NvHTTP::getCurrentGame` semantics:
+/// only treat `currentgame` as active when `<state>` ends with `_SERVER_BUSY` (or `<state>` is absent).
+fn effective_current_game(xml: &str) -> i32 {
+    if let Some(state) = xml_tag(xml, "state") {
+        if !state.is_empty() && !state.ends_with("_SERVER_BUSY") {
+            return 0;
+        }
+    }
+    xml_tag(xml, "currentgame")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
 pub async fn fetch_server_info(
     identity: &ClientIdentity,
     address: &str,
@@ -116,65 +157,98 @@ pub async fn fetch_server_info(
 ) -> Result<SunshineServerStatus> {
     let http_client = build_http_client(timeout_secs)?;
     let https_guess = http_port.saturating_sub(5).max(1);
-    let uuid = random_uuid_hex();
 
-    let http_url = format!(
-        "http://{address}:{http_port}/serverinfo?uniqueid={}&uuid={uuid}",
-        identity.unique_id
-    );
-    let http_xml = match http_client.get(&http_url).send().await {
-        Ok(resp) => resp.text().await.ok().filter(|t| t.contains("<root")),
-        Err(_) => None,
-    };
+    // Official moonlight-qt paved path: query HTTPS mTLS /serverinfo first when pair status is needed
+    // (single round-trip gets PairStatus, state, currentgame, HttpsPort, ServerCodecModeSupport).
+    let mut https_xml: Option<String> = None;
+    let mut http_xml: Option<String> = None;
 
-    let resolved_https_port = http_xml
-        .as_deref()
-        .and_then(|x| xml_tag(x, "HttpsPort"))
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(https_guess);
-
-    let https_xml = if check_pair_status || http_xml.is_none() {
-        let mtls = build_mtls_client(identity, timeout_secs.min(4).max(2))?;
+    if check_pair_status {
+        let mtls = build_mtls_client(identity, timeout_secs.min(5).max(2))?;
         let https_url = format!(
-            "https://{address}:{resolved_https_port}/serverinfo?uniqueid={}&uuid={}",
+            "https://{address}:{https_guess}/serverinfo?uniqueid={}&uuid={}",
             identity.unique_id,
             random_uuid_hex()
         );
-        match mtls.get(&https_url).send().await {
-            Ok(resp) => resp.text().await.ok().filter(|t| t.contains("<root")),
-            Err(_) => None,
+        if let Ok(resp) = mtls.get(&https_url).send().await {
+            if let Ok(text) = resp.text().await {
+                if text.contains("<root") {
+                    https_xml = Some(text);
+                }
+            }
         }
-    } else {
-        None
-    };
+    }
+
+    let https_ok_200 = https_xml
+        .as_deref()
+        .map(|x| xml_root_attr(x, "status_code").as_deref() != Some("401"))
+        .unwrap_or(false);
+
+    if !https_ok_200 {
+        let http_url = format!(
+            "http://{address}:{http_port}/serverinfo?uniqueid={}&uuid={}",
+            identity.unique_id,
+            random_uuid_hex()
+        );
+        if let Ok(resp) = http_client.get(&http_url).send().await {
+            if let Ok(text) = resp.text().await {
+                if text.contains("<root") {
+                    http_xml = Some(text);
+                }
+            }
+        }
+
+        // Only retry HTTPS if HTTP revealed a different HttpsPort than our initial guess.
+        if check_pair_status {
+            let discovered_https = http_xml
+                .as_deref()
+                .and_then(|x| xml_tag(x, "HttpsPort"))
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(https_guess);
+            if discovered_https != https_guess {
+                let mtls = build_mtls_client(identity, timeout_secs.min(4).max(2))?;
+                let https_url = format!(
+                    "https://{address}:{discovered_https}/serverinfo?uniqueid={}&uuid={}",
+                    identity.unique_id,
+                    random_uuid_hex()
+                );
+                if let Ok(resp) = mtls.get(&https_url).send().await {
+                    if let Ok(text) = resp.text().await {
+                        if text.contains("<root") {
+                            https_xml = Some(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let primary = https_xml
         .as_deref()
+        .filter(|x| xml_root_attr(x, "status_code").as_deref() != Some("401"))
         .or(http_xml.as_deref())
+        .or(https_xml.as_deref())
         .ok_or_else(|| anyhow!("No valid Sunshine /serverinfo response from {address}:{http_port}"))?;
     let meta = http_xml.as_deref().unwrap_or(primary);
 
-    let hostname = xml_tag(meta, "hostname")
-        .or_else(|| xml_tag(primary, "hostname"))
+    let hostname = xml_tag(primary, "hostname")
+        .or_else(|| xml_tag(meta, "hostname"))
         .unwrap_or_else(|| address.to_string());
-    let app_version = xml_tag(meta, "appversion")
-        .or_else(|| xml_tag(primary, "appversion"))
+    let app_version = xml_tag(primary, "appversion")
+        .or_else(|| xml_tag(meta, "appversion"))
         .unwrap_or_else(|| "7.1.431.0".to_string());
-    let gfe_version = xml_tag(meta, "GfeVersion")
-        .or_else(|| xml_tag(primary, "GfeVersion"))
+    let gfe_version = xml_tag(primary, "GfeVersion")
+        .or_else(|| xml_tag(meta, "GfeVersion"))
         .unwrap_or_else(|| "3.23.0.74".to_string());
-    let https_port = xml_tag(meta, "HttpsPort")
-        .or_else(|| xml_tag(primary, "HttpsPort"))
+    let https_port = xml_tag(primary, "HttpsPort")
+        .or_else(|| xml_tag(meta, "HttpsPort"))
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(https_guess);
-    let current_game = xml_tag(primary, "currentgame")
-        .or_else(|| xml_tag(meta, "currentgame"))
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0);
-    let codec_support = xml_tag(meta, "ServerCodecModeSupport")
-        .or_else(|| xml_tag(primary, "ServerCodecModeSupport"))
+    let current_game = effective_current_game(primary);
+    let codec_support = xml_tag(primary, "ServerCodecModeSupport")
+        .or_else(|| xml_tag(meta, "ServerCodecModeSupport"))
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
 
@@ -217,6 +291,17 @@ pub async fn fetch_app_list(
         random_uuid_hex()
     );
     let xml = mtls.get(&url).send().await?.text().await?;
+    let (code, msg) = parse_response_status(&xml);
+    if code != 200 {
+        bail!(
+            "{}",
+            if msg.is_empty() {
+                format!("Sunshine /applist failed (status_code={code}).")
+            } else {
+                format!("Sunshine /applist error ({code}): {msg}")
+            }
+        );
+    }
     Ok(parse_apps_xml(&xml))
 }
 
@@ -228,6 +313,23 @@ pub async fn cancel_session(identity: &ClientIdentity, address: &str, https_port
             random_uuid_hex()
         );
         let _ = mtls.get(&url).send().await;
+    }
+}
+
+async fn cancel_and_wait_until_free(
+    identity: &ClientIdentity,
+    address: &str,
+    http_port: u16,
+    https_port: u16,
+) {
+    cancel_session(identity, address, https_port).await;
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(cur) = fetch_server_info(identity, address, http_port, 3, false).await {
+            if cur.current_game == 0 {
+                return;
+            }
+        }
     }
 }
 
@@ -255,21 +357,9 @@ pub async fn launch_stream(
 
     let mtls = build_mtls_client(identity, 20)?;
 
-    // Always cancel stale busy session before /launch so requested resolution/FPS takes effect cleanly.
-    // macOS Sunshine (ScreenCaptureKit + VideoToolbox) needs ~800ms to tear down cleanly before a fresh /launch.
+    // If host is genuinely BUSY, perform one clean /cancel so requested resolution/FPS applies on /launch.
     if info.current_game != 0 {
-        cancel_session(identity, address, info.https_port).await;
-        // Wait until Sunshine actually finishes tearing down the prior session (up to 3.2s)
-        // plus a short settle pause so macOS ScreenCaptureKit + ENet sockets close cleanly.
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if let Ok(cur) = fetch_server_info(identity, address, http_port, 3, false).await {
-                if cur.current_game == 0 {
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        cancel_and_wait_until_free(identity, address, http_port, info.https_port).await;
     }
 
     let mut rikey = [0u8; 16];
@@ -277,41 +367,54 @@ pub async fn launch_stream(
     let rikey_hex = hex::encode(rikey);
     let rikey_id: u32 = (rand::random::<u32>() & 0x7FFF_FFFF).max(1);
 
-    let qs = format!(
-        "uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode=0&surroundAudioInfo=196610&remoteControllersBitmap=0&gcmap=0&gcpersist=0&corever=1",
-        identity.unique_id,
-        random_uuid_hex(),
-        target.id,
-        width,
-        height,
-        fps,
-        rikey_hex,
-        rikey_id
-    );
+    let make_qs = || {
+        format!(
+            "uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode=0&surroundAudioInfo=196610&remoteControllersBitmap=0&gcmap=0&gcpersist=0&corever=1",
+            identity.unique_id,
+            random_uuid_hex(),
+            target.id,
+            width,
+            height,
+            fps,
+            rikey_hex,
+            rikey_id
+        )
+    };
 
-    let launch_url = format!("https://{address}:{}/launch?{qs}", info.https_port);
+    let launch_url = format!("https://{address}:{}/launch?{}", info.https_port, make_qs());
     let mut xml = mtls.get(&launch_url).send().await?.text().await?;
-    let mut rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
+    let (mut status_code, mut status_msg) = parse_response_status(&xml);
 
-    if rtsp_opt.is_none() {
-        // Retry once after explicit /cancel in case host was still tearing down a previous session
-        cancel_session(identity, address, info.https_port).await;
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        xml = mtls.get(&launch_url).send().await?.text().await?;
-        rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
+    // Official paved path: ONLY retry after /cancel if Sunshine explicitly reports status_code=400
+    // ("An app is already running"). Never mask 503 (encoder/display unavailable), 403, or 401!
+    if status_code == 400 && status_msg.to_ascii_lowercase().contains("already running") {
+        cancel_and_wait_until_free(identity, address, http_port, info.https_port).await;
+        let retry_url = format!("https://{address}:{}/launch?{}", info.https_port, make_qs());
+        xml = mtls.get(&retry_url).send().await?.text().await?;
+        let parsed = parse_response_status(&xml);
+        status_code = parsed.0;
+        status_msg = parsed.1;
+
+        if status_code == 400 && status_msg.to_ascii_lowercase().contains("already running") {
+            let resume_url = format!("https://{address}:{}/resume?{}", info.https_port, make_qs());
+            xml = mtls.get(&resume_url).send().await?.text().await?;
+            let parsed = parse_response_status(&xml);
+            status_code = parsed.0;
+            status_msg = parsed.1;
+        }
     }
 
-    if rtsp_opt.is_none() {
-        let resume_url = format!("https://{address}:{}/resume?{qs}", info.https_port);
-        xml = mtls.get(&resume_url).send().await?.text().await?;
-        rtsp_opt = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty());
+    if status_code != 200 {
+        let detail = if status_msg.is_empty() {
+            format!("Sunshine declined stream launch (status_code={status_code}).")
+        } else {
+            format!("Sunshine error ({status_code}): {status_msg}")
+        };
+        bail!("{detail}");
     }
 
-    let Some(rtsp_url) = rtsp_opt else {
-        let msg = xml_root_attr(&xml, "status_message")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Sunshine declined stream launch (no RTSP session URL returned).".to_string());
-        bail!("{msg}");
+    let Some(rtsp_url) = xml_tag(&xml, "sessionUrl0").filter(|s| !s.trim().is_empty()) else {
+        bail!("Sunshine returned HTTP 200 without RTSP sessionUrl0.");
     };
 
     Ok(LaunchResult {
@@ -436,4 +539,27 @@ pub async fn pair_with_pin(
     }
 
     Ok(info.hostname)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sunshine_503_encoder_error_without_masking() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="503" status_message="The configured video encoder is not available on this system."><sunshine_error_code>CONFIGURED_ENCODER_UNAVAILABLE</sunshine_error_code><sunshine_error_hint>Set the video encoder to Auto.</sunshine_error_hint><gamesession>0</gamesession></root>"#;
+        let (code, msg) = parse_response_status(xml);
+        assert_eq!(code, 503);
+        assert!(msg.contains("CONFIGURED_ENCODER_UNAVAILABLE"));
+        assert!(msg.contains("The configured video encoder is not available"));
+        assert!(msg.contains("Set the video encoder to Auto."));
+    }
+
+    #[test]
+    fn respects_server_free_state_for_effective_current_game() {
+        let free_xml = r#"<root status_code="200"><state>SUNSHINE_SERVER_FREE</state><currentgame>958645192</currentgame></root>"#;
+        assert_eq!(effective_current_game(free_xml), 0);
+        let busy_xml = r#"<root status_code="200"><state>SUNSHINE_SERVER_BUSY</state><currentgame>958645192</currentgame></root>"#;
+        assert_eq!(effective_current_game(busy_xml), 958645192);
+    }
 }

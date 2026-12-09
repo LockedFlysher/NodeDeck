@@ -27,12 +27,12 @@ public struct LinuxHostProfile: Identifiable, Codable, Equatable, Sendable {
         mode: LinuxHostDisplayMode = .isolatedVirtualDesktop,
         display: String = ":99",
         basePort: Int = 47989,
-        encoder: String = "nvenc",
+        encoder: String = "auto",
         cudaDeviceIndex: String = "0",
         drmRenderNode: String = "/dev/dri/renderD128",
         virtualAudioSink: Bool = true,
         clipboardSync: Bool = true,
-        autoReconcileOnStart: Bool = true
+        autoReconcileOnStart: Bool = false
     ) {
         self.id = id
         self.hostAlias = hostAlias
@@ -182,9 +182,13 @@ public enum LinuxHostProfileManager {
             unit_dir = os.path.join(home, ".config/systemd/user")
             os.makedirs(unit_dir, exist_ok=True)
             env_lines = []
-            after_line = "After=graphical-session.target pipewire-pulse.service"
+            after_line = "After=graphical-session.target xdg-desktop-autostart.target xdg-desktop-portal.service pipewire-pulse.service"
             wants_line = ""
+            exec_pre = "ExecStartPre=/bin/sleep 3"
+            wanted_by = "WantedBy=graphical-session.target"
             if mode == "isolatedVirtualDesktop":
+                exec_pre = ""
+                wanted_by = "WantedBy=default.target"
                 env_lines.append(f"Environment=DISPLAY={display}")
                 env_lines.append(f"Environment=XAUTHORITY={os.path.join(home, '.Xauthority')}")
                 env_lines.append(f"Environment=PULSE_SERVER=unix:/run/user/{uid}/pulse/native")
@@ -198,24 +202,29 @@ public enum LinuxHostProfileManager {
             unit_content = "\\n".join(filter(None, [
                 "[Unit]",
                 f"Description=NodeDeck Integrated Remote Desktop Host ({alias})",
+                "StartLimitIntervalSec=500",
+                "StartLimitBurst=5",
                 after_line,
                 wants_line,
                 "",
                 "[Service]",
                 "Type=simple",
                 *env_lines,
+                exec_pre,
                 f"ExecStart={host_bin} {os.path.join(host_conf_dir, 'host.conf')}",
-                "Restart=always",
-                "RestartSec=3",
+                "Restart=on-failure",
+                "RestartSec=5s",
                 "",
                 "[Install]",
-                "WantedBy=default.target",
+                wanted_by,
                 ""
             ]))
             with open(os.path.join(unit_dir, "nodedeck-host.service"), "w", encoding="utf-8") as f:
                 f.write(unit_content)
 
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+            subprocess.run(["systemctl", "--user", "disable", "nodedeck-host.service"], check=False)
+            subprocess.run(["systemctl", "--user", "enable", "nodedeck-host.service"], check=False)
             r = subprocess.run(["systemctl", "--user", "restart", "nodedeck-host.service"], check=False)
             restarted = (r.returncode == 0)
 
