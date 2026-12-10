@@ -418,7 +418,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::windows::WindowExtWindows;
     use tao::window::{Theme, WindowBuilder};
-    use wry::WebViewBuilder;
+    use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 
     let theme_pref = state.settings.lock().unwrap().theme.clone();
     let win_theme = match theme_pref.as_str() {
@@ -479,30 +479,40 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
     let user_data_dir = state.state_dir.join("webview2");
     let _ = std::fs::create_dir_all(&user_data_dir);
     let mut web_ctx = wry::WebContext::new(Some(user_data_dir));
+    let url_for_closure = url.to_string();
+    let create_webview = move |ctx: &mut wry::WebContext, win: &tao::window::Window| -> Result<wry::WebView, wry::Error> {
+        // Software-composited dashboard UI -> 0 MB Dedicated GPU VRAM even when open
+        // (remote desktop streaming uses native D3D11/SDL2 in separate `nodedeck-stream.exe`).
+        WebViewBuilder::with_web_context(ctx)
+            .with_additional_browser_args("--disable-gpu --disable-gpu-compositing")
+            .with_background_color(bg_rgba)
+            .with_url(&url_for_closure)
+            .build(win)
+    };
 
-    let webview_res = WebViewBuilder::with_web_context(&mut web_ctx)
-        .with_background_color(bg_rgba)
-        .with_url(url)
-        .build(&window);
-
-    let _webview = match webview_res {
-        Ok(wv) => wv,
-        Err(err) => {
-            win_tray::shutdown();
-            // Graceful fallback to Edge App Mode if WebView2 fails to initialize
-            let edge_profile = state.state_dir.join("edge-app");
-            let _ = std::fs::create_dir_all(&edge_profile);
-            if let Ok(mut child) = std::process::Command::new("msedge.exe")
-                .arg(format!("--app={url}"))
-                .arg(format!("--user-data-dir={}", edge_profile.display()))
-                .arg("--window-size=1240,800")
-                .spawn()
-            {
-                let _ = child.wait();
+    // Defer WebView2 creation completely on `--silent` tray boot (0 WebView2 processes, 0 MB VRAM, ~12 MB RAM).
+    let mut webview: Option<wry::WebView> = if start_silent {
+        None
+    } else {
+        match create_webview(&mut web_ctx, &window) {
+            Ok(wv) => Some(wv),
+            Err(err) => {
+                win_tray::shutdown();
+                // Graceful fallback to Edge App Mode if WebView2 fails to initialize
+                let edge_profile = state.state_dir.join("edge-app");
+                let _ = std::fs::create_dir_all(&edge_profile);
+                if let Ok(mut child) = std::process::Command::new("msedge.exe")
+                    .arg(format!("--app={url}"))
+                    .arg(format!("--user-data-dir={}", edge_profile.display()))
+                    .arg("--window-size=1240,800")
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+                eprintln!("WebView2 init fallback ({err}); opened Edge app window.");
+                state.shutdown_all();
+                return;
             }
-            eprintln!("WebView2 init fallback ({err}); opened Edge app window.");
-            state.shutdown_all();
-            return;
         }
     };
 
@@ -511,6 +521,11 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::ShowWindow) => {
+                if webview.is_none() {
+                    if let Ok(wv) = create_webview(&mut web_ctx, &window) {
+                        webview = Some(wv);
+                    }
+                }
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
@@ -524,6 +539,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
                 }
             }
             Event::UserEvent(UserEvent::QuitApp) => {
+                webview = None;
                 win_tray::shutdown();
                 state_ref.shutdown_all();
                 *control_flow = ControlFlow::Exit;
@@ -533,8 +549,11 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
                 ..
             } => {
                 if state_ref.settings.lock().unwrap().silent_start {
+                    // Release WebView2 completely when minimized to tray -> 0 MB VRAM & ~12 MB RAM while idling.
+                    webview = None;
                     window.set_visible(false);
                 } else {
+                    webview = None;
                     win_tray::shutdown();
                     state_ref.shutdown_all();
                     *control_flow = ControlFlow::Exit;

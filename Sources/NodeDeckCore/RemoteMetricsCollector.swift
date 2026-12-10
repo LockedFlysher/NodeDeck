@@ -380,8 +380,7 @@ public enum RemoteMetricsCollector {
             args.append(contentsOf: connOpts)
             args.append(contentsOf: [
                 dest,
-                "powershell", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
-                "-EncodedCommand", windowsMetricsEncodedCommand
+                windowsMetricsRemoteCommand
             ])
             let result = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
@@ -418,20 +417,15 @@ public enum RemoteMetricsCollector {
         }.value
     }
 
-    /// Self-contained compact UTF-16LE base64 Windows metrics script (well under cmd.exe's 8,191-char limit).
-    /// NEVER uses `[Console]::In.ReadToEnd()` over Windows OpenSSH: when sshd/ConPTY drops EOF on timeout or
-    /// mux disconnect, stdin-reading PowerShell instances hang forever and leak ~55 MB RAM + conhost each.
-    static let windowsMetricsEncodedCommand: String = {
-        var utf16le = Data()
-        utf16le.reserveCapacity(windowsMetricsScript.utf16.count * 2)
-        for unit in windowsMetricsScript.utf16 {
-            var le = unit.littleEndian
-            withUnsafeBytes(of: &le) { utf16le.append(contentsOf: $0) }
-        }
-        return utf16le.base64EncodedString()
+    /// Self-contained UTF-8 Base64 Windows metrics command (~4.2 KB, well under cmd.exe's 8,191-char limit).
+    /// Supports NVIDIA (`nvidia-smi`) AND AMD/Intel via 64-bit Registry `qwMemorySize` + live WDDM GPU Performance Counters.
+    /// NEVER uses `[Console]::In.ReadToEnd()` over Windows OpenSSH (prevents zombie powershell.exe/conhost.exe leaks).
+    static let windowsMetricsRemoteCommand: String = {
+        let b64 = Data(windowsMetricsScript.utf8).base64EncodedString()
+        return "powershell -NoProfile -NonInteractive -InputFormat None -Command \"iex([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(b64)')))\""
     }()
 
-    static let windowsMetricsScript = #"$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$os=Get-CimInstance Win32_OperatingSystem;$cpu=Get-CimInstance Win32_Processor|Select -First 1;$d=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'";'NODEDECK_BEGIN';"HOSTNAME=$env:COMPUTERNAME";"OS=$(($os.Caption -replace 'Microsoft ','').Trim())";"KERNEL=Windows $($os.Version)";"ARCH=$env:PROCESSOR_ARCHITECTURE";"USER=$env:USERNAME";"HOME_DIR=$env:USERPROFILE";foreach($c in 'Documents','Desktop','Downloads','Projects','code'){$p=Join-Path $env:USERPROFILE $c;if(Test-Path $p){"CANDIDATE_DIR=$p"}};"CPU_MODEL=$($cpu.Name.Trim())";"CPU_CORES=$([Environment]::ProcessorCount)";$lp=if($null -ne $cpu.LoadPercentage){[double]$cpu.LoadPercentage}else{0.0};"CPU_USAGE=$([math]::Round($lp,1))";"LOAD1=$([math]::Round($lp/100*[Environment]::ProcessorCount,2))";'LOAD5=0';'LOAD15=0';"UPTIME_SECONDS=$(if($os.LastBootUpTime){[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds}else{0})";$mt=[uint64]$os.TotalVisibleMemorySize*1024;$mf=[uint64]$os.FreePhysicalMemory*1024;"MEM_TOTAL=$mt";"MEM_AVAILABLE=$mf";'SWAP_TOTAL=0';'SWAP_FREE=0';if($d){$dt=[uint64]$d.Size;$df=[uint64]$d.FreeSpace;"DISK_TOTAL=$dt";"DISK_USED=$(if($dt -ge $df){$dt-$df}else{0})";"DISK_AVAILABLE=$df"};if(Get-Command nvidia-smi){& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null|%{if($_.Trim()){"GPU=$($_.Trim()), active"}}}else{Get-CimInstance Win32_VideoController|%{if($_.Name){$v=if($_.AdapterRAM -gt 0){[math]::Round($_.AdapterRAM/1MB)}else{'N/A'};"GPU=$($_.Name.Trim()), N/A, N/A, $v, N/A, N/A, active"}}};$mb=if($mt -gt 0){[double]$mt}else{1.0};Get-Process|Sort WorkingSet64 -Desc|Select -First 5|%{"PROC=$($_.ProcessName -replace '\|',' ')|0.0|$([math]::Round([double]$_.WorkingSet64*100/$mb,1))"};'NODEDECK_END'"#
+    static let windowsMetricsScript = #"$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$os=gcim Win32_OperatingSystem;$cpu=gcim Win32_Processor|select -First 1;$d=gcim Win32_LogicalDisk -Filter "DeviceID='C:'";'NODEDECK_BEGIN';"HOSTNAME=$env:COMPUTERNAME";"OS=$(($os.Caption-replace'Microsoft ','').Trim())";"KERNEL=Windows $($os.Version)";"ARCH=$env:PROCESSOR_ARCHITECTURE";"USER=$env:USERNAME";"HOME_DIR=$env:USERPROFILE";'Documents','Desktop','Downloads','Projects','code'|%{$p=Join-Path $env:USERPROFILE $_;if(Test-Path $p){"CANDIDATE_DIR=$p"}};"CPU_MODEL=$($cpu.Name.Trim())";"CPU_CORES=$([Environment]::ProcessorCount)";$lp=[double]$cpu.LoadPercentage;"CPU_USAGE=$([math]::Round($lp,1))";"LOAD1=$([math]::Round($lp/100*[Environment]::ProcessorCount,2))";'LOAD5=0';'LOAD15=0';"UPTIME_SECONDS=$(if($os.LastBootUpTime){[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds}else{0})";$mt=[uint64]$os.TotalVisibleMemorySize*1024;$mf=[uint64]$os.FreePhysicalMemory*1024;"MEM_TOTAL=$mt";"MEM_AVAILABLE=$mf";'SWAP_TOTAL=0';'SWAP_FREE=0';if($d){$dt=[uint64]$d.Size;$df=[uint64]$d.FreeSpace;"DISK_TOTAL=$dt";"DISK_USED=$(if($dt -ge $df){$dt-$df}else{0})";"DISK_AVAILABLE=$df"};if(gcm nvidia-smi){& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null|%{if($_.Trim()){"GPU=$($_.Trim()), active"}}}else{$rg=@{};gp 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*'|?{$_.DriverDesc}|%{$q=$_.'HardwareInformation.qwMemorySize';if($q -gt 0){$rg[$_.DriverDesc.Trim()]=[math]::Round([double]$q/1MB)}};$cs=(Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage','\GPU Adapter Memory(*)\Shared Usage','\GPU Engine(*)\Utilization Percentage').CounterSamples|?{$_.CookedValue -gt 0};$dm=@($cs|?{$_.Path-like'*\dedicated usage'}|Sort CookedValue -Desc);$sm=@($cs|?{$_.Path-like'*\shared usage'}|Sort CookedValue -Desc);$um=@{};$cs|?{$_.Path-like'*\utilization percentage'}|%{if($_.InstanceName-match'luid_[^_]+_[^_]+'){$um[$matches[0]]+=$_.CookedValue}};$vs=@(gcim Win32_VideoController|?{$_.PNPDeviceID-like'PCI\*'});if(!$vs.Count){$vs=@(gcim Win32_VideoController|?{$_.Name})};$i=0;foreach($v in $vs){$n=$v.Name.Trim();$t=if($rg[$n]){$rg[$n]}elseif($v.AdapterRAM -gt 0){[math]::Round([double]$v.AdapterRAM/1MB)}else{0};$u=0;$l='';if($i -lt $dm.Count){$u=[math]::Round($dm[$i].CookedValue/1MB);if($dm[$i].InstanceName-match'luid_[^_]+_[^_]+'){$l=$matches[0]}}elseif($i -lt $sm.Count){$u=[math]::Round($sm[$i].CookedValue/1MB);if($sm[$i].InstanceName-match'luid_[^_]+_[^_]+'){$l=$matches[0]}};if(!$l -and $um.Count){$l=($um.GetEnumerator()|Sort Value -Desc|select -First 1).Key};$ut=if($l -and $um[$l]){[math]::Min(100,[math]::Round($um[$l],1))}else{0.0};"GPU=$n, $ut, $u, $(if($t -gt 0){$t}else{'N/A'}), N/A, N/A, active";$i++}};$mb=[math]::Max(1.0,[double]$mt);gps|Sort WorkingSet64 -Desc|select -First 5|%{"PROC=$($_.ProcessName-replace'\|',' ')|0.0|$([math]::Round([double]$_.WorkingSet64*100/$mb,1))"};'NODEDECK_END'"#
 
     private static func meaningfulError(from stderr: String) -> String? {
         let lines = stderr

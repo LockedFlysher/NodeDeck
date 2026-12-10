@@ -1131,11 +1131,13 @@ final class NodeDeckCoreTests: XCTestCase {
 
     func testWindowsSSHMetricsProbeIsSelfContainedWithoutStdinReadToEnd() {
         let script = RemoteMetricsCollector.windowsMetricsScript
-        let encoded = RemoteMetricsCollector.windowsMetricsEncodedCommand
+        let cmd = RemoteMetricsCollector.windowsMetricsRemoteCommand
         XCTAssertFalse(script.contains("ReadToEnd"), "Windows SSH probe must never block on stdin ReadToEnd()")
         XCTAssertTrue(script.contains("NODEDECK_BEGIN"))
         XCTAssertTrue(script.contains("NODEDECK_END"))
-        XCTAssertLessThan(encoded.count, 7200)
-        XCTAssertGreaterThan(encoded.count, 500)
+        XCTAssertTrue(script.contains("qwMemorySize"), "Must read 64-bit VRAM from registry for >4GB AMD/Intel GPUs")
+        XCTAssertTrue(script.contains("GPU Adapter Memory"), "Must query live WDDM VRAM usage")
+        XCTAssertLessThan(cmd.count, 7200)
+        XCTAssertGreaterThan(cmd.count, 500)
     }
 }
