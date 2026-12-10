@@ -219,6 +219,13 @@ struct HostListView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    store.isShowingCoopRooms = true
+                } label: {
+                    Image(systemName: "gamecontroller.fill")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
                     showingAddHost = true
                 } label: {
                     Image(systemName: "plus")

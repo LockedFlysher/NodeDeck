@@ -44,6 +44,7 @@ import com.nodedeck.android.mesh.MeshRuntimeController
 import com.nodedeck.android.stream.StreamActivity
 import com.nodedeck.android.ui.AccountScreen
 import com.nodedeck.android.ui.ArchitectureGuideDialog
+import com.nodedeck.android.ui.CoopRoomsDialog
 import com.nodedeck.android.ui.HostDetailScreen
 import com.nodedeck.android.ui.HostEditorDialog
 import com.nodedeck.android.ui.HostListScreen
@@ -125,6 +126,8 @@ class MainActivity : ComponentActivity() {
                 val pendingHostAccess by viewModel.pendingHostAccess.collectAsState()
                 val hasAcceptedAgreement by viewModel.hasAcceptedUserAgreement.collectAsState()
                 val showUserAgreement by viewModel.showUserAgreement.collectAsState()
+                val showCoopRooms by viewModel.showCoopRooms.collectAsState()
+                val accountSession by viewModel.accountSession.collectAsState()
                 val lang by AppLocalization.language.collectAsState()
                 val uiScope = rememberCoroutineScope()
 
@@ -472,6 +475,14 @@ class MainActivity : ComponentActivity() {
 
                 if (showGuideDialog) {
                     ArchitectureGuideDialog(onDismiss = { showGuideDialog = false })
+                }
+
+                if (showCoopRooms) {
+                    CoopRoomsDialog(
+                        accountSession = accountSession,
+                        lang = lang,
+                        onDismiss = { viewModel.closeCoopRooms() }
+                    )
                 }
             }
         }

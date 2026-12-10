@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::models::{
     ControlPlaneActivateResponse, ControlPlaneCommandStatus, ControlPlaneStateResponse,
+    RoomPortRule, RoomSingleResponse, RoomsListResponse,
 };
 
 #[derive(Debug, Error)]
@@ -222,6 +223,191 @@ impl ControlPlaneClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn list_rooms(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<RoomsListResponse, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .get(format!("{base}/api/v1/rooms"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    pub async fn create_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        name: &str,
+        game_name: &str,
+        password: &str,
+        exposed_ports: &[RoomPortRule],
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let ports_json: Vec<Value> = exposed_ports
+            .iter()
+            .map(|p| json!({"port": p.port, "protocol": p.protocol, "label": p.label}))
+            .collect();
+        let payload = json!({
+            "name": name,
+            "game_name": game_name,
+            "password": password,
+            "exposed_ports": ports_json,
+            "activate": true,
+        });
+        self.post_json(server_url, "/api/v1/rooms", &payload, Some(token))
+            .await
+    }
+
+    pub async fn join_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_code: &str,
+        password: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let payload = json!({
+            "room_code": room_code,
+            "password": password,
+            "activate": true,
+        });
+        self.post_json(server_url, "/api/v1/rooms/join", &payload, Some(token))
+            .await
+    }
+
+    pub async fn activate_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/activate"),
+            &json!({}),
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn deactivate_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/deactivate"),
+            &json!({}),
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn update_room_ports(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        game_name: Option<&str>,
+        exposed_ports: &[RoomPortRule],
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let ports_json: Vec<Value> = exposed_ports
+            .iter()
+            .map(|p| json!({"port": p.port, "protocol": p.protocol, "label": p.label}))
+            .collect();
+        let mut payload = json!({ "exposed_ports": ports_json });
+        if let Some(g) = game_name {
+            if !g.trim().is_empty() {
+                payload["game_name"] = json!(g.trim());
+            }
+        }
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/ports"),
+            &payload,
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn transfer_room_host(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        user_id: i64,
+        device_id: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let payload = json!({
+            "user_id": user_id,
+            "device_id": device_id,
+        });
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/transfer-host"),
+            &payload,
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn kick_room_member(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        user_id: i64,
+        device_id: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let payload = json!({
+            "user_id": user_id,
+            "device_id": device_id,
+        });
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/kick"),
+            &payload,
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn leave_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        self.post_json(
+            server_url,
+            &format!("/api/v1/rooms/{room_id}/leave"),
+            &json!({}),
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn delete_room(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .delete(format!("{base}/api/v1/rooms/{room_id}"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        decode_response(resp).await
     }
 
     async fn post_json<T: serde::de::DeserializeOwned>(

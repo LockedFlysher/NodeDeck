@@ -92,6 +92,8 @@ final class HostMonitor: ObservableObject {
     // One-click GitHub Release Auto-Updater state
     @Published var updateState: AppUpdateState = .idle
     @Published var isShowingUpdateSheet = false
+    @Published var isShowingCoopRoomsSheet = false
+    @Published var activeCoopRoomName: String?
     @Published var hasAcceptedUserAgreement: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) == UserAgreementPolicy.currentVersion)
     @Published var isShowingUserAgreementSheet: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) != UserAgreementPolicy.currentVersion)
 

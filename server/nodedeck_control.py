@@ -24,12 +24,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
 SEED_URI = os.environ.get("NODEDECK_SEED_URI", "tcp://127.0.0.1:11010").strip()
 LISTEN_PORT = int(os.environ.get("NODEDECK_MESH_LISTEN_PORT", "28443"))
+ROOM_LISTEN_PORT = int(os.environ.get("NODEDECK_ROOM_LISTEN_PORT", "28444"))
 BIND_HOST = os.environ.get("NODEDECK_BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("NODEDECK_PORT", "18443"))
 DEFAULT_SUBNET = os.environ.get("NODEDECK_DEFAULT_SUBNET", "10.99.0.0/24")
@@ -37,6 +38,21 @@ DEVICE_ONLINE_TTL_SEC = int(os.environ.get("NODEDECK_DEVICE_TTL_SEC", "120"))
 SESSION_TTL_SEC = int(os.environ.get("NODEDECK_SESSION_TTL_SEC", str(90 * 86400)))
 AUTH_RATE_WINDOW_SEC = int(os.environ.get("NODEDECK_AUTH_RATE_WINDOW_SEC", "300"))
 AUTH_RATE_MAX_FAILURES = int(os.environ.get("NODEDECK_AUTH_RATE_MAX_FAILURES", "20"))
+
+ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+FORBIDDEN_ROOM_PORTS = {22, 23, 135, 137, 138, 139, 445, 3389, 5900, 47984, 47989, 47990, 48010, 48025}
+GAME_PORT_PRESETS: dict[str, list[dict[str, Any]]] = {
+    "minecraft": [{"port": 25565, "protocol": "tcp", "label": "Minecraft"}],
+    "project zomboid": [
+        {"port": 16261, "protocol": "udp", "label": "Zomboid Main"},
+        {"port": 16262, "protocol": "udp", "label": "Zomboid Direct"},
+    ],
+    "terraria": [{"port": 7777, "protocol": "tcp", "label": "Terraria"}],
+    "palworld": [{"port": 8211, "protocol": "udp", "label": "Palworld"}],
+    "stardew valley": [{"port": 24642, "protocol": "udp", "label": "Stardew Valley"}],
+    "factorio": [{"port": 34197, "protocol": "udp", "label": "Factorio"}],
+    "don't starve together": [{"port": 10999, "protocol": "udp", "label": "DST"}],
+}
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
 UNIQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -153,6 +169,43 @@ def init_db() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_device_commands_target
                     ON device_commands(user_id, target_device_id, status);
+
+                CREATE TABLE IF NOT EXISTS rooms (
+                    id TEXT PRIMARY KEY,
+                    room_code TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    game_name TEXT NOT NULL DEFAULT 'Custom',
+                    owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    host_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    host_device_id TEXT NOT NULL,
+                    password_salt TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL DEFAULT '',
+                    mesh_network_name TEXT NOT NULL UNIQUE,
+                    mesh_network_secret TEXT NOT NULL,
+                    mesh_subnet TEXT NOT NULL,
+                    exposed_ports_json TEXT NOT NULL DEFAULT '[]',
+                    acl_revision INTEGER NOT NULL DEFAULT 1,
+                    max_members INTEGER NOT NULL DEFAULT 16,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS room_members (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    device_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    virtual_ip TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    last_seen INTEGER NOT NULL,
+                    joined_at INTEGER NOT NULL,
+                    UNIQUE(room_id, user_id, device_id),
+                    UNIQUE(room_id, virtual_ip)
+                );
+                CREATE INDEX IF NOT EXISTS idx_room_members_device
+                    ON room_members(user_id, device_id, active);
                 """
             )
             # Safe idempotent migration for existing databases lacking mac_addresses
@@ -421,10 +474,229 @@ def build_state_payload(
             }
             for cmd in cmd_rows
         ],
+        "active_room": get_active_room_for_device(conn, int(user["id"]), current_device["device_id"], now),
     }
     if token is not None:
         payload["token"] = token
     return payload
+
+
+def generate_room_code(conn: sqlite3.Connection) -> str:
+    for _ in range(64):
+        code = "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(6))
+        exists = conn.execute("SELECT 1 FROM rooms WHERE room_code = ?", (code,)).fetchone()
+        if exists is None:
+            return code
+    return secrets.token_hex(4).upper()
+
+
+def allocate_room_subnet(conn: sqlite3.Connection) -> str:
+    rows = conn.execute("SELECT mesh_subnet FROM rooms").fetchall()
+    used = {r["mesh_subnet"] for r in rows}
+    for bucket in range(1, 251):
+        cand = f"10.100.{bucket}.0/24"
+        if cand not in used:
+            return cand
+    # Fallback to 10.101.x.0/24 if more than 250 active rooms exist
+    for bucket in range(1, 251):
+        cand = f"10.101.{bucket}.0/24"
+        if cand not in used:
+            return cand
+    raise RuntimeError("No available room subnets")
+
+
+def allocate_room_virtual_ip(
+    conn: sqlite3.Connection,
+    room_id: str,
+    subnet_cidr: str,
+    prefer_first: bool = False,
+) -> str:
+    net = ipaddress.IPv4Network(subnet_cidr, strict=False)
+    rows = conn.execute("SELECT virtual_ip FROM room_members WHERE room_id = ?", (room_id,)).fetchall()
+    used = {r["virtual_ip"].split("/")[0] for r in rows}
+    reserved_last = str(net.broadcast_address - 1) if net.num_addresses >= 16 else ""
+    hosts = [str(h) for h in net.hosts() if str(h) != reserved_last]
+    if prefer_first and hosts and hosts[0] not in used:
+        return hosts[0]
+    for ip in hosts:
+        if ip not in used:
+            return ip
+    raise RuntimeError("Room is full (no available IPv4 addresses)")
+
+
+def normalize_exposed_ports(raw: Any, game_name: str = "") -> list[dict[str, Any]]:
+    if raw is None:
+        preset = GAME_PORT_PRESETS.get(game_name.strip().lower())
+        return [dict(item) for item in preset] if preset else []
+    if not isinstance(raw, list):
+        raise ValueError("exposed_ports must be a list")
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each exposed port entry must be an object")
+        try:
+            port = int(item.get("port"))
+        except (TypeError, ValueError):
+            raise ValueError("Port must be an integer between 1 and 65535")
+        if port < 1 or port > 65535:
+            raise ValueError(f"Port {port} out of valid range (1-65535)")
+        if port in FORBIDDEN_ROOM_PORTS:
+            raise ValueError(
+                f"Port {port} is a protected system/remote-control port and cannot be exposed in a co-op room"
+            )
+        proto = str(item.get("protocol") or "tcp").strip().lower()
+        if proto not in ("tcp", "udp", "both"):
+            raise ValueError(f"Unsupported protocol '{proto}'; use tcp, udp, or both")
+        label = str(item.get("label") or "").strip()[:32]
+        key = (port, proto)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"port": port, "protocol": proto, "label": label})
+        if len(out) >= 16:
+            break
+    return out
+
+
+def format_room_payload(
+    conn: sqlite3.Connection,
+    room: sqlite3.Row,
+    viewer_user_id: int,
+    viewer_device_id: str,
+    now: int | None = None,
+) -> dict[str, Any]:
+    now = now or int(time.time())
+    net = ipaddress.IPv4Network(room["mesh_subnet"], strict=False)
+    prefix_len = net.prefixlen
+    owner_row = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+    owner_username = owner_row["username"] if owner_row else ""
+
+    mem_rows = conn.execute(
+        """
+        SELECT rm.*, u.username, d.last_seen AS dev_last_seen
+        FROM room_members rm
+        JOIN users u ON u.id = rm.user_id
+        LEFT JOIN devices d ON d.user_id = rm.user_id AND d.device_id = rm.device_id
+        WHERE rm.room_id = ?
+        ORDER BY
+            CASE WHEN rm.user_id = ? AND rm.device_id = ? THEN 0 ELSE 1 END,
+            rm.joined_at ASC, rm.id ASC
+        """,
+        (room["id"], room["host_user_id"], room["host_device_id"]),
+    ).fetchall()
+
+    members: list[dict[str, Any]] = []
+    host_info: dict[str, Any] | None = None
+    my_vip = ""
+    my_role = "member"
+    is_active_self = False
+
+    for r in mem_rows:
+        is_host = (int(r["user_id"]) == int(room["host_user_id"]) and r["device_id"] == room["host_device_id"])
+        is_self = (int(r["user_id"]) == viewer_user_id and r["device_id"] == viewer_device_id)
+        last_seen = max(int(r["last_seen"] or 0), int(r["dev_last_seen"] or 0))
+        online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
+        active = bool(r["active"])
+        entry = {
+            "user_id": int(r["user_id"]),
+            "username": r["username"],
+            "device_id": r["device_id"],
+            "device_name": r["device_name"],
+            "platform": r["platform"],
+            "virtual_ip": r["virtual_ip"],
+            "role": "host" if is_host else "member",
+            "is_owner": int(r["user_id"]) == int(room["owner_user_id"]),
+            "is_self": is_self,
+            "active": active,
+            "online": online,
+            "last_seen": last_seen,
+        }
+        members.append(entry)
+        if is_host:
+            host_info = {
+                "user_id": int(r["user_id"]),
+                "username": r["username"],
+                "device_id": r["device_id"],
+                "device_name": r["device_name"],
+                "platform": r["platform"],
+                "virtual_ip": r["virtual_ip"],
+                "online": online,
+                "active": active,
+            }
+        if is_self:
+            my_vip = r["virtual_ip"]
+            my_role = "host" if is_host else "member"
+            is_active_self = active
+
+    host_ip = host_info["virtual_ip"] if host_info else ""
+    raw_ports = json.loads(room["exposed_ports_json"] or "[]")
+    exposed_ports: list[dict[str, Any]] = []
+    for p in raw_ports:
+        port_num = int(p.get("port", 0))
+        proto = str(p.get("protocol", "tcp"))
+        label = str(p.get("label", ""))
+        exposed_ports.append({
+            "port": port_num,
+            "protocol": proto,
+            "label": label,
+            "connect_address": f"{host_ip}:{port_num}" if host_ip and port_num > 0 else "",
+        })
+
+    return {
+        "id": room["id"],
+        "room_code": room["room_code"],
+        "name": room["name"],
+        "game_name": room["game_name"],
+        "has_password": bool(room["password_hash"]),
+        "owner_user_id": int(room["owner_user_id"]),
+        "owner_username": owner_username,
+        "is_owner": int(room["owner_user_id"]) == viewer_user_id,
+        "is_host": (
+            int(room["host_user_id"]) == viewer_user_id
+            and room["host_device_id"] == viewer_device_id
+        ),
+        "my_role": my_role,
+        "my_virtual_ip": my_vip,
+        "my_virtual_cidr": f"{my_vip}/{prefix_len}" if my_vip else "",
+        "is_active_on_this_device": is_active_self,
+        "acl_revision": int(room["acl_revision"]),
+        "max_members": int(room["max_members"]),
+        "host": host_info,
+        "exposed_ports": exposed_ports,
+        "mesh": {
+            "network_name": room["mesh_network_name"],
+            "network_secret": room["mesh_network_secret"],
+            "subnet": room["mesh_subnet"],
+            "seed_uri": SEED_URI,
+            "listen_port": ROOM_LISTEN_PORT,
+        },
+        "members": members,
+        "created_at": int(room["created_at"]),
+        "updated_at": int(room["updated_at"]),
+    }
+
+
+def get_active_room_for_device(
+    conn: sqlite3.Connection,
+    user_id: int,
+    device_id: str,
+    now: int | None = None,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT r.*
+        FROM room_members rm
+        JOIN rooms r ON r.id = rm.room_id
+        WHERE rm.user_id = ? AND rm.device_id = ? AND rm.active = 1
+        ORDER BY r.updated_at DESC
+        LIMIT 1
+        """,
+        (user_id, device_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return format_room_payload(conn, row, user_id, device_id, now)
 
 
 PORTAL_HTML = """<!doctype html>
@@ -654,12 +926,31 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 finally:
                     conn.close()
 
+        if path == "/api/v1/rooms":
+            self._handle_list_rooms()
+            return
+
+        if path.startswith("/api/v1/rooms/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 4 and parts[2] == "rooms":
+                self._handle_get_room(parts[3])
+                return
+
         if path.startswith("/api/v1/commands/"):
             cmd_id_str = path.rsplit("/", 1)[-1]
             if cmd_id_str.isdigit():
                 self._handle_get_command(int(cmd_id_str))
                 return
 
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_DELETE(self) -> None:
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path.startswith("/api/v1/rooms/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 4 and parts[2] == "rooms":
+                self._handle_delete_room(parts[3])
+                return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
@@ -686,6 +977,30 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._handle_cert_register(body)
         elif path == "/api/v1/ssh-keys/register":
             self._handle_ssh_key_register(body)
+        elif path == "/api/v1/rooms":
+            self._handle_create_room(body)
+        elif path == "/api/v1/rooms/join":
+            self._handle_join_room(body)
+        elif path.startswith("/api/v1/rooms/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 5 and parts[2] == "rooms":
+                room_id, action = parts[3], parts[4]
+                if action == "activate":
+                    self._handle_activate_room(room_id)
+                elif action == "deactivate":
+                    self._handle_deactivate_room(room_id)
+                elif action == "ports":
+                    self._handle_update_room_ports(room_id, body)
+                elif action == "transfer-host":
+                    self._handle_transfer_room_host(room_id, body)
+                elif action == "kick":
+                    self._handle_kick_room_member(room_id, body)
+                elif action == "leave":
+                    self._handle_leave_room(room_id)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
         elif path.startswith("/api/v1/commands/") and path.endswith("/ack"):
             parts = path.strip("/").split("/")
             if len(parts) == 5 and parts[3].isdigit():
@@ -812,6 +1127,11 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 if not merged.get("role"):
                     merged["role"] = dev["role"]
                 updated_dev = upsert_device(conn, user, merged)
+                now = int(time.time())
+                conn.execute(
+                    "UPDATE room_members SET last_seen = ?, device_name = ?, platform = ? WHERE user_id = ? AND device_id = ?",
+                    (now, updated_dev["device_name"], updated_dev["platform"], user["id"], updated_dev["device_id"]),
+                )
                 conn.commit()
                 self._send_json(HTTPStatus.OK, build_state_payload(conn, user, updated_dev))
             finally:
@@ -919,6 +1239,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM client_certs WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
                 conn.execute("DELETE FROM ssh_keys WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
                 conn.execute("DELETE FROM device_commands WHERE user_id = ? AND target_device_id = ?", (user["id"], target_id))
+                conn.execute("DELETE FROM room_members WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
                 conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (target["id"], user["id"]))
                 conn.commit()
                 self._send_json(HTTPStatus.OK, {"ok": True, "revoked_device_id": target_id})
@@ -1061,6 +1382,502 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     )
                 conn.commit()
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": cmd_id, "status": status})
+            finally:
+                conn.close()
+
+    # =========================================================================
+    # Cross-User Secure Co-op Gaming Rooms (/api/v1/rooms)
+    # =========================================================================
+
+    def _handle_list_rooms(self) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                now = int(time.time())
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT r.*
+                    FROM rooms r
+                    JOIN room_members rm ON rm.room_id = r.id
+                    WHERE rm.user_id = ? AND rm.device_id = ?
+                    ORDER BY rm.active DESC, r.updated_at DESC
+                    """,
+                    (user["id"], dev["device_id"]),
+                ).fetchall()
+                rooms = [format_room_payload(conn, r, int(user["id"]), dev["device_id"], now) for r in rows]
+                self._send_json(HTTPStatus.OK, {"ok": True, "rooms": rooms})
+            finally:
+                conn.close()
+
+    def _handle_get_room(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                mem = conn.execute(
+                    "SELECT 1 FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, user["id"], dev["device_id"]),
+                ).fetchone()
+                if mem is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Not a member of this room"})
+                    return
+                now = int(time.time())
+                conn.execute(
+                    "UPDATE room_members SET last_seen = ? WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (now, room_id, user["id"], dev["device_id"]),
+                )
+                conn.commit()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_create_room(self, body: dict[str, Any]) -> None:
+        name = str(body.get("name") or "").strip()[:64]
+        game_name = str(body.get("game_name") or "Custom").strip()[:48] or "Custom"
+        password = str(body.get("password") or "")
+        activate = bool(body.get("activate", True))
+        if not name:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Room name required"})
+            return
+        if password and (len(password) < 2 or len(password) > 64):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Room password must be 2-64 characters"})
+            return
+        try:
+            ports = normalize_exposed_ports(body.get("exposed_ports"), game_name=game_name)
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                now = int(time.time())
+                room_id = f"rm-{secrets.token_hex(6)}"
+                room_code = generate_room_code(conn)
+                mesh_name = f"nd-room-{secrets.token_hex(5)}"
+                mesh_secret = secrets.token_hex(24)
+                mesh_subnet = allocate_room_subnet(conn)
+                salt_hex, hash_hex = hash_password(password) if password else ("", "")
+
+                conn.execute(
+                    """
+                    INSERT INTO rooms (
+                        id, room_code, name, game_name, owner_user_id, host_user_id, host_device_id,
+                        password_salt, password_hash, mesh_network_name, mesh_network_secret,
+                        mesh_subnet, exposed_ports_json, acl_revision, max_members, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 16, ?, ?)
+                    """,
+                    (
+                        room_id, room_code, name, game_name, user["id"], user["id"], dev["device_id"],
+                        salt_hex, hash_hex, mesh_name, mesh_secret,
+                        mesh_subnet, json.dumps(ports, ensure_ascii=False), now, now,
+                    ),
+                )
+                if activate:
+                    conn.execute(
+                        "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                        (user["id"], dev["device_id"]),
+                    )
+                vip = allocate_room_virtual_ip(conn, room_id, mesh_subnet, prefer_first=True)
+                conn.execute(
+                    """
+                    INSERT INTO room_members (
+                        room_id, user_id, device_id, device_name, platform, virtual_ip, active, last_seen, joined_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (room_id, user["id"], dev["device_id"], dev["device_name"], dev["platform"], vip, 1 if activate else 0, now, now),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                self._send_json(
+                    HTTPStatus.CREATED,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_join_room(self, body: dict[str, Any]) -> None:
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
+            return
+        room_code = str(body.get("room_code") or "").strip().upper()
+        password = str(body.get("password") or "")
+        activate = bool(body.get("activate", True))
+        if not room_code:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "room_code required"})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE room_code = ?", (room_code,)).fetchone()
+                if room is None:
+                    _record_auth_failure(client_ip)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                if room["password_hash"]:
+                    if not password or not verify_password(password, room["password_salt"], room["password_hash"]):
+                        _record_auth_failure(client_ip)
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid room password"})
+                        return
+                now = int(time.time())
+                existing = conn.execute(
+                    "SELECT * FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room["id"], user["id"], dev["device_id"]),
+                ).fetchone()
+                if existing is None:
+                    cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM room_members WHERE room_id = ?",
+                        (room["id"],),
+                    ).fetchone()["c"]
+                    if int(cnt) >= int(room["max_members"]):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "Room is full"})
+                        return
+                    if activate:
+                        conn.execute(
+                            "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                            (user["id"], dev["device_id"]),
+                        )
+                    vip = allocate_room_virtual_ip(conn, room["id"], room["mesh_subnet"], prefer_first=False)
+                    conn.execute(
+                        """
+                        INSERT INTO room_members (
+                            room_id, user_id, device_id, device_name, platform, virtual_ip, active, last_seen, joined_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (room["id"], user["id"], dev["device_id"], dev["device_name"], dev["platform"], vip, 1 if activate else 0, now, now),
+                    )
+                else:
+                    if activate:
+                        conn.execute(
+                            "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                            (user["id"], dev["device_id"]),
+                        )
+                    conn.execute(
+                        "UPDATE room_members SET active = ?, last_seen = ?, device_name = ?, platform = ? WHERE id = ?",
+                        (1 if activate else int(existing["active"]), now, dev["device_name"], dev["platform"], existing["id"]),
+                    )
+                conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room["id"]))
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room["id"],)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_activate_room(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                mem = conn.execute(
+                    "SELECT id FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, user["id"], dev["device_id"]),
+                ).fetchone()
+                if mem is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Not a member of this room"})
+                    return
+                now = int(time.time())
+                conn.execute(
+                    "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                    (user["id"], dev["device_id"]),
+                )
+                conn.execute(
+                    "UPDATE room_members SET active = 1, last_seen = ? WHERE id = ?",
+                    (now, mem["id"]),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_deactivate_room(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                conn.execute(
+                    "UPDATE room_members SET active = 0 WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, user["id"], dev["device_id"]),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                payload = format_room_payload(conn, room, int(user["id"]), dev["device_id"]) if room else None
+                self._send_json(HTTPStatus.OK, {"ok": True, "room": payload})
+            finally:
+                conn.close()
+
+    def _handle_update_room_ports(self, room_id: str, body: dict[str, Any]) -> None:
+        try:
+            ports = normalize_exposed_ports(body.get("exposed_ports", []))
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            return
+        game_name_raw = body.get("game_name")
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                is_owner = int(room["owner_user_id"]) == int(user["id"])
+                is_host = (int(room["host_user_id"]) == int(user["id"]) and room["host_device_id"] == dev["device_id"])
+                if not (is_owner or is_host):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only the room Host or Owner can change open ports"})
+                    return
+                now = int(time.time())
+                game_name = str(game_name_raw).strip()[:48] if game_name_raw is not None and str(game_name_raw).strip() else room["game_name"]
+                conn.execute(
+                    "UPDATE rooms SET exposed_ports_json = ?, game_name = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                    (json.dumps(ports, ensure_ascii=False), game_name, now, room_id),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_transfer_room_host(self, room_id: str, body: dict[str, Any]) -> None:
+        try:
+            target_uid = int(body.get("user_id"))
+        except (TypeError, ValueError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "user_id required"})
+            return
+        target_dev = str(body.get("device_id") or "").strip()
+        if not target_dev:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id required"})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                is_owner = int(room["owner_user_id"]) == int(user["id"])
+                is_host = (int(room["host_user_id"]) == int(user["id"]) and room["host_device_id"] == dev["device_id"])
+                if not (is_owner or is_host):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only the Host or Owner can transfer Host role"})
+                    return
+                target = conn.execute(
+                    "SELECT * FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, target_uid, target_dev),
+                ).fetchone()
+                if target is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Target member not in room"})
+                    return
+                now = int(time.time())
+                conn.execute(
+                    "UPDATE rooms SET host_user_id = ?, host_device_id = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                    (target_uid, target_dev, now, room_id),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)},
+                )
+            finally:
+                conn.close()
+
+    def _handle_kick_room_member(self, room_id: str, body: dict[str, Any]) -> None:
+        try:
+            target_uid = int(body.get("user_id"))
+        except (TypeError, ValueError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "user_id required"})
+            return
+        target_dev = str(body.get("device_id") or "").strip()
+        if not target_dev:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id required"})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                is_owner = int(room["owner_user_id"]) == int(user["id"])
+                is_host = (int(room["host_user_id"]) == int(user["id"]) and room["host_device_id"] == dev["device_id"])
+                if not (is_owner or is_host):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only the Host or Owner can kick members"})
+                    return
+                if target_uid == int(room["owner_user_id"]) and not is_owner:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cannot kick the room Owner"})
+                    return
+                if target_uid == int(user["id"]) and target_dev == dev["device_id"]:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Use leave to exit the room yourself"})
+                    return
+                cur = conn.execute(
+                    "DELETE FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, target_uid, target_dev),
+                )
+                if cur.rowcount == 0:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Target member not in room"})
+                    return
+                # Cryptographically rotate room mesh secret so the kicked device loses mesh access immediately!
+                now = int(time.time())
+                new_secret = secrets.token_hex(24)
+                new_host_uid = int(room["host_user_id"])
+                new_host_dev = room["host_device_id"]
+                if target_uid == new_host_uid and target_dev == new_host_dev:
+                    new_host_uid = int(user["id"])
+                    new_host_dev = dev["device_id"]
+                conn.execute(
+                    """
+                    UPDATE rooms
+                    SET mesh_network_secret = ?, host_user_id = ?, host_device_id = ?,
+                        acl_revision = acl_revision + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_secret, new_host_uid, new_host_dev, now, room_id),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "secret_rotated": True,
+                        "room": format_room_payload(conn, room, int(user["id"]), dev["device_id"], now),
+                    },
+                )
+            finally:
+                conn.close()
+
+    def _handle_leave_room(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, dev, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                conn.execute(
+                    "DELETE FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room_id, user["id"], dev["device_id"]),
+                )
+                rem = conn.execute(
+                    "SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at ASC, id ASC",
+                    (room_id,),
+                ).fetchall()
+                if not rem:
+                    conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+                    conn.commit()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "dissolved": True})
+                    return
+                now = int(time.time())
+                # Rotate secret on leave as well so departed device cannot rejoin the mesh without re-joining via API
+                new_secret = secrets.token_hex(24)
+                new_owner = int(room["owner_user_id"])
+                if not any(int(r["user_id"]) == new_owner for r in rem):
+                    new_owner = int(rem[0]["user_id"])
+                new_host_uid = int(room["host_user_id"])
+                new_host_dev = room["host_device_id"]
+                if new_host_uid == int(user["id"]) and new_host_dev == dev["device_id"]:
+                    new_host_uid = int(rem[0]["user_id"])
+                    new_host_dev = rem[0]["device_id"]
+                conn.execute(
+                    """
+                    UPDATE rooms
+                    SET owner_user_id = ?, host_user_id = ?, host_device_id = ?,
+                        mesh_network_secret = ?, acl_revision = acl_revision + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_owner, new_host_uid, new_host_dev, new_secret, now, room_id),
+                )
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "dissolved": False})
+            finally:
+                conn.close()
+
+    def _handle_delete_room(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, _, _ = auth
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
+                    return
+                if int(room["owner_user_id"]) != int(user["id"]):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only the room Owner can dissolve this room"})
+                    return
+                conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted": True})
             finally:
                 conn.close()
 

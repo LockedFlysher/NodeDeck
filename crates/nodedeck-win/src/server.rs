@@ -458,6 +458,188 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
+        // Cross-user secure Co-op Gaming Rooms
+        ("GET", "/api/rooms") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => return Ok(json!({ "ok": true, "logged_in": false, "rooms": [], "room_peers": [] })),
+                }
+            };
+            let resp = state.cp.list_rooms(&server_url, &token).await?;
+            let room_peers = tokio::task::spawn_blocking(|| {
+                let paths = nodedeck_core::platform::default_platform_paths();
+                if let Some(cli) = nodedeck_core::platform::resolve_first_executable(&paths.easytier_cli_candidates) {
+                    nodedeck_core::fetch_live_peer_transports_on_portal(
+                        &cli,
+                        Some(nodedeck_core::ROOM_EASYTIER_RPC_PORTAL),
+                    )
+                } else {
+                    Vec::new()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "logged_in": true,
+                "rooms": resp.rooms,
+                "room_peers": room_peers,
+            }))
+        }
+
+        ("POST", "/api/rooms/create") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("请先登录 NodeDeck 账号后再创建联机房间"),
+                }
+            };
+            let name = body["name"].as_str().unwrap_or("").trim();
+            let game_name = body["game_name"].as_str().unwrap_or("Minecraft").trim();
+            let password = body["password"].as_str().unwrap_or("");
+            let ports: Vec<nodedeck_core::RoomPortRule> = serde_json::from_value(
+                body.get("exposed_ports").cloned().unwrap_or_else(|| json!([])),
+            )
+            .unwrap_or_default();
+            let res = state
+                .cp
+                .create_room(&server_url, &token, name, game_name, password, &ports)
+                .await?;
+            let _ = state.sync_account_now().await;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/join") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("请先登录 NodeDeck 账号后再加入联机房间"),
+                }
+            };
+            let room_code = body["room_code"].as_str().unwrap_or("").trim();
+            let password = body["password"].as_str().unwrap_or("");
+            let res = state.cp.join_room(&server_url, &token, room_code, password).await?;
+            let _ = state.sync_account_now().await;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/activate") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let res = state.cp.activate_room(&server_url, &token, room_id).await?;
+            let _ = state.sync_account_now().await;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/deactivate") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let res = state.cp.deactivate_room(&server_url, &token, room_id).await?;
+            let _ = state.sync_account_now().await;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/ports") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let game_name = body["game_name"].as_str();
+            let ports: Vec<nodedeck_core::RoomPortRule> = serde_json::from_value(
+                body.get("exposed_ports").cloned().unwrap_or_else(|| json!([])),
+            )
+            .unwrap_or_default();
+            let res = state
+                .cp
+                .update_room_ports(&server_url, &token, room_id, game_name, &ports)
+                .await?;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/transfer-host") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let user_id = body["user_id"].as_i64().unwrap_or(0);
+            let device_id = body["device_id"].as_str().unwrap_or("");
+            let res = state
+                .cp
+                .transfer_room_host(&server_url, &token, room_id, user_id, device_id)
+                .await?;
+            Ok(json!({ "ok": true, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/kick") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let user_id = body["user_id"].as_i64().unwrap_or(0);
+            let device_id = body["device_id"].as_str().unwrap_or("");
+            let res = state
+                .cp
+                .kick_room_member(&server_url, &token, room_id, user_id, device_id)
+                .await?;
+            Ok(json!({ "ok": true, "secret_rotated": res.secret_rotated, "room": res.room }))
+        }
+
+        ("POST", "/api/rooms/leave") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let res = state.cp.leave_room(&server_url, &token, room_id).await?;
+            let _ = state.sync_account_now().await;
+            Ok(res)
+        }
+
+        ("POST", "/api/rooms/delete") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let room_id = body["room_id"].as_str().unwrap_or("");
+            let res = state.cp.delete_room(&server_url, &token, room_id).await?;
+            let _ = state.sync_account_now().await;
+            Ok(res)
+        }
+
         ("POST", "/api/host/wake") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let msg = state.wake_remote_host(host_id).await?;

@@ -293,6 +293,120 @@ pub fn build_easytier_runtime_toml_with_mode(
     out
 }
 
+pub const ROOM_EASYTIER_RPC_PORTAL: &str = "127.0.0.1:15889";
+const FORBIDDEN_ROOM_PORTS: &[u16] = &[22, 23, 135, 137, 138, 139, 445, 3389, 5900, 47984, 47989, 47990, 48010, 48025];
+
+/// Generates a zero-trust, port-whitelisted EasyTier runtime TOML for a cross-user Co-op Gaming Room.
+///
+/// Security model (enforced directly inside EasyTier `acl.acl_v1` stateful inbound firewall):
+/// - `default_action = 2` (DENY ALL unsolicited inbound packets by default!)
+/// - `allow_icmp` (`protocol = 1`, `stateful = true`) so peers can see live latency / ping.
+/// - If `room.my_role == "host"`, ONLY the explicitly declared `room.exposed_ports` (excluding
+///   protected admin/remote-control ports like SSH 22, SMB 445, RDP 3389, Sunshine 47984/47989/48010,
+///   and NodeDeck PeerFS 48025) are permitted inbound!
+/// - If `room.my_role != "host"`, ZERO inbound service ports are opened (outbound game connections
+///   to the Host's game ports succeed via stateful connection tracking).
+pub fn build_room_easytier_runtime_toml(
+    room: &crate::models::CoopRoom,
+    device_name: &str,
+    dev_name: Option<&str>,
+    mode: MeshRoutingMode,
+) -> String {
+    let port = if room.mesh.listen_port >= 1024 {
+        room.mesh.listen_port
+    } else {
+        28444
+    };
+    let peer_blocks: Vec<String> = expand_seed_uris(&room.mesh.seed_uri)
+        .into_iter()
+        .map(|uri| format!("[[peer]]\nuri = \"{uri}\""))
+        .collect();
+    let (disable_sym, disable_upnp) = match mode {
+        MeshRoutingMode::Latency => (true, true),
+        MeshRoutingMode::Quality => (false, false),
+    };
+    let clean_host = device_name.replace('"', "");
+    let is_host = room.my_role.eq_ignore_ascii_case("host") || room.is_host;
+    let role_tag = if is_host { "host" } else { "member" };
+
+    let mut out = format!(
+        "hostname = \"{clean_host}\"\n\
+         ipv4 = \"{}\"\n\
+         listeners = [\"udp://0.0.0.0:{port}\"]\n\
+         rpc_portal = \"{ROOM_EASYTIER_RPC_PORTAL}\"\n\n\
+         [network_identity]\n\
+         network_name = \"{}\"\n\
+         network_secret = \"{}\"\n\n\
+         {}\n\n\
+         [flags]\n\
+         default_protocol = \"udp\"\n\
+         multi_thread = true\n\
+         latency_first = true\n\
+         disable_tcp_hole_punching = true\n\
+         disable_sym_hole_punching = {disable_sym}\n\
+         disable_upnp = {disable_upnp}\n",
+        room.my_virtual_cidr,
+        room.mesh.network_name,
+        room.mesh.network_secret,
+        peer_blocks.join("\n\n"),
+    );
+    if let Some(dev) = dev_name {
+        if !dev.is_empty() {
+            out.push_str(&format!("dev_name = \"{dev}\"\n"));
+        }
+    }
+
+    out.push_str(&format!(
+        "\n[acl.acl_v1.group]\n\
+         members = [\"{role_tag}\"]\n\n\
+         [[acl.acl_v1.chains]]\n\
+         name = \"nodedeck_room_inbound\"\n\
+         chain_type = 1\n\
+         description = \"Zero-trust co-op room inbound firewall (default deny)\"\n\
+         enabled = true\n\
+         default_action = 2\n\n\
+         [[acl.acl_v1.chains.rules]]\n\
+         name = \"allow_room_icmp\"\n\
+         priority = 1000\n\
+         action = 1\n\
+         enabled = true\n\
+         protocol = 1\n\
+         ports = []\n\
+         stateful = true\n"
+    ));
+
+    if is_host {
+        let mut prio: u32 = 900;
+        for (idx, p) in room.exposed_ports.iter().enumerate() {
+            if p.port == 0 || FORBIDDEN_ROOM_PORTS.contains(&p.port) {
+                continue;
+            }
+            let proto_lc = p.protocol.trim().to_ascii_lowercase();
+            let protos: &[(&str, u8)] = match proto_lc.as_str() {
+                "udp" => &[("udp", 17)],
+                "both" => &[("tcp", 6), ("udp", 17)],
+                _ => &[("tcp", 6)],
+            };
+            for (tag, proto_num) in protos {
+                out.push_str(&format!(
+                    "\n[[acl.acl_v1.chains.rules]]\n\
+                     name = \"allow_game_{idx}_{tag}_{}\"\n\
+                     priority = {prio}\n\
+                     action = 1\n\
+                     enabled = true\n\
+                     protocol = {proto_num}\n\
+                     ports = [\"{}\"]\n\
+                     stateful = true\n",
+                    p.port, p.port
+                ));
+                prio = prio.saturating_sub(1);
+            }
+        }
+    }
+
+    out
+}
+
 /// Parses `easytier-cli -o json peer` and optional `easytier-cli -o json route` JSON outputs
 /// into canonical `MeshPeerTransport` records, resolving relayed hops' true protocol (`udp` vs `tcp`).
 pub fn parse_easytier_transports(
@@ -478,7 +592,19 @@ pub fn match_peer_transport<'a>(
 }
 
 pub fn fetch_live_peer_transports(cli_path: &Path) -> Vec<MeshPeerTransport> {
+    fetch_live_peer_transports_on_portal(cli_path, None)
+}
+
+pub fn fetch_live_peer_transports_on_portal(
+    cli_path: &Path,
+    rpc_portal: Option<&str>,
+) -> Vec<MeshPeerTransport> {
     let mut peer_cmd = Command::new(cli_path);
+    if let Some(portal) = rpc_portal {
+        if !portal.trim().is_empty() {
+            peer_cmd.args(["-p", portal.trim()]);
+        }
+    }
     peer_cmd.args(["-o", "json", "peer"]);
     #[cfg(target_os = "windows")]
     {
@@ -493,6 +619,11 @@ pub fn fetch_live_peer_transports(cli_path: &Path) -> Vec<MeshPeerTransport> {
     }
     let peer_json = String::from_utf8_lossy(&peer_out.stdout);
     let mut route_cmd = Command::new(cli_path);
+    if let Some(portal) = rpc_portal {
+        if !portal.trim().is_empty() {
+            route_cmd.args(["-p", portal.trim()]);
+        }
+    }
     route_cmd.args(["-o", "json", "route"]);
     #[cfg(target_os = "windows")]
     {
@@ -643,5 +774,56 @@ mod tests {
         assert!(mech.is_tcp_relay());
         assert_eq!(mech.short_badge(), "TCP Relay");
         assert_eq!(mech.detailed_badge(), "TCP Relay · 229ms · loss 48%");
+    }
+
+    #[test]
+    fn build_room_toml_enforces_default_deny_acl_for_host_and_member() {
+        use crate::models::{ControlPlaneMeshInfo, CoopRoom, RoomPortRule};
+        let mut room = CoopRoom {
+            id: "rm-test01".into(),
+            room_code: "K7M9P2".into(),
+            name: "MC Room".into(),
+            game_name: "Minecraft".into(),
+            has_password: true,
+            owner_user_id: 1,
+            owner_username: "alice".into(),
+            is_owner: true,
+            is_host: true,
+            my_role: "host".into(),
+            my_virtual_ip: "10.100.1.1".into(),
+            my_virtual_cidr: "10.100.1.1/24".into(),
+            is_active_on_this_device: true,
+            acl_revision: 1,
+            max_members: 16,
+            host: None,
+            exposed_ports: vec![
+                RoomPortRule { port: 25565, protocol: "tcp".into(), label: "MC".into(), connect_address: "10.100.1.1:25565".into() },
+                RoomPortRule { port: 22, protocol: "tcp".into(), label: "SSH".into(), connect_address: "".into() },
+                RoomPortRule { port: 48025, protocol: "tcp".into(), label: "PeerFS".into(), connect_address: "".into() },
+            ],
+            mesh: ControlPlaneMeshInfo {
+                network_name: "nd-room-abc".into(),
+                network_secret: "roomsec".into(),
+                subnet: "10.100.1.0/24".into(),
+                seed_uri: "udp://lockedflysher.duckdns.org:25565".into(),
+                listen_port: 28444,
+            },
+            members: vec![],
+            created_at: 0,
+            updated_at: 0,
+        };
+        let host_toml = build_room_easytier_runtime_toml(&room, "mac", Some("et-ndroom"), MeshRoutingMode::Latency);
+        assert!(host_toml.contains("default_action = 2"));
+        assert!(host_toml.contains("ports = [\"25565\"]"));
+        assert!(!host_toml.contains("ports = [\"22\"]"), "SSH port 22 must NEVER be allowed!");
+        assert!(!host_toml.contains("ports = [\"48025\"]"), "PeerFS port 48025 must NEVER be allowed!");
+        assert!(host_toml.contains("rpc_portal = \"127.0.0.1:15889\""));
+
+        room.is_host = false;
+        room.my_role = "member".into();
+        let member_toml = build_room_easytier_runtime_toml(&room, "bob-pc", None, MeshRoutingMode::Latency);
+        assert!(member_toml.contains("default_action = 2"));
+        assert!(member_toml.contains("allow_room_icmp"));
+        assert!(!member_toml.contains("ports = [\"25565\"]"), "Member must NOT open inbound game port!");
     }
 }

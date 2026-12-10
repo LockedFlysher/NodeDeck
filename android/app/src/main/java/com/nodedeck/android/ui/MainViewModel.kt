@@ -73,6 +73,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showUserAgreement = MutableStateFlow(store.getAcceptedTermsVersion() != CURRENT_TERMS_VERSION)
     val showUserAgreement: StateFlow<Boolean> = _showUserAgreement.asStateFlow()
 
+    private val _showCoopRooms = MutableStateFlow(false)
+    val showCoopRooms: StateFlow<Boolean> = _showCoopRooms.asStateFlow()
+
+    fun openCoopRooms() { _showCoopRooms.value = true }
+    fun closeCoopRooms() { _showCoopRooms.value = false }
+
     fun acceptUserAgreement() {
         store.setAcceptedTermsVersion(CURRENT_TERMS_VERSION)
         _hasAcceptedUserAgreement.value = true

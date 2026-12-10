@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
@@ -282,6 +283,14 @@ fun HostListScreen(
                                 )
                             }
                         }
+                    }
+                    IconButton(onClick = { viewModel.openCoopRooms() }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Groups,
+                            contentDescription = "Co-op Rooms",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     IconButton(onClick = { viewModel.openUserAgreement() }, modifier = Modifier.size(34.dp)) {
                         Icon(

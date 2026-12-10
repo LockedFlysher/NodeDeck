@@ -42,6 +42,8 @@ struct SidebarView: View {
             }
 
             Divider()
+            coopRoomsQuickBar
+            Divider()
             localHostQuickBar
             Divider()
             footer
@@ -326,6 +328,38 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var coopRoomsQuickBar: some View {
+        let activeName = store.activeCoopRoomName
+        let isActive = activeName != nil && !(activeName?.isEmpty ?? true)
+        return Button {
+            store.isShowingCoopRoomsSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 8, height: 8)
+                Image(systemName: "gamecontroller.fill")
+                    .font(.caption)
+                    .foregroundStyle(isActive ? Color.green : AppTheme.accent)
+                Text(isActive
+                     ? l10n.t("联机中 · \(activeName ?? "")", "Co-op · \(activeName ?? "")")
+                     : l10n.t("跨用户联机房间", "Co-op Rooms"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(l10n.t("与不同账号的好友安全组网开黑（可见成员、房主与开放端口，EasyTier ACL 硬隔离）", "Secure cross-user multiplayer rooms with Host, Open Ports & EasyTier ACL firewall"))
     }
 
     private var localHostQuickBar: some View {

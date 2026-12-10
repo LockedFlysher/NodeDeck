@@ -759,6 +759,14 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     </div>
 
     <div class="divider"></div>
+    <button class="sb-local-host" id="btnCoopRooms">
+      <span class="dot idle lg" id="coopRoomsDot"></span>
+      <span style="display:inline-flex;font-size:13px;">🎮</span>
+      <span class="sb-local-label" id="coopRoomsLabel">跨用户联机房间</span>
+      <span id="icoCoopChevron" style="color:var(--tertiary);display:inline-flex;"></span>
+    </button>
+
+    <div class="divider"></div>
     <button class="sb-local-host" id="btnLocalHost">
       <span class="dot idle lg" id="lhQuickDot"></span>
       <span id="icoLocalHost" style="color:var(--secondary);display:inline-flex;"></span>
@@ -848,6 +856,8 @@ document.getElementById('icoUpdateQuick').innerHTML = ICO.downloadCircle;
 document.getElementById('icoUpdateChevron').innerHTML = ICO.chevronR;
 document.getElementById('icoLocalHost').innerHTML = ICO.desktop;
 document.getElementById('icoChevron').innerHTML = ICO.chevronR;
+document.getElementById('icoCoopChevron').innerHTML = ICO.chevronR;
+document.getElementById('btnCoopRooms').onclick = () => openCoopRoomsModal();
 document.getElementById('btnArch').innerHTML = ICO.shield;
 document.getElementById('btnSettings').innerHTML = ICO.gear;
 
@@ -1025,6 +1035,10 @@ function renderSidebar() {
   if (!S) return;
   document.getElementById('btnLang').textContent = lang() === 'zh' ? 'EN' : '中';
   document.getElementById('btnSettings').title = lang() === 'zh' ? '设置、开机自启与静默启动' : 'Settings, Launch at Login & Silent Start';
+  const coopLbl = document.getElementById('coopRoomsLabel');
+  if (coopLbl && !window._coopActiveSummary) {
+    coopLbl.textContent = lang() === 'zh' ? '跨用户联机房间' : 'Co-op Rooms';
+  }
   document.getElementById('searchInput').placeholder = t('searchPlaceholder');
   document.getElementById('btnSearchClear').classList.toggle('show', !!searchText);
 
@@ -2525,9 +2539,375 @@ function openModal(html, locked = false) {
 function closeModal(force = false) {
   if (_modalLocked && !force) return;
   _modalLocked = false;
+  if (_coopPollTimer) { clearInterval(_coopPollTimer); _coopPollTimer = null; }
   document.getElementById('modalBackdrop').classList.remove('open');
 }
 document.getElementById('modalBackdrop').onclick = e => { if (e.target.id === 'modalBackdrop') closeModal(false); };
+
+// ---- Cross-User Secure Co-op Gaming Rooms ----
+let _coopPollTimer = null;
+let _coopRoomsCache = [];
+let _coopPeersCache = [];
+let _coopTab = 'rooms'; // rooms | create | join
+const COOP_GAME_PRESETS = {
+  'Minecraft': [{ port: 25565, protocol: 'tcp', label: 'Minecraft' }],
+  'Project Zomboid': [
+    { port: 16261, protocol: 'udp', label: 'Zomboid Main' },
+    { port: 16262, protocol: 'udp', label: 'Zomboid Direct' }
+  ],
+  'Terraria': [{ port: 7777, protocol: 'tcp', label: 'Terraria' }],
+  'Palworld': [{ port: 8211, protocol: 'udp', label: 'Palworld' }],
+  'Stardew Valley': [{ port: 24642, protocol: 'udp', label: 'Stardew Valley' }],
+  'Factorio': [{ port: 34197, protocol: 'udp', label: 'Factorio' }],
+  'Custom': [{ port: 25565, protocol: 'tcp', label: 'Game' }],
+};
+
+function updateCoopSidebarBadge(rooms) {
+  const active = (rooms || []).find(r => r.is_active_on_this_device);
+  const dot = document.getElementById('coopRoomsDot');
+  const lbl = document.getElementById('coopRoomsLabel');
+  if (!dot || !lbl) return;
+  if (active) {
+    window._coopActiveSummary = active.name;
+    dot.className = 'dot on lg';
+    lbl.textContent = (lang() === 'zh' ? '联机中 · ' : 'Co-op · ') + active.name;
+  } else {
+    window._coopActiveSummary = '';
+    dot.className = 'dot idle lg';
+    lbl.textContent = lang() === 'zh' ? '跨用户联机房间' : 'Co-op Rooms';
+  }
+}
+
+async function openCoopRoomsModal(initialTab = 'rooms') {
+  _coopTab = initialTab;
+  const isZh = lang() === 'zh';
+  openModal(`
+    <div class="modal-hdr">
+      <span>🎮 ${isZh ? '跨用户安全联机房间（P2P 虚拟局域网）' : 'Cross-User Secure Co-op Rooms'}</span>
+      <button onclick="closeModal(true)">×</button>
+    </div>
+    <div id="coopModalBody" style="max-height:76vh;overflow:auto;padding-right:4px;">
+      <div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载联机房间…' : 'Loading rooms…'}</div>
+    </div>
+  `);
+  await refreshCoopRoomsModal();
+  if (_coopPollTimer) clearInterval(_coopPollTimer);
+  _coopPollTimer = setInterval(() => {
+    if (document.getElementById('coopModalBody') && _coopTab === 'rooms') {
+      refreshCoopRoomsModal(true);
+    }
+  }, 4000);
+}
+
+async function refreshCoopRoomsModal(silent = false) {
+  try {
+    const r = await api('/api/rooms');
+    _coopRoomsCache = r.rooms || [];
+    _coopPeersCache = r.room_peers || [];
+    updateCoopSidebarBadge(_coopRoomsCache);
+    renderCoopRoomsBody(r.logged_in !== false);
+  } catch (e) {
+    if (!silent) {
+      const el = document.getElementById('coopModalBody');
+      if (el) el.innerHTML = `<div class="card card-pad" style="color:var(--err);">${esc(e.message)}</div>`;
+    }
+  }
+}
+
+function coopFindPeerTransport(vip, deviceName) {
+  if (!vip && !deviceName) return null;
+  return _coopPeersCache.find(p => (vip && p.ipv4 === vip) || (deviceName && (p.hostname || '').toLowerCase() === deviceName.toLowerCase())) || null;
+}
+
+function renderCoopRoomsBody(loggedIn) {
+  const el = document.getElementById('coopModalBody');
+  if (!el) return;
+  const isZh = lang() === 'zh';
+  if (!loggedIn) {
+    el.innerHTML = `
+      <div class="card card-pad" style="text-align:center;padding:24px;">
+        <div style="font-size:14px;font-weight:600;margin-bottom:8px;">${isZh ? '请先登录你的 NodeDeck 账号' : 'Sign in to your NodeDeck account first'}</div>
+        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '每位好友登录各自的独立账号后，通过 6 位房间码加入同一联机房间；无需共享个人账号，且房间底层强制 EasyTier ACL 仅放行声明的游戏端口。' : 'Each friend signs into their own account and joins via a 6-char Room Code — zero account sharing and strict EasyTier ACL port isolation.'}</div>
+        <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '去登录 / 注册' : 'Sign In / Register'}</button>
+      </div>`;
+    return;
+  }
+
+  const tabsHtml = `
+    <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
+      <button class="btn ${_coopTab === 'rooms' ? 'primary' : 'secondary'}" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? `我的房间 (${_coopRoomsCache.length})` : `My Rooms (${_coopRoomsCache.length})`}</button>
+      <button class="btn ${_coopTab === 'create' ? 'primary' : 'secondary'}" onclick="_coopTab='create';renderCoopRoomsBody(true)">+ ${isZh ? '创建房间 (当房主)' : 'Create Room (Host)'}</button>
+      <button class="btn ${_coopTab === 'join' ? 'primary' : 'secondary'}" onclick="_coopTab='join';renderCoopRoomsBody(true)">🔑 ${isZh ? '房间码加入' : 'Join by Code'}</button>
+      <div style="flex:1"></div>
+      <button class="btn secondary" onclick="refreshCoopRoomsModal()">${isZh ? '刷新' : 'Refresh'}</button>
+    </div>
+    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.35);font-size:12px;line-height:1.5;">
+      <strong>🔒 ${isZh ? '安全隔离保护已启用' : 'Zero-Trust Room Isolation Active'}：</strong>
+      ${isZh
+        ? '跨用户房间运行在独立 10.100.x.0/24 子网（与你的个人设备 10.99.0.x 并行互不干扰）；EasyTier 内置状态防火墙默认拒绝所有入站流量，房主仅放行下方明确声明的游戏端口，成员端零开放入站端口，SSH / SMB / RDP / 远程桌面 / 文件传输全部硬隔离；踢人自动轮换房间密钥。'
+        : 'Co-op rooms run on an isolated 10.100.x.0/24 mesh parallel to your personal 10.99.0.x devices. EasyTier stateful ACL defaults to DENY ALL inbound — only declared game ports on the Host are reachable; SSH/SMB/RDP/Remote Desktop/File Transfer are strictly blocked.'}
+    </div>
+  `;
+
+  if (_coopTab === 'create') {
+    const presetOpts = Object.keys(COOP_GAME_PRESETS).map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+    el.innerHTML = tabsHtml + `
+      <div class="card card-pad">
+        <div style="font-weight:700;margin-bottom:10px;">${isZh ? '创建新的跨用户联机房间' : 'Create a New Co-op Room'}</div>
+        <div class="form-row"><label>${isZh ? '房间名称' : 'Room Name'}</label><input id="crName" placeholder="${isZh ? '例如：周末 MC 整合包 / 僵尸毁灭工程开黑' : 'e.g. Weekend Minecraft Co-op'}" /></div>
+        <div class="form-row"><label>${isZh ? '游戏预设（自动填充常用联机端口）' : 'Game Preset (auto-fills ports)'}</label>
+          <select id="crGame" onchange="coopApplyPreset(this.value)">${presetOpts}</select>
+        </div>
+        <div class="form-row"><label>${isZh ? '开放给房间的端口（格式：端口/协议/备注，多个用逗号分隔；禁止 22/445/3389/47989/48025）' : 'Open Ports (port/proto/label, comma-separated)'}</label>
+          <input id="crPorts" class="mono" value="25565/tcp/Minecraft" />
+        </div>
+        <div class="form-row"><label>${isZh ? '入房密码（可选，留空则凭房间码直接加入）' : 'Room Password (optional)'}</label>
+          <input id="crPwd" type="password" placeholder="${isZh ? '可选安全密码' : 'Optional password'}" />
+        </div>
+        <div id="crErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn primary" onclick="coopSubmitCreate()">${isZh ? '创建并成为房主' : 'Create & Become Host'}</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  if (_coopTab === 'join') {
+    el.innerHTML = tabsHtml + `
+      <div class="card card-pad">
+        <div style="font-weight:700;margin-bottom:10px;">${isZh ? '输入好友分享的房间码加入' : 'Join Friend’s Co-op Room'}</div>
+        <div class="form-row"><label>${isZh ? '6 位房间码' : '6-Char Room Code'}</label>
+          <input id="jrCode" class="mono" placeholder="例如 K7M9P2" style="text-transform:uppercase;letter-spacing:2px;font-size:15px;" />
+        </div>
+        <div class="form-row"><label>${isZh ? '入房密码（如房主设置了密码）' : 'Room Password (if required)'}</label>
+          <input id="jrPwd" type="password" placeholder="${isZh ? '无密码请留空' : 'Leave blank if none'}" />
+        </div>
+        <div id="jrErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn primary" onclick="coopSubmitJoin()">${isZh ? '加入并接入联机网络' : 'Join & Connect'}</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  if (!_coopRoomsCache.length) {
+    el.innerHTML = tabsHtml + `
+      <div class="card card-pad" style="text-align:center;padding:28px;">
+        <div style="font-size:28px;margin-bottom:8px;">🎮</div>
+        <div style="font-weight:600;margin-bottom:6px;">${isZh ? '还没有加入任何联机房间' : 'No co-op rooms yet'}</div>
+        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '创建一个房间邀请好友联机 MC / 僵尸毁灭工程，或输入好友的 6 位房间码直接开黑！' : 'Create a room to host Minecraft / Project Zomboid, or join with a friend’s 6-char room code.'}</div>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button class="btn primary" onclick="_coopTab='create';renderCoopRoomsBody(true)">+ ${isZh ? '创建房间' : 'Create Room'}</button>
+          <button class="btn secondary" onclick="_coopTab='join';renderCoopRoomsBody(true)">🔑 ${isZh ? '输入房间码加入' : 'Join by Code'}</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const cardsHtml = _coopRoomsCache.map(rm => {
+    const host = rm.host || {};
+    const canManage = rm.is_host || rm.is_owner;
+    const portsHtml = (rm.exposed_ports || []).length
+      ? rm.exposed_ports.map((p, idx) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(128,128,128,0.08);margin-top:6px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="capsule compact online mono">${esc((p.protocol || 'tcp').toUpperCase())} :${p.port}</span>
+              <strong>${esc(p.label || rm.game_name || 'Game')}</strong>
+              ${p.connect_address ? `<span class="mono" style="color:var(--accent);font-weight:600;">${esc(p.connect_address)}</span>` : ''}
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              ${p.connect_address ? `<button class="btn secondary" style="padding:3px 9px;font-size:11.5px;" onclick="coopCopy('${esc(p.connect_address)}')">${isZh ? '复制连接地址' : 'Copy Address'}</button>` : ''}
+              ${canManage ? `<button class="btn secondary" style="padding:3px 8px;font-size:11.5px;color:var(--err);" onclick="coopRemovePort('${esc(rm.id)}', ${idx})">×</button>` : ''}
+            </div>
+          </div>`).join('')
+      : `<div class="muted" style="font-size:12px;margin-top:6px;">${isZh ? '当前尚未声明任何开放游戏端口（防火墙已默认拦截全部入站）' : 'No open game ports declared yet (all inbound blocked)'}</div>`;
+
+    const membersHtml = (rm.members || []).map(m => {
+      const tp = coopFindPeerTransport(m.virtual_ip, m.device_name);
+      const tpBadge = m.is_self
+        ? `<span class="capsule compact">${isZh ? '本机' : 'This Device'}</span>`
+        : (tp ? `<span class="capsule compact ${tp.is_p2p ? 'online' : ''}">${esc(tp.is_p2p ? 'P2P UDP' : 'Relay')}${tp.latency_ms != null ? ' · ' + Math.round(tp.latency_ms) + 'ms' : ''}</span>` : '');
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="dot ${m.online ? 'on' : 'idle'}"></span>
+            <strong>${esc(m.username)}</strong>
+            <span class="muted">· ${esc(m.device_name)} (${esc(m.platform)})</span>
+            <span class="mono muted">${esc(m.virtual_ip)}</span>
+            ${m.role === 'host' ? `<span class="capsule compact" style="background:rgba(245,158,11,0.18);color:#d97706;border-color:rgba(245,158,11,0.4);">👑 ${isZh ? '房主 Host' : 'Host'}</span>` : ''}
+            ${m.is_owner ? `<span class="capsule compact">${isZh ? '创建者' : 'Owner'}</span>` : ''}
+            ${m.active ? `<span class="capsule compact online">${isZh ? '已连入' : 'Active'}</span>` : `<span class="capsule compact">${isZh ? '未连入' : 'Idle'}</span>`}
+            ${tpBadge}
+          </div>
+          <div style="display:flex;gap:6px;">
+            ${canManage && m.role !== 'host' ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;" onclick="coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}')">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
+            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}', '${esc(m.username)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+
+    return `
+      <div class="card card-pad" style="margin-bottom:12px;${rm.is_active_on_this_device ? 'border-color:rgba(16,185,129,0.55);' : ''}">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:15px;">${esc(rm.name)}</strong>
+              <span class="capsule compact">${esc(rm.game_name || 'Co-op')}</span>
+              ${rm.has_password ? `<span class="capsule compact">🔐 ${isZh ? '密码保护' : 'Password'}</span>` : ''}
+              <span class="capsule compact mono" style="cursor:pointer;" title="Copy Room Code" onclick="coopCopy('${esc(rm.room_code)}')">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> 📋</span>
+            </div>
+            <div class="muted mono" style="font-size:11.5px;margin-top:3px;">
+              ${isZh ? '我的房间 IP' : 'My Room IP'}: ${esc(rm.my_virtual_ip)} · ${isZh ? '角色' : 'Role'}: ${rm.is_host ? '👑 Host' : (isZh ? '成员 Member' : 'Member')} · ACL v${rm.acl_revision}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${rm.is_active_on_this_device
+              ? `<button class="btn secondary" onclick="coopDeactivate('${esc(rm.id)}')">${isZh ? '断开房间网络' : 'Disconnect'}</button>`
+              : `<button class="btn primary" onclick="coopActivate('${esc(rm.id)}')">${isZh ? '接入房间联机' : 'Connect Room'}</button>`}
+            <button class="btn secondary" onclick="coopLeave('${esc(rm.id)}')">${isZh ? '退出' : 'Leave'}</button>
+            ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="coopDelete('${esc(rm.id)}')">${isZh ? '解散' : 'Delete'}</button>` : ''}
+          </div>
+        </div>
+
+        <div style="padding:10px 12px;border-radius:10px;background:rgba(10,132,255,0.06);border:1px solid rgba(10,132,255,0.22);margin-bottom:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <div style="font-size:13px;">
+              <strong>👑 ${isZh ? '当前房主 (Host)' : 'Current Host'}：</strong>
+              <span>${esc(host.username || '-')} · ${esc(host.device_name || '-')}</span>
+              <span class="mono" style="margin-left:6px;color:var(--accent);font-weight:700;">${esc(host.virtual_ip || '')}</span>
+              <span class="capsule compact ${host.online ? 'online' : ''}" style="margin-left:6px;">${host.online ? (isZh ? '在线' : 'Online') : (isZh ? '离线' : 'Offline')}</span>
+            </div>
+          </div>
+          <div style="font-size:12px;font-weight:600;margin-top:8px;">🔌 ${isZh ? '开放的联机端口（已写入 EasyTier 白名单）' : 'Open Game Ports (EasyTier ACL Whitelisted)'}</div>
+          ${portsHtml}
+          ${canManage ? `
+            <div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap;">
+              <input id="addPortNum_${esc(rm.id)}" type="number" min="1" max="65535" placeholder="${isZh ? '端口号 (如 25565)' : 'Port'}" style="width:120px;padding:5px 8px;font-size:12px;" />
+              <select id="addPortProto_${esc(rm.id)}" style="width:92px;padding:5px 6px;font-size:12px;">
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+                <option value="both">TCP+UDP</option>
+              </select>
+              <input id="addPortLbl_${esc(rm.id)}" placeholder="${isZh ? '备注 (如 MC/语音)' : 'Label'}" style="flex:1;min-width:100px;padding:5px 8px;font-size:12px;" />
+              <button class="btn primary" style="padding:5px 10px;font-size:12px;" onclick="coopAddPort('${esc(rm.id)}')">+ ${isZh ? '开放端口' : 'Add Port'}</button>
+            </div>` : ''}
+        </div>
+
+        <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;">
+          <div style="padding:7px 10px;font-size:12px;font-weight:600;background:rgba(128,128,128,0.06);">
+            👥 ${isZh ? `房间成员 (${(rm.members || []).length}/${rm.max_members || 16})` : `Room Members (${(rm.members || []).length}/${rm.max_members || 16})`}
+          </div>
+          ${membersHtml}
+        </div>
+      </div>`;
+  }).join('');
+
+  el.innerHTML = tabsHtml + cardsHtml;
+}
+
+function coopApplyPreset(gameName) {
+  const list = COOP_GAME_PRESETS[gameName] || [];
+  const inp = document.getElementById('crPorts');
+  if (inp) inp.value = list.map(p => `${p.port}/${p.protocol}/${p.label}`).join(', ');
+}
+
+function parsePortsSpec(raw) {
+  return String(raw || '').split(',').map(s => s.trim()).filter(Boolean).map(tok => {
+    const parts = tok.split('/').map(x => x.trim());
+    const port = parseInt(parts[0], 10);
+    const protocol = (parts[1] || 'tcp').toLowerCase();
+    const label = parts[2] || '';
+    return { port, protocol, label };
+  }).filter(p => Number.isFinite(p.port) && p.port >= 1 && p.port <= 65535);
+}
+
+function coopCopy(text) {
+  navigator.clipboard?.writeText(text).catch(() => {});
+  showBanner('ok', (lang() === 'zh' ? '已复制：' : 'Copied: ') + text);
+}
+
+async function coopSubmitCreate() {
+  const name = document.getElementById('crName')?.value.trim() || '';
+  const game_name = document.getElementById('crGame')?.value || 'Custom';
+  const password = document.getElementById('crPwd')?.value || '';
+  const exposed_ports = parsePortsSpec(document.getElementById('crPorts')?.value || '');
+  const errEl = document.getElementById('crErr');
+  try {
+    await api('/api/rooms/create', { name, game_name, password, exposed_ports });
+    _coopTab = 'rooms';
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '联机房间已创建，房间安全隧道将在数秒内自动接入！' : 'Room created! Secure room tunnel activating.');
+  } catch (e) { if (errEl) errEl.textContent = e.message; }
+}
+
+async function coopSubmitJoin() {
+  const room_code = (document.getElementById('jrCode')?.value || '').trim().toUpperCase();
+  const password = document.getElementById('jrPwd')?.value || '';
+  const errEl = document.getElementById('jrErr');
+  try {
+    await api('/api/rooms/join', { room_code, password });
+    _coopTab = 'rooms';
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '已加入房间，安全联机隧道正在接入！' : 'Joined room! Connecting secure room tunnel.');
+  } catch (e) { if (errEl) errEl.textContent = e.message; }
+}
+
+async function coopActivate(room_id) {
+  await api('/api/rooms/activate', { room_id });
+  await refreshCoopRoomsModal();
+}
+async function coopDeactivate(room_id) {
+  await api('/api/rooms/deactivate', { room_id });
+  await refreshCoopRoomsModal();
+}
+async function coopAddPort(room_id) {
+  const rm = _coopRoomsCache.find(r => r.id === room_id);
+  if (!rm) return;
+  const port = parseInt(document.getElementById('addPortNum_' + room_id)?.value || '', 10);
+  const protocol = document.getElementById('addPortProto_' + room_id)?.value || 'tcp';
+  const label = (document.getElementById('addPortLbl_' + room_id)?.value || '').trim();
+  if (!Number.isFinite(port) || port < 1 || port > 65535) return;
+  const next = [...(rm.exposed_ports || []).map(p => ({ port: p.port, protocol: p.protocol, label: p.label })), { port, protocol, label }];
+  try {
+    await api('/api/rooms/ports', { room_id, exposed_ports: next });
+    await refreshCoopRoomsModal();
+  } catch (e) { showBanner('err', e.message); }
+}
+async function coopRemovePort(room_id, idx) {
+  const rm = _coopRoomsCache.find(r => r.id === room_id);
+  if (!rm) return;
+  const next = (rm.exposed_ports || []).filter((_, i) => i !== idx).map(p => ({ port: p.port, protocol: p.protocol, label: p.label }));
+  try {
+    await api('/api/rooms/ports', { room_id, exposed_ports: next });
+    await refreshCoopRoomsModal();
+  } catch (e) { showBanner('err', e.message); }
+}
+async function coopTransferHost(room_id, user_id, device_id) {
+  try {
+    await api('/api/rooms/transfer-host', { room_id, user_id, device_id });
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '房主已移交，ACL 防火墙规则已自动切换！' : 'Host transferred; ACL rules updated.');
+  } catch (e) { showBanner('err', e.message); }
+}
+async function coopKickMember(room_id, user_id, device_id, uname) {
+  if (!confirm(lang() === 'zh' ? `确定将 ${uname} 移出房间？系统将自动轮换房间密钥，对方会立即断开。` : `Kick ${uname}? Room mesh secret will rotate immediately.`)) return;
+  try {
+    await api('/api/rooms/kick', { room_id, user_id, device_id });
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? `已移出 ${uname} 并轮换房间加密密钥` : `Removed ${uname} and rotated room key.`);
+  } catch (e) { showBanner('err', e.message); }
+}
+async function coopLeave(room_id) {
+  await api('/api/rooms/leave', { room_id });
+  await refreshCoopRoomsModal();
+}
+async function coopDelete(room_id) {
+  if (!confirm(lang() === 'zh' ? '确定解散该联机房间？所有成员将立即断开。' : 'Dissolve this room? All members will disconnect.')) return;
+  await api('/api/rooms/delete', { room_id });
+  await refreshCoopRoomsModal();
+}
 
 function openUserAgreementModal(requireAcceptance = false) {
   const isZh = lang() === 'zh';
@@ -3138,7 +3518,7 @@ function openSettingsModal() {
       <div class="form-row">
         <div class="switch-row-meta">
           <div class="switch-row-title">${isZh ? '软件版本与自动更新' : 'Software Update'}</div>
-          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '2.3.14')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
+          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '2.3.15')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
         </div>
         <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
           ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}

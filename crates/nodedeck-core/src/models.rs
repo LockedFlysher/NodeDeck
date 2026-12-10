@@ -105,6 +105,150 @@ pub struct ControlPlanePendingCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomPortRule {
+    pub port: u16,
+    #[serde(default = "default_port_proto")]
+    pub protocol: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connect_address: String,
+}
+
+fn default_port_proto() -> String {
+    "tcp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomHostInfo {
+    #[serde(default)]
+    pub user_id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub platform: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub virtual_ip: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomMemberInfo {
+    #[serde(default)]
+    pub user_id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub platform: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub virtual_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub role: String,
+    #[serde(default)]
+    pub is_owner: bool,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoopRoom {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub room_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub game_name: String,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub owner_user_id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub owner_username: String,
+    #[serde(default)]
+    pub is_owner: bool,
+    #[serde(default)]
+    pub is_host: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub my_role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub my_virtual_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub my_virtual_cidr: String,
+    #[serde(default)]
+    pub is_active_on_this_device: bool,
+    #[serde(default)]
+    pub acl_revision: i64,
+    #[serde(default)]
+    pub max_members: i64,
+    #[serde(default)]
+    pub host: Option<RoomHostInfo>,
+    #[serde(default)]
+    pub exposed_ports: Vec<RoomPortRule>,
+    pub mesh: ControlPlaneMeshInfo,
+    #[serde(default)]
+    pub members: Vec<RoomMemberInfo>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl CoopRoom {
+    pub fn tunnel_identity_key(&self) -> (String, String, String, String, String, i64, Vec<(u16, String)>) {
+        let ports: Vec<(u16, String)> = self
+            .exposed_ports
+            .iter()
+            .map(|p| (p.port, p.protocol.clone()))
+            .collect();
+        (
+            self.id.clone(),
+            self.mesh.network_name.clone(),
+            self.mesh.network_secret.clone(),
+            self.my_virtual_cidr.clone(),
+            self.my_role.clone(),
+            self.acl_revision,
+            ports,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomsListResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub rooms: Vec<CoopRoom>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomSingleResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub secret_rotated: bool,
+    #[serde(default)]
+    pub room: Option<CoopRoom>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlPlaneStateResponse {
     pub token: Option<String>,
     pub user: ControlPlaneUser,
@@ -118,6 +262,8 @@ pub struct ControlPlaneStateResponse {
     pub ssh_public_keys: Vec<ControlPlaneSshKey>,
     #[serde(default)]
     pub pending_commands: Vec<ControlPlanePendingCommand>,
+    #[serde(default)]
+    pub active_room: Option<CoopRoom>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +299,8 @@ pub struct AccountSession {
     pub client_certs: Vec<ControlPlaneClientCert>,
     #[serde(default)]
     pub ssh_public_keys: Vec<ControlPlaneSshKey>,
+    #[serde(default)]
+    pub active_room: Option<CoopRoom>,
 }
 
 #[cfg(test)]
@@ -271,6 +419,7 @@ impl AccountSession {
             devices: Vec::new(),
             client_certs: Vec::new(),
             ssh_public_keys: Vec::new(),
+            active_room: None,
         })
     }
 
@@ -293,6 +442,7 @@ impl AccountSession {
             devices: resp.devices,
             client_certs: resp.client_certs,
             ssh_public_keys: resp.ssh_public_keys,
+            active_room: resp.active_room,
         }
     }
 

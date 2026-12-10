@@ -38,6 +38,7 @@ final class AppStore: ObservableObject {
 
     @Published var hasAcceptedUserAgreement: Bool = (UserDefaults.standard.string(forKey: "nodedeck.ios.acceptedTermsVersion") == "2026-12-v1")
     @Published var isShowingUserAgreement: Bool = (UserDefaults.standard.string(forKey: "nodedeck.ios.acceptedTermsVersion") != "2026-12-v1")
+    @Published var isShowingCoopRooms: Bool = false
 
     func acceptUserAgreement() {
         UserDefaults.standard.set(Self.currentTermsVersion, forKey: Self.acceptedTermsKey)

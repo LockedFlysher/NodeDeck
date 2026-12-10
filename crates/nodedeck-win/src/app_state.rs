@@ -107,12 +107,23 @@ impl HostRecord {
     }
 
     pub fn candidate_addresses(&self) -> Vec<String> {
+        let local_ips = discover_lan_ips("");
         let mut out = Vec::new();
-        for addr in [&self.lan_ip, &self.hostname, &self.virtual_ip] {
+        // Always prioritize EasyTier virtual_ip / hostname first (EasyTier already uses direct
+        // <1ms LAN P2P when on the same LAN, and virtual_ip NEVER collides across separate home routers).
+        // Only fall back to lan_ip if it is NOT one of this machine's own local interface IPs.
+        for addr in [&self.virtual_ip, &self.hostname] {
             let s = addr.trim();
             if !s.is_empty() && !out.iter().any(|x| x == s) {
                 out.push(s.to_string());
             }
+        }
+        let lan = self.lan_ip.trim();
+        if !lan.is_empty()
+            && !local_ips.iter().any(|lip| lip == lan)
+            && !out.iter().any(|x| x == lan)
+        {
+            out.push(lan.to_string());
         }
         out
     }
@@ -3396,5 +3407,49 @@ mod tests {
         assert!(html.contains("EasyTier"), "must credit EasyTier");
         assert!(html.contains("GPL-3.0"), "must include GPL-3.0 license attribution");
         assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
+        assert!(html.contains("openCoopRoomsModal"), "must include cross-user co-op rooms UI");
+        assert!(html.contains("/api/rooms/create"), "must wire room creation API");
+    }
+
+    #[test]
+    fn host_candidate_addresses_prioritizes_mesh_and_skips_local_lan_collision() {
+        let mut h = HostRecord {
+            id: "h1".into(),
+            alias: "peer".into(),
+            hostname: "10.99.0.8".into(),
+            virtual_ip: "10.99.0.8".into(),
+            lan_ip: "192.168.1.99".into(),
+            lan_ips: vec!["192.168.1.99".into()],
+            mac_addresses: vec![],
+            ssh_user: "u".into(),
+            ssh_port: 22,
+            ssh_password: String::new(),
+            identity_file: String::new(),
+            proxy_jump: String::new(),
+            http_port: 47989,
+            https_port: 47984,
+            has_custom_port: false,
+            resolution: "1080p".into(),
+            fps: 60,
+            codec: "auto".into(),
+            hwaccel: "auto".into(),
+            auto_bitrate: true,
+            custom_bitrate_kbps: 25000,
+            clipboard_sync: true,
+            privacy_screen: false,
+            pinned: false,
+            platform: "windows".into(),
+            source: "account".into(),
+            device_id: "d1".into(),
+            recent_vscode_paths: vec![],
+        };
+        let cands = h.candidate_addresses();
+        assert_eq!(cands.first().map(|s| s.as_str()), Some("10.99.0.8"));
+        // If remote lan_ip collides with any of our own local LAN IPs, it must be excluded
+        if let Some(own_ip) = discover_lan_ips("").first().cloned() {
+            h.lan_ip = own_ip.clone();
+            let cands2 = h.candidate_addresses();
+            assert!(!cands2.contains(&own_ip), "must exclude colliding local LAN IP {own_ip}");
+        }
     }
 }

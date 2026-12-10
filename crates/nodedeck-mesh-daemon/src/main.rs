@@ -8,9 +8,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
-    build_easytier_runtime_toml_with_mode, discover_lan_ips, fetch_live_peer_transports,
-    load_routing_mode, parse_host_conf, resolve_state_file_path, sync_client_certs_to_state,
-    AccountSession, ControlPlaneClient, ControlPlaneSshKey, DEFAULT_CONTROL_PLANE_URL,
+    build_easytier_runtime_toml_with_mode, build_room_easytier_runtime_toml, discover_lan_ips,
+    fetch_live_peer_transports, load_routing_mode, parse_host_conf, resolve_state_file_path,
+    sync_client_certs_to_state, AccountSession, ControlPlaneClient, ControlPlaneSshKey,
+    MeshRoutingMode, DEFAULT_CONTROL_PLANE_URL, ROOM_EASYTIER_RPC_PORTAL,
 };
 #[cfg(not(target_os = "macos"))]
 use serde_json::json;
@@ -158,6 +159,120 @@ fn platform_dev_name() -> Option<&'static str> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+fn platform_room_dev_name() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        Some("et-ndroom")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+type RoomTunnelKey = (
+    (String, String, String, String, String, i64, Vec<(u16, String)>),
+    MeshRoutingMode,
+);
+
+struct RoomTunnelSupervisor {
+    child: Option<tokio::process::Child>,
+    active_key: Option<RoomTunnelKey>,
+}
+
+impl RoomTunnelSupervisor {
+    fn new() -> Self {
+        Self {
+            child: None,
+            active_key: None,
+        }
+    }
+
+    async fn stop(&mut self, state_dir: &Path) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+            println!("[nodedeck-mesh-daemon] stopped co-op room easytier-core");
+        }
+        self.active_key = None;
+        let _ = fs::remove_file(state_dir.join("room-easytier.toml"));
+    }
+
+    async fn reconcile(
+        &mut self,
+        et_bin: &Path,
+        state_dir: &Path,
+        sess: &AccountSession,
+        mode: MeshRoutingMode,
+    ) {
+        let Some(ref room) = sess.active_room else {
+            if self.child.is_some() || self.active_key.is_some() {
+                self.stop(state_dir).await;
+            }
+            return;
+        };
+        if !room.is_active_on_this_device || room.my_virtual_cidr.is_empty() {
+            if self.child.is_some() || self.active_key.is_some() {
+                self.stop(state_dir).await;
+            }
+            return;
+        }
+        let want_key: RoomTunnelKey = (room.tunnel_identity_key(), mode);
+        let still_running = if let Some(ref mut c) = self.child {
+            matches!(c.try_wait(), Ok(None))
+        } else {
+            false
+        };
+        if still_running && self.active_key.as_ref() == Some(&want_key) {
+            return;
+        }
+        if let Some(mut old) = self.child.take() {
+            let _ = old.kill().await;
+            let _ = old.wait().await;
+        }
+        let room_toml_path = state_dir.join("room-easytier.toml");
+        let toml = build_room_easytier_runtime_toml(
+            room,
+            &sess.device.device_name,
+            platform_room_dev_name(),
+            mode,
+        );
+        if fs::create_dir_all(state_dir).is_err() || fs::write(&room_toml_path, &toml).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&room_toml_path, fs::Permissions::from_mode(0o600));
+        }
+        println!(
+            "[nodedeck-mesh-daemon] starting co-op room easytier-core room={} ({}) role={} ip={} acl_rev={}",
+            room.room_code, room.name, room.my_role, room.my_virtual_cidr, room.acl_revision
+        );
+        let mut cmd = Command::new(et_bin);
+        cmd.args([
+            "-c",
+            &room_toml_path.to_string_lossy(),
+            "--rpc-portal",
+            ROOM_EASYTIER_RPC_PORTAL,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(c) => {
+                self.child = Some(c);
+                self.active_key = Some(want_key);
+            }
+            Err(err) => {
+                eprintln!("[nodedeck-mesh-daemon] failed to spawn room easytier-core: {err}");
+                self.active_key = None;
+            }
+        }
     }
 }
 
@@ -433,12 +548,15 @@ async fn main() -> Result<()> {
             let et_bin = resolve_first_executable(&paths.easytier_core_candidates)
                 .context("easytier-core binary not found")?;
             let toml_path = runtime_toml_file(&state_dir);
+            let mut room_sup = RoomTunnelSupervisor::new();
 
             loop {
                 if is_shutdown_requested() {
+                    room_sup.stop(&state_dir).await;
                     return Ok(());
                 }
                 let Some(mut sess) = load_session(&state_dir) else {
+                    room_sup.stop(&state_dir).await;
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                         _ = shutdown_notify().notified() => return Ok(()),
@@ -446,6 +564,7 @@ async fn main() -> Result<()> {
                     continue;
                 };
                 if sess.token.is_empty() {
+                    room_sup.stop(&state_dir).await;
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                         _ = shutdown_notify().notified() => return Ok(()),
@@ -514,18 +633,21 @@ async fn main() -> Result<()> {
                 let mut child = et_cmd
                     .spawn()
                     .context("failed to spawn easytier-core")?;
+                room_sup.reconcile(&et_bin, &state_dir, &sess, active_mode).await;
 
                 let mut hb_ticks: u32 = 0;
                 loop {
                     tokio::select! {
                         status = child.wait() => {
                             if is_shutdown_requested() {
+                                room_sup.stop(&state_dir).await;
                                 return Ok(());
                             }
                             #[cfg(target_os = "windows")]
                             if let Ok(ref st) = status {
                                 if is_windows_shutdown_exit_code(st) {
                                     eprintln!("[nodedeck-mesh-daemon] easytier-core exited with OS shutdown code ({st:?}); waiting cleanly");
+                                    room_sup.stop(&state_dir).await;
                                     tokio::select! {
                                         _ = tokio::time::sleep(Duration::from_secs(8)) => {}
                                         _ = shutdown_notify().notified() => return Ok(()),
@@ -539,12 +661,16 @@ async fn main() -> Result<()> {
                             eprintln!("[nodedeck-mesh-daemon] easytier-core exited ({status:?}), restarting in 2s");
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                                _ = shutdown_notify().notified() => return Ok(()),
+                                _ = shutdown_notify().notified() => {
+                                    room_sup.stop(&state_dir).await;
+                                    return Ok(());
+                                }
                             }
                             break;
                         }
                         _ = shutdown_notify().notified() => {
                             let _ = child.kill().await;
+                            room_sup.stop(&state_dir).await;
                             return Ok(());
                         }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
@@ -560,16 +686,18 @@ async fn main() -> Result<()> {
                                 let _ = child.kill().await;
                                 break;
                             }
-                            if hb_ticks % 5 != 0 {
+                            if hb_ticks % 2 != 0 {
                                 continue;
                             }
                             let Some(disk_sess) = load_session(&state_dir) else {
                                 println!("[nodedeck-mesh-daemon] signed out, stopping easytier-core");
                                 let _ = child.kill().await;
+                                room_sup.stop(&state_dir).await;
                                 break;
                             };
                             if disk_sess.token.is_empty() {
                                 let _ = child.kill().await;
+                                room_sup.stop(&state_dir).await;
                                 break;
                             }
                             let now_ips = discover_lan_ips(&sess.device.virtual_cidr);
@@ -596,6 +724,7 @@ async fn main() -> Result<()> {
                                 sess = AccountSession::from_response(&sess.server_url, &sess.token, &sess.ssh_user, resp);
                                 let _ = save_session(&state_dir, &sess);
                                 handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
+                                room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
                                 if sess.mesh_identity_key() != active_key {
                                     println!("[nodedeck-mesh-daemon] mesh identity or seed_uri changed -> reloading easytier-core");
                                     let _ = child.kill().await;
@@ -605,6 +734,7 @@ async fn main() -> Result<()> {
                         }
                         _ = tokio::signal::ctrl_c() => {
                             let _ = child.kill().await;
+                            room_sup.stop(&state_dir).await;
                             return Ok(());
                         }
                     }
