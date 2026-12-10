@@ -17,6 +17,12 @@ pub enum ControlPlaneError {
     Server { status: u16, message: String },
 }
 
+impl ControlPlaneError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, ControlPlaneError::Server { status: 401, .. })
+    }
+}
+
 /// Pure-Rust (`rustls`) Control Plane API client shared across macOS, Linux, and Android.
 /// Zero dependency on host OpenSSL / LibreSSL libraries.
 #[derive(Debug, Clone)]
@@ -98,6 +104,20 @@ impl ControlPlaneClient {
         });
         self.post_json(server_url, "/api/v1/auth/login", &payload, None)
             .await
+    }
+
+    pub async fn logout(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<(), ControlPlaneError> {
+        if token.trim().is_empty() {
+            return Ok(());
+        }
+        let _: Value = self
+            .post_json(server_url, "/api/v1/auth/logout", &json!({}), Some(token))
+            .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

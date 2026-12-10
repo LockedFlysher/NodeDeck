@@ -3404,7 +3404,7 @@ function renderCoopRoomsBody(loggedIn) {
                   ? `<button class="btn secondary" onclick="coopDeactivate('${esc(rm.id)}')">${isZh ? '断开房间网络' : 'Disconnect'}</button>`
                   : `<button class="btn primary" onclick="coopActivate('${esc(rm.id)}')">${isZh ? '接入房间联机' : 'Connect Room'}</button>`}
                  <button class="btn secondary" onclick="coopLeave('${esc(rm.id)}')">${isZh ? '退出' : 'Leave'}</button>
-                 ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="coopDelete('${esc(rm.id)}')">${isZh ? '解散' : 'Delete'}</button>` : ''}`}
+                 ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="requestCoopDelete('${esc(rm.id)}','${esc(rm.name)}')">${isZh ? '解散' : 'Disband'}</button>` : ''}`}
           </div>
         </div>
 
@@ -3664,11 +3664,49 @@ async function coopLeave(room_id) {
   await refreshCoopRoomsModal();
   refreshVoiceMicList();
 }
-async function coopDelete(room_id) {
-  if (!confirm(lang() === 'zh' ? '确定解散该联机房间？所有成员将立即断开。' : 'Dissolve this room? All members will disconnect.')) return;
-  await api('/api/rooms/delete', { room_id });
-  await refreshCoopRoomsModal();
-  refreshVoiceMicList();
+function requestCoopDelete(room_id, room_name) {
+  const isZh = lang() === 'zh';
+  const existing = document.getElementById('disbandConfirmOverlay');
+  if (existing) existing.remove();
+  const ov = document.createElement('div');
+  ov.id = 'disbandConfirmOverlay';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,0.48);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.innerHTML = `
+    <div style="width:100%;max-width:400px;background:var(--card-bg,#fff);color:var(--text,#0f172a);border:1px solid var(--border);border-radius:14px;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,0.28);">
+      <div style="font-size:15px;font-weight:700;margin-bottom:8px;color:var(--err,#dc2626);">
+        ${isZh ? '确认解散联机房间' : 'Disband Co-op Room'}
+      </div>
+      <div style="font-size:13px;line-height:1.6;color:var(--secondary);margin-bottom:16px;">
+        ${isZh
+          ? `确定要解散房间「<strong>${esc(room_name || '')}</strong>」吗？解散后所有成员将立即断开连接，房间与房间码将永久失效且不可恢复。`
+          : `Are you sure you want to disband room "<strong>${esc(room_name || '')}</strong>"? All members will disconnect immediately and the room code cannot be recovered.`}
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn secondary" id="btnCancelDisband">${isZh ? '取消' : 'Cancel'}</button>
+        <button class="btn danger" id="btnConfirmDisband">${isZh ? '确认解散' : 'Confirm Disband'}</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(ov);
+  ov.querySelector('#btnCancelDisband').onclick = () => ov.remove();
+  ov.onclick = (e) => { if (e.target === ov) ov.remove(); };
+  ov.querySelector('#btnConfirmDisband').onclick = async () => {
+    const btn = ov.querySelector('#btnConfirmDisband');
+    btn.disabled = true;
+    try {
+      await api('/api/rooms/delete', { room_id });
+      ov.remove();
+      await refreshCoopRoomsModal();
+      refreshVoiceMicList();
+      showBanner('ok', isZh ? '房间已解散' : 'Room disbanded');
+    } catch (e) {
+      ov.remove();
+      showBanner('err', e.message);
+    }
+  };
+}
+async function coopDelete(room_id, room_name) {
+  requestCoopDelete(room_id, room_name || '');
 }
 
 function openUserAgreementModal(requireAcceptance = false) {
@@ -3782,13 +3820,20 @@ async function submitAccount(isReg) {
   const errEl = document.getElementById('acErr');
   errEl.textContent = '';
   try {
-    await api(isReg ? '/api/account/register' : '/api/account/login', {
+    const r = await api(isReg ? '/api/account/register' : '/api/account/login', {
       server_url: document.getElementById('acServer').value,
       username: document.getElementById('acUser').value,
       password: document.getElementById('acPass').value,
       device_name: document.getElementById('acDev').value,
       invite_code: document.getElementById('acInvite').value,
     });
+    if (r && r.state) S = r.state;
+    if (!S.hosts.some(h => h.id === selectedId)) {
+      selectedId = S.hosts[0]?.id || null;
+    }
+    _coopRoomsCache = [];
+    _coopPeersCache = [];
+    _coopLoggedIn = !!(S && S.mesh && S.mesh.logged_in);
     closeModal(); renderSidebar(); renderMain();
     showBanner('账号已登录，正在同步组网节点...', 'ok');
     setTimeout(probeAll, 1500);
@@ -3799,7 +3844,16 @@ async function syncAccountModal() {
   catch (e) { showBanner(e.message, 'err'); }
 }
 async function saveRoutingMode(mode) { await api('/api/settings', { mesh_routing_mode: mode }); renderSidebar(); }
-async function logoutNow() { await api('/api/account/logout', {}); closeModal(); renderSidebar(); renderMain(); }
+async function logoutNow() {
+  const r = await api('/api/account/logout', {});
+  if (r && r.state) S = r.state;
+  selectedId = S.hosts[0]?.id || null;
+  _coopRoomsCache = [];
+  _coopPeersCache = [];
+  _coopLoggedIn = false;
+  closeModal(); renderSidebar(); renderMain();
+  showBanner(lang() === 'zh' ? '已退出登录并清理该账号设备缓存' : 'Signed out and cleared account devices', 'ok');
+}
 
 function openPairModal(hostId) {
   const h = S.hosts.find(x => x.id === hostId);

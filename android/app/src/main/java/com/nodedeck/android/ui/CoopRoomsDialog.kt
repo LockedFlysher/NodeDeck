@@ -354,6 +354,7 @@ fun CoopRoomsDialog(
     var busy by remember { mutableStateOf(false) }
     var errMsg by remember { mutableStateOf<String?>(null) }
     var infoMsg by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteRoom by remember { mutableStateOf<CoopRoomItem?>(null) }
 
     var createName by remember { mutableStateOf("") }
     var createGame by remember { mutableStateOf("Minecraft") }
@@ -1022,11 +1023,8 @@ fun CoopRoomsDialog(
                                                 }) { Text(AppLocalization.t("退出", "Leave", lang), color = MaterialTheme.colorScheme.error) }
                                                 if (rm.isOwner) {
                                                     TextButton(onClick = {
-                                                        scope.launch {
-                                                            runCatching { CoopRoomApi.request(accountSession, "DELETE", "/api/v1/rooms/${rm.id}") }
-                                                                .onSuccess { reload() }.onFailure { errMsg = it.message }
-                                                        }
-                                                    }) { Text(AppLocalization.t("解散", "Delete", lang), color = MaterialTheme.colorScheme.error) }
+                                                        pendingDeleteRoom = rm
+                                                    }) { Text(AppLocalization.t("解散", "Disband", lang), color = MaterialTheme.colorScheme.error) }
                                                 }
                                             }
                                         }
@@ -1045,4 +1043,48 @@ fun CoopRoomsDialog(
             TextButton(onClick = onDismiss) { Text(AppLocalization.t("关闭", "Close", lang)) }
         }
     )
+
+    val roomToDelete = pendingDeleteRoom
+    if (roomToDelete != null && accountSession != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRoom = null },
+            title = {
+                Text(
+                    AppLocalization.t("确认解散联机房间", "Disband Co-op Room", lang),
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    AppLocalization.t(
+                        "确定要解散房间「${roomToDelete.name}」吗？解散后所有成员将立即断开连接，房间与房间码将永久失效且不可恢复。",
+                        "Are you sure you want to disband room \"${roomToDelete.name}\"? All members will disconnect immediately and the room code cannot be recovered.",
+                        lang
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val targetId = roomToDelete.id
+                    pendingDeleteRoom = null
+                    scope.launch {
+                        runCatching { CoopRoomApi.request(accountSession, "DELETE", "/api/v1/rooms/$targetId") }
+                            .onSuccess { reload() }.onFailure { errMsg = it.message }
+                    }
+                }) {
+                    Text(
+                        AppLocalization.t("确认解散", "Confirm Disband", lang),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRoom = null }) {
+                    Text(AppLocalization.t("取消", "Cancel", lang))
+                }
+            }
+        )
+    }
 }

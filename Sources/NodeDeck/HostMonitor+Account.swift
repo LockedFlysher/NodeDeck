@@ -17,6 +17,8 @@ extension HostMonitor {
                 }
             }
             startAccountHeartbeatLoop()
+        } else if pruneSyncedAccountHosts(keeping: []) {
+            reloadConfiguration()
         }
     }
 
@@ -70,6 +72,48 @@ extension HostMonitor {
     }
 
     private static let cachedDeviceMacsKey = "nodedeck.cachedDeviceMacs"
+    private static let syncedAccountAliasesKey = "nodedeck.syncedAccountAliases"
+
+    private func loadSyncedAccountAliases() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.syncedAccountAliasesKey) ?? [])
+    }
+
+    private func saveSyncedAccountAliases(_ aliases: Set<String>) {
+        UserDefaults.standard.set(Array(aliases).sorted(), forKey: Self.syncedAccountAliasesKey)
+    }
+
+    /// Removes cloud-synced hosts that were previously auto-added by NodeDeck from ~/.ssh/config
+    /// and sunshine-hosts.json whenever they are no longer in the current account (or on sign-out).
+    /// Hand-written local ~/.ssh/config entries outside `syncedAccountAliases` are never touched.
+    private func pruneSyncedAccountHosts(keeping activeAliasesLower: Set<String>, extraTrackedAliases: [String] = []) -> Bool {
+        var tracked = loadSyncedAccountAliases()
+        for a in extraTrackedAliases where !a.isEmpty {
+            tracked.insert(a)
+        }
+        var sshChanged = false
+        var sunshineChanged = false
+        var remaining = Set<String>()
+        for alias in tracked {
+            let lower = alias.lowercased()
+            if activeAliasesLower.contains(lower) {
+                remaining.insert(alias)
+                continue
+            }
+            if (try? SSHConfigEditor.deleteHost(alias: alias, configURL: configURL)) != nil {
+                sshChanged = true
+            }
+            let beforeSun = sunshineHostConfigs.count
+            sunshineHostConfigs.removeAll { $0.hostAlias.caseInsensitiveCompare(alias) == .orderedSame }
+            if sunshineHostConfigs.count != beforeSun {
+                sunshineChanged = true
+            }
+        }
+        saveSyncedAccountAliases(remaining)
+        if sunshineChanged {
+            try? SunshineClient.saveHosts(sunshineHostConfigs)
+        }
+        return sshChanged
+    }
 
     private func loadCachedDeviceMacs() -> [String: [String]] {
         (UserDefaults.standard.dictionary(forKey: Self.cachedDeviceMacsKey) as? [String: [String]]) ?? [:]
@@ -212,14 +256,17 @@ extension HostMonitor {
 
     func syncAccountState(silent: Bool = false) async {
         guard accountSession.isLoggedIn else { return }
+        let expectedToken = accountSession.token
         do {
             let resp = try await controlPlaneClient.heartbeat(
                 serverUrl: accountSession.serverUrl,
-                token: accountSession.token,
+                token: expectedToken,
                 deviceName: accountSession.deviceName.isEmpty ? "mac" : accountSession.deviceName,
                 meshIpv4: accountSession.virtualCidr
             )
-            await applyAccountResponse(serverUrl: accountSession.serverUrl, response: resp, fallbackToken: accountSession.token)
+            // Guard against concurrent logout or account switch while heartbeat was in flight
+            guard accountSession.token == expectedToken else { return }
+            await applyAccountResponse(serverUrl: accountSession.serverUrl, response: resp, fallbackToken: expectedToken)
             if !silent {
                 showFeedback(.success, AppLocalization.shared.t("账号与设备列表已同步", "Account & devices synced"))
             }
@@ -232,15 +279,29 @@ extension HostMonitor {
 
     func logoutAccount() async {
         let prev = accountSession
-        if prev.isLoggedIn {
-            await controlPlaneClient.logout(serverUrl: prev.serverUrl, token: prev.token)
-        }
+        let prevDeviceAliases = accountDevices
+            .filter { $0.deviceId != prev.deviceId }
+            .map { $0.deviceName.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         let cleared = AccountSession(serverUrl: prev.serverUrl.isEmpty ? ControlPlaneClient.defaultServerURL : prev.serverUrl)
         accountSession = cleared
         accountDevices = []
+        activeCoopRoomName = nil
+        activeRemoteAssistName = nil
         configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(cleared)
-        showFeedback(.info, AppLocalization.shared.t("已退出账号", "Signed out"))
+        RememberedHostAuthStore.shared.clearAll()
+        UserDefaults.standard.removeObject(forKey: Self.cachedDeviceMacsKey)
+        let sshChanged = pruneSyncedAccountHosts(keeping: [], extraTrackedAliases: prevDeviceAliases)
+        if sshChanged {
+            reloadConfiguration()
+        } else {
+            refreshSnapshotIdentities()
+        }
+        if prev.isLoggedIn {
+            await controlPlaneClient.logout(serverUrl: prev.serverUrl, token: prev.token)
+        }
+        showFeedback(.info, AppLocalization.shared.t("已退出账号并清理该账号设备缓存", "Signed out and cleared account devices"))
     }
 
     func startBuiltInMacMesh() async throws {
@@ -255,6 +316,11 @@ extension HostMonitor {
         response: ControlPlaneStateResponse,
         fallbackToken: String?
     ) async {
+        let prevSession = accountSession
+        let prevDeviceAliases = accountDevices
+            .filter { $0.deviceId != prevSession.deviceId }
+            .map { $0.deviceName.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         let token = response.token ?? fallbackToken ?? ""
         let session = AccountSession(
             serverUrl: serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
@@ -268,6 +334,21 @@ extension HostMonitor {
             virtualCidr: response.device.virtualCidr,
             mesh: response.mesh
         )
+        let switchingAccount = prevSession.isLoggedIn && (
+            prevSession.username.caseInsensitiveCompare(session.username) != .orderedSame
+                || (!token.isEmpty && prevSession.token != token)
+        )
+        if switchingAccount {
+            if prevSession.username.caseInsensitiveCompare(session.username) != .orderedSame {
+                RememberedHostAuthStore.shared.clearAll()
+                UserDefaults.standard.removeObject(forKey: Self.cachedDeviceMacsKey)
+            }
+            if !prevSession.token.isEmpty && prevSession.token != token {
+                let oldUrl = prevSession.serverUrl
+                let oldTok = prevSession.token
+                Task { await controlPlaneClient.logout(serverUrl: oldUrl, token: oldTok) }
+            }
+        }
         accountSession = session
         accountDevices = response.devices
         cacheDeviceMacs(from: response.devices)
@@ -317,15 +398,32 @@ extension HostMonitor {
         }
 
         // Auto-discover & upsert remote account host devices into ~/.ssh/config AND sunshine-hosts.json
-        // so newly joined devices (e.g. mechrevo) appear immediately in Mac's sidebar and are stream-ready.
+        // so newly joined devices appear immediately in Mac's sidebar and are stream-ready.
+        // Also prune any previously NodeDeck-synced aliases that no longer belong to the current account.
         var sshConfigChanged = false
         var sunshineChanged = false
+        var trackedAliases = loadSyncedAccountAliases()
+        var currentAccountAliasesLower = Set<String>()
+        let desktopPlatforms: Set<String> = ["linux", "macos", "darwin", "windows"]
+        for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased())) && !dev.virtualIp.isEmpty {
+            let a = dev.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !a.isEmpty && (session.virtualIp.isEmpty || dev.virtualIp.caseInsensitiveCompare(session.virtualIp) != .orderedSame) {
+                currentAccountAliasesLower.insert(a.lowercased())
+            }
+        }
+        if pruneSyncedAccountHosts(
+            keeping: currentAccountAliasesLower,
+            extraTrackedAliases: switchingAccount ? prevDeviceAliases : []
+        ) {
+            sshConfigChanged = true
+        }
+        trackedAliases = loadSyncedAccountAliases()
+
         let existingHosts: [SSHHost] = (try? SSHConfigParser.discover(configURL: configURL)) ?? []
         let defaultIdFile = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ssh/id_ed25519").path
         let hasDefaultId = FileManager.default.fileExists(atPath: defaultIdFile)
 
-        let desktopPlatforms: Set<String> = ["linux", "macos", "darwin", "windows"]
         for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased())) && !dev.virtualIp.isEmpty {
             let alias = dev.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !alias.isEmpty else { continue }
@@ -348,6 +446,7 @@ extension HostMonitor {
                 )
                 if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
                     sshConfigChanged = true
+                    trackedAliases.insert(alias)
                 }
             } else if let existing = matchedHost,
                       !dev.sshUser.isEmpty,
@@ -385,6 +484,7 @@ extension HostMonitor {
                 }
             }
         }
+        saveSyncedAccountAliases(trackedAliases)
         if sunshineChanged {
             try? SunshineClient.saveHosts(sunshineHostConfigs)
         }

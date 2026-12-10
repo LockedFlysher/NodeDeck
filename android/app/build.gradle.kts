@@ -14,8 +14,8 @@ android {
         applicationId = "com.nodedeck.android"
         minSdk = 28
         targetSdk = 36
-        versionCode = 20
-        versionName = "3.1.1"
+        versionCode = 21
+        versionName = "3.1.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

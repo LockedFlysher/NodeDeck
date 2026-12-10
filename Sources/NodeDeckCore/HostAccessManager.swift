@@ -330,6 +330,14 @@ public final class RememberedHostAuthStore: @unchecked Sendable {
         persist(snapshot)
     }
 
+    public func clearAll() {
+        let empty: [String: String] = lock.withLock { map in
+            map.removeAll()
+            return [:]
+        }
+        persist(empty)
+    }
+
     private func persist(_ map: [String: String]) {
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(map) {

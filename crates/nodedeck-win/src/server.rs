@@ -449,7 +449,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/account/logout") => {
-            state.logout();
+            state.logout().await;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 

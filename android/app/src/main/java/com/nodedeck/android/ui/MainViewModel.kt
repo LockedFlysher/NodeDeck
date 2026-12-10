@@ -472,16 +472,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun syncAccountState() {
         val sess = _accountSession.value
         if (!sess.isLoggedIn) return
+        val expectedToken = sess.token
         viewModelScope.launch {
             runCatching {
                 val lanIps = MeshConfigCodec.discoverLanIps(sess.virtualCidr)
                 val resp = controlPlaneClient.heartbeat(
                     serverUrl = sess.serverUrl,
-                    token = sess.token,
+                    token = expectedToken,
                     deviceName = sess.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() },
                     lanIps = lanIps
                 )
-                applyControlPlaneAuth(sess.serverUrl, resp, keepToken = sess.token)
+                // Guard against concurrent logout or account switch while heartbeat was in flight
+                if (_accountSession.value.token != expectedToken) return@runCatching
+                applyControlPlaneAuth(sess.serverUrl, resp, keepToken = expectedToken)
             }.onFailure { err ->
                 postFeedback(err.message ?: "Account sync failed")
             }
@@ -490,19 +493,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun logoutAccount() {
         val sess = _accountSession.value
+        val prevDevices = _accountDevices.value
         accountHeartbeatJob?.cancel()
         accountHeartbeatJob = null
-        viewModelScope.launch {
-            if (sess.isLoggedIn) {
-                controlPlaneClient.logout(sess.serverUrl, sess.token)
-            }
-        }
+        MeshRuntimeController.stop(getApplication())
         val cleared = AccountSession(serverUrl = sess.serverUrl.ifBlank { ControlPlaneClient.DEFAULT_SERVER_URL })
         _accountSession.value = cleared
         _accountDevices.value = emptyList()
         store.saveAccountSession(cleared)
         store.saveMeshConfig(MeshConfig())
-        postFeedback(AppLocalization.t("已退出登录", "Signed out"))
+        store.clearAllRememberedHostTokens()
+        purgeSyncedAccountHosts(prevDevices)
+        viewModelScope.launch {
+            if (sess.isLoggedIn) {
+                controlPlaneClient.logout(sess.serverUrl, sess.token)
+            }
+        }
+        postFeedback(AppLocalization.t("已退出登录并清理该账号设备缓存", "Signed out and cleared account devices"))
+    }
+
+    private fun purgeSyncedAccountHosts(extraDevices: List<ControlPlaneDevice> = emptyList()) {
+        val syncedIds = store.loadSyncedAccountHostIds().toMutableSet()
+        val extraIps = extraDevices.mapNotNull { it.virtualIp.takeIf { ip -> ip.isNotBlank() }?.lowercase() }.toSet()
+        val extraAliases = extraDevices.mapNotNull { it.deviceName.takeIf { n -> n.isNotBlank() }?.lowercase() }.toSet()
+        val removedHosts = _hosts.value.filter { h ->
+            h.id in syncedIds ||
+                (h.hostName.lowercase() in extraIps && h.alias.lowercase() in extraAliases)
+        }
+        val removedIds = removedHosts.map { it.id }.toSet()
+        val removedAliases = removedHosts.map { it.alias.lowercase() }.toSet()
+        val removedIps = removedHosts.map { it.hostName.lowercase() }.toSet()
+        val nextHosts = _hosts.value.filterNot { it.id in removedIds }
+        val nextSunshine = _sunshineConfigs.value.filterNot {
+            it.hostAlias.lowercase() in removedAliases || it.address.lowercase() in removedIps
+        }
+        _hosts.value = nextHosts
+        store.saveHosts(nextHosts)
+        _snapshots.update { map ->
+            nextHosts.associate { h -> h.id to (map[h.id]?.copy(host = h) ?: HostSnapshot(host = h)) }
+        }
+        _sunshineConfigs.value = nextSunshine
+        store.saveSunshineHosts(nextSunshine)
+        store.saveSyncedAccountHostIds(emptySet())
     }
 
     private suspend fun applyControlPlaneAuth(
@@ -510,7 +542,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         resp: ControlPlaneStateResponse,
         keepToken: String? = null
     ) {
+        val prevSess = _accountSession.value
+        val prevDevices = _accountDevices.value
         val token = resp.token?.takeIf { it.isNotBlank() } ?: keepToken.orEmpty()
+        val switchedAccount = prevSess.isLoggedIn && (
+            !prevSess.username.equals(resp.user.username, ignoreCase = true) ||
+                (token.isNotBlank() && prevSess.token != token)
+            )
+        if (switchedAccount) {
+            if (!prevSess.username.equals(resp.user.username, ignoreCase = true)) {
+                store.clearAllRememberedHostTokens()
+            }
+            purgeSyncedAccountHosts(prevDevices)
+            if (prevSess.token.isNotBlank() && prevSess.token != token) {
+                viewModelScope.launch { controlPlaneClient.logout(prevSess.serverUrl, prevSess.token) }
+            }
+        }
         val session = AccountSession(
             serverUrl = serverUrl.trimEnd('/'),
             username = resp.user.username,
@@ -589,11 +636,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.virtualIp.isNotBlank()
             }
             .sortedWith(compareBy<ControlPlaneDevice> { it.online }.thenBy { it.lastSeen })
-        if (hostDevices.isEmpty()) return
 
+        val prevSyncedIds = store.loadSyncedAccountHostIds()
         val nextHosts = _hosts.value.toMutableList()
         val nextSunshine = _sunshineConfigs.value.toMutableList()
         val defaultKey = store.listPrivateKeys().firstOrNull { it == "id_ed25519" || it == "id_rsa" }.orEmpty()
+        val activeSyncedIds = mutableSetOf<String>()
+        val activeAliasesLower = hostDevices.map { it.deviceName.lowercase() }.toSet()
+        val activeIpsLower = hostDevices.map { it.virtualIp.lowercase() }.toSet()
+
+        // First prune any previously cloud-synced hosts that are no longer in the current account's device list
+        val staleSynced = nextHosts.filter { h ->
+            h.id in prevSyncedIds &&
+                h.alias.lowercase() !in activeAliasesLower &&
+                h.hostName.lowercase() !in activeIpsLower
+        }
+        val staleIds = staleSynced.map { it.id }.toSet()
+        val staleAliases = staleSynced.map { it.alias.lowercase() }.toSet()
+        nextHosts.removeAll { it.id in staleIds }
+        nextSunshine.removeAll { it.hostAlias.lowercase() in staleAliases }
 
         for (dev in hostDevices) {
             val idx = nextHosts.indexOfFirst {
@@ -602,22 +663,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (idx >= 0) {
                 val old = nextHosts[idx]
-                nextHosts[idx] = old.copy(
+                val updated = old.copy(
+                    alias = if (old.id in prevSyncedIds) dev.deviceName else old.alias,
                     hostName = dev.virtualIp,
                     user = dev.sshUser.ifBlank { old.user },
                     port = if (dev.sshPort > 0) dev.sshPort else old.port
                 )
+                nextHosts[idx] = updated
+                if (old.id in prevSyncedIds) activeSyncedIds.add(updated.id)
             } else {
-                nextHosts.add(
-                    SSHHost(
-                        alias = dev.deviceName,
-                        hostName = dev.virtualIp,
-                        user = dev.sshUser.ifBlank { "root" },
-                        port = if (dev.sshPort > 0) dev.sshPort else 22,
-                        authType = if (defaultKey.isNotBlank()) SSHAuthType.PRIVATE_KEY else SSHAuthType.PASSWORD,
-                        privateKeyName = defaultKey
-                    )
+                val created = SSHHost(
+                    alias = dev.deviceName,
+                    hostName = dev.virtualIp,
+                    user = dev.sshUser.ifBlank { "root" },
+                    port = if (dev.sshPort > 0) dev.sshPort else 22,
+                    authType = if (defaultKey.isNotBlank()) SSHAuthType.PRIVATE_KEY else SSHAuthType.PASSWORD,
+                    privateKeyName = defaultKey
                 )
+                nextHosts.add(created)
+                activeSyncedIds.add(created.id)
             }
 
             if (dev.sunshineEnabled) {
@@ -637,6 +701,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        store.saveSyncedAccountHostIds(activeSyncedIds)
         _hosts.value = nextHosts
         store.saveHosts(nextHosts)
         _snapshots.update { map ->
@@ -653,14 +718,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(45_000L)
                 val sess = _accountSession.value
                 if (!sess.isLoggedIn) break
+                val expectedToken = sess.token
                 runCatching {
                     val lanIps = MeshConfigCodec.discoverLanIps(sess.virtualCidr)
                     val resp = controlPlaneClient.heartbeat(
                         serverUrl = sess.serverUrl,
-                        token = sess.token,
+                        token = expectedToken,
                         deviceName = sess.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() },
                         lanIps = lanIps
                     )
+                    if (_accountSession.value.token != expectedToken) return@runCatching
                     _accountDevices.value = resp.devices
                     mergeAccountHostDevices(resp.devices, selfDeviceId = sess.deviceId)
                 }

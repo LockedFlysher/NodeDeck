@@ -193,6 +193,14 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func clearAllRememberedHostTokens() {
+        ephemeralHostTokens.removeAll()
+        rememberedHostTokens.removeAll()
+        if let data = try? JSONEncoder().encode(rememberedHostTokens) {
+            try? data.write(to: Self.rememberedTokensFileURL, options: .atomic)
+        }
+    }
+
     func revokeEphemeralHostAuth(for host: HostRecord) {
         guard isEphemeralAuth(for: host) else { return }
         let cTok = clientToken(for: host)
@@ -251,6 +259,13 @@ final class AppStore: ObservableObject {
             self.swapCmdToCtrl = UserDefaults.standard.bool(forKey: "nodedeck.ios.swapCmdToCtrl")
         }
         loadPersistedState()
+        if !account.isLoggedIn {
+            let before = hosts.count
+            hosts.removeAll(where: { $0.source == .synced })
+            if hosts.count != before {
+                saveHosts()
+            }
+        }
         if selectedHostId == nil {
             selectedHostId = sortedHosts.first?.id
         }
@@ -1511,13 +1526,16 @@ final class AppStore: ObservableObject {
             if !silent { isSyncingAccount = false }
         }
 
+        let expectedToken = account.token
         do {
             let resp = try await controlPlane.heartbeat(
                 serverUrl: account.serverUrl,
-                token: account.token,
+                token: expectedToken,
                 deviceName: localDeviceName()
             )
-            applyControlPlaneResponse(resp, serverUrl: account.serverUrl, fallbackToken: account.token)
+            // Guard against concurrent logout or account switch while heartbeat was in flight
+            guard account.token == expectedToken else { return }
+            applyControlPlaneResponse(resp, serverUrl: account.serverUrl, fallbackToken: expectedToken)
             await uploadClientCertIfNeeded(force: false)
             await uploadSshPublicKeyIfNeeded(force: false)
             await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
@@ -1544,9 +1562,6 @@ final class AppStore: ObservableObject {
         mesh.stop()
         let serverUrl = account.serverUrl
         let token = account.token
-        if !token.isEmpty {
-            await controlPlane.logout(serverUrl: serverUrl, token: token)
-        }
         account = AccountSession(serverUrl: serverUrl)
         accountDevices = []
         certRegisteredForToken = nil
@@ -1554,11 +1569,19 @@ final class AppStore: ObservableObject {
         accountStatusMessage = nil
         accountErrorMessage = nil
         saveAccount()
+        clearAllRememberedHostTokens()
+        let removedIds = Set(hosts.filter { $0.source == .synced }.map(\.id))
         hosts.removeAll(where: { $0.source == .synced })
+        for id in removedIds {
+            probes.removeValue(forKey: id)
+        }
         if let sel = selectedHostId, !hosts.contains(where: { $0.id == sel }) {
             selectedHostId = sortedHosts.first?.id
         }
         saveHosts()
+        if !token.isEmpty {
+            await controlPlane.logout(serverUrl: serverUrl, token: token)
+        }
     }
 
     func activateRemoteHost(_ host: HostRecord) async throws -> String {
@@ -1657,7 +1680,19 @@ final class AppStore: ObservableObject {
     }
 
     private func applyControlPlaneResponse(_ resp: ControlPlaneStateResponse, serverUrl: String, fallbackToken: String) {
+        let prevAccount = account
         let token = (resp.token?.isEmpty == false) ? resp.token! : fallbackToken
+        let switchedUser = prevAccount.isLoggedIn && prevAccount.username.caseInsensitiveCompare(resp.user.username) != .orderedSame
+        if switchedUser {
+            clearAllRememberedHostTokens()
+            hosts.removeAll(where: { $0.source == .synced })
+            probes.removeAll()
+        }
+        if prevAccount.isLoggedIn && !prevAccount.token.isEmpty && prevAccount.token != token {
+            let oldUrl = prevAccount.serverUrl
+            let oldTok = prevAccount.token
+            Task { await controlPlane.logout(serverUrl: oldUrl, token: oldTok) }
+        }
         account = AccountSession(
             serverUrl: serverUrl,
             username: resp.user.username,

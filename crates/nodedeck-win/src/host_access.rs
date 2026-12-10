@@ -472,6 +472,18 @@ impl RememberedHostAuthStore {
         self.persist(&snapshot);
     }
 
+    pub fn clear_all(&self) {
+        if let Ok(mut ephem) = self.ephemeral.lock() {
+            ephem.clear();
+        }
+        let empty: HashMap<String, String> = {
+            let mut saved = self.tokens.lock().unwrap();
+            saved.clear();
+            HashMap::new()
+        };
+        self.persist(&empty);
+    }
+
     fn persist(&self, map: &HashMap<String, String>) {
         if let Some(parent) = self.file_path.parent() {
             let _ = fs::create_dir_all(parent);

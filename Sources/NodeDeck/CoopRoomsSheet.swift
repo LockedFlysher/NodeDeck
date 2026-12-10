@@ -34,6 +34,7 @@ struct CoopRoomsSheet: View {
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var infoMsg: String?
+    @State private var pendingDeleteRoom: CoopRoom?
 
     // Profile editor (nickname & avatar)
     @State private var isEditingProfile = false
@@ -138,6 +139,30 @@ struct CoopRoomsSheet: View {
         .onDisappear {
             pollTask?.cancel()
             pollTask = nil
+        }
+        .alert(
+            l10n.t("确认解散联机房间", "Disband Co-op Room"),
+            isPresented: Binding(
+                get: { pendingDeleteRoom != nil },
+                set: { if !$0 { pendingDeleteRoom = nil } }
+            ),
+            presenting: pendingDeleteRoom
+        ) { rm in
+            Button(l10n.t("取消", "Cancel"), role: .cancel) {
+                pendingDeleteRoom = nil
+            }
+            Button(l10n.t("确认解散", "Confirm Disband"), role: .destructive) {
+                let id = rm.id
+                pendingDeleteRoom = nil
+                Task { await performDelete(id) }
+            }
+        } message: { rm in
+            Text(
+                l10n.t(
+                    "确定要解散房间「\(rm.name)」吗？解散后所有成员将立即断开连接，房间与房间码将永久失效且不可恢复。",
+                    "Are you sure you want to disband room \"\(rm.name)\"? All members will disconnect immediately and the room code cannot be recovered."
+                )
+            )
         }
     }
 
@@ -688,8 +713,8 @@ struct CoopRoomsSheet: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     if rm.isOwner {
-                        Button(l10n.t("解散", "Delete"), role: .destructive) {
-                            Task { await performDelete(rm.id) }
+                        Button(l10n.t("解散", "Disband"), role: .destructive) {
+                            pendingDeleteRoom = rm
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

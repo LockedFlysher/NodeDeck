@@ -825,7 +825,7 @@ async fn main() -> Result<()> {
 
                 let active_ips = discover_lan_ips(&sess.device.virtual_cidr);
                 let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
-                if let Ok(resp) = cp
+                match cp
                     .heartbeat(
                         &sess.server_url,
                         &sess.token,
@@ -841,15 +841,35 @@ async fn main() -> Result<()> {
                     )
                     .await
                 {
-                    let pending = resp.pending_commands.clone();
-                    sess = AccountSession::from_response(
-                        &sess.server_url,
-                        &sess.token,
-                        &sess.ssh_user,
-                        resp,
-                    );
-                    let _ = save_session(&state_dir, &sess);
-                    handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
+                    Ok(resp) => {
+                        // Guard against concurrent logout or account switch while heartbeat was in flight:
+                        // NEVER overwrite disk account.json with a stale user's session!
+                        let cur_disk = load_session(&state_dir);
+                        if cur_disk.as_ref().map(|d| d.token.as_str()) != Some(sess.token.as_str()) {
+                            println!("[nodedeck-mesh-daemon] account changed or signed out during boot heartbeat; aborting stale write");
+                            continue;
+                        }
+                        let pending = resp.pending_commands.clone();
+                        sess = AccountSession::from_response(
+                            &sess.server_url,
+                            &sess.token,
+                            &sess.ssh_user,
+                            resp,
+                        );
+                        let _ = save_session(&state_dir, &sess);
+                        handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
+                    }
+                    Err(e) if e.is_unauthorized() => {
+                        println!("[nodedeck-mesh-daemon] session token revoked (HTTP 401); clearing stale session and staying idle");
+                        if load_session(&state_dir).as_ref().map(|d| d.token.as_str()) == Some(sess.token.as_str()) {
+                            let _ = fs::remove_file(session_file(&state_dir));
+                        }
+                        collab_guard.clear(&state_dir);
+                        room_sup.stop(&state_dir).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                    Err(_) => {}
                 }
 
                 let active_key = sess.mesh_identity_key();
@@ -962,6 +982,19 @@ async fn main() -> Result<()> {
                                 room_sup.stop(&state_dir).await;
                                 break;
                             }
+                            if disk_sess.token != sess.token
+                                || disk_sess.user.username != sess.user.username
+                                || disk_sess.device.device_id != sess.device.device_id
+                            {
+                                println!(
+                                    "[nodedeck-mesh-daemon] account switched on disk ({} -> {}), reloading easytier-core",
+                                    sess.user.username, disk_sess.user.username
+                                );
+                                let _ = child.kill().await;
+                                collab_guard.clear(&state_dir);
+                                room_sup.stop(&state_dir).await;
+                                break;
+                            }
                             let now_ips = discover_lan_ips(&sess.device.virtual_cidr);
                             if now_ips != active_ips {
                                 println!("[nodedeck-mesh-daemon] LAN IPs changed -> reloading easytier-core");
@@ -969,7 +1002,7 @@ async fn main() -> Result<()> {
                                 break;
                             }
                             let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
-                            if let Ok(resp) = cp.heartbeat(
+                            match cp.heartbeat(
                                 &sess.server_url,
                                 &sess.token,
                                 &sess.device.device_name,
@@ -982,21 +1015,44 @@ async fn main() -> Result<()> {
                                 sun_on,
                                 &now_ips,
                             ).await {
-                                let pending = resp.pending_commands.clone();
-                                sess = AccountSession::from_response(&sess.server_url, &sess.token, &sess.ssh_user, resp);
-                                let _ = save_session(&state_dir, &sess);
-                                handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
-                                collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
-                                if sess.active_room.is_some() {
-                                    room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
-                                } else {
-                                    poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, now_mode).await;
+                                Ok(resp) => {
+                                    // Re-verify disk account.json BEFORE writing: if the user signed out or
+                                    // switched accounts while heartbeat was in flight, DO NOT resurrect the old account!
+                                    let latest_disk = load_session(&state_dir);
+                                    if latest_disk.as_ref().map(|d| d.token.as_str()) != Some(sess.token.as_str()) {
+                                        println!("[nodedeck-mesh-daemon] account changed or signed out during heartbeat; stopping old mesh without overwriting account.json");
+                                        let _ = child.kill().await;
+                                        collab_guard.clear(&state_dir);
+                                        room_sup.stop(&state_dir).await;
+                                        break;
+                                    }
+                                    let pending = resp.pending_commands.clone();
+                                    sess = AccountSession::from_response(&sess.server_url, &sess.token, &sess.ssh_user, resp);
+                                    let _ = save_session(&state_dir, &sess);
+                                    handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
+                                    collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
+                                    if sess.active_room.is_some() {
+                                        room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
+                                    } else {
+                                        poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, now_mode).await;
+                                    }
+                                    if sess.mesh_identity_key() != active_key {
+                                        println!("[nodedeck-mesh-daemon] mesh identity or seed_uri changed -> reloading easytier-core");
+                                        let _ = child.kill().await;
+                                        break;
+                                    }
                                 }
-                                if sess.mesh_identity_key() != active_key {
-                                    println!("[nodedeck-mesh-daemon] mesh identity or seed_uri changed -> reloading easytier-core");
+                                Err(e) if e.is_unauthorized() => {
+                                    println!("[nodedeck-mesh-daemon] token revoked (HTTP 401), stopping easytier-core");
+                                    if load_session(&state_dir).as_ref().map(|d| d.token.as_str()) == Some(sess.token.as_str()) {
+                                        let _ = fs::remove_file(session_file(&state_dir));
+                                    }
                                     let _ = child.kill().await;
+                                    collab_guard.clear(&state_dir);
+                                    room_sup.stop(&state_dir).await;
                                     break;
                                 }
+                                Err(_) => {}
                             }
                         }
                         _ = tokio::signal::ctrl_c() => {

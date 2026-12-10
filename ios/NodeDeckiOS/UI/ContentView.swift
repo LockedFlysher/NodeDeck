@@ -580,6 +580,7 @@ struct IOSCoopRoomsSheet: View {
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var infoMsg: String?
+    @State private var pendingDeleteRoom: IOSCoopRoom? = nil
 
     @State private var createName = ""
     @State private var createGame = "Minecraft"
@@ -793,6 +794,30 @@ struct IOSCoopRoomsSheet: View {
             .onChange(of: store.pendingDeepLinkURL) { _, _ in
                 consumeDeepLinkIfNeeded()
             }
+            .alert(
+                L("Disband Co-op Room", "确认解散联机房间"),
+                isPresented: Binding(
+                    get: { pendingDeleteRoom != nil },
+                    set: { if !$0 { pendingDeleteRoom = nil } }
+                ),
+                presenting: pendingDeleteRoom
+            ) { rm in
+                Button(L("Cancel", "取消"), role: .cancel) {
+                    pendingDeleteRoom = nil
+                }
+                Button(L("Confirm Disband", "确认解散"), role: .destructive) {
+                    let id = rm.id
+                    pendingDeleteRoom = nil
+                    Task { await callSimple(path: "/api/v1/rooms/\(id)", method: "DELETE") }
+                }
+            } message: { rm in
+                Text(
+                    L(
+                        "Are you sure you want to disband room \"\(rm.name)\"? All members will disconnect immediately and the room code cannot be recovered.",
+                        "确定要解散房间「\(rm.name)」吗？解散后所有成员将立即断开连接，房间与房间码将永久失效且不可恢复。"
+                    )
+                )
+            }
         }
     }
 
@@ -985,8 +1010,8 @@ struct IOSCoopRoomsSheet: View {
                     .controlSize(.small)
 
                     if rm.isOwner {
-                        Button(L("Delete", "解散"), role: .destructive) {
-                            Task { await callSimple(path: "/api/v1/rooms/\(rm.id)", method: "DELETE") }
+                        Button(L("Disband", "解散"), role: .destructive) {
+                            pendingDeleteRoom = rm
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

@@ -445,6 +445,15 @@ impl AppState {
         merge_legacy_sunshine_hosts(&state_dir, &mut hosts);
         if let Some(ref acct) = account {
             merge_account_devices(&mut hosts, acct);
+        } else {
+            // Never retain previous user's cloud-synced devices when signed out
+            let before = hosts.len();
+            hosts.retain(|h| h.source != "account");
+            if hosts.len() != before {
+                if let Ok(json) = serde_json::to_string_pretty(&hosts) {
+                    let _ = fs::write(state_dir.join("hosts.json"), json);
+                }
+            }
         }
 
         let host_access = Arc::new(crate::host_access::HostAccessStore::load_or_create(
@@ -839,28 +848,47 @@ impl AppState {
     }
 
     pub fn stop_mesh_daemon(&self) {
-        if let Some(pid) = self.mesh_daemon_pid.lock().unwrap().take() {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
+        let tracked_pid = self.mesh_daemon_pid.lock().unwrap().take();
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            if let Some(pid) = tracked_pid {
                 if pid != u32::MAX {
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
                         .creation_flags(CREATE_NO_WINDOW)
-                        .status();
-                } else {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/F", "/IM", "nodedeck-mesh-daemon.exe", "/IM", "easytier-core.exe"])
-                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status();
                 }
             }
-            #[cfg(not(target_os = "windows"))]
-            {
+            // Always clean up any elevated or prior-session daemon instances so old accounts cannot
+            // keep running or overwrite account.json after logout / account switch.
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", "nodedeck-mesh-daemon.exe", "/IM", "easytier-core.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(pid) = tracked_pid {
                 let _ = std::process::Command::new("kill")
                     .args(["-TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status();
             }
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "nodedeck-mesh.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -943,6 +971,7 @@ impl AppState {
                 .await?
         };
 
+        let prev_acct = self.account.lock().unwrap().clone();
         let sess = AccountSession::from_response(server, "", &ssh_user, resp);
         // Register local Moonlight cert with Control Plane for seamless cross-device pairing
         let _ = self
@@ -956,8 +985,35 @@ impl AppState {
             )
             .await;
 
+        // If switching accounts (or replacing a prior session), revoke old token, stop old mesh,
+        // and scrub all previous user's cloud devices, probes, and remembered host tokens.
+        let switching_user = match prev_acct.as_ref() {
+            Some(prev) => !prev.user.username.eq_ignore_ascii_case(&sess.user.username) || prev.token != sess.token,
+            None => true,
+        };
+        if let Some(prev) = prev_acct {
+            if !prev.token.is_empty() && prev.token != sess.token {
+                let _ = self.cp.logout(&prev.server_url, &prev.token).await;
+            }
+            if !prev.user.username.eq_ignore_ascii_case(&sess.user.username) {
+                self.remembered_auth.clear_all();
+            }
+        }
+        if switching_user {
+            self.stop_mesh_daemon();
+            *self.mesh_peers.lock().unwrap() = Vec::new();
+            self.probes.lock().unwrap().clear();
+            self.probe_misses.lock().unwrap().clear();
+            self.pending_confirm_reprobes.lock().unwrap().clear();
+        }
+
         {
             let mut h = self.hosts.lock().unwrap();
+            // Purge ALL previous cloud-synced hosts before merging the newly signed-in user's devices
+            h.retain(|rec| rec.source != "account");
+            for rec in h.iter_mut() {
+                rec.device_id.clear();
+            }
             merge_account_devices(&mut h, &sess);
         }
         *self.account.lock().unwrap() = Some(sess.clone());
@@ -979,7 +1035,7 @@ impl AppState {
         }
         let lan_ips = discover_lan_ips(&acct.device.virtual_cidr);
         let lh = self.inspect_local_host();
-        let resp = self
+        let resp = match self
             .cp
             .heartbeat(
                 &acct.server_url,
@@ -994,7 +1050,39 @@ impl AppState {
                 lh.running,
                 &lan_ips,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_unauthorized() {
+                    // Only clear if the current session is still the rejected token
+                    let still_same = self
+                        .account
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|a| a.token == acct.token)
+                        .unwrap_or(false);
+                    if still_same {
+                        self.logout().await;
+                    }
+                }
+                return Err(e.into());
+            }
+        };
+
+        // Guard against concurrent logout or account switch while heartbeat HTTP call was in flight:
+        // NEVER overwrite a newly logged-in account or resurrect a logged-out account!
+        let still_same_session = self
+            .account
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.token == acct.token)
+            .unwrap_or(false);
+        if !still_same_session {
+            return Ok(());
+        }
 
         let pending_commands = resp.pending_commands.clone();
         let updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
@@ -1019,6 +1107,13 @@ impl AppState {
                 .await;
         }
 
+        // Re-verify session token hasn't changed during cert registration before mutating state
+        {
+            let cur_guard = self.account.lock().unwrap();
+            if cur_guard.as_ref().map(|a| a.token.as_str()) != Some(acct.token.as_str()) {
+                return Ok(());
+            }
+        }
         {
             let mut h = self.hosts.lock().unwrap();
             merge_account_devices(&mut h, &updated);
@@ -1094,20 +1189,32 @@ impl AppState {
         Ok(())
     }
 
-    pub fn logout(&self) {
-        *self.account.lock().unwrap() = None;
+    pub async fn logout(&self) {
+        let prev = self.account.lock().unwrap().take();
         *self.mesh_peers.lock().unwrap() = Vec::new();
+        {
+            let mut h = self.hosts.lock().unwrap();
+            h.retain(|rec| rec.source != "account");
+            for rec in h.iter_mut() {
+                rec.device_id.clear();
+            }
+        }
+        self.probes.lock().unwrap().clear();
+        self.probe_misses.lock().unwrap().clear();
+        self.pending_confirm_reprobes.lock().unwrap().clear();
+        self.remembered_auth.clear_all();
         self.refresh_peer_file_server_auth();
         self.save_account();
-        self.stop_mesh_daemon();
+        self.save_hosts();
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "stop", "nodedeck-mesh.service"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = fs::remove_file("/etc/nodedeck/account.json");
+        }
+        self.stop_mesh_daemon();
+        if let Some(p) = prev {
+            if !p.token.is_empty() {
+                let _ = self.cp.logout(&p.server_url, &p.token).await;
+            }
         }
     }
 
@@ -3278,18 +3385,57 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
 fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
     let my_id = &acct.device.device_id;
     let my_ip = &acct.device.virtual_ip;
+
+    // 1. Strictly reconcile cloud-synced hosts (`source == "account"`):
+    //    Remove any stale account host that no longer belongs to the current account's device list
+    //    (e.g. after switching accounts or deleting a device from another client), AND never keep
+    //    a stale record that collides with this device's own ID or virtual IP.
+    let valid_peer_ids: HashSet<&str> = acct
+        .devices
+        .iter()
+        .filter(|d| {
+            !d.device_id.is_empty()
+                && d.device_id != *my_id
+                && (my_ip.is_empty() || d.virtual_ip != *my_ip)
+        })
+        .map(|d| d.device_id.as_str())
+        .collect();
+    hosts.retain(|h| {
+        if h.source != "account" {
+            return true;
+        }
+        if h.device_id.is_empty() || h.device_id == *my_id {
+            return false;
+        }
+        if !my_ip.is_empty() && h.virtual_ip == *my_ip {
+            return false;
+        }
+        valid_peer_ids.contains(h.device_id.as_str())
+    });
+
+    // 2. Upsert each peer device belonging to the current account.
     for dev in &acct.devices {
         if dev.device_id == *my_id || (!my_ip.is_empty() && dev.virtual_ip == *my_ip) {
             continue;
         }
+        // Match cloud-synced records STRICTLY by device_id so a reused 10.99.0.x IP in a
+        // different account can never inherit another user's hostname/alias.
+        // Local SSH/manual entries may still match by device_id, virtual_ip, or alias.
         if let Some(existing) = hosts.iter_mut().find(|h| {
-            (!dev.device_id.is_empty() && h.device_id == dev.device_id)
-                || (!dev.virtual_ip.is_empty() && h.virtual_ip == dev.virtual_ip)
-                || h.alias.eq_ignore_ascii_case(&dev.device_name)
+            if h.source == "account" {
+                !dev.device_id.is_empty() && h.device_id == dev.device_id
+            } else {
+                (!dev.device_id.is_empty() && h.device_id == dev.device_id)
+                    || (!dev.virtual_ip.is_empty() && h.virtual_ip == dev.virtual_ip)
+                    || h.alias.eq_ignore_ascii_case(&dev.device_name)
+            }
         }) {
             existing.device_id = dev.device_id.clone();
+            if existing.source == "account" && !dev.device_name.is_empty() {
+                existing.alias = dev.device_name.clone();
+            }
             existing.virtual_ip = dev.virtual_ip.clone();
-            if existing.hostname.is_empty() {
+            if existing.hostname.is_empty() || existing.source == "account" {
                 existing.hostname = dev.virtual_ip.clone();
             }
             if existing.ssh_user.is_empty() && !dev.ssh_user.is_empty() {
@@ -3734,6 +3880,173 @@ mod tests {
         assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
         assert!(html.contains("openRemoteAssistModal"), "must separate remote assistance into its own modal");
         assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
+        assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
+    }
+
+    #[test]
+    fn merge_account_devices_prunes_previous_account_hosts_and_prevents_ip_alias_hijack() {
+        use nodedeck_core::{ControlPlaneDevice, ControlPlaneMeshInfo, ControlPlaneUser};
+        // Simulate leftover hosts.json from User A (including 10.99.0.1 named "workstation-gpu" and another peer + a local SSH host)
+        let mut hosts = vec![
+            HostRecord {
+                id: "dev-userA-1".into(),
+                alias: "workstation-gpu".into(),
+                hostname: "10.99.0.1".into(),
+                virtual_ip: "10.99.0.1".into(),
+                lan_ip: String::new(),
+                lan_ips: vec![],
+                mac_addresses: vec![],
+                ssh_user: "userA".into(),
+                ssh_port: 22,
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                resolution: "1080p".into(),
+                fps: 60,
+                codec: "auto".into(),
+                hwaccel: "auto".into(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: 25000,
+                clipboard_sync: true,
+                privacy_screen: false,
+                pinned: false,
+                platform: "linux".into(),
+                source: "account".into(),
+                device_id: "dev-userA-1".into(),
+                recent_vscode_paths: vec![],
+            },
+            HostRecord {
+                id: "dev-userA-2".into(),
+                alias: "userA-mac".into(),
+                hostname: "10.99.0.2".into(),
+                virtual_ip: "10.99.0.2".into(),
+                lan_ip: String::new(),
+                lan_ips: vec![],
+                mac_addresses: vec![],
+                ssh_user: "userA".into(),
+                ssh_port: 22,
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                resolution: "1080p".into(),
+                fps: 60,
+                codec: "auto".into(),
+                hwaccel: "auto".into(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: 25000,
+                clipboard_sync: true,
+                privacy_screen: false,
+                pinned: false,
+                platform: "macos".into(),
+                source: "account".into(),
+                device_id: "dev-userA-2".into(),
+                recent_vscode_paths: vec![],
+            },
+            HostRecord {
+                id: "ssh-local".into(),
+                alias: "my-local-ssh".into(),
+                hostname: "192.168.1.50".into(),
+                virtual_ip: String::new(),
+                lan_ip: String::new(),
+                lan_ips: vec![],
+                mac_addresses: vec![],
+                ssh_user: "admin".into(),
+                ssh_port: 22,
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                resolution: "1080p".into(),
+                fps: 60,
+                codec: "auto".into(),
+                hwaccel: "auto".into(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: 25000,
+                clipboard_sync: true,
+                privacy_screen: false,
+                pinned: false,
+                platform: "linux".into(),
+                source: "ssh".into(),
+                device_id: String::new(),
+                recent_vscode_paths: vec![],
+            },
+        ];
+
+        // Now User B signs in, whose OWN device is 10.99.0.1 and has one peer device at 10.99.0.2 named "userB-laptop"
+        let user_b_self = ControlPlaneDevice {
+            device_id: "dev-userB-self".into(),
+            device_name: "userB-pc".into(),
+            platform: "windows".into(),
+            role: "both".into(),
+            virtual_ip: "10.99.0.1".into(),
+            virtual_cidr: "10.99.0.1/24".into(),
+            ssh_user: "userB".into(),
+            ssh_port: 22,
+            sunshine_http_port: 47989,
+            sunshine_https_port: 47984,
+            sunshine_enabled: true,
+            lan_ips: vec![],
+            mac_addresses: vec![],
+            online: true,
+            last_seen: 0,
+        };
+        let user_b_peer = ControlPlaneDevice {
+            device_id: "dev-userB-2".into(),
+            device_name: "userB-laptop".into(),
+            platform: "windows".into(),
+            role: "both".into(),
+            virtual_ip: "10.99.0.2".into(),
+            virtual_cidr: "10.99.0.2/24".into(),
+            ssh_user: "userB".into(),
+            ssh_port: 22,
+            sunshine_http_port: 47989,
+            sunshine_https_port: 47984,
+            sunshine_enabled: true,
+            lan_ips: vec![],
+            mac_addresses: vec![],
+            online: true,
+            last_seen: 0,
+        };
+        let sess_b = AccountSession {
+            server_url: "https://example.invalid".into(),
+            token: "tok-b".into(),
+            ssh_user: "userB".into(),
+            user: ControlPlaneUser {
+                id: 2,
+                username: "userB".into(),
+                display_name: "User B".into(),
+                avatar: String::new(),
+            },
+            device: user_b_self.clone(),
+            mesh: ControlPlaneMeshInfo {
+                network_name: "net-b".into(),
+                network_secret: "sec-b".into(),
+                seed_uri: String::new(),
+                subnet: "10.99.0.0/24".into(),
+                listen_port: 11010,
+            },
+            devices: vec![user_b_self, user_b_peer],
+            client_certs: vec![],
+            ssh_public_keys: vec![],
+            active_room: None,
+        };
+
+        merge_account_devices(&mut hosts, &sess_b);
+        // User A's "workstation-gpu" and "userA-mac" MUST be gone; local SSH host preserved; only "userB-laptop" added!
+        let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert!(!aliases.contains(&"workstation-gpu"), "previous user's 10.99.0.1 host must be pruned: {aliases:?}");
+        assert!(!aliases.contains(&"userA-mac"), "previous user's 10.99.0.2 host must be pruned: {aliases:?}");
+        assert!(aliases.contains(&"my-local-ssh"), "local SSH host must be preserved: {aliases:?}");
+        assert!(aliases.contains(&"userB-laptop"), "new user's peer must be present with its own alias: {aliases:?}");
+        assert_eq!(hosts.len(), 2);
     }
 
     #[test]

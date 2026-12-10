@@ -26,6 +26,7 @@ class SecureStore(context: Context) {
     private val profilesFile = File(rootDir, "host_profiles.json")
     private val meshConfigFile = File(rootDir, "mesh_config.json")
     private val accountFile = File(rootDir, "account_session.json")
+    private val syncedHostIdsFile = File(rootDir, "synced_account_host_ids.json")
 
     fun loadHosts(): List<SSHHost> = readJsonFile(hostsFile) ?: emptyList()
     fun saveHosts(hosts: List<SSHHost>) = writeJsonFile(hostsFile, hosts)
@@ -194,6 +195,20 @@ class SecureStore(context: Context) {
             if (saved.remove(k) != null) changed = true
         }
         if (changed) writeJsonFile(rememberedTokensFile, saved)
+    }
+
+    fun clearAllRememberedHostTokens() {
+        synchronized(ephemeralTokensLock) {
+            ephemeralTokensLock.let { ephemeralHostTokens.clear() }
+        }
+        writeJsonFile(rememberedTokensFile, emptyMap<String, String>())
+    }
+
+    fun loadSyncedAccountHostIds(): Set<String> =
+        readJsonFile<List<String>>(syncedHostIdsFile)?.toSet() ?: emptySet()
+
+    fun saveSyncedAccountHostIds(ids: Set<String>) {
+        writeJsonFile(syncedHostIdsFile, ids.sorted())
     }
 
     private inline fun <reified T> readJsonFile(file: File): T? {
