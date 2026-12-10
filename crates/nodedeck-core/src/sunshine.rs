@@ -253,6 +253,40 @@ pub fn revoke_client_certs_from_state(
     Ok(changed)
 }
 
+/// Removes a client certificate matching `cert_pem` from Sunshine `host_state.json`.
+/// Used for instant ephemeral revocation when a temporary collaboration session disconnects.
+pub fn remove_client_cert_from_state(state_path: &Path, cert_pem: &str) -> std::io::Result<bool> {
+    let target = cert_pem.trim();
+    if target.is_empty() || !state_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(state_path)?;
+    let mut doc: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let Some(arr) = doc
+        .get_mut("root")
+        .and_then(|r| r.get_mut("named_devices"))
+        .and_then(|d| d.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = arr.len();
+    arr.retain(|entry| {
+        entry
+            .get("cert")
+            .and_then(|c| c.as_str())
+            .map(|c| c.trim() != target)
+            .unwrap_or(true)
+    });
+    let changed = arr.len() != before;
+    if changed {
+        fs::write(state_path, serde_json::to_string_pretty(&doc).unwrap())?;
+    }
+    Ok(changed)
+}
+
 /// Lightweight tag extractor for Sunshine `/serverinfo` XML responses (avoids heavy XML deps).
 pub fn parse_server_info_xml(xml: &str) -> SunshineServerInfo {
     SunshineServerInfo {
@@ -322,5 +356,40 @@ mod tests {
         assert_eq!(info.hostname, "mechrevo");
         assert_eq!(info.https_port, 47984);
         assert_eq!(info.external_port, 47989);
+    }
+
+    #[test]
+    fn ephemeral_collab_cert_inject_and_revoke_leaves_permanent_certs_intact() {
+        let tmp = std::env::temp_dir().join(format!("nd-cert-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("host_state.json");
+
+        let perm = ControlPlaneClientCert {
+            device_id: "perm-1".into(),
+            device_name: "MyMac".into(),
+            cert_pem: "-----BEGIN CERTIFICATE-----\nPERM_CERT_DATA\n-----END CERTIFICATE-----\n".into(),
+            unique_id: "uuid-perm-1".into(),
+        };
+        let collab = ControlPlaneClientCert {
+            device_id: "collab-ephemeral-guest".into(),
+            device_name: "Collab: GuestPC".into(),
+            cert_pem: "-----BEGIN CERTIFICATE-----\nEPHEMERAL_COLLAB_CERT\n-----END CERTIFICATE-----\n".into(),
+            unique_id: "uuid-collab-1".into(),
+        };
+
+        assert!(sync_client_certs_to_state(&state_path, &[perm.clone(), collab.clone()]).unwrap());
+        let raw_before = fs::read_to_string(&state_path).unwrap();
+        assert!(raw_before.contains("PERM_CERT_DATA"));
+        assert!(raw_before.contains("EPHEMERAL_COLLAB_CERT"));
+
+        // Revoking the ephemeral collab cert MUST remove ONLY the collab cert and preserve permanent certs!
+        assert!(remove_client_cert_from_state(&state_path, &collab.cert_pem).unwrap());
+        let raw_after = fs::read_to_string(&state_path).unwrap();
+        assert!(raw_after.contains("PERM_CERT_DATA"));
+        assert!(!raw_after.contains("EPHEMERAL_COLLAB_CERT"));
+        // Idempotent second removal
+        assert!(!remove_client_cert_from_state(&state_path, &collab.cert_pem).unwrap());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

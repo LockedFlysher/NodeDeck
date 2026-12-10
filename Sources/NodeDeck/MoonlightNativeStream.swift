@@ -2595,6 +2595,7 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private var session: MoonlightStreamSession?
+    private var onSessionClosed: (() -> Void)?
 
     func openStream(
         hostAlias: String? = nil,
@@ -2607,9 +2608,11 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         enablePrivacyScreen: Bool = false,
         peerClientToken: String = "",
         isEphemeralAuth: Bool = false,
-        onStreamConfigChanged: ((Int, Int, Int) -> Void)? = nil
+        onStreamConfigChanged: ((Int, Int, Int) -> Void)? = nil,
+        onSessionClosed: (() -> Void)? = nil
     ) {
         closeCurrentWindow()
+        self.onSessionClosed = onSessionClosed
 
         let newSession = MoonlightStreamSession()
         newSession.onStreamConfigChanged = onStreamConfigChanged
@@ -2659,11 +2662,14 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     }
 
     func closeCurrentWindow() {
+        let cb = onSessionClosed
+        onSessionClosed = nil
         session?.stop(quitRemoteApp: false)
         session = nil
         window?.delegate = nil
         window?.close()
         window = nil
+        cb?()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -2675,8 +2681,11 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        let cb = onSessionClosed
+        onSessionClosed = nil
         session?.stop(quitRemoteApp: false)
         session = nil
         window = nil
+        cb?()
     }
 }

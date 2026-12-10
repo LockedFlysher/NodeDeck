@@ -237,6 +237,10 @@ struct NodeDeckApp: App {
                 .onAppear {
                     store.start()
                 }
+                .onOpenURL { url in
+                    WindowCoordinator.shared.showMainWindow()
+                    store.handleIncomingDeepLink(url)
+                }
         }
         .defaultSize(width: 1200, height: 780)
         .windowStyle(.hiddenTitleBar)

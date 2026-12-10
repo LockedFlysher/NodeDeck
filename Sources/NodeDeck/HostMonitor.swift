@@ -94,6 +94,86 @@ final class HostMonitor: ObservableObject {
     @Published var isShowingUpdateSheet = false
     @Published var isShowingCoopRoomsSheet = false
     @Published var activeCoopRoomName: String?
+    @Published var pendingDeepLinkInvite: ParsedNodeDeckInvite?
+    private var activeCollabEphemeralCertPem: String?
+
+    func handleIncomingDeepLink(_ url: URL) {
+        if let parsed = CoopRoomClient.parseInviteLink(url.absoluteString) {
+            pendingDeepLinkInvite = parsed
+            isShowingCoopRoomsSheet = true
+        }
+    }
+
+    /// Injects an ephemeral collaborator Sunshine certificate on the macOS Host while a Cross-User
+    /// Collaboration session is active, and immediately revokes it + reloads Sunshine the instant it ends.
+    func reconcileEphemeralCollabCert(activeCollabRoom: CoopRoom?) {
+        let desiredPem: String? = {
+            guard let rm = activeCollabRoom,
+                  rm.isCollab,
+                  rm.myRole == "host",
+                  rm.status != "ended",
+                  let peer = rm.collabPeer else { return nil }
+            let p = peer.certPem.trimmingCharacters(in: .whitespacesAndNewlines)
+            return p.isEmpty ? nil : p
+        }()
+
+        if let pem = desiredPem {
+            if activeCollabEphemeralCertPem == pem { return }
+            if let oldPem = activeCollabEphemeralCertPem {
+                SunshineHostManager.shared.revokeClientCertificates(matchingCertPem: oldPem)
+            }
+            if let peer = activeCollabRoom?.collabPeer {
+                let cert = ControlPlaneClientCert(
+                    deviceId: "collab-ephemeral-\(peer.deviceName)",
+                    deviceName: "Collab: \(peer.deviceName)",
+                    uniqueId: peer.clientUuid,
+                    certPem: pem
+                )
+                SunshineHostManager.shared.syncAccountClientCertificates([cert])
+                activeCollabEphemeralCertPem = pem
+            }
+        } else if let oldPem = activeCollabEphemeralCertPem {
+            activeCollabEphemeralCertPem = nil
+            SunshineHostManager.shared.revokeClientCertificates(matchingCertPem: oldPem)
+        }
+    }
+
+    func launchCollabDesktop(
+        room: CoopRoom,
+        serverURL: String,
+        bearerToken: String?,
+        guestToken: String?
+    ) {
+        let hostIp = room.host?.virtualIp.isEmpty == false
+            ? room.host!.virtualIp
+            : (room.mesh.subnet.replacingOccurrences(of: ".0/24", with: "") + ".1")
+        let httpPort = room.hostSunshineHttpPort > 0 ? room.hostSunshineHttpPort : 47989
+        let alias = "Collab · \(room.ownerUsername) (\(room.host?.deviceName ?? room.roomCode))"
+        MoonlightStreamWindowController.shared.openStream(
+            hostAlias: alias,
+            address: hostIp,
+            httpPort: httpPort,
+            appTitle: "Desktop",
+            width: streamResolution.width,
+            height: streamResolution.height,
+            fps: streamRefreshRate.fps,
+            enablePrivacyScreen: false,
+            peerClientToken: "",
+            isEphemeralAuth: true,
+            onSessionClosed: { [weak self] in
+                Task { @MainActor in
+                    try? await CoopRoomClient.endCollab(
+                        serverURL: serverURL,
+                        bearerToken: bearerToken,
+                        guestToken: guestToken,
+                        roomId: room.id
+                    )
+                    CoopRoomClient.clearGuestRoomSession()
+                    self?.showFeedback(.info, "临时远程协作已断开，控制权已自动收回")
+                }
+            }
+        )
+    }
     @Published var hasAcceptedUserAgreement: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) == UserAgreementPolicy.currentVersion)
     @Published var isShowingUserAgreementSheet: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) != UserAgreementPolicy.currentVersion)
 

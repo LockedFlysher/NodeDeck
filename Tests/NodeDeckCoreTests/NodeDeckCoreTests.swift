@@ -1286,4 +1286,32 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertLessThan(cmd.count, 7200)
         XCTAssertGreaterThan(cmd.count, 500)
     }
+
+    func testParseNodeDeckInviteLinksAndGuestCollabModels() throws {
+        let p1 = try XCTUnwrap(CoopRoomClient.parseInviteLink(
+            "[nodedeck][alice][邀请你来协作][C-8K4M9P2X] https://lockedflysher.duckdns.org:8443/nodedeck-api/collab/C-8K4M9P2X"
+        ))
+        XCTAssertEqual(p1.kind, "collab")
+        XCTAssertEqual(p1.code, "C-8K4M9P2X")
+        XCTAssertEqual(p1.inviter, "alice")
+        XCTAssertEqual(p1.serverUrl, "https://lockedflysher.duckdns.org:8443/nodedeck-api")
+
+        let p2 = try XCTUnwrap(CoopRoomClient.parseInviteLink(
+            "nodedeck://collab?code=C-ABCD1234&inviter=sunnypea&server=https%3A%2F%2Fexample.com%2Fnodedeck-api"
+        ))
+        XCTAssertEqual(p2.kind, "collab")
+        XCTAssertEqual(p2.code, "C-ABCD1234")
+        XCTAssertEqual(p2.inviter, "sunnypea")
+        XCTAssertEqual(p2.serverUrl, "https://example.com/nodedeck-api")
+
+        let p3 = try XCTUnwrap(CoopRoomClient.parseInviteLink("nodedeck://room?code=K7M9P2"))
+        XCTAssertEqual(p3.kind, "room")
+        XCTAssertEqual(p3.code, "K7M9P2")
+
+        let p4 = try XCTUnwrap(CoopRoomClient.parseInviteLink("K7M9P2"))
+        XCTAssertEqual(p4.kind, "room")
+        XCTAssertEqual(p4.code, "K7M9P2")
+
+        XCTAssertNil(CoopRoomClient.parseInviteLink("   "))
+    }
 }

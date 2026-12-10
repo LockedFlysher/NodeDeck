@@ -377,29 +377,65 @@ pub fn build_room_easytier_runtime_toml(
 
     if is_host {
         let mut prio: u32 = 900;
-        for (idx, p) in room.exposed_ports.iter().enumerate() {
-            if p.port == 0 || FORBIDDEN_ROOM_PORTS.contains(&p.port) {
-                continue;
-            }
-            let proto_lc = p.protocol.trim().to_ascii_lowercase();
-            let protos: &[(&str, u8)] = match proto_lc.as_str() {
-                "udp" => &[("udp", 17)],
-                "both" => &[("tcp", 6), ("udp", 17)],
-                _ => &[("tcp", 6)],
+        if room.room_type.eq_ignore_ascii_case("collab") {
+            // Temporary Remote Collaboration Host ACL:
+            // ONLY permit Sunshine streaming ports (derived from host_sunshine_http_port) + ICMP.
+            // SSH (22), SMB (445), RDP (3389), VNC (5900), and all other services remain HARD-BLOCKED!
+            let http_p = if room.host_sunshine_http_port >= 1024 {
+                room.host_sunshine_http_port
+            } else {
+                47989
             };
-            for (tag, proto_num) in protos {
-                out.push_str(&format!(
-                    "\n[[acl.acl_v1.chains.rules]]\n\
-                     name = \"allow_game_{idx}_{tag}_{}\"\n\
-                     priority = {prio}\n\
-                     action = 1\n\
-                     enabled = true\n\
-                     protocol = {proto_num}\n\
-                     ports = [\"{}\"]\n\
-                     stateful = true\n",
-                    p.port, p.port
-                ));
-                prio = prio.saturating_sub(1);
+            let https_p = http_p.saturating_sub(5);
+            let rtsp_p = http_p.saturating_add(21);
+            let ctrl_p = http_p.saturating_add(10);
+            let video_p = http_p.saturating_add(9);
+            let audio_p = http_p.saturating_add(11);
+            let tcp_ports = format!("\"{http_p}\", \"{https_p}\", \"{rtsp_p}\"");
+            let udp_ports = format!("\"{video_p}\", \"{ctrl_p}\", \"{audio_p}\", \"{rtsp_p}\"");
+            out.push_str(&format!(
+                "\n[[acl.acl_v1.chains.rules]]\n\
+                 name = \"allow_collab_sunshine_tcp\"\n\
+                 priority = 900\n\
+                 action = 1\n\
+                 enabled = true\n\
+                 protocol = 6\n\
+                 ports = [{tcp_ports}]\n\
+                 stateful = true\n\n\
+                 [[acl.acl_v1.chains.rules]]\n\
+                 name = \"allow_collab_sunshine_udp\"\n\
+                 priority = 899\n\
+                 action = 1\n\
+                 enabled = true\n\
+                 protocol = 17\n\
+                 ports = [{udp_ports}]\n\
+                 stateful = true\n"
+            ));
+        } else {
+            for (idx, p) in room.exposed_ports.iter().enumerate() {
+                if p.port == 0 || FORBIDDEN_ROOM_PORTS.contains(&p.port) {
+                    continue;
+                }
+                let proto_lc = p.protocol.trim().to_ascii_lowercase();
+                let protos: &[(&str, u8)] = match proto_lc.as_str() {
+                    "udp" => &[("udp", 17)],
+                    "both" => &[("tcp", 6), ("udp", 17)],
+                    _ => &[("tcp", 6)],
+                };
+                for (tag, proto_num) in protos {
+                    out.push_str(&format!(
+                        "\n[[acl.acl_v1.chains.rules]]\n\
+                         name = \"allow_game_{idx}_{tag}_{}\"\n\
+                         priority = {prio}\n\
+                         action = 1\n\
+                         enabled = true\n\
+                         protocol = {proto_num}\n\
+                         ports = [\"{}\"]\n\
+                         stateful = true\n",
+                        p.port, p.port
+                    ));
+                    prio = prio.saturating_sub(1);
+                }
             }
         }
     }
@@ -778,10 +814,16 @@ mod tests {
 
     #[test]
     fn build_room_toml_enforces_default_deny_acl_for_host_and_member() {
-        use crate::models::{ControlPlaneMeshInfo, CoopRoom, RoomPortRule};
+        use crate::models::{parse_nodedeck_invite, ControlPlaneMeshInfo, CoopRoom, RoomPortRule};
         let mut room = CoopRoom {
             id: "rm-test01".into(),
+            room_type: "game".into(),
+            status: "active".into(),
+            expires_at: 0,
             room_code: "K7M9P2".into(),
+            invite_code: "K7M9P2".into(),
+            share_url: String::new(),
+            share_text: String::new(),
             name: "MC Room".into(),
             game_name: "Minecraft".into(),
             has_password: true,
@@ -789,12 +831,15 @@ mod tests {
             owner_username: "alice".into(),
             is_owner: true,
             is_host: true,
+            is_guest_viewer: false,
             my_role: "host".into(),
             my_virtual_ip: "10.100.1.1".into(),
             my_virtual_cidr: "10.100.1.1/24".into(),
             is_active_on_this_device: true,
             acl_revision: 1,
             max_members: 16,
+            host_sunshine_http_port: 47989,
+            collab_peer: None,
             host: None,
             exposed_ports: vec![
                 RoomPortRule { port: 25565, protocol: "tcp".into(), label: "MC".into(), connect_address: "10.100.1.1:25565".into() },
@@ -819,11 +864,33 @@ mod tests {
         assert!(!host_toml.contains("ports = [\"48025\"]"), "PeerFS port 48025 must NEVER be allowed!");
         assert!(host_toml.contains("rpc_portal = \"127.0.0.1:15889\""));
 
+        // Collab host mode opens ONLY Sunshine ports and still blocks SSH 22 & SMB 445
+        room.room_type = "collab".into();
+        let collab_host_toml = build_room_easytier_runtime_toml(&room, "mac", None, MeshRoutingMode::Latency);
+        assert!(collab_host_toml.contains("default_action = 2"));
+        assert!(collab_host_toml.contains("allow_collab_sunshine_tcp"));
+        assert!(collab_host_toml.contains("\"47989\", \"47984\", \"48010\""));
+        assert!(!collab_host_toml.contains("\"22\""));
+        assert!(!collab_host_toml.contains("\"445\""));
+
         room.is_host = false;
         room.my_role = "member".into();
         let member_toml = build_room_easytier_runtime_toml(&room, "bob-pc", None, MeshRoutingMode::Latency);
         assert!(member_toml.contains("default_action = 2"));
         assert!(member_toml.contains("allow_room_icmp"));
-        assert!(!member_toml.contains("ports = [\"25565\"]"), "Member must NOT open inbound game port!");
+        assert!(!member_toml.contains("allow_collab_sunshine_tcp"), "Collaborator must NOT open inbound ports!");
+
+        // Share text & deep link parser tests
+        let p1 = parse_nodedeck_invite("[nodedeck][alice][邀请你来协作][C-8K4M9P2X] https://example.com/nodedeck-api/collab/C-8K4M9P2X").unwrap();
+        assert_eq!(p1.kind, "collab");
+        assert_eq!(p1.code, "C-8K4M9P2X");
+        assert_eq!(p1.inviter, "alice");
+        assert_eq!(p1.server_url, "https://example.com/nodedeck-api");
+
+        let p2 = parse_nodedeck_invite("nodedeck://collab?code=C-ABCD1234&inviter=sunnypea&server=https%3A%2F%2Flockedflysher.duckdns.org%3A8443%2Fnodedeck-api").unwrap();
+        assert_eq!(p2.kind, "collab");
+        assert_eq!(p2.code, "C-ABCD1234");
+        assert_eq!(p2.inviter, "sunnypea");
+        assert_eq!(p2.server_url, "https://lockedflysher.duckdns.org:8443/nodedeck-api");
     }
 }

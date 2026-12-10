@@ -217,7 +217,134 @@ def main():
         st, _ = req(base, "GET", f"/api/v1/rooms/{room_id}", token=tok_b1)
         assert st == 403
 
-        print("ALL MULTI-USER DEVICE ISOLATION & CO-OP ROOM SECURITY TESTS PASSED (14/14).")
+        # 15. Accountless Guest joins a Co-op Game Room (NO Bearer token!) -> sees Host, Open Ports, Members
+        st, gj = req(base, "POST", "/api/v1/rooms/guest-join", {
+            "room_code": room_code,
+            "password": "mc-secret",
+            "guest_name": "无账号小明",
+            "device_id": "guest-xiaoming-01",
+            "device_name": "XiaoMing-PC",
+            "platform": "windows",
+        })
+        assert st == 200, f"Guest join failed: {st} {gj}"
+        gtok = gj["guest_token"]
+        assert gtok.startswith("ndg_")
+        assert gj["room"]["host"]["username"] == "alice"
+        assert gj["room"]["exposed_ports"][0]["port"] == 25565
+        assert any(m["is_guest"] and m["username"] == "无账号小明" for m in gj["room"]["members"])
+
+        # 16. Guest CANNOT create rooms, CANNOT access personal /api/v1/state!
+        st, _ = req(base, "POST", "/api/v1/rooms", {"name": "Illegal Guest Room"}, token=gtok)
+        assert st == 401, f"SECURITY BUG: Guest created a room! {st}"
+        st, _ = req(base, "GET", "/api/v1/state", token=gtok)
+        assert st == 401, f"SECURITY BUG: Guest accessed /api/v1/state! {st}"
+        # Guest CAN poll /api/v1/guest/room with X-NodeDeck-Guest-Token
+        r_g = urllib.request.Request(base + "/api/v1/guest/room", headers={"X-NodeDeck-Guest-Token": gtok})
+        with urllib.request.urlopen(r_g, timeout=5) as resp:
+            g_poll = json.loads(resp.read().decode())
+        assert g_poll["ok"] is True and g_poll["room"]["id"] == room_id
+
+        # 17. Host kicks Guest -> room secret rotates AND Guest token immediately invalidated (401)!
+        guest_mem = next(m for m in g_poll["room"]["members"] if m["is_guest"])
+        sec_before_kick = g_poll["room"]["mesh"]["network_secret"]
+        st, gk = req(base, "POST", f"/api/v1/rooms/{room_id}/kick", {"guest_id": guest_mem["guest_id"]}, tok_a1)
+        assert st == 200 and gk["secret_rotated"] is True
+        assert gk["room"]["mesh"]["network_secret"] != sec_before_kick
+        try:
+            urllib.request.urlopen(r_g, timeout=5)
+            raise AssertionError("Kicked guest token still worked!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        # 18. Cross-User Remote Collaboration: Initiator MUST have an account (unauthenticated -> 401)
+        st, _ = req(base, "POST", "/api/v1/collab/create", {"note": "Unauthorized"})
+        assert st == 401, "SECURITY BUG: Unauthenticated user created collab invite!"
+
+        # 19. Logged-in Alice creates Collab Invite -> exact [nodedeck][alice][邀请你来协作][C-...] share text & landing page
+        st, cc = req(base, "POST", "/api/v1/collab/create", {"note": "帮我看下报错", "sunshine_http_port": 47989}, tok_a1)
+        assert st == 201, f"Collab create failed: {st} {cc}"
+        cid = cc["room"]["id"]
+        ccode = cc["invite_code"]
+        assert ccode.startswith("C-")
+        assert f"[nodedeck][alice][邀请你来协作][{ccode}]" in cc["share_text"], f"Bad share_text: {cc['share_text']}"
+        assert cc["share_url"].endswith(f"/collab/{ccode}")
+
+        # Browser landing page GET /collab/<ccode> returns 200 HTML with nodedeck://collab?code=...
+        with urllib.request.urlopen(base + f"/collab/{ccode}", timeout=5) as resp:
+            landing_html = resp.read().decode("utf-8")
+            assert resp.status == 200
+        assert f"[nodedeck][alice][邀请你来协作][{ccode}]" in landing_html
+        assert f"nodedeck://collab?code={ccode}" in landing_html
+
+        # Public inspect endpoint does NOT leak mesh secret
+        st, insp = req(base, "GET", f"/api/v1/collab/inspect/{ccode}")
+        assert st == 200 and insp["inviter_username"] == "alice" and insp["status"] == "active"
+        assert "mesh" not in insp
+
+        # 20. Accountless Guest accepts collab invite -> single-use lock rejects 2nd acceptor (409)
+        collab_cert = "-----BEGIN CERTIFICATE-----\nGUEST_COLLAB_CERT\n-----END CERTIFICATE-----"
+        st, acc = req(base, "POST", "/api/v1/collab/accept", {
+            "invite_code": ccode,
+            "guest_name": "远程协助好友",
+            "device_id": "guest-helper-01",
+            "device_name": "Helper-Mac",
+            "platform": "macos",
+            "unique_id": "abcd1234ef567890",
+            "cert_pem": collab_cert,
+        })
+        assert st == 200, f"Guest collab accept failed: {st} {acc}"
+        c_gtok = acc["guest_token"]
+        assert c_gtok.startswith("ndc_")
+        assert acc["room"]["room_type"] == "collab"
+        assert acc["room"]["host"]["username"] == "alice"
+        assert acc["room"]["my_virtual_ip"] != acc["room"]["host"]["virtual_ip"]
+        # Second acceptor MUST get 409 Conflict (single-use!)
+        st, _ = req(base, "POST", "/api/v1/collab/accept", {
+            "invite_code": ccode,
+            "guest_name": "Intruder",
+            "unique_id": "9999888877776666",
+            "cert_pem": collab_cert,
+        })
+        assert st == 409, f"SECURITY BUG: Single-use collab invite accepted twice! {st}"
+
+        # 21. Initiator Alice's heartbeat receives active_room with ephemeral collab_peer cert
+        st, hb_a = req(base, "POST", "/api/v1/devices/heartbeat", {}, tok_a1)
+        assert st == 200 and hb_a["active_room"]["id"] == cid
+        assert hb_a["active_room"]["collab_peer"]["unique_id"] == "abcd1234ef567890"
+        assert "GUEST_COLLAB_CERT" in hb_a["active_room"]["collab_peer"]["cert_pem"]
+
+        # 22. Disconnect ends collab -> Guest token immediately 401, Alice active_room becomes None, invite cannot be reused (410)!
+        r_end = urllib.request.Request(
+            base + f"/api/v1/collab/{cid}/end",
+            data=b"{}", method="POST",
+            headers={"X-NodeDeck-Guest-Token": c_gtok, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(r_end, timeout=5) as resp:
+            end_res = json.loads(resp.read().decode())
+        assert end_res["ended"] is True and end_res["control_revoked"] is True
+
+        # Guest token dead (401)
+        r_g2 = urllib.request.Request(base + "/api/v1/guest/room", headers={"X-NodeDeck-Guest-Token": c_gtok})
+        try:
+            urllib.request.urlopen(r_g2, timeout=5)
+            raise AssertionError("Ended collab guest token still worked!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        # Alice active_room cleared -> Host daemon tears down collab tunnel & strips ephemeral cert from Sunshine!
+        st, hb_a2 = req(base, "POST", "/api/v1/devices/heartbeat", {}, tok_a1)
+        assert st == 200 and hb_a2["active_room"] is None
+
+        # Re-accepting ended invite returns 410 Gone
+        st, _ = req(base, "POST", "/api/v1/collab/accept", {
+            "invite_code": ccode,
+            "guest_name": "Retry",
+            "unique_id": "abcd1234ef567890",
+            "cert_pem": collab_cert,
+        })
+        assert st == 410, f"Ended collab invite should return 410, got {st}"
+
+        print("ALL MULTI-USER ISOLATION, GUEST CO-OP & EPHEMERAL COLLAB TESTS PASSED (22/22).")
     finally:
         srv.shutdown()
         TMP_DIR.cleanup()

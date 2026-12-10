@@ -16,6 +16,9 @@ struct NodeDeckiOSApp: App {
                         store.handleSceneDidBecomeActive()
                     }
                 }
+                .onOpenURL { url in
+                    store.handleIncomingDeepLink(url)
+                }
         }
     }
 }

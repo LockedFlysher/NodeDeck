@@ -89,10 +89,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        viewModel.handleIncomingDeepLink(intent.dataString)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ensureAlwaysOnMeshRunning()
+        viewModel.handleIncomingDeepLink(intent?.dataString)
 
         val uiPrefs = getSharedPreferences("nodedeck_ui_prefs", MODE_PRIVATE)
         setContent {
@@ -477,10 +483,14 @@ class MainActivity : ComponentActivity() {
                     ArchitectureGuideDialog(onDismiss = { showGuideDialog = false })
                 }
 
+                val pendingDeepLink by viewModel.pendingDeepLink.collectAsState()
                 if (showCoopRooms) {
                     CoopRoomsDialog(
                         accountSession = accountSession,
                         lang = lang,
+                        pendingDeepLink = pendingDeepLink,
+                        onConsumeDeepLink = { viewModel.consumePendingDeepLink() },
+                        getClientIdentity = { viewModel.getPublicIdentityForCollab() },
                         onDismiss = { viewModel.closeCoopRooms() }
                     )
                 }

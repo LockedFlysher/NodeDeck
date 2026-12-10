@@ -25,8 +25,8 @@ pub use models::*;
 pub use ssh::{parse_remote_metrics, parse_ssh_config, upsert_ssh_host, RemoteMetrics, SshHost};
 pub use stream_math::{recommended_bitrate_kbps, StreamRefreshRate, StreamResolutionPreset};
 pub use sunshine::{
-    parse_host_conf, parse_server_info_xml, resolve_state_file_path, sync_client_certs_to_state,
-    write_host_conf, HostConfPatch, SunshineServerInfo,
+    parse_host_conf, parse_server_info_xml, remove_client_cert_from_state, resolve_state_file_path,
+    sync_client_certs_to_state, write_host_conf, HostConfPatch, SunshineServerInfo,
 };
 pub use wol::{
     build_magic_packet, discover_local_mac_addresses, lookup_arp_mac_for_ips, normalize_mac_list,

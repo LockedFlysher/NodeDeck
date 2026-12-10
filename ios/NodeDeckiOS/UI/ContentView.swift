@@ -43,6 +43,9 @@ struct ContentView: View {
             StreamView(target: target) {
                 store.activeStream = nil
                 store.revokeEphemeralHostAuth(for: target.host)
+                let cb = store.activeCollabCloseHandler
+                store.activeCollabCloseHandler = nil
+                cb?()
             }
             .environmentObject(store)
         }
@@ -324,8 +327,10 @@ struct IOSCoopHostInfo: Codable, Equatable {
 }
 
 struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
-    var id: String { "\(userId):\(deviceId)" }
+    var id: String { isGuest ? "guest:\(guestId)" : "\(userId):\(deviceId)" }
     let userId: Int
+    let guestId: Int
+    let isGuest: Bool
     let username: String
     let deviceId: String
     let deviceName: String
@@ -339,6 +344,8 @@ struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
+        case guestId = "guest_id"
+        case isGuest = "is_guest"
         case username
         case deviceId = "device_id"
         case deviceName = "device_name"
@@ -350,41 +357,94 @@ struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
         case active
         case online
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userId = (try? c.decode(Int.self, forKey: .userId)) ?? 0
+        guestId = (try? c.decode(Int.self, forKey: .guestId)) ?? 0
+        isGuest = (try? c.decode(Bool.self, forKey: .isGuest)) ?? false
+        username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        deviceId = (try? c.decode(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
+        platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
+        virtualIp = (try? c.decode(String.self, forKey: .virtualIp)) ?? ""
+        role = (try? c.decode(String.self, forKey: .role)) ?? "member"
+        isOwner = (try? c.decode(Bool.self, forKey: .isOwner)) ?? false
+        isSelf = (try? c.decode(Bool.self, forKey: .isSelf)) ?? false
+        active = (try? c.decode(Bool.self, forKey: .active)) ?? false
+        online = (try? c.decode(Bool.self, forKey: .online)) ?? false
+    }
 }
 
 struct IOSCoopRoom: Codable, Equatable, Identifiable {
     let id: String
+    let roomType: String
+    let status: String
     let roomCode: String
     let name: String
     let gameName: String
     let hasPassword: Bool
+    let ownerUsername: String
     let isOwner: Bool
     let isHost: Bool
+    let isGuestViewer: Bool
     let myRole: String
     let myVirtualIp: String
     let isActiveOnThisDevice: Bool
     let aclRevision: Int
     let maxMembers: Int
+    let hostSunshineHttpPort: Int
     let host: IOSCoopHostInfo?
     let exposedPorts: [IOSCoopPortRule]
     let members: [IOSCoopMemberInfo]
 
+    var isCollab: Bool { roomType.lowercased() == "collab" }
+
     enum CodingKeys: String, CodingKey {
         case id
+        case roomType = "room_type"
+        case status
         case roomCode = "room_code"
         case name
         case gameName = "game_name"
         case hasPassword = "has_password"
+        case ownerUsername = "owner_username"
         case isOwner = "is_owner"
         case isHost = "is_host"
+        case isGuestViewer = "is_guest_viewer"
         case myRole = "my_role"
         case myVirtualIp = "my_virtual_ip"
         case isActiveOnThisDevice = "is_active_on_this_device"
         case aclRevision = "acl_revision"
         case maxMembers = "max_members"
+        case hostSunshineHttpPort = "host_sunshine_http_port"
         case host
         case exposedPorts = "exposed_ports"
         case members
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        roomType = (try? c.decode(String.self, forKey: .roomType)) ?? "game"
+        status = (try? c.decode(String.self, forKey: .status)) ?? "active"
+        roomCode = try c.decode(String.self, forKey: .roomCode)
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        gameName = (try? c.decode(String.self, forKey: .gameName)) ?? ""
+        hasPassword = (try? c.decode(Bool.self, forKey: .hasPassword)) ?? false
+        ownerUsername = (try? c.decode(String.self, forKey: .ownerUsername)) ?? ""
+        isOwner = (try? c.decode(Bool.self, forKey: .isOwner)) ?? false
+        isHost = (try? c.decode(Bool.self, forKey: .isHost)) ?? false
+        isGuestViewer = (try? c.decode(Bool.self, forKey: .isGuestViewer)) ?? false
+        myRole = (try? c.decode(String.self, forKey: .myRole)) ?? "member"
+        myVirtualIp = (try? c.decode(String.self, forKey: .myVirtualIp)) ?? ""
+        isActiveOnThisDevice = (try? c.decode(Bool.self, forKey: .isActiveOnThisDevice)) ?? false
+        aclRevision = (try? c.decode(Int.self, forKey: .aclRevision)) ?? 1
+        maxMembers = (try? c.decode(Int.self, forKey: .maxMembers)) ?? 16
+        hostSunshineHttpPort = (try? c.decode(Int.self, forKey: .hostSunshineHttpPort)) ?? 47989
+        host = try? c.decodeIfPresent(IOSCoopHostInfo.self, forKey: .host)
+        exposedPorts = (try? c.decode([IOSCoopPortRule].self, forKey: .exposedPorts)) ?? []
+        members = (try? c.decode([IOSCoopMemberInfo].self, forKey: .members)) ?? []
     }
 }
 
@@ -393,15 +453,80 @@ private struct IOSCoopRoomsListResp: Decodable {
 }
 private struct IOSCoopRoomSingleResp: Decodable {
     let room: IOSCoopRoom?
+    let guestToken: String?
     let error: String?
+    enum CodingKeys: String, CodingKey {
+        case room
+        case guestToken = "guest_token"
+        case error
+    }
+}
+private struct IOSCollabInspectResp: Decodable {
+    let inviteCode: String
+    let inviterUsername: String
+    let hostDeviceName: String
+    let hostPlatform: String
+    let status: String
+    enum CodingKeys: String, CodingKey {
+        case inviteCode = "invite_code"
+        case inviterUsername = "inviter_username"
+        case hostDeviceName = "host_device_name"
+        case hostPlatform = "host_platform"
+        case status
+    }
+}
+
+private func parseIOSInvite(_ raw: String) -> (kind: String, code: String, server: String)? {
+    let defaultSrv = "https://lockedflysher.duckdns.org:8443/nodedeck-api"
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    if s.lowercased().hasPrefix("nodedeck://"), let comps = URLComponents(string: s) {
+        let kind = (comps.host?.lowercased() == "collab") ? "collab" : "room"
+        let code = (comps.queryItems?.first(where: { $0.name == "code" })?.value ?? "").uppercased()
+        let srv = comps.queryItems?.first(where: { $0.name == "server" })?.value ?? defaultSrv
+        if !code.isEmpty { return (kind, code, srv.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) }
+    }
+    var code = ""
+    var kind = "room"
+    var srv = defaultSrv
+    if let rx = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]") {
+        let ns = s as NSString
+        let parts = rx.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+        if parts.count >= 4, parts[0].caseInsensitiveCompare("nodedeck") == .orderedSame {
+            code = parts[3].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if parts[2].contains("协作") || code.hasPrefix("C-") { kind = "collab" }
+        }
+    }
+    for tok in s.components(separatedBy: .whitespacesAndNewlines) {
+        let clean = tok.trimmingCharacters(in: CharacterSet(charactersIn: "()[]<>\"'"))
+        if let r = clean.range(of: "/collab/") {
+            srv = String(clean[..<r.lowerBound])
+            if code.isEmpty { code = String(clean[r.upperBound...]).components(separatedBy: CharacterSet(charactersIn: "?#/")).first?.uppercased() ?? "" }
+            kind = "collab"
+            break
+        } else if let r = clean.range(of: "/room/") {
+            srv = String(clean[..<r.lowerBound])
+            if code.isEmpty { code = String(clean[r.upperBound...]).components(separatedBy: CharacterSet(charactersIn: "?#/")).first?.uppercased() ?? "" }
+            kind = "room"
+            break
+        }
+    }
+    if code.isEmpty {
+        code = s.uppercased()
+        if code.hasPrefix("C-") { kind = "collab" }
+    }
+    return code.count >= 4 ? (kind, code, srv) : nil
 }
 
 struct IOSCoopRoomsSheet: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var mode = 0
+    @State private var mode = 0 // 0=rooms, 1=collab, 2=create, 3=join
     @State private var rooms: [IOSCoopRoom] = []
+    @State private var guestRoom: IOSCoopRoom? = nil
+    @State private var guestToken: String = UserDefaults.standard.string(forKey: "nodedeck.ios.guestToken") ?? ""
+    @State private var guestServerUrl: String = UserDefaults.standard.string(forKey: "nodedeck.ios.guestServerUrl") ?? "https://lockedflysher.duckdns.org:8443/nodedeck-api"
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var infoMsg: String?
@@ -413,6 +538,12 @@ struct IOSCoopRoomsSheet: View {
 
     @State private var joinCode = ""
     @State private var joinPassword = ""
+    @State private var joinGuestName = "访客"
+
+    @State private var collabInput = ""
+    @State private var collabGuestName = "协作者"
+    @State private var collabInspect: IOSCollabInspectResp? = nil
+    @State private var collabServerUrl = "https://lockedflysher.duckdns.org:8443/nodedeck-api"
 
     @State private var newPortText = ""
     @State private var newPortProto = "tcp"
@@ -427,37 +558,57 @@ struct IOSCoopRoomsSheet: View {
         ("Custom", "25565/tcp/Game"),
     ]
 
+    private var visibleGameRooms: [IOSCoopRoom] {
+        var list = rooms.filter { !$0.isCollab }
+        if let g = guestRoom, !g.isCollab, !list.contains(where: { $0.id == g.id }) { list.append(g) }
+        return list
+    }
+
+    private var activeCollabRoom: IOSCoopRoom? {
+        if let r = rooms.first(where: { $0.isCollab && $0.status != "ended" }) { return r }
+        if let g = guestRoom, g.isCollab, g.status != "ended" { return g }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                if !store.account.isLoggedIn {
-                    Section {
-                        Text(L("Please sign in to your NodeDeck account first to create or join cross-user Co-op Rooms.", "请先登录你的 NodeDeck 独立账号后再创建或加入跨用户联机房间。"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                Section {
+                    Picker("", selection: $mode) {
+                        Text(L("Rooms (\(visibleGameRooms.count))", "房间 (\(visibleGameRooms.count))")).tag(0)
+                        Text(L("Collab", "协作")).tag(1)
+                        Text(L("Create", "创建")).tag(2)
+                        Text(L("Join", "加入")).tag(3)
                     }
-                } else {
-                    Section {
-                        Picker("", selection: $mode) {
-                            Text(L("Rooms (\(rooms.count))", "我的房间 (\(rooms.count))")).tag(0)
-                            Text(L("Create", "创建房间")).tag(1)
-                            Text(L("Join", "房间码加入")).tag(2)
-                        }
-                        .pickerStyle(.segmented)
+                    .pickerStyle(.segmented)
 
-                        Text(L("🔒 Isolated 10.100.x.0/24 room mesh with EasyTier ACL default-deny: only Host's declared game ports are open; SSH/SMB/RDP/Remote Desktop are blocked.", "🔒 安全隔离：独立 10.100.x.0/24 房间网段 + EasyTier ACL 默认拒绝入站，仅放行房主声明的游戏端口，SSH/SMB/远控全部阻断；踢人自动轮换密钥。"))
+                    if !store.account.isLoggedIn {
+                        Text(L("👋 Guest mode ready: Join game rooms or accept collab invites without an account! Sign in to host.", "👋 访客模式可用：无需账号即可凭房间码加入游戏房间，或打开协作链接发起临时远控！创建房间需先登录。"))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.orange)
                     }
 
-                    if let err = errorMsg {
-                        Section { Text(err).font(.caption).foregroundStyle(.red) }
-                    }
-                    if let info = infoMsg {
-                        Section { Text(info).font(.caption).foregroundStyle(.green) }
-                    }
+                    Text(L("🔒 Isolated 10.100.x.0/24 mesh + EasyTier ACL default-deny. Collaboration invites are single-use and control is permanently revoked on disconnect.", "🔒 安全隔离：独立 10.100.x.0/24 临时网段 + EasyTier ACL 默认拒绝入站；协作邀请单次生效，断开后自动销毁并失去控制权。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
-                    if mode == 1 {
+                if let err = errorMsg {
+                    Section { Text(err).font(.caption).foregroundStyle(.red) }
+                }
+                if let info = infoMsg {
+                    Section { Text(info).font(.caption).foregroundStyle(.green) }
+                }
+
+                if mode == 1 {
+                    collabSections
+                } else if mode == 2 {
+                    if !store.account.isLoggedIn {
+                        Section {
+                            Text(L("Creating a room requires signing in to a NodeDeck account.", "创建跨用户联机房间需先登录 NodeDeck 账号（好友可免账号加入）。"))
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    } else {
                         Section(L("Create Co-op Room (Host)", "创建联机房间（成为房主）")) {
                             TextField(L("Room Name (e.g. MC Co-op)", "房间名称（如：MC 开黑）"), text: $createName)
                             Picker(L("Game Preset", "游戏预设"), selection: $createGame) {
@@ -475,32 +626,35 @@ struct IOSCoopRoomsSheet: View {
                             }
                             .disabled(createName.trimmingCharacters(in: .whitespaces).isEmpty || isLoading)
                         }
-                    } else if mode == 2 {
-                        Section(L("Join by Room Code", "输入 6 位房间码加入")) {
-                            TextField(L("Room Code (e.g. K7M9P2)", "6 位房间码（如 K7M9P2）"), text: $joinCode)
-                                .font(.system(.body, design: .monospaced))
-                                .textInputAutocapitalization(.characters)
-                                .autocorrectionDisabled()
-                            SecureField(L("Password (if required)", "入房密码（如有）"), text: $joinPassword)
-                            Button(L("Join Room", "加入房间")) {
-                                Task { await doJoin() }
-                            }
-                            .disabled(joinCode.trimmingCharacters(in: .whitespaces).isEmpty || isLoading)
+                    }
+                } else if mode == 3 {
+                    Section(L(store.account.isLoggedIn ? "Join by Room Code" : "Join as Guest (No Account)", store.account.isLoggedIn ? "输入 6 位房间码加入" : "访客免账号加入联机房间")) {
+                        TextField(L("Room Code or Link", "6 位房间码或房间链接"), text: $joinCode)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        if !store.account.isLoggedIn {
+                            TextField(L("Your Nickname", "你的显示昵称"), text: $joinGuestName)
                         }
-                    } else if rooms.isEmpty {
-                        Section {
-                            Text(L("No co-op rooms yet. Create one or join with a friend's room code.", "暂无联机房间，可点击上方「创建房间」或「房间码加入」。"))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                        SecureField(L("Password (if required)", "入房密码（如有）"), text: $joinPassword)
+                        Button(L(store.account.isLoggedIn ? "Join Room" : "Join as Guest", store.account.isLoggedIn ? "加入房间" : "免账号加入房间")) {
+                            Task { await doJoin() }
                         }
-                    } else {
-                        ForEach(rooms) { rm in
-                            roomSection(rm)
-                        }
+                        .disabled(joinCode.trimmingCharacters(in: .whitespaces).isEmpty || isLoading)
+                    }
+                } else if visibleGameRooms.isEmpty {
+                    Section {
+                        Text(L("No co-op rooms yet. Join with a friend's room code or switch to Collab.", "暂无联机房间，可点击上方「加入」免账号进入好友房间，或切到「协作」接受临时远程协助。"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(visibleGameRooms) { rm in
+                        roomSection(rm)
                     }
                 }
             }
-            .navigationTitle(L("Co-op Rooms", "跨用户联机房间"))
+            .navigationTitle(L("Co-op & Collab", "联机房间 & 协作"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -510,7 +664,71 @@ struct IOSCoopRoomsSheet: View {
                     Button(L("Done", "完成")) { dismiss() }
                 }
             }
-            .task { await refresh() }
+            .task {
+                consumeDeepLinkIfNeeded()
+                await refresh()
+            }
+            .onChange(of: store.pendingDeepLinkURL) { _, _ in
+                consumeDeepLinkIfNeeded()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var collabSections: some View {
+        if let active = activeCollabRoom {
+            Section(L("Active Collaboration Session", "进行中的临时远程协作")) {
+                Text("🤝 \(active.name.isEmpty ? active.roomCode : active.name) (\(active.roomCode))")
+                    .font(.headline)
+                Text(L("Inviter: \(active.ownerUsername) · Host IP: \(active.host?.virtualIp ?? "10.100.x.1")", "发起人：\(active.ownerUsername) · 临时地址：\(active.host?.virtualIp ?? "10.100.x.1")"))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Button(L("Disconnect & Revoke Control", "🛑 立即断开并放弃控制权"), role: .destructive) {
+                    Task { await doEndCollab(active.id) }
+                }
+            }
+        }
+        Section(L("Accept Collab Invite (No Account Needed)", "接受远程协作邀请（无需账号）")) {
+            TextField("[nodedeck][用户名][邀请你来协作][C-XXXXXXXX]", text: $collabInput)
+                .font(.system(.caption, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !store.account.isLoggedIn {
+                TextField(L("Your Display Name", "你的显示昵称"), text: $collabGuestName)
+            }
+            Button(L("Inspect Invite", "解析邀请信息")) {
+                Task { await doInspectCollab() }
+            }
+            .disabled(collabInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+
+            if let info = collabInspect {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("📨 \(L("Inviter", "发起人")): \(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))")
+                        .font(.subheadline.weight(.semibold))
+                    Text("\(L("Code", "邀请码")): \(info.inviteCode) · \(info.status)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Button(L("Accept Collaboration", "🚀 接受协作并建立临时组网")) {
+                    Task { await doAcceptCollab(info) }
+                }
+                .disabled(isLoading)
+            }
+        }
+    }
+
+    private func consumeDeepLinkIfNeeded() {
+        guard let raw = store.pendingDeepLinkURL else { return }
+        store.pendingDeepLinkURL = nil
+        guard let parsed = parseIOSInvite(raw) else { return }
+        if parsed.kind == "collab" {
+            mode = 1
+            collabInput = raw
+            collabServerUrl = parsed.server
+            Task { await doInspectCollab() }
+        } else {
+            mode = 3
+            joinCode = parsed.code
         }
     }
 
@@ -597,6 +815,7 @@ struct IOSCoopRoomsSheet: View {
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 4) {
                             Text(m.username).font(.subheadline.weight(.medium))
+                            if m.isGuest { Text(L("(Guest)", "(访客)")).font(.caption2).foregroundStyle(.orange) }
                             if m.role == "host" { Text("👑").font(.caption) }
                             if m.isSelf { Text(L("(You)", "(本机)")).font(.caption2).foregroundStyle(.secondary) }
                         }
@@ -605,7 +824,7 @@ struct IOSCoopRoomsSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if canManage && m.role != "host" {
+                    if canManage && m.role != "host" && !m.isGuest {
                         Button(L("Host", "设房主")) { Task { await transferHost(rm.id, m: m) } }
                             .buttonStyle(.bordered).controlSize(.mini)
                     }
@@ -617,58 +836,110 @@ struct IOSCoopRoomsSheet: View {
             }
 
             HStack {
-                Button(rm.isActiveOnThisDevice ? L("Disconnect Room", "断开房间") : L("Activate Room", "接入房间")) {
-                    Task { await callSimple(path: "/api/v1/rooms/\(rm.id)/\(rm.isActiveOnThisDevice ? "deactivate" : "activate")", method: "POST") }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(rm.isActiveOnThisDevice ? .secondary : .green)
-                .controlSize(.small)
-
-                Spacer()
-
-                Button(L("Leave", "退出"), role: .destructive) {
-                    Task { await callSimple(path: "/api/v1/rooms/\(rm.id)/leave", method: "POST") }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if rm.isOwner {
-                    Button(L("Delete", "解散"), role: .destructive) {
-                        Task { await callSimple(path: "/api/v1/rooms/\(rm.id)", method: "DELETE") }
+                if rm.isGuestViewer {
+                    Button(L("Leave Room", "断开并退出"), role: .destructive) {
+                        Task { await doGuestLeave() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                } else {
+                    Button(rm.isActiveOnThisDevice ? L("Disconnect Room", "断开房间") : L("Activate Room", "接入房间")) {
+                        Task { await callSimple(path: "/api/v1/rooms/\(rm.id)/\(rm.isActiveOnThisDevice ? "deactivate" : "activate")", method: "POST") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(rm.isActiveOnThisDevice ? .secondary : .green)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button(L("Leave", "退出"), role: .destructive) {
+                        Task { await callSimple(path: "/api/v1/rooms/\(rm.id)/leave", method: "POST") }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if rm.isOwner {
+                        Button(L("Delete", "解散"), role: .destructive) {
+                            Task { await callSimple(path: "/api/v1/rooms/\(rm.id)", method: "DELETE") }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
         }
     }
 
-    private func apiReq(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> Data {
-        let base = store.account.serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    private func apiReq(
+        _ method: String,
+        _ path: String,
+        body: [String: Any]? = nil,
+        serverOverride: String? = nil,
+        useBearer: Bool = true,
+        guestTok: String? = nil
+    ) async throws -> Data {
+        let baseRaw = serverOverride ?? (store.account.serverUrl.isEmpty ? "https://lockedflysher.duckdns.org:8443/nodedeck-api" : store.account.serverUrl)
+        let base = baseRaw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: base + path) else { throw URLError(.badURL) }
         var r = URLRequest(url: url)
         r.httpMethod = method
         r.timeoutInterval = 15
-        r.setValue("Bearer \(store.account.token)", forHTTPHeaderField: "Authorization")
+        if useBearer && !store.account.token.isEmpty {
+            r.setValue("Bearer \(store.account.token)", forHTTPHeaderField: "Authorization")
+        }
+        if let gt = guestTok, !gt.isEmpty {
+            r.setValue(gt, forHTTPHeaderField: "X-NodeDeck-Guest-Token")
+        }
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body { r.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let (data, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if !(200..<300).contains(code) {
             let msg = (try? JSONDecoder().decode(IOSCoopRoomSingleResp.self, from: data).error) ?? "HTTP \(code)"
-            throw NSError(domain: "CoopRoom", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+            throw NSError(domain: "CoopRoom", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code): \(msg)"])
         }
         return data
     }
 
+    private func saveGuestToken(_ tok: String, server: String) {
+        guestToken = tok
+        guestServerUrl = server
+        UserDefaults.standard.set(tok, forKey: "nodedeck.ios.guestToken")
+        UserDefaults.standard.set(server, forKey: "nodedeck.ios.guestServerUrl")
+    }
+
+    private func clearGuestToken() {
+        guestToken = ""
+        guestRoom = nil
+        UserDefaults.standard.removeObject(forKey: "nodedeck.ios.guestToken")
+    }
+
     private func refresh() async {
-        guard store.account.isLoggedIn else { return }
         isLoading = true; defer { isLoading = false }
-        do {
-            let data = try await apiReq("GET", "/api/v1/rooms")
-            rooms = (try JSONDecoder().decode(IOSCoopRoomsListResp.self, from: data)).rooms ?? []
-            errorMsg = nil
-        } catch { errorMsg = error.localizedDescription }
+        if !guestToken.isEmpty {
+            do {
+                let data = try await apiReq("GET", "/api/v1/guest/room", serverOverride: guestServerUrl, useBearer: false, guestTok: guestToken)
+                let env = try JSONDecoder().decode(IOSCoopRoomSingleResp.self, from: data)
+                if let rm = env.room, rm.status != "ended" {
+                    guestRoom = rm
+                } else {
+                    clearGuestToken()
+                }
+            } catch {
+                if error.localizedDescription.contains("401") || error.localizedDescription.contains("404") || error.localizedDescription.contains("410") {
+                    clearGuestToken()
+                }
+            }
+        }
+        if store.account.isLoggedIn {
+            do {
+                let data = try await apiReq("GET", "/api/v1/rooms")
+                rooms = (try JSONDecoder().decode(IOSCoopRoomsListResp.self, from: data)).rooms ?? []
+                errorMsg = nil
+            } catch { errorMsg = error.localizedDescription }
+        } else {
+            rooms = []
+        }
     }
 
     private func parsePorts(_ raw: String) -> [[String: Any]] {
@@ -697,16 +968,96 @@ struct IOSCoopRoomsSheet: View {
 
     private func doJoin() async {
         isLoading = true; defer { isLoading = false }
+        let parsed = parseIOSInvite(joinCode)
+        let code = parsed?.code ?? joinCode.trimmingCharacters(in: .whitespaces).uppercased()
         do {
-            _ = try await apiReq("POST", "/api/v1/rooms/join", body: [
-                "room_code": joinCode.trimmingCharacters(in: .whitespaces).uppercased(),
-                "password": joinPassword,
-                "activate": true,
-            ])
+            if store.account.isLoggedIn {
+                _ = try await apiReq("POST", "/api/v1/rooms/join", body: [
+                    "room_code": code,
+                    "password": joinPassword,
+                    "activate": true,
+                ])
+            } else {
+                let srv = parsed?.server ?? guestServerUrl
+                let data = try await apiReq("POST", "/api/v1/rooms/guest-join", body: [
+                    "room_code": code,
+                    "password": joinPassword,
+                    "guest_name": joinGuestName.trimmingCharacters(in: .whitespaces).isEmpty ? "访客" : joinGuestName,
+                    "device_id": "guest-ios-\(UUID().uuidString.prefix(8))",
+                    "device_name": UIDevice.current.name,
+                    "platform": "ios",
+                ], serverOverride: srv, useBearer: false)
+                let env = try JSONDecoder().decode(IOSCoopRoomSingleResp.self, from: data)
+                if let tok = env.guestToken, !tok.isEmpty {
+                    saveGuestToken(tok, server: srv)
+                }
+            }
             joinCode = ""; joinPassword = ""; mode = 0
             infoMsg = L("Joined room!", "已加入联机房间！")
             await refresh()
         } catch { errorMsg = error.localizedDescription }
+    }
+
+    private func doGuestLeave() async {
+        if !guestToken.isEmpty {
+            _ = try? await apiReq("POST", "/api/v1/guest/room/leave", body: [:], serverOverride: guestServerUrl, useBearer: false, guestTok: guestToken)
+        }
+        clearGuestToken()
+        infoMsg = L("Left room.", "已退出联机房间")
+        await refresh()
+    }
+
+    private func doInspectCollab() async {
+        guard let parsed = parseIOSInvite(collabInput) else {
+            errorMsg = L("Invalid invite link or code", "无法解析邀请链接或邀请码")
+            return
+        }
+        isLoading = true; defer { isLoading = false }
+        do {
+            let data = try await apiReq("GET", "/api/v1/collab/inspect/\(parsed.code)", serverOverride: parsed.server, useBearer: false)
+            collabInspect = try JSONDecoder().decode(IOSCollabInspectResp.self, from: data)
+            collabServerUrl = parsed.server
+            errorMsg = nil
+        } catch {
+            collabInspect = nil
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func doAcceptCollab(_ info: IOSCollabInspectResp) async {
+        isLoading = true; defer { isLoading = false }
+        do {
+            let (certPEM, uniqueId) = try SunshineClient.shared.getClientIdentitySummary()
+            let data = try await apiReq("POST", "/api/v1/collab/accept", body: [
+                "invite_code": info.inviteCode,
+                "guest_name": collabGuestName.trimmingCharacters(in: .whitespaces).isEmpty ? "协作者" : collabGuestName,
+                "device_id": "collab-ios-\(uniqueId.prefix(8))",
+                "device_name": UIDevice.current.name,
+                "platform": "ios",
+                "unique_id": uniqueId,
+                "cert_pem": certPEM,
+            ], serverOverride: collabServerUrl, useBearer: store.account.isLoggedIn)
+            let env = try JSONDecoder().decode(IOSCoopRoomSingleResp.self, from: data)
+            if let tok = env.guestToken, !tok.isEmpty {
+                saveGuestToken(tok, server: collabServerUrl)
+            }
+            collabInspect = nil
+            collabInput = ""
+            infoMsg = L("Temporary collaboration accepted! Disconnect anytime to revoke control.", "临时远程协作已接入！断开后控制权将自动销毁。")
+            await refresh()
+        } catch { errorMsg = error.localizedDescription }
+    }
+
+    private func doEndCollab(_ roomId: String) async {
+        if !guestToken.isEmpty {
+            _ = try? await apiReq("POST", "/api/v1/collab/\(roomId)/end", body: [:], serverOverride: guestServerUrl, useBearer: false, guestTok: guestToken)
+            clearGuestToken()
+        }
+        if store.account.isLoggedIn {
+            _ = try? await apiReq("POST", "/api/v1/collab/\(roomId)/end", body: [:])
+        }
+        infoMsg = L("Collaboration ended & control revoked.", "已断开临时协作并销毁控制权限！")
+        await refresh()
     }
 
     private func addPort(_ rm: IOSCoopRoom) async {
@@ -740,7 +1091,9 @@ struct IOSCoopRoomsSheet: View {
 
     private func kick(_ roomId: String, m: IOSCoopMemberInfo) async {
         do {
-            _ = try await apiReq("POST", "/api/v1/rooms/\(roomId)/kick", body: ["user_id": m.userId, "device_id": m.deviceId])
+            var payload: [String: Any] = ["user_id": m.userId, "device_id": m.deviceId]
+            if m.guestId > 0 { payload["guest_id"] = m.guestId }
+            _ = try await apiReq("POST", "/api/v1/rooms/\(roomId)/kick", body: payload)
             infoMsg = L("Removed \(m.username) & rotated key", "已踢出 \(m.username) 并轮换房间密钥")
             await refresh()
         } catch { errorMsg = error.localizedDescription }

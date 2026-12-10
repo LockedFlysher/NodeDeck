@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html as html_lib
 import ipaddress
 import json
 import os
@@ -19,16 +20,18 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.2.0"
+VERSION = "3.0.0"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
 SEED_URI = os.environ.get("NODEDECK_SEED_URI", "tcp://127.0.0.1:11010").strip()
+PUBLIC_BASE_URL = os.environ.get("NODEDECK_PUBLIC_BASE_URL", "https://lockedflysher.duckdns.org:8443/nodedeck-api").rstrip("/")
 LISTEN_PORT = int(os.environ.get("NODEDECK_MESH_LISTEN_PORT", "28443"))
 ROOM_LISTEN_PORT = int(os.environ.get("NODEDECK_ROOM_LISTEN_PORT", "28444"))
 BIND_HOST = os.environ.get("NODEDECK_BIND_HOST", "127.0.0.1")
@@ -36,6 +39,8 @@ BIND_PORT = int(os.environ.get("NODEDECK_PORT", "18443"))
 DEFAULT_SUBNET = os.environ.get("NODEDECK_DEFAULT_SUBNET", "10.99.0.0/24")
 DEVICE_ONLINE_TTL_SEC = int(os.environ.get("NODEDECK_DEVICE_TTL_SEC", "120"))
 SESSION_TTL_SEC = int(os.environ.get("NODEDECK_SESSION_TTL_SEC", str(90 * 86400)))
+GUEST_SESSION_TTL_SEC = int(os.environ.get("NODEDECK_GUEST_TTL_SEC", str(12 * 3600)))
+COLLAB_DEFAULT_TTL_SEC = int(os.environ.get("NODEDECK_COLLAB_TTL_SEC", "1800"))
 AUTH_RATE_WINDOW_SEC = int(os.environ.get("NODEDECK_AUTH_RATE_WINDOW_SEC", "300"))
 AUTH_RATE_MAX_FAILURES = int(os.environ.get("NODEDECK_AUTH_RATE_MAX_FAILURES", "20"))
 
@@ -206,12 +211,43 @@ def init_db() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_room_members_device
                     ON room_members(user_id, device_id, active);
+
+                CREATE TABLE IF NOT EXISTS room_guests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    guest_token TEXT NOT NULL UNIQUE,
+                    guest_name TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    virtual_ip TEXT NOT NULL,
+                    client_unique_id TEXT NOT NULL DEFAULT '',
+                    client_cert_pem TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    last_seen INTEGER NOT NULL,
+                    joined_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    UNIQUE(room_id, virtual_ip)
+                );
+                CREATE INDEX IF NOT EXISTS idx_room_guests_room
+                    ON room_guests(room_id, active);
                 """
             )
-            # Safe idempotent migration for existing databases lacking mac_addresses
+            # Safe idempotent migrations for existing databases
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
             if "mac_addresses" not in cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN mac_addresses TEXT NOT NULL DEFAULT '[]'")
+            rcols = {r["name"] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
+            if "room_type" not in rcols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN room_type TEXT NOT NULL DEFAULT 'game'")
+            if "status" not in rcols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "expires_at" not in rcols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0")
+            if "collab_peer_json" not in rcols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN collab_peer_json TEXT NOT NULL DEFAULT '{}'")
+            if "host_sunshine_http_port" not in rcols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN host_sunshine_http_port INTEGER NOT NULL DEFAULT 47989")
             conn.commit()
         finally:
             conn.close()
@@ -481,13 +517,24 @@ def build_state_payload(
     return payload
 
 
-def generate_room_code(conn: sqlite3.Connection) -> str:
+def generate_room_code(conn: sqlite3.Connection, prefix: str = "", length: int = 6) -> str:
     for _ in range(64):
-        code = "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(6))
+        code = prefix + "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(length))
         exists = conn.execute("SELECT 1 FROM rooms WHERE room_code = ?", (code,)).fetchone()
         if exists is None:
             return code
-    return secrets.token_hex(4).upper()
+    return prefix + secrets.token_hex(4).upper()
+
+
+def build_share_metadata(room_type: str, owner_username: str, room_code: str, base_url: str | None = None) -> tuple[str, str]:
+    base = (base_url or PUBLIC_BASE_URL).rstrip("/")
+    if room_type == "collab":
+        share_url = f"{base}/collab/{room_code}"
+        share_text = f"[nodedeck][{owner_username}][邀请你来协作][{room_code}] {share_url}"
+    else:
+        share_url = f"{base}/room/{room_code}"
+        share_text = f"[nodedeck][{owner_username}][邀请你联机][{room_code}] {share_url}"
+    return share_url, share_text
 
 
 def allocate_room_subnet(conn: sqlite3.Connection) -> str:
@@ -497,7 +544,6 @@ def allocate_room_subnet(conn: sqlite3.Connection) -> str:
         cand = f"10.100.{bucket}.0/24"
         if cand not in used:
             return cand
-    # Fallback to 10.101.x.0/24 if more than 250 active rooms exist
     for bucket in range(1, 251):
         cand = f"10.101.{bucket}.0/24"
         if cand not in used:
@@ -512,8 +558,9 @@ def allocate_room_virtual_ip(
     prefer_first: bool = False,
 ) -> str:
     net = ipaddress.IPv4Network(subnet_cidr, strict=False)
-    rows = conn.execute("SELECT virtual_ip FROM room_members WHERE room_id = ?", (room_id,)).fetchall()
-    used = {r["virtual_ip"].split("/")[0] for r in rows}
+    rows_m = conn.execute("SELECT virtual_ip FROM room_members WHERE room_id = ?", (room_id,)).fetchall()
+    rows_g = conn.execute("SELECT virtual_ip FROM room_guests WHERE room_id = ?", (room_id,)).fetchall()
+    used = {r["virtual_ip"].split("/")[0] for r in rows_m} | {r["virtual_ip"].split("/")[0] for r in rows_g}
     reserved_last = str(net.broadcast_address - 1) if net.num_addresses >= 16 else ""
     hosts = [str(h) for h in net.hosts() if str(h) != reserved_last]
     if prefer_first and hosts and hosts[0] not in used:
@@ -562,15 +609,22 @@ def normalize_exposed_ports(raw: Any, game_name: str = "") -> list[dict[str, Any
 def format_room_payload(
     conn: sqlite3.Connection,
     room: sqlite3.Row,
-    viewer_user_id: int,
+    viewer_user_id: int | None,
     viewer_device_id: str,
     now: int | None = None,
+    viewer_guest_token: str | None = None,
 ) -> dict[str, Any]:
     now = now or int(time.time())
     net = ipaddress.IPv4Network(room["mesh_subnet"], strict=False)
     prefix_len = net.prefixlen
     owner_row = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
     owner_username = owner_row["username"] if owner_row else ""
+    room_type = room["room_type"] or "game"
+    room_status = room["status"] or "active"
+    expires_at = int(room["expires_at"] or 0)
+    if room_status == "active" and expires_at > 0 and now >= expires_at:
+        room_status = "expired"
+    host_sunshine_http_port = int(room["host_sunshine_http_port"] or 47989)
 
     mem_rows = conn.execute(
         """
@@ -586,6 +640,15 @@ def format_room_payload(
         (room["id"], room["host_user_id"], room["host_device_id"]),
     ).fetchall()
 
+    guest_rows = conn.execute(
+        """
+        SELECT * FROM room_guests
+        WHERE room_id = ? AND (expires_at = 0 OR expires_at > ?)
+        ORDER BY joined_at ASC, id ASC
+        """,
+        (room["id"], now),
+    ).fetchall()
+
     members: list[dict[str, Any]] = []
     host_info: dict[str, Any] | None = None
     my_vip = ""
@@ -594,12 +657,19 @@ def format_room_payload(
 
     for r in mem_rows:
         is_host = (int(r["user_id"]) == int(room["host_user_id"]) and r["device_id"] == room["host_device_id"])
-        is_self = (int(r["user_id"]) == viewer_user_id and r["device_id"] == viewer_device_id)
+        is_self = (
+            viewer_guest_token is None
+            and viewer_user_id is not None
+            and int(r["user_id"]) == viewer_user_id
+            and r["device_id"] == viewer_device_id
+        )
         last_seen = max(int(r["last_seen"] or 0), int(r["dev_last_seen"] or 0))
         online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
         active = bool(r["active"])
         entry = {
             "user_id": int(r["user_id"]),
+            "guest_id": 0,
+            "is_guest": False,
             "username": r["username"],
             "device_id": r["device_id"],
             "device_name": r["device_name"],
@@ -623,10 +693,40 @@ def format_room_payload(
                 "virtual_ip": r["virtual_ip"],
                 "online": online,
                 "active": active,
+                "sunshine_http_port": host_sunshine_http_port,
             }
         if is_self:
             my_vip = r["virtual_ip"]
             my_role = "host" if is_host else "member"
+            is_active_self = active
+
+    for g in guest_rows:
+        is_self_g = (
+            viewer_guest_token is not None
+            and hmac.compare_digest(g["guest_token"], viewer_guest_token)
+        )
+        last_seen = int(g["last_seen"] or 0)
+        online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
+        active = bool(g["active"])
+        members.append({
+            "user_id": 0,
+            "guest_id": int(g["id"]),
+            "is_guest": True,
+            "username": g["guest_name"],
+            "device_id": g["device_id"],
+            "device_name": g["device_name"],
+            "platform": g["platform"],
+            "virtual_ip": g["virtual_ip"],
+            "role": "member",
+            "is_owner": False,
+            "is_self": is_self_g,
+            "active": active,
+            "online": online,
+            "last_seen": last_seen,
+        })
+        if is_self_g:
+            my_vip = g["virtual_ip"]
+            my_role = "member"
             is_active_self = active
 
     host_ip = host_info["virtual_ip"] if host_info else ""
@@ -643,25 +743,41 @@ def format_room_payload(
             "connect_address": f"{host_ip}:{port_num}" if host_ip and port_num > 0 else "",
         })
 
+    viewer_is_host = (
+        viewer_guest_token is None
+        and viewer_user_id is not None
+        and int(room["host_user_id"]) == viewer_user_id
+        and room["host_device_id"] == viewer_device_id
+    )
+    share_url, share_text = build_share_metadata(room_type, owner_username, room["room_code"])
+    collab_peer_raw = json.loads(room["collab_peer_json"] or "{}")
+    collab_peer = collab_peer_raw if (viewer_is_host and collab_peer_raw.get("cert_pem")) else None
+
     return {
         "id": room["id"],
+        "room_type": room_type,
+        "status": room_status,
+        "expires_at": expires_at,
         "room_code": room["room_code"],
+        "invite_code": room["room_code"],
+        "share_url": share_url,
+        "share_text": share_text,
         "name": room["name"],
         "game_name": room["game_name"],
         "has_password": bool(room["password_hash"]),
         "owner_user_id": int(room["owner_user_id"]),
         "owner_username": owner_username,
-        "is_owner": int(room["owner_user_id"]) == viewer_user_id,
-        "is_host": (
-            int(room["host_user_id"]) == viewer_user_id
-            and room["host_device_id"] == viewer_device_id
-        ),
+        "is_owner": (viewer_guest_token is None and viewer_user_id is not None and int(room["owner_user_id"]) == viewer_user_id),
+        "is_host": viewer_is_host,
+        "is_guest_viewer": viewer_guest_token is not None,
         "my_role": my_role,
         "my_virtual_ip": my_vip,
         "my_virtual_cidr": f"{my_vip}/{prefix_len}" if my_vip else "",
         "is_active_on_this_device": is_active_self,
         "acl_revision": int(room["acl_revision"]),
         "max_members": int(room["max_members"]),
+        "host_sunshine_http_port": host_sunshine_http_port,
+        "collab_peer": collab_peer,
         "host": host_info,
         "exposed_ports": exposed_ports,
         "mesh": {
@@ -683,20 +799,81 @@ def get_active_room_for_device(
     device_id: str,
     now: int | None = None,
 ) -> dict[str, Any] | None:
+    now = now or int(time.time())
     row = conn.execute(
         """
         SELECT r.*
         FROM room_members rm
         JOIN rooms r ON r.id = rm.room_id
         WHERE rm.user_id = ? AND rm.device_id = ? AND rm.active = 1
+          AND r.status = 'active'
+          AND (r.expires_at = 0 OR r.expires_at > ?)
         ORDER BY r.updated_at DESC
         LIMIT 1
         """,
-        (user_id, device_id),
+        (user_id, device_id, now),
     ).fetchone()
     if row is None:
         return None
     return format_room_payload(conn, row, user_id, device_id, now)
+
+
+def render_invite_landing_html(
+    room_type: str,
+    inviter: str,
+    device_name: str,
+    platform: str,
+    room_name: str,
+    code: str,
+    status: str,
+    share_text: str,
+    server_url: str,
+) -> str:
+    scheme_action = "collab" if room_type == "collab" else "room"
+    qs = urllib.parse.urlencode({"code": code, "inviter": inviter, "server": server_url})
+    deep_link = f"nodedeck://{scheme_action}?{qs}"
+    title_badge = f"[nodedeck][{inviter}][{'邀请你来协作' if room_type == 'collab' else '邀请你联机'}][{code}]"
+    is_valid = (status == "active")
+    esc = html_lib.escape
+    auto_js = f'setTimeout(function(){{ window.location.href = {json.dumps(deep_link)}; }}, 350);' if is_valid else ""
+    return f"""<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{esc(title_badge)}</title>
+<style>
+  :root {{ color-scheme: dark; --bg:#0b1020; --card:#131b2e; --border:#273452; --text:#eef2ff; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --err:#fb7185; }}
+  * {{ box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  body {{ margin:0; background:radial-gradient(circle at top,#172554,#0b1020 65%); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }}
+  .card {{ width:100%; max-width:520px; background:var(--card); border:1px solid var(--border); border-radius:18px; padding:26px; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
+  .pill {{ display:inline-block; font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,.16); color:var(--accent); font-family:ui-monospace,monospace; }}
+  h1 {{ margin:14px 0 8px; font-size:21px; line-height:1.35; }}
+  .sub {{ color:var(--muted); font-size:13.5px; line-height:1.6; }}
+  .box {{ margin:16px 0; padding:12px 14px; border-radius:12px; background:rgba(15,23,42,.75); border:1px solid var(--border); font-size:13px; }}
+  .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-all; }}
+  .btn {{ display:block; width:100%; text-align:center; padding:12px 16px; border-radius:11px; border:0; font-weight:700; font-size:15px; cursor:pointer; text-decoration:none; margin-top:10px; }}
+  .btn.primary {{ background:var(--accent); color:#08101c; }}
+  .btn.secondary {{ background:transparent; border:1px solid var(--border); color:var(--text); font-size:13.5px; }}
+  .shield {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(52,211,153,.10); border:1px solid rgba(52,211,153,.32); color:#a7f3d0; font-size:12.5px; line-height:1.55; }}
+  .err {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(251,113,133,.12); border:1px solid rgba(251,113,133,.38); color:#fecdd3; font-size:13px; }}
+</style></head><body>
+<div class="card">
+  <span class="pill">{esc(title_badge)}</span>
+  <h1>{esc(inviter)} {'邀请你发起临时远程协作' if room_type == 'collab' else f'邀请你加入联机房间「{room_name}」'}</h1>
+  <p class="sub">目标主机：<strong>{esc(device_name)}</strong> ({esc(platform)}) · 无需注册 NodeDeck 账号，打开客户端即可一键加入。</p>
+  <div class="box">
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">邀请口令（也可直接粘贴进 NodeDeck）：</div>
+    <div class="mono" id="shareTxt">{esc(share_text)}</div>
+  </div>
+  {'<a class="btn primary" href="' + esc(deep_link) + '">🚀 打开 NodeDeck ' + ('接受远程协作' if room_type == 'collab' else '加入联机房间') + '</a>' if is_valid else '<div class="err">⚠️ 该邀请链接已失效、已使用或已结束，请让发起人重新生成。</div>'}
+  <button class="btn secondary" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('shareTxt').textContent);this.textContent='✅ 已复制邀请口令';">📋 复制邀请口令</button>
+  <a class="btn secondary" href="https://lockedflysher.github.io/NodeDeck/" target="_blank" rel="noreferrer">⬇️ 尚未安装 NodeDeck？前往下载（五端全支持）</a>
+  <div class="shield">
+    🔒 <strong>零信任临时隔离保障：</strong>{'本次协作采用独立 10.100.x.0/24 临时 P2P 加密网段与 EasyTier ACL 防火墙（屏蔽 SSH/SMB/RDP），且远程桌面凭证仅限本次有效——<strong>任意一方断开后，受邀方立即永久失去全部控制权</strong>。' if room_type == 'collab' else '联机房间运行在独立 10.100.x.0/24 虚拟局域网，EasyTier ACL 默认拒绝所有入站，仅放行房主声明的游戏端口，绝不暴露双方个人设备与文件。'}
+  </div>
+</div>
+<script>{auto_js}</script>
+</body></html>"""
 
 
 PORTAL_HTML = """<!doctype html>
@@ -900,6 +1077,30 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         conn.execute("UPDATE sessions SET last_used_at = ? WHERE token = ?", (now, token))
         return user, dev, token
 
+    def _authenticate_guest(self, conn: sqlite3.Connection) -> tuple[sqlite3.Row, sqlite3.Row, str] | None:
+        tok = (self.headers.get("X-NodeDeck-Guest-Token") or "").strip()
+        if not tok:
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Guest "):
+                tok = auth[6:].strip()
+        if not tok:
+            return None
+        now = int(time.time())
+        g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (tok,)).fetchone()
+        if g is None:
+            return None
+        if int(g["expires_at"] or 0) > 0 and now >= int(g["expires_at"]):
+            conn.execute("DELETE FROM room_guests WHERE id = ?", (g["id"],))
+            conn.commit()
+            return None
+        room = conn.execute("SELECT * FROM rooms WHERE id = ?", (g["room_id"],)).fetchone()
+        if room is None or room["status"] != "active" or (int(room["expires_at"] or 0) > 0 and now >= int(room["expires_at"])):
+            conn.execute("DELETE FROM room_guests WHERE id = ?", (g["id"],))
+            conn.commit()
+            return None
+        conn.execute("UPDATE room_guests SET last_seen = ? WHERE id = ?", (now, g["id"]))
+        return g, room, tok
+
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path == "/":
@@ -908,6 +1109,22 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "version": VERSION})
             return
+
+        if path.startswith("/collab/") or path.startswith("/room/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 2 and parts[1]:
+                self._handle_invite_landing_page(parts[0], parts[1])
+                return
+
+        if path == "/api/v1/guest/room":
+            self._handle_guest_get_room()
+            return
+
+        if path.startswith("/api/v1/collab/inspect/"):
+            code = path.rsplit("/", 1)[-1].strip().upper()
+            if code:
+                self._handle_collab_inspect(code)
+                return
 
         if path == "/api/v1/state":
             with DB_LOCK:
@@ -981,6 +1198,20 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._handle_create_room(body)
         elif path == "/api/v1/rooms/join":
             self._handle_join_room(body)
+        elif path == "/api/v1/rooms/guest-join":
+            self._handle_guest_join_room(body)
+        elif path == "/api/v1/guest/room/leave":
+            self._handle_guest_leave_room()
+        elif path == "/api/v1/collab/create":
+            self._handle_collab_create(body)
+        elif path == "/api/v1/collab/accept":
+            self._handle_collab_accept(body)
+        elif path.startswith("/api/v1/collab/") and path.endswith("/end"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 5 and parts[2] == "collab":
+                self._handle_collab_end(parts[3])
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
         elif path.startswith("/api/v1/rooms/"):
             parts = path.strip("/").split("/")
             if len(parts) == 5 and parts[2] == "rooms":
@@ -1739,13 +1970,16 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
     def _handle_kick_room_member(self, room_id: str, body: dict[str, Any]) -> None:
         try:
-            target_uid = int(body.get("user_id"))
+            target_uid = int(body.get("user_id") or 0)
         except (TypeError, ValueError):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "user_id required"})
-            return
+            target_uid = 0
+        try:
+            target_guest_id = int(body.get("guest_id") or 0)
+        except (TypeError, ValueError):
+            target_guest_id = 0
         target_dev = str(body.get("device_id") or "").strip()
-        if not target_dev:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id required"})
+        if not target_dev and target_guest_id <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id or guest_id required"})
             return
 
         with DB_LOCK:
@@ -1765,16 +1999,28 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 if not (is_owner or is_host):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only the Host or Owner can kick members"})
                     return
-                if target_uid == int(room["owner_user_id"]) and not is_owner:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cannot kick the room Owner"})
-                    return
-                if target_uid == int(user["id"]) and target_dev == dev["device_id"]:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Use leave to exit the room yourself"})
-                    return
-                cur = conn.execute(
-                    "DELETE FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
-                    (room_id, target_uid, target_dev),
-                )
+                if target_guest_id > 0 or target_uid == 0:
+                    if target_guest_id > 0:
+                        cur = conn.execute(
+                            "DELETE FROM room_guests WHERE room_id = ? AND id = ?",
+                            (room_id, target_guest_id),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM room_guests WHERE room_id = ? AND device_id = ?",
+                            (room_id, target_dev),
+                        )
+                else:
+                    if target_uid == int(room["owner_user_id"]) and not is_owner:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cannot kick the room Owner"})
+                        return
+                    if target_uid == int(user["id"]) and target_dev == dev["device_id"]:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Use leave to exit the room yourself"})
+                        return
+                    cur = conn.execute(
+                        "DELETE FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                        (room_id, target_uid, target_dev),
+                    )
                 if cur.rowcount == 0:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Target member not in room"})
                     return
@@ -1878,6 +2124,466 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
                 conn.commit()
                 self._send_json(HTTPStatus.OK, {"ok": True, "deleted": True})
+            finally:
+                conn.close()
+
+    # =========================================================================
+    # Accountless Guest Room Joining & Cross-User Temporary Collaboration (v3.0)
+    # =========================================================================
+
+    def _handle_invite_landing_page(self, kind: str, code: str) -> None:
+        code_norm = code.strip().upper()
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                now = int(time.time())
+                room = conn.execute("SELECT * FROM rooms WHERE room_code = ?", (code_norm,)).fetchone()
+                if room is None:
+                    html_doc = render_invite_landing_html(
+                        room_type="collab" if kind == "collab" else "game",
+                        inviter="NodeDeck",
+                        device_name="-",
+                        platform="-",
+                        room_name="",
+                        code=code_norm,
+                        status="not_found",
+                        share_text=code_norm,
+                        server_url=PUBLIC_BASE_URL,
+                    )
+                    self._send_html(HTTPStatus.NOT_FOUND, html_doc)
+                    return
+                owner = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+                inviter = owner["username"] if owner else "NodeDeck"
+                host_mem = conn.execute(
+                    "SELECT device_name, platform FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room["id"], room["host_user_id"], room["host_device_id"]),
+                ).fetchone()
+                dev_name = host_mem["device_name"] if host_mem else room["host_device_id"]
+                plat = host_mem["platform"] if host_mem else "desktop"
+                status = room["status"] or "active"
+                exp = int(room["expires_at"] or 0)
+                if status == "active" and exp > 0 and now >= exp:
+                    status = "expired"
+                if (room["room_type"] or "game") == "collab":
+                    peer_obj = json.loads(room["collab_peer_json"] or "{}")
+                    if status == "active" and peer_obj.get("cert_pem"):
+                        status = "already_accepted"
+                _, share_text = build_share_metadata(room["room_type"] or "game", inviter, room["room_code"])
+                html_doc = render_invite_landing_html(
+                    room_type=room["room_type"] or "game",
+                    inviter=inviter,
+                    device_name=dev_name,
+                    platform=plat,
+                    room_name=room["name"],
+                    code=room["room_code"],
+                    status=status,
+                    share_text=share_text,
+                    server_url=PUBLIC_BASE_URL,
+                )
+                self._send_html(HTTPStatus.OK, html_doc)
+            finally:
+                conn.close()
+
+    def _handle_guest_join_room(self, body: dict[str, Any]) -> None:
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
+            return
+        room_code = str(body.get("room_code") or "").strip().upper()
+        password = str(body.get("password") or "")
+        guest_name = str(body.get("guest_name") or "").strip()[:32] or "访客玩家"
+        device_id = str(body.get("device_id") or "").strip()[:64] or f"guest-{secrets.token_hex(6)}"
+        device_name = str(body.get("device_name") or guest_name).strip()[:64]
+        platform = str(body.get("platform") or "desktop").strip()[:24]
+        if not room_code:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "room_code required"})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                now = int(time.time())
+                room = conn.execute("SELECT * FROM rooms WHERE room_code = ?", (room_code,)).fetchone()
+                if room is None or room["status"] != "active" or (room["room_type"] or "game") != "game":
+                    _record_auth_failure(client_ip)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Co-op room not found or no longer active"})
+                    return
+                if room["password_hash"]:
+                    if not password or not verify_password(password, room["password_salt"], room["password_hash"]):
+                        _record_auth_failure(client_ip)
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid room password"})
+                        return
+                cnt_m = int(conn.execute("SELECT COUNT(*) AS c FROM room_members WHERE room_id = ?", (room["id"],)).fetchone()["c"])
+                cnt_g = int(conn.execute("SELECT COUNT(*) AS c FROM room_guests WHERE room_id = ? AND (expires_at = 0 OR expires_at > ?)", (room["id"], now)).fetchone()["c"])
+                if (cnt_m + cnt_g) >= int(room["max_members"]):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "Room is full"})
+                    return
+                # Replace any previous guest row for the same device_id in this room
+                conn.execute("DELETE FROM room_guests WHERE room_id = ? AND device_id = ?", (room["id"], device_id))
+                vip = allocate_room_virtual_ip(conn, room["id"], room["mesh_subnet"], prefer_first=False)
+                gtok = f"ndg_{secrets.token_urlsafe(32)}"
+                exp = now + GUEST_SESSION_TTL_SEC
+                conn.execute(
+                    """
+                    INSERT INTO room_guests (
+                        room_id, guest_token, guest_name, device_id, device_name, platform,
+                        virtual_ip, active, last_seen, joined_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (room["id"], gtok, guest_name, device_id, device_name, platform, vip, now, now, exp),
+                )
+                conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room["id"]))
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room["id"],)).fetchone()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "guest_token": gtok,
+                        "room": format_room_payload(conn, room, None, device_id, now, viewer_guest_token=gtok),
+                    },
+                )
+            finally:
+                conn.close()
+
+    def _handle_guest_get_room(self) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate_guest(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Guest session expired or revoked"})
+                    return
+                g, room, gtok = auth
+                now = int(time.time())
+                conn.commit()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "room": format_room_payload(conn, room, None, g["device_id"], now, viewer_guest_token=gtok),
+                    },
+                )
+            finally:
+                conn.close()
+
+    def _handle_guest_leave_room(self) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate_guest(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.OK, {"ok": True, "already_left": True})
+                    return
+                g, room, _ = auth
+                now = int(time.time())
+                conn.execute("DELETE FROM room_guests WHERE id = ?", (g["id"],))
+                new_secret = secrets.token_hex(24)
+                if (room["room_type"] or "game") == "collab":
+                    # Disconnecting from a collaboration session immediately ends it & revokes collaborator cert!
+                    conn.execute(
+                        "UPDATE rooms SET status = 'ended', collab_peer_json = '{}', mesh_network_secret = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                        (new_secret, now, room["id"]),
+                    )
+                    conn.execute("DELETE FROM room_members WHERE room_id = ?", (room["id"],))
+                    conn.execute("DELETE FROM room_guests WHERE room_id = ?", (room["id"],))
+                else:
+                    conn.execute(
+                        "UPDATE rooms SET mesh_network_secret = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                        (new_secret, now, room["id"]),
+                    )
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "left": True})
+            finally:
+                conn.close()
+
+    def _handle_collab_create(self, body: dict[str, Any]) -> None:
+        # Initiator MUST have a logged-in NodeDeck account!
+        ttl_sec = int(body.get("ttl_seconds") or COLLAB_DEFAULT_TTL_SEC)
+        ttl_sec = max(120, min(ttl_sec, 4 * 3600))
+        note = str(body.get("note") or "").strip()[:48]
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Account sign-in required to initiate collaboration"})
+                    return
+                user, dev, _ = auth
+                now = int(time.time())
+                room_id = f"cl-{secrets.token_hex(6)}"
+                invite_code = generate_room_code(conn, prefix="C-", length=8)
+                mesh_name = f"nd-collab-{secrets.token_hex(5)}"
+                mesh_secret = secrets.token_hex(24)
+                mesh_subnet = allocate_room_subnet(conn)
+                http_port = int(body.get("sunshine_http_port") or dev["sunshine_http_port"] or 47989)
+                expires_at = now + ttl_sec
+                room_name = note or f"{user['username']} 的远程协作 ({dev['device_name']})"
+                # Store streaming port metadata for visibility (ACL on collab host enforces exact Sunshine ports only)
+                collab_ports = [{"port": http_port, "protocol": "tcp", "label": "Remote Collaboration"}]
+
+                # End any previous active collab owned by this exact device to keep 1 clean active session
+                old_collabs = conn.execute(
+                    "SELECT id FROM rooms WHERE room_type = 'collab' AND host_user_id = ? AND host_device_id = ? AND status = 'active'",
+                    (user["id"], dev["device_id"]),
+                ).fetchall()
+                for oc in old_collabs:
+                    conn.execute(
+                        "UPDATE rooms SET status = 'ended', collab_peer_json = '{}', mesh_network_secret = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                        (secrets.token_hex(24), now, oc["id"]),
+                    )
+                    conn.execute("DELETE FROM room_members WHERE room_id = ?", (oc["id"],))
+                    conn.execute("DELETE FROM room_guests WHERE room_id = ?", (oc["id"],))
+
+                conn.execute(
+                    """
+                    INSERT INTO rooms (
+                        id, room_code, name, game_name, room_type, status, expires_at,
+                        owner_user_id, host_user_id, host_device_id,
+                        password_salt, password_hash, mesh_network_name, mesh_network_secret,
+                        mesh_subnet, exposed_ports_json, collab_peer_json, host_sunshine_http_port,
+                        acl_revision, max_members, created_at, updated_at
+                    ) VALUES (?, ?, ?, 'Remote Collab', 'collab', 'active', ?, ?, ?, ?, '', '', ?, ?, ?, ?, '{}', ?, 1, 2, ?, ?)
+                    """,
+                    (
+                        room_id, invite_code, room_name, expires_at,
+                        user["id"], user["id"], dev["device_id"],
+                        mesh_name, mesh_secret, mesh_subnet,
+                        json.dumps(collab_ports, ensure_ascii=False), http_port, now, now,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                    (user["id"], dev["device_id"]),
+                )
+                vip = allocate_room_virtual_ip(conn, room_id, mesh_subnet, prefer_first=True)
+                conn.execute(
+                    """
+                    INSERT INTO room_members (
+                        room_id, user_id, device_id, device_name, platform, virtual_ip, active, last_seen, joined_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (room_id, user["id"], dev["device_id"], dev["device_name"], dev["platform"], vip, now, now),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                formatted = format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)
+                self._send_json(
+                    HTTPStatus.CREATED,
+                    {
+                        "ok": True,
+                        "invite_code": invite_code,
+                        "share_url": formatted["share_url"],
+                        "share_text": formatted["share_text"],
+                        "room": formatted,
+                    },
+                )
+            finally:
+                conn.close()
+
+    def _handle_collab_inspect(self, invite_code: str) -> None:
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many requests; try again later"})
+            return
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                now = int(time.time())
+                room = conn.execute("SELECT * FROM rooms WHERE room_code = ?", (invite_code,)).fetchone()
+                if room is None:
+                    _record_auth_failure(client_ip)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invite code not found"})
+                    return
+                owner = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+                inviter = owner["username"] if owner else ""
+                host_mem = conn.execute(
+                    "SELECT device_name, platform FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                    (room["id"], room["host_user_id"], room["host_device_id"]),
+                ).fetchone()
+                status = room["status"] or "active"
+                exp = int(room["expires_at"] or 0)
+                if status == "active" and exp > 0 and now >= exp:
+                    status = "expired"
+                peer_obj = json.loads(room["collab_peer_json"] or "{}")
+                if (room["room_type"] or "game") == "collab" and status == "active" and peer_obj.get("cert_pem"):
+                    status = "already_accepted"
+                share_url, share_text = build_share_metadata(room["room_type"] or "game", inviter, room["room_code"])
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "room_type": room["room_type"] or "game",
+                        "invite_code": room["room_code"],
+                        "inviter_username": inviter,
+                        "room_name": room["name"],
+                        "host_device_name": host_mem["device_name"] if host_mem else "",
+                        "host_platform": host_mem["platform"] if host_mem else "",
+                        "has_password": bool(room["password_hash"]),
+                        "status": status,
+                        "expires_at": exp,
+                        "share_url": share_url,
+                        "share_text": share_text,
+                    },
+                )
+            finally:
+                conn.close()
+
+    def _handle_collab_accept(self, body: dict[str, Any]) -> None:
+        # Works BOTH for logged-in users (Bearer) AND accountless Guests!
+        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        if not _check_auth_rate_limit(client_ip):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
+            return
+        invite_code = str(body.get("invite_code") or body.get("room_code") or "").strip().upper()
+        cert_pem = str(body.get("cert_pem") or "").strip()
+        unique_id = str(body.get("unique_id") or "").strip()
+        guest_name = str(body.get("guest_name") or "").strip()[:32] or "协作者"
+        device_id = str(body.get("device_id") or "").strip()[:64] or f"collab-{secrets.token_hex(6)}"
+        device_name = str(body.get("device_name") or guest_name).strip()[:64]
+        platform = str(body.get("platform") or "desktop").strip()[:24]
+
+        if not invite_code:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invite_code required"})
+            return
+        if "BEGIN CERTIFICATE" not in cert_pem or "END CERTIFICATE" not in cert_pem or len(cert_pem) > 8192:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid client cert_pem required for temporary remote control"})
+            return
+        if not unique_id or not UNIQUE_ID_RE.match(unique_id):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid client unique_id required"})
+            return
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                now = int(time.time())
+                auth = self._authenticate(conn)
+                room = conn.execute("SELECT * FROM rooms WHERE room_code = ?", (invite_code,)).fetchone()
+                if room is None or (room["room_type"] or "game") != "collab":
+                    _record_auth_failure(client_ip)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Collaboration invite not found"})
+                    return
+                if room["status"] != "active" or (int(room["expires_at"] or 0) > 0 and now >= int(room["expires_at"])):
+                    self._send_json(HTTPStatus.GONE, {"error": "Collaboration invite has expired or ended"})
+                    return
+                existing_peer = json.loads(room["collab_peer_json"] or "{}")
+                if existing_peer.get("cert_pem"):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "This collaboration invite has already been accepted"})
+                    return
+
+                if auth is not None:
+                    user, dev, _ = auth
+                    if int(user["id"]) == int(room["host_user_id"]) and dev["device_id"] == room["host_device_id"]:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Cannot accept your own collaboration invite on the same device"})
+                        return
+                    conn.execute(
+                        "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
+                        (user["id"], dev["device_id"]),
+                    )
+                    vip = allocate_room_virtual_ip(conn, room["id"], room["mesh_subnet"], prefer_first=False)
+                    conn.execute(
+                        """
+                        INSERT INTO room_members (
+                            room_id, user_id, device_id, device_name, platform, virtual_ip, active, last_seen, joined_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (room["id"], user["id"], dev["device_id"], dev["device_name"], dev["platform"], vip, now, now),
+                    )
+                    peer_obj = {
+                        "username": user["username"],
+                        "device_id": dev["device_id"],
+                        "device_name": dev["device_name"],
+                        "platform": dev["platform"],
+                        "virtual_ip": vip,
+                        "unique_id": unique_id,
+                        "cert_pem": cert_pem + "\n",
+                        "is_guest": False,
+                        "accepted_at": now,
+                    }
+                    conn.execute(
+                        "UPDATE rooms SET collab_peer_json = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                        (json.dumps(peer_obj, ensure_ascii=False), now, room["id"]),
+                    )
+                    conn.commit()
+                    room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room["id"],)).fetchone()
+                    formatted = format_room_payload(conn, room, int(user["id"]), dev["device_id"], now)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "guest_token": "", "room": formatted})
+                else:
+                    vip = allocate_room_virtual_ip(conn, room["id"], room["mesh_subnet"], prefer_first=False)
+                    gtok = f"ndc_{secrets.token_urlsafe(32)}"
+                    exp = int(room["expires_at"] or (now + COLLAB_DEFAULT_TTL_SEC))
+                    conn.execute(
+                        """
+                        INSERT INTO room_guests (
+                            room_id, guest_token, guest_name, device_id, device_name, platform,
+                            virtual_ip, client_unique_id, client_cert_pem, active, last_seen, joined_at, expires_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        """,
+                        (room["id"], gtok, guest_name, device_id, device_name, platform, vip, unique_id, cert_pem + "\n", now, now, exp),
+                    )
+                    peer_obj = {
+                        "username": guest_name,
+                        "device_id": device_id,
+                        "device_name": device_name,
+                        "platform": platform,
+                        "virtual_ip": vip,
+                        "unique_id": unique_id,
+                        "cert_pem": cert_pem + "\n",
+                        "is_guest": True,
+                        "accepted_at": now,
+                    }
+                    conn.execute(
+                        "UPDATE rooms SET collab_peer_json = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                        (json.dumps(peer_obj, ensure_ascii=False), now, room["id"]),
+                    )
+                    conn.commit()
+                    room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room["id"],)).fetchone()
+                    formatted = format_room_payload(conn, room, None, device_id, now, viewer_guest_token=gtok)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "guest_token": gtok, "room": formatted})
+            finally:
+                conn.close()
+
+    def _handle_collab_end(self, room_id: str) -> None:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                gauth = None if auth is not None else self._authenticate_guest(conn)
+                if auth is None and gauth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Collaboration session not found"})
+                    return
+                allowed = False
+                if auth is not None:
+                    user, dev, _ = auth
+                    if int(room["owner_user_id"]) == int(user["id"]):
+                        allowed = True
+                    else:
+                        mem = conn.execute(
+                            "SELECT 1 FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
+                            (room_id, user["id"], dev["device_id"]),
+                        ).fetchone()
+                        allowed = mem is not None
+                elif gauth is not None:
+                    g, _, _ = gauth
+                    allowed = (g["room_id"] == room_id)
+                if not allowed:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Not a participant of this collaboration session"})
+                    return
+                now = int(time.time())
+                # Mark ended, wipe collaborator cert, rotate secret, delete all member & guest rows!
+                conn.execute(
+                    "UPDATE rooms SET status = 'ended', collab_peer_json = '{}', mesh_network_secret = ?, acl_revision = acl_revision + 1, updated_at = ? WHERE id = ?",
+                    (secrets.token_hex(24), now, room_id),
+                )
+                conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
+                conn.execute("DELETE FROM room_guests WHERE room_id = ?", (room_id,))
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "ended": True, "control_revoked": True})
             finally:
                 conn.close()
 

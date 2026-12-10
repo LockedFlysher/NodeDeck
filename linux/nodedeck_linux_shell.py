@@ -29,7 +29,15 @@ def load_settings() -> dict:
     return {}
 
 
-def try_handoff_existing_instance(cli_silent: bool) -> bool:
+def extract_cli_deeplink(argv: list[str]) -> str | None:
+    for arg in argv[1:]:
+        s = arg.strip()
+        if s.lower().startswith("nodedeck://") or "[nodedeck][" in s:
+            return s
+    return None
+
+
+def try_handoff_existing_instance(cli_silent: bool, deeplink: str | None = None) -> bool:
     port_file = CONF_DIR / "ui-port.txt"
     try:
         if not port_file.is_file():
@@ -37,14 +45,21 @@ def try_handoff_existing_instance(cli_silent: bool) -> bool:
         port = int(port_file.read_text(encoding="utf-8").strip())
         if port <= 0:
             return False
-        if cli_silent:
+        if deeplink:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/deeplink",
+                data=json.dumps({"url": deeplink}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+        elif cli_silent:
             req = urllib.request.Request(f"http://127.0.0.1:{port}/api/window/poll", method="GET")
         else:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/window/show", data=b"{}", method="POST",
                 headers={"Content-Type": "application/json"},
             )
-        with urllib.request.urlopen(req, timeout=0.7) as resp:
+        with urllib.request.urlopen(req, timeout=0.9) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
                 if payload.get("ok") is True:
@@ -68,13 +83,14 @@ def resolve_backend_bin() -> Path:
     )
 
 
-def start_backend() -> tuple[subprocess.Popen, str]:
+def start_backend(deeplink: str | None = None) -> tuple[subprocess.Popen, str]:
     backend = resolve_backend_bin()
     CONF_DIR.mkdir(parents=True, exist_ok=True)
     log_path = CONF_DIR / "desktop-backend.log"
     log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+    cmd = [str(backend)] + ([deeplink] if deeplink else [])
     proc = subprocess.Popen(
-        [str(backend)],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=log_fh,
         text=True,
@@ -504,11 +520,12 @@ def run_webkit_window(proc: subprocess.Popen, url: str, start_silent: bool = Fal
 
 
 def main() -> int:
+    cli_deeplink = extract_cli_deeplink(sys.argv)
     cli_silent = ("--silent" in sys.argv) or ("--background" in sys.argv)
-    cli_show = "--show" in sys.argv
+    cli_show = ("--show" in sys.argv) or bool(cli_deeplink)
     shot_path = os.environ.get("NODEDECK_SCREENSHOT", "").strip()
 
-    if not shot_path and try_handoff_existing_instance(cli_silent and not cli_show):
+    if not shot_path and try_handoff_existing_instance(cli_silent and not cli_show, cli_deeplink):
         return 0
 
     settings = load_settings()
@@ -516,7 +533,7 @@ def main() -> int:
         cli_silent or bool(settings.get("silent_start", False))
     )
 
-    proc, url = start_backend()
+    proc, url = start_backend(cli_deeplink)
     try:
         return run_webkit_window(proc, url, start_silent=start_silent)
     finally:

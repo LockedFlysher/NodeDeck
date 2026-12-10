@@ -4,8 +4,9 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::models::{
-    ControlPlaneActivateResponse, ControlPlaneCommandStatus, ControlPlaneStateResponse,
-    RoomPortRule, RoomSingleResponse, RoomsListResponse,
+    CollabCreateResponse, CollabInspectResponse, ControlPlaneActivateResponse,
+    ControlPlaneCommandStatus, ControlPlaneStateResponse, GuestJoinResponse, RoomPortRule,
+    RoomSingleResponse, RoomsListResponse,
 };
 
 #[derive(Debug, Error)]
@@ -364,10 +365,12 @@ impl ControlPlaneClient {
         token: &str,
         room_id: &str,
         user_id: i64,
+        guest_id: i64,
         device_id: &str,
     ) -> Result<RoomSingleResponse, ControlPlaneError> {
         let payload = json!({
             "user_id": user_id,
+            "guest_id": guest_id,
             "device_id": device_id,
         });
         self.post_json(
@@ -377,6 +380,136 @@ impl ControlPlaneClient {
             Some(token),
         )
         .await
+    }
+
+    pub async fn guest_join_room(
+        &self,
+        server_url: &str,
+        room_code: &str,
+        password: &str,
+        guest_name: &str,
+        device_id: &str,
+        device_name: &str,
+        platform: &str,
+    ) -> Result<GuestJoinResponse, ControlPlaneError> {
+        let payload = json!({
+            "room_code": room_code,
+            "password": password,
+            "guest_name": guest_name,
+            "device_id": device_id,
+            "device_name": device_name,
+            "platform": platform,
+        });
+        self.post_json(server_url, "/api/v1/rooms/guest-join", &payload, None)
+            .await
+    }
+
+    pub async fn guest_get_room(
+        &self,
+        server_url: &str,
+        guest_token: &str,
+    ) -> Result<RoomSingleResponse, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .get(format!("{base}/api/v1/guest/room"))
+            .header("X-NodeDeck-Guest-Token", guest_token)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    pub async fn guest_leave_room(
+        &self,
+        server_url: &str,
+        guest_token: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .post(format!("{base}/api/v1/guest/room/leave"))
+            .header("X-NodeDeck-Guest-Token", guest_token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    pub async fn create_collab(
+        &self,
+        server_url: &str,
+        token: &str,
+        note: &str,
+        sunshine_http_port: u16,
+    ) -> Result<CollabCreateResponse, ControlPlaneError> {
+        let payload = json!({
+            "note": note,
+            "sunshine_http_port": sunshine_http_port,
+        });
+        self.post_json(server_url, "/api/v1/collab/create", &payload, Some(token))
+            .await
+    }
+
+    pub async fn inspect_collab(
+        &self,
+        server_url: &str,
+        invite_code: &str,
+    ) -> Result<CollabInspectResponse, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let code = invite_code.trim().to_ascii_uppercase();
+        let resp = self
+            .http
+            .get(format!("{base}/api/v1/collab/inspect/{code}"))
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_collab(
+        &self,
+        server_url: &str,
+        bearer_token: Option<&str>,
+        invite_code: &str,
+        guest_name: &str,
+        device_id: &str,
+        device_name: &str,
+        platform: &str,
+        unique_id: &str,
+        cert_pem: &str,
+    ) -> Result<GuestJoinResponse, ControlPlaneError> {
+        let payload = json!({
+            "invite_code": invite_code,
+            "guest_name": guest_name,
+            "device_id": device_id,
+            "device_name": device_name,
+            "platform": platform,
+            "unique_id": unique_id,
+            "cert_pem": cert_pem,
+        });
+        self.post_json(server_url, "/api/v1/collab/accept", &payload, bearer_token)
+            .await
+    }
+
+    pub async fn end_collab(
+        &self,
+        server_url: &str,
+        bearer_token: Option<&str>,
+        guest_token: Option<&str>,
+        room_id: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let mut req = self
+            .http
+            .post(format!("{base}/api/v1/collab/{room_id}/end"))
+            .json(&json!({}));
+        if let Some(bt) = bearer_token.filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(bt);
+        } else if let Some(gt) = guest_token.filter(|s| !s.is_empty()) {
+            req = req.header("X-NodeDeck-Guest-Token", gt);
+        }
+        let resp = req.send().await?;
+        decode_response(resp).await
     }
 
     pub async fn leave_room(

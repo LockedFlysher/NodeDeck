@@ -3,18 +3,19 @@ package com.nodedeck.android.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -48,6 +49,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
+
+private const val DEFAULT_CONTROL_PLANE_URL = "https://lockedflysher.duckdns.org:8443/nodedeck-api"
 
 data class CoopPortRule(
     val port: Int,
@@ -68,6 +72,8 @@ data class CoopHostInfo(
 
 data class CoopMemberInfo(
     val userId: Long,
+    val guestId: Long,
+    val isGuest: Boolean,
     val username: String,
     val deviceId: String,
     val deviceName: String,
@@ -82,12 +88,16 @@ data class CoopMemberInfo(
 
 data class CoopRoomItem(
     val id: String,
+    val roomType: String,
+    val status: String,
     val roomCode: String,
     val name: String,
     val gameName: String,
+    val ownerUsername: String,
     val hasPassword: Boolean,
     val isOwner: Boolean,
     val isHost: Boolean,
+    val isGuestViewer: Boolean,
     val myVirtualIp: String,
     val isActiveOnThisDevice: Boolean,
     val aclRevision: Int,
@@ -95,21 +105,99 @@ data class CoopRoomItem(
     val host: CoopHostInfo?,
     val exposedPorts: List<CoopPortRule>,
     val members: List<CoopMemberInfo>
+) {
+    val isCollab: Boolean get() = roomType.equals("collab", ignoreCase = true)
+}
+
+data class ParsedInviteLink(
+    val kind: String, // "collab" | "room"
+    val code: String,
+    val inviter: String,
+    val serverUrl: String
 )
 
+data class CollabInspectInfo(
+    val inviteCode: String,
+    val inviterUsername: String,
+    val hostDeviceName: String,
+    val hostPlatform: String,
+    val status: String
+)
+
+internal fun parseNodeDeckInvite(raw: String): ParsedInviteLink? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    if (s.startsWith("nodedeck://", ignoreCase = true)) {
+        val uri = runCatching { Uri.parse(s) }.getOrNull()
+        val host = uri?.host?.lowercase().orEmpty()
+        val kind = if (host == "collab") "collab" else "room"
+        val code = uri?.getQueryParameter("code")?.trim()?.uppercase().orEmpty()
+        val inviter = uri?.getQueryParameter("inviter")?.trim().orEmpty()
+        val server = uri?.getQueryParameter("server")?.trim()?.trimEnd('/').orEmpty()
+        if (code.isNotEmpty()) {
+            return ParsedInviteLink(kind, code, inviter, server.ifBlank { DEFAULT_CONTROL_PLANE_URL })
+        }
+    }
+    var inviter = ""
+    var code = ""
+    var kind = "room"
+    var server = DEFAULT_CONTROL_PLANE_URL
+    val brackets = Regex("\\[([^\\]]+)\\]").findAll(s).map { it.groupValues[1] }.toList()
+    if (brackets.size >= 4 && brackets[0].equals("nodedeck", ignoreCase = true)) {
+        inviter = brackets[1].trim()
+        code = brackets[3].trim().uppercase()
+        if (brackets[2].contains("协作") || brackets[2].contains("collab", ignoreCase = true) || code.startsWith("C-")) {
+            kind = "collab"
+        }
+    }
+    for (tok in s.split(Regex("\\s+"))) {
+        val clean = tok.trim('(', ')', '[', ']', '<', '>', '"', '\'')
+        val collabIdx = clean.indexOf("/collab/")
+        val roomIdx = clean.indexOf("/room/")
+        if (collabIdx > 0) {
+            server = clean.substring(0, collabIdx).trimEnd('/')
+            if (code.isEmpty()) {
+                code = clean.substring(collabIdx + 8).split('?', '#', '/').first().uppercase()
+            }
+            kind = "collab"
+            break
+        } else if (roomIdx > 0) {
+            server = clean.substring(0, roomIdx).trimEnd('/')
+            if (code.isEmpty()) {
+                code = clean.substring(roomIdx + 6).split('?', '#', '/').first().uppercase()
+            }
+            kind = "room"
+            break
+        }
+    }
+    if (code.isEmpty()) {
+        code = s.uppercase()
+        if (code.startsWith("C-")) kind = "collab"
+    }
+    if (code.length < 4 || code.length > 24 || !code.all { it.isLetterOrDigit() || it == '-' }) return null
+    return ParsedInviteLink(kind, code, inviter, server)
+}
+
 private object CoopRoomApi {
-    suspend fun request(
-        session: AccountSession,
+    suspend fun requestRaw(
+        serverUrl: String,
+        bearerToken: String?,
+        guestToken: String?,
         method: String,
         path: String,
         body: JSONObject? = null
     ): JSONObject = withContext(Dispatchers.IO) {
-        val base = session.serverUrl.trimEnd('/')
+        val base = serverUrl.trimEnd('/')
         val conn = (URL("$base$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 12_000
             readTimeout = 15_000
-            setRequestProperty("Authorization", "Bearer ${session.token}")
+            if (!bearerToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
+            if (!guestToken.isNullOrBlank()) {
+                setRequestProperty("X-NodeDeck-Guest-Token", guestToken)
+            }
             setRequestProperty("Content-Type", "application/json")
             if (body != null) {
                 doOutput = true
@@ -121,10 +209,17 @@ private object CoopRoomApi {
         val raw = stream.bufferedReader().use { it.readText() }
         val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
         if (code !in 200..299) {
-            throw IllegalStateException(json.optString("error").ifBlank { "HTTP $code" })
+            throw IllegalStateException("HTTP $code: ${json.optString("error").ifBlank { "Request failed" }}")
         }
         json
     }
+
+    suspend fun request(
+        session: AccountSession,
+        method: String,
+        path: String,
+        body: JSONObject? = null
+    ): JSONObject = requestRaw(session.serverUrl, session.token, null, method, path, body)
 
     fun parseRoom(o: JSONObject): CoopRoomItem {
         val hostObj = o.optJSONObject("host")
@@ -154,6 +249,8 @@ private object CoopRoomApi {
             val m = memArr.getJSONObject(i)
             CoopMemberInfo(
                 userId = m.optLong("user_id"),
+                guestId = m.optLong("guest_id"),
+                isGuest = m.optBoolean("is_guest"),
                 username = m.optString("username"),
                 deviceId = m.optString("device_id"),
                 deviceName = m.optString("device_name"),
@@ -168,12 +265,16 @@ private object CoopRoomApi {
         }
         return CoopRoomItem(
             id = o.optString("id"),
+            roomType = o.optString("room_type", "game"),
+            status = o.optString("status", "active"),
             roomCode = o.optString("room_code"),
             name = o.optString("name"),
             gameName = o.optString("game_name"),
+            ownerUsername = o.optString("owner_username"),
             hasPassword = o.optBoolean("has_password"),
             isOwner = o.optBoolean("is_owner"),
             isHost = o.optBoolean("is_host"),
+            isGuestViewer = o.optBoolean("is_guest_viewer"),
             myVirtualIp = o.optString("my_virtual_ip"),
             isActiveOnThisDevice = o.optBoolean("is_active_on_this_device"),
             aclRevision = o.optInt("acl_revision", 1),
@@ -208,12 +309,21 @@ private fun parsePortsSpec(raw: String): JSONArray {
 fun CoopRoomsDialog(
     accountSession: AccountSession?,
     lang: AppLanguage,
+    pendingDeepLink: String? = null,
+    onConsumeDeepLink: () -> String? = { null },
+    getClientIdentity: suspend () -> Pair<String, String> = { "" to "" },
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableIntStateOf(0) } // 0=list, 1=create, 2=join
+    val prefs = remember { context.getSharedPreferences("nodedeck_guest_room", Context.MODE_PRIVATE) }
+    val isLoggedIn = accountSession != null && accountSession.token.isNotBlank()
+
+    var mode by remember { mutableIntStateOf(0) } // 0=rooms, 1=collab, 2=create, 3=join
     var rooms by remember { mutableStateOf<List<CoopRoomItem>>(emptyList()) }
+    var guestRoom by remember { mutableStateOf<CoopRoomItem?>(null) }
+    var guestToken by remember { mutableStateOf(prefs.getString("guest_token", "").orEmpty()) }
+    var guestServer by remember { mutableStateOf(prefs.getString("guest_server", DEFAULT_CONTROL_PLANE_URL).orEmpty().ifBlank { DEFAULT_CONTROL_PLANE_URL }) }
     var busy by remember { mutableStateOf(false) }
     var errMsg by remember { mutableStateOf<String?>(null) }
     var infoMsg by remember { mutableStateOf<String?>(null) }
@@ -225,10 +335,28 @@ fun CoopRoomsDialog(
 
     var joinCode by remember { mutableStateOf("") }
     var joinPwd by remember { mutableStateOf("") }
+    var joinGuestName by remember { mutableStateOf("访客") }
+
+    var collabInput by remember { mutableStateOf("") }
+    var collabGuestName by remember { mutableStateOf("协作者") }
+    var collabInspect by remember { mutableStateOf<CollabInspectInfo?>(null) }
+    var collabServer by remember { mutableStateOf(DEFAULT_CONTROL_PLANE_URL) }
 
     var addPortNum by remember { mutableStateOf("") }
     var addPortProto by remember { mutableStateOf("tcp") }
     var addPortLbl by remember { mutableStateOf("") }
+
+    fun saveGuest(tok: String, srv: String) {
+        guestToken = tok
+        guestServer = srv
+        prefs.edit().putString("guest_token", tok).putString("guest_server", srv).apply()
+    }
+
+    fun clearGuest() {
+        guestToken = ""
+        guestRoom = null
+        prefs.edit().remove("guest_token").apply()
+    }
 
     fun copyText(value: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -237,70 +365,259 @@ fun CoopRoomsDialog(
     }
 
     fun reload() {
-        val sess = accountSession ?: return
         scope.launch {
             busy = true; errMsg = null
-            runCatching { CoopRoomApi.listRooms(sess) }
-                .onSuccess { rooms = it }
-                .onFailure { errMsg = it.message }
+            if (guestToken.isNotBlank()) {
+                runCatching {
+                    CoopRoomApi.requestRaw(guestServer, null, guestToken, "GET", "/api/v1/guest/room")
+                }.onSuccess { resp ->
+                    val ro = resp.optJSONObject("room")
+                    if (ro != null && ro.optString("status") != "ended") {
+                        guestRoom = CoopRoomApi.parseRoom(ro)
+                    } else {
+                        clearGuest()
+                    }
+                }.onFailure { e ->
+                    val m = e.message.orEmpty()
+                    if (m.contains("401") || m.contains("404") || m.contains("410")) clearGuest()
+                }
+            }
+            if (isLoggedIn && accountSession != null) {
+                runCatching { CoopRoomApi.listRooms(accountSession) }
+                    .onSuccess { rooms = it }
+                    .onFailure { errMsg = it.message }
+            } else {
+                rooms = emptyList()
+            }
             busy = false
         }
     }
 
-    LaunchedEffect(accountSession?.token) { reload() }
+    fun inspectCollab(rawText: String) {
+        val parsed = parseNodeDeckInvite(rawText)
+        if (parsed == null) {
+            errMsg = AppLocalization.t("无法解析协作邀请链接或邀请码", "Invalid invite link or code", lang)
+            return
+        }
+        scope.launch {
+            busy = true; errMsg = null
+            runCatching {
+                CoopRoomApi.requestRaw(parsed.serverUrl, null, null, "GET", "/api/v1/collab/inspect/${parsed.code}")
+            }.onSuccess { o ->
+                collabServer = parsed.serverUrl
+                collabInspect = CollabInspectInfo(
+                    inviteCode = o.optString("invite_code", parsed.code),
+                    inviterUsername = o.optString("inviter_username", parsed.inviter),
+                    hostDeviceName = o.optString("host_device_name"),
+                    hostPlatform = o.optString("host_platform"),
+                    status = o.optString("status")
+                )
+            }.onFailure {
+                collabInspect = null
+                errMsg = it.message
+            }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(accountSession?.token, pendingDeepLink) {
+        val dl = onConsumeDeepLink() ?: pendingDeepLink
+        if (!dl.isNullOrBlank()) {
+            val parsed = parseNodeDeckInvite(dl)
+            if (parsed != null) {
+                if (parsed.kind == "collab") {
+                    mode = 1
+                    collabInput = dl
+                    inspectCollab(dl)
+                } else {
+                    mode = 3
+                    joinCode = parsed.code
+                }
+            }
+        }
+        reload()
+    }
+
+    val visibleGameRooms = remember(rooms, guestRoom) {
+        buildList {
+            addAll(rooms.filter { !it.isCollab })
+            val g = guestRoom
+            if (g != null && !g.isCollab && none { it.id == g.id }) add(g)
+        }
+    }
+    val activeCollab = remember(rooms, guestRoom) {
+        rooms.firstOrNull { it.isCollab && it.status != "ended" }
+            ?: guestRoom?.takeIf { it.isCollab && it.status != "ended" }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(AppLocalization.t("🎮 跨用户安全联机房间", "🎮 Cross-User Co-op Rooms", lang)) },
+        title = { Text(AppLocalization.t("🎮 联机房间 & 🤝 远程协作", "🎮 Co-op Rooms & 🤝 Collab", lang)) },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = 480.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (accountSession == null || accountSession.token.isBlank()) {
-                    Text(
-                        AppLocalization.t(
-                            "请先登录你的 NodeDeck 独立账号后再创建或加入跨用户联机房间。",
-                            "Please sign in to your NodeDeck account first.",
-                            lang
-                        ),
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { mode = 0; errMsg = null }) {
-                            Text(AppLocalization.t("房间(${rooms.size})", "Rooms(${rooms.size})", lang))
-                        }
-                        OutlinedButton(onClick = { mode = 1; errMsg = null }) {
-                            Text(AppLocalization.t("+ 创建", "+ Create", lang))
-                        }
-                        OutlinedButton(onClick = { mode = 2; errMsg = null }) {
-                            Text(AppLocalization.t("加入", "Join", lang))
-                        }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(onClick = { mode = 0; errMsg = null }) {
+                        Text(AppLocalization.t("房间(${visibleGameRooms.size})", "Rooms(${visibleGameRooms.size})", lang))
                     }
+                    OutlinedButton(onClick = { mode = 1; errMsg = null }) {
+                        Text(AppLocalization.t("协作", "Collab", lang))
+                    }
+                    OutlinedButton(onClick = { mode = 2; errMsg = null }) {
+                        Text(AppLocalization.t("创建", "New", lang))
+                    }
+                    OutlinedButton(onClick = { mode = 3; errMsg = null }) {
+                        Text(AppLocalization.t("加入", "Join", lang))
+                    }
+                }
 
+                if (!isLoggedIn) {
                     Text(
                         AppLocalization.t(
-                            "🔒 独立 10.100.x.0/24 房间网段 + EasyTier ACL 默认拒绝入站，仅放行房主声明的游戏端口，SSH/SMB/远控全部阻断；踢人自动轮换密钥。",
-                            "🔒 Isolated 10.100.x.0/24 room mesh with EasyTier ACL default-deny: only Host's declared game ports are open.",
+                            "👋 访客模式可用：无需账号即可凭房间码加入好友房间，或粘贴协作链接接受临时远控！创建房间需先登录。",
+                            "👋 Guest mode ready: join game rooms or accept collab invites without an account! Sign in to host.",
                             lang
                         ),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.primary
                     )
+                }
 
-                    if (!errMsg.isNullOrBlank()) {
-                        Text(errMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (!infoMsg.isNullOrBlank()) {
-                        Text(infoMsg!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    AppLocalization.t(
+                        "🔒 独立 10.100.x.0/24 临时网段 + EasyTier ACL 默认拒绝入站；协作邀请单次生效，断开后自动销毁并失去控制权。",
+                        "🔒 Isolated 10.100.x.0/24 EasyTier ACL mesh. Collab invites are single-use and control is revoked on disconnect.",
+                        lang
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (!errMsg.isNullOrBlank()) {
+                    Text(errMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                if (!infoMsg.isNullOrBlank()) {
+                    Text(infoMsg!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                }
+
+                when (mode) {
+                    1 -> {
+                        if (activeCollab != null) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("🤝 ${activeCollab.name.ifBlank { activeCollab.roomCode }} (${activeCollab.roomCode})", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "Host: ${activeCollab.ownerUsername} · ${activeCollab.host?.virtualIp ?: "10.100.x.1"}",
+                                        fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                    Button(
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                        onClick = {
+                                            scope.launch {
+                                                if (guestToken.isNotBlank()) {
+                                                    runCatching { CoopRoomApi.requestRaw(guestServer, null, guestToken, "POST", "/api/v1/collab/${activeCollab.id}/end", JSONObject()) }
+                                                    clearGuest()
+                                                }
+                                                if (isLoggedIn && accountSession != null) {
+                                                    runCatching { CoopRoomApi.request(accountSession, "POST", "/api/v1/collab/${activeCollab.id}/end", JSONObject()) }
+                                                }
+                                                infoMsg = AppLocalization.t("已断开临时协作并销毁控制权！", "Collab ended & control revoked!", lang)
+                                                reload()
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(AppLocalization.t("🛑 立即断开并放弃控制权", "🛑 Disconnect & Revoke", lang)) }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = collabInput,
+                            onValueChange = { collabInput = it },
+                            label = { Text(AppLocalization.t("粘贴 [nodedeck][用户名][邀请你来协作][邀请码] 或链接", "Paste [nodedeck] invite text or URL", lang)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (!isLoggedIn) {
+                            OutlinedTextField(
+                                value = collabGuestName,
+                                onValueChange = { collabGuestName = it },
+                                singleLine = true,
+                                label = { Text(AppLocalization.t("你的显示昵称（无需账号）", "Display Name (Guest)", lang)) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        OutlinedButton(
+                            enabled = !busy && collabInput.isNotBlank(),
+                            onClick = { inspectCollab(collabInput) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(AppLocalization.t("🔍 解析邀请信息", "🔍 Inspect Invite", lang)) }
+
+                        collabInspect?.let { info ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        "📨 ${info.inviterUsername} · ${info.hostDeviceName} (${info.hostPlatform})",
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Text("Code: ${info.inviteCode} · ${info.status}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                                    Button(
+                                        enabled = !busy,
+                                        onClick = {
+                                            scope.launch {
+                                                busy = true; errMsg = null
+                                                runCatching {
+                                                    val (uid, certPem) = getClientIdentity()
+                                                    val body = JSONObject()
+                                                        .put("invite_code", info.inviteCode)
+                                                        .put("guest_name", collabGuestName.trim().ifBlank { "协作者" })
+                                                        .put("device_id", "collab-android-${uid.take(8).ifBlank { UUID.randomUUID().toString().take(8) }}")
+                                                        .put("device_name", Build.MODEL ?: "Android")
+                                                        .put("platform", "android")
+                                                        .put("unique_id", uid)
+                                                        .put("cert_pem", certPem)
+                                                    CoopRoomApi.requestRaw(
+                                                        collabServer,
+                                                        if (isLoggedIn) accountSession?.token else null,
+                                                        null,
+                                                        "POST",
+                                                        "/api/v1/collab/accept",
+                                                        body
+                                                    )
+                                                }.onSuccess { resp ->
+                                                    val gTok = resp.optString("guest_token")
+                                                    if (gTok.isNotBlank()) saveGuest(gTok, collabServer)
+                                                    collabInspect = null
+                                                    collabInput = ""
+                                                    infoMsg = AppLocalization.t("临时协作已接入！断开后将自动销毁控制权。", "Collab accepted! Control revokes on disconnect.", lang)
+                                                    reload()
+                                                }.onFailure { errMsg = it.message }
+                                                busy = false
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(AppLocalization.t("🚀 接受协作并建立临时组网", "🚀 Accept Collaboration", lang)) }
+                                }
+                            }
+                        }
                     }
 
-                    when (mode) {
-                        1 -> {
+                    2 -> {
+                        if (!isLoggedIn || accountSession == null) {
+                            Text(
+                                AppLocalization.t("创建跨用户联机房间需先登录 NodeDeck 账号（好友可免账号加入）。", "Sign in required to create a room (friends can join as guests).", lang),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        } else {
                             OutlinedTextField(
                                 value = createName, onValueChange = { createName = it }, singleLine = true,
                                 label = { Text(AppLocalization.t("房间名称（如 MC 开黑）", "Room Name", lang)) },
@@ -352,159 +669,204 @@ fun CoopRoomsDialog(
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text(AppLocalization.t("创建并成为房主", "Create & Become Host", lang)) }
                         }
+                    }
 
-                        2 -> {
+                    3 -> {
+                        OutlinedTextField(
+                            value = joinCode, onValueChange = { joinCode = it }, singleLine = true,
+                            label = { Text(AppLocalization.t("6 位房间码或房间链接", "Room Code or Link", lang)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (!isLoggedIn) {
                             OutlinedTextField(
-                                value = joinCode, onValueChange = { joinCode = it.uppercase() }, singleLine = true,
-                                label = { Text(AppLocalization.t("6 位房间码（如 K7M9P2）", "6-Char Room Code", lang)) },
+                                value = joinGuestName, onValueChange = { joinGuestName = it }, singleLine = true,
+                                label = { Text(AppLocalization.t("你的游戏昵称（无需账号）", "Your Nickname (Guest)", lang)) },
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            OutlinedTextField(
-                                value = joinPwd, onValueChange = { joinPwd = it }, singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                label = { Text(AppLocalization.t("入房密码（如有）", "Password (if required)", lang)) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                enabled = !busy && joinCode.isNotBlank(),
-                                onClick = {
-                                    scope.launch {
-                                        busy = true; errMsg = null
-                                        runCatching {
+                        }
+                        OutlinedTextField(
+                            value = joinPwd, onValueChange = { joinPwd = it }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            label = { Text(AppLocalization.t("入房密码（如有）", "Password (if required)", lang)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            enabled = !busy && joinCode.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    busy = true; errMsg = null
+                                    val parsed = parseNodeDeckInvite(joinCode)
+                                    val code = parsed?.code ?: joinCode.trim().uppercase()
+                                    runCatching {
+                                        if (isLoggedIn && accountSession != null) {
                                             CoopRoomApi.request(
                                                 accountSession, "POST", "/api/v1/rooms/join",
                                                 JSONObject()
-                                                    .put("room_code", joinCode.trim().uppercase())
+                                                    .put("room_code", code)
                                                     .put("password", joinPwd)
                                                     .put("activate", true)
                                             )
-                                        }.onSuccess {
-                                            joinCode = ""; joinPwd = ""; mode = 0
-                                            infoMsg = AppLocalization.t("已加入房间！", "Joined room!", lang)
-                                            reload()
-                                        }.onFailure { errMsg = it.message }
-                                        busy = false
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text(AppLocalization.t("加入联机房间", "Join Room", lang)) }
-                        }
-
-                        else -> {
-                            if (rooms.isEmpty()) {
-                                Text(
-                                    AppLocalization.t("暂无联机房间，点击「+ 创建」或「加入」。", "No rooms yet.", lang),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                rooms.forEach { rm ->
-                                    val canManage = rm.isHost || rm.isOwner
-                                    Card(
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                                Text("${rm.name} (${rm.gameName})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
-                                                TextButton(onClick = { copyText(rm.roomCode) }) {
-                                                    Text("${rm.roomCode} 📋", fontFamily = FontFamily.Monospace)
-                                                }
-                                            }
-                                            Text(
-                                                "My IP: ${rm.myVirtualIp} · ACL v${rm.aclRevision}",
-                                                fontFamily = FontFamily.Monospace,
-                                                style = MaterialTheme.typography.labelSmall
+                                        } else {
+                                            val srv = parsed?.serverUrl ?: guestServer
+                                            val resp = CoopRoomApi.requestRaw(
+                                                srv, null, null, "POST", "/api/v1/rooms/guest-join",
+                                                JSONObject()
+                                                    .put("room_code", code)
+                                                    .put("password", joinPwd)
+                                                    .put("guest_name", joinGuestName.trim().ifBlank { "访客" })
+                                                    .put("device_id", "guest-android-${UUID.randomUUID().toString().take(8)}")
+                                                    .put("device_name", Build.MODEL ?: "Android")
+                                                    .put("platform", "android")
                                             )
-                                            rm.host?.let { h ->
-                                                Text(
-                                                    "👑 Host: ${h.username} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
+                                            val gTok = resp.optString("guest_token")
+                                            if (gTok.isNotBlank()) saveGuest(gTok, srv)
+                                            resp
+                                        }
+                                    }.onSuccess {
+                                        joinCode = ""; joinPwd = ""; mode = 0
+                                        infoMsg = AppLocalization.t("已加入房间！", "Joined room!", lang)
+                                        reload()
+                                    }.onFailure { errMsg = it.message }
+                                    busy = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (isLoggedIn) AppLocalization.t("加入联机房间", "Join Room", lang)
+                                else AppLocalization.t("以访客身份免账号加入", "Join as Guest", lang)
+                            )
+                        }
+                    }
+
+                    else -> {
+                        if (visibleGameRooms.isEmpty()) {
+                            Text(
+                                AppLocalization.t("暂无联机房间，可点击「加入」免账号进入好友房间，或切到「协作」接受临时远程协助。", "No rooms yet.", lang),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            visibleGameRooms.forEach { rm ->
+                                val canManage = (rm.isHost || rm.isOwner) && !rm.isGuestViewer && accountSession != null
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                            Text("${rm.name} (${rm.gameName})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                                            TextButton(onClick = { copyText(rm.roomCode) }) {
+                                                Text("${rm.roomCode} 📋", fontFamily = FontFamily.Monospace)
                                             }
-                                            HorizontalDivider()
-                                            Text(AppLocalization.t("🔌 开放端口：", "🔌 Open Ports:", lang), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                                            rm.exposedPorts.forEachIndexed { idx, p ->
-                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                                    Text(
-                                                        "${p.protocol.uppercase()} :${p.port} (${p.label.ifBlank { rm.gameName }}) → ${p.connectAddress}",
-                                                        fontFamily = FontFamily.Monospace,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    if (p.connectAddress.isNotBlank()) {
-                                                        TextButton(onClick = { copyText(p.connectAddress) }) {
-                                                            Text(AppLocalization.t("复制", "Copy", lang))
-                                                        }
-                                                    }
-                                                    if (canManage) {
-                                                        TextButton(onClick = {
-                                                            scope.launch {
-                                                                val next = JSONArray()
-                                                                rm.exposedPorts.filterIndexed { i, _ -> i != idx }.forEach {
-                                                                    next.put(JSONObject().put("port", it.port).put("protocol", it.protocol).put("label", it.label))
-                                                                }
-                                                                runCatching {
-                                                                    CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/ports", JSONObject().put("exposed_ports", next))
-                                                                }.onSuccess { reload() }.onFailure { errMsg = it.message }
-                                                            }
-                                                        }) { Text("×", color = MaterialTheme.colorScheme.error) }
+                                        }
+                                        Text(
+                                            "My IP: ${rm.myVirtualIp} · ACL v${rm.aclRevision}${if (rm.isGuestViewer) " · Guest" else ""}",
+                                            fontFamily = FontFamily.Monospace,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        rm.host?.let { h ->
+                                            Text(
+                                                "👑 Host: ${h.username} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        HorizontalDivider()
+                                        Text(AppLocalization.t("🔌 开放端口：", "🔌 Open Ports:", lang), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                        rm.exposedPorts.forEachIndexed { idx, p ->
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                                Text(
+                                                    "${p.protocol.uppercase()} :${p.port} (${p.label.ifBlank { rm.gameName }}) → ${p.connectAddress}",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (p.connectAddress.isNotBlank()) {
+                                                    TextButton(onClick = { copyText(p.connectAddress) }) {
+                                                        Text(AppLocalization.t("复制", "Copy", lang))
                                                     }
                                                 }
-                                            }
-                                            if (canManage) {
-                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                    OutlinedTextField(value = addPortNum, onValueChange = { addPortNum = it }, singleLine = true, placeholder = { Text("Port") }, modifier = Modifier.weight(1f))
-                                                    OutlinedTextField(value = addPortProto, onValueChange = { addPortProto = it }, singleLine = true, placeholder = { Text("tcp/udp") }, modifier = Modifier.weight(0.9f))
-                                                    OutlinedTextField(value = addPortLbl, onValueChange = { addPortLbl = it }, singleLine = true, placeholder = { Text("Label") }, modifier = Modifier.weight(1f))
+                                                if (canManage && accountSession != null) {
                                                     TextButton(onClick = {
-                                                        val pnum = addPortNum.trim().toIntOrNull() ?: return@TextButton
                                                         scope.launch {
                                                             val next = JSONArray()
-                                                            rm.exposedPorts.forEach { next.put(JSONObject().put("port", it.port).put("protocol", it.protocol).put("label", it.label)) }
-                                                            next.put(JSONObject().put("port", pnum).put("protocol", addPortProto.trim().lowercase().ifBlank { "tcp" }).put("label", addPortLbl.trim()))
+                                                            rm.exposedPorts.filterIndexed { i, _ -> i != idx }.forEach {
+                                                                next.put(JSONObject().put("port", it.port).put("protocol", it.protocol).put("label", it.label))
+                                                            }
                                                             runCatching {
                                                                 CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/ports", JSONObject().put("exposed_ports", next))
-                                                            }.onSuccess { addPortNum = ""; addPortLbl = ""; reload() }.onFailure { errMsg = it.message }
+                                                            }.onSuccess { reload() }.onFailure { errMsg = it.message }
                                                         }
-                                                    }) { Text("+") }
+                                                    }) { Text("×", color = MaterialTheme.colorScheme.error) }
                                                 }
                                             }
-                                            HorizontalDivider()
-                                            Text(
-                                                AppLocalization.t("👥 成员 (${rm.members.size}/${rm.maxMembers})：", "👥 Members (${rm.members.size}/${rm.maxMembers}):", lang),
-                                                style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold
-                                            )
-                                            rm.members.forEach { m ->
-                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                                    Text(
-                                                        "${if (m.online) "🟢" else "⚪"} ${m.username} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " 👑" else ""}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    if (canManage && m.role != "host") {
-                                                        TextButton(onClick = {
-                                                            scope.launch {
-                                                                runCatching {
-                                                                    CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/transfer-host", JSONObject().put("user_id", m.userId).put("device_id", m.deviceId))
-                                                                }.onSuccess { reload() }.onFailure { errMsg = it.message }
-                                                            }
-                                                        }) { Text(AppLocalization.t("设房主", "Host", lang)) }
+                                        }
+                                        if (canManage && accountSession != null) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                OutlinedTextField(value = addPortNum, onValueChange = { addPortNum = it }, singleLine = true, placeholder = { Text("Port") }, modifier = Modifier.weight(1f))
+                                                OutlinedTextField(value = addPortProto, onValueChange = { addPortProto = it }, singleLine = true, placeholder = { Text("tcp/udp") }, modifier = Modifier.weight(0.9f))
+                                                OutlinedTextField(value = addPortLbl, onValueChange = { addPortLbl = it }, singleLine = true, placeholder = { Text("Label") }, modifier = Modifier.weight(1f))
+                                                TextButton(onClick = {
+                                                    val pnum = addPortNum.trim().toIntOrNull() ?: return@TextButton
+                                                    scope.launch {
+                                                        val next = JSONArray()
+                                                        rm.exposedPorts.forEach { next.put(JSONObject().put("port", it.port).put("protocol", it.protocol).put("label", it.label)) }
+                                                        next.put(JSONObject().put("port", pnum).put("protocol", addPortProto.trim().lowercase().ifBlank { "tcp" }).put("label", addPortLbl.trim()))
+                                                        runCatching {
+                                                            CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/ports", JSONObject().put("exposed_ports", next))
+                                                        }.onSuccess { addPortNum = ""; addPortLbl = ""; reload() }.onFailure { errMsg = it.message }
                                                     }
-                                                    if (canManage && !m.isSelf) {
-                                                        TextButton(onClick = {
-                                                            scope.launch {
-                                                                runCatching {
-                                                                    CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/kick", JSONObject().put("user_id", m.userId).put("device_id", m.deviceId))
-                                                                }.onSuccess { reload() }.onFailure { errMsg = it.message }
-                                                            }
-                                                        }) { Text(AppLocalization.t("踢出", "Kick", lang), color = MaterialTheme.colorScheme.error) }
-                                                    }
+                                                }) { Text("+") }
+                                            }
+                                        }
+                                        HorizontalDivider()
+                                        Text(
+                                            AppLocalization.t("👥 成员 (${rm.members.size}/${rm.maxMembers})：", "👥 Members (${rm.members.size}/${rm.maxMembers}):", lang),
+                                            style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold
+                                        )
+                                        rm.members.forEach { m ->
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                                Text(
+                                                    "${if (m.online) "🟢" else "⚪"} ${m.username}${if (m.isGuest) " (访客)" else ""} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " 👑" else ""}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (canManage && m.role != "host" && !m.isGuest && accountSession != null) {
+                                                    TextButton(onClick = {
+                                                        scope.launch {
+                                                            runCatching {
+                                                                CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/transfer-host", JSONObject().put("user_id", m.userId).put("device_id", m.deviceId))
+                                                            }.onSuccess { reload() }.onFailure { errMsg = it.message }
+                                                        }
+                                                    }) { Text(AppLocalization.t("设房主", "Host", lang)) }
+                                                }
+                                                if (canManage && !m.isSelf && accountSession != null) {
+                                                    TextButton(onClick = {
+                                                        scope.launch {
+                                                            val body = JSONObject().put("user_id", m.userId).put("device_id", m.deviceId)
+                                                            if (m.guestId > 0) body.put("guest_id", m.guestId)
+                                                            runCatching {
+                                                                CoopRoomApi.request(accountSession, "POST", "/api/v1/rooms/${rm.id}/kick", body)
+                                                            }.onSuccess { reload() }.onFailure { errMsg = it.message }
+                                                        }
+                                                    }) { Text(AppLocalization.t("踢出", "Kick", lang), color = MaterialTheme.colorScheme.error) }
                                                 }
                                             }
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (rm.isGuestViewer) {
+                                                TextButton(onClick = {
+                                                    scope.launch {
+                                                        if (guestToken.isNotBlank()) {
+                                                            runCatching { CoopRoomApi.requestRaw(guestServer, null, guestToken, "POST", "/api/v1/guest/room/leave", JSONObject()) }
+                                                        }
+                                                        clearGuest()
+                                                        reload()
+                                                    }
+                                                }) { Text(AppLocalization.t("断开并退出", "Leave Room", lang), color = MaterialTheme.colorScheme.error) }
+                                            } else if (accountSession != null) {
                                                 TextButton(onClick = {
                                                     scope.launch {
                                                         val ep = if (rm.isActiveOnThisDevice) "deactivate" else "activate"

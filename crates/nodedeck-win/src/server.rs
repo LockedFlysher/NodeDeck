@@ -458,16 +458,14 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
-        // Cross-user secure Co-op Gaming Rooms
+        // Cross-user secure Co-op Gaming Rooms & Remote Collaboration (works for both logged-in users and accountless Guests!)
         ("GET", "/api/rooms") => {
-            let (server_url, token) = {
+            let acct_opt = {
                 let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => return Ok(json!({ "ok": true, "logged_in": false, "rooms": [], "room_peers": [] })),
-                }
+                acct.as_ref()
+                    .filter(|a| !a.token.is_empty())
+                    .map(|a| (a.server_url.clone(), a.token.clone()))
             };
-            let resp = state.cp.list_rooms(&server_url, &token).await?;
             let room_peers = tokio::task::spawn_blocking(|| {
                 let paths = nodedeck_core::platform::default_platform_paths();
                 if let Some(cli) = nodedeck_core::platform::resolve_first_executable(&paths.easytier_cli_candidates) {
@@ -481,12 +479,53 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             })
             .await
             .unwrap_or_default();
-            Ok(json!({
-                "ok": true,
-                "logged_in": true,
-                "rooms": resp.rooms,
-                "room_peers": room_peers,
-            }))
+
+            // Also refresh any active accountless guest session
+            let mut guest_room_out: Option<nodedeck_core::CoopRoom> = None;
+            if let Some(mut guest) = state.load_guest_room() {
+                match state.cp.guest_get_room(&guest.server_url, &guest.guest_token).await {
+                    Ok(resp) => {
+                        if let Some(r) = resp.room {
+                            if r.status == "ended" {
+                                state.clear_guest_room();
+                            } else {
+                                guest.room = r.clone();
+                                let _ = state.save_guest_room(&guest);
+                                guest_room_out = Some(r);
+                            }
+                        } else {
+                            state.clear_guest_room();
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("401") || msg.contains("404") || msg.contains("410") {
+                            state.clear_guest_room();
+                        } else {
+                            guest_room_out = Some(guest.room);
+                        }
+                    }
+                }
+            }
+
+            if let Some((server_url, token)) = acct_opt {
+                let resp = state.cp.list_rooms(&server_url, &token).await?;
+                Ok(json!({
+                    "ok": true,
+                    "logged_in": true,
+                    "rooms": resp.rooms,
+                    "guest_room": guest_room_out,
+                    "room_peers": room_peers,
+                }))
+            } else {
+                Ok(json!({
+                    "ok": true,
+                    "logged_in": false,
+                    "rooms": [],
+                    "guest_room": guest_room_out,
+                    "room_peers": room_peers,
+                }))
+            }
         }
 
         ("POST", "/api/rooms/create") => {
@@ -605,9 +644,10 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let room_id = body["room_id"].as_str().unwrap_or("");
             let user_id = body["user_id"].as_i64().unwrap_or(0);
             let device_id = body["device_id"].as_str().unwrap_or("");
+            let guest_id = body["guest_id"].as_i64().unwrap_or(0);
             let res = state
                 .cp
-                .kick_room_member(&server_url, &token, room_id, user_id, device_id)
+                .kick_room_member(&server_url, &token, room_id, user_id, guest_id, device_id)
                 .await?;
             Ok(json!({ "ok": true, "secret_rotated": res.secret_rotated, "room": res.room }))
         }
@@ -638,6 +678,300 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let res = state.cp.delete_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
             Ok(res)
+        }
+
+        // Deep link handler (`nodedeck://collab?...`, `nodedeck://room?...`, or `[nodedeck][...]` text)
+        ("POST", "/api/deeplink") => {
+            let raw = body["url"].as_str().unwrap_or("").trim();
+            if let Some(parsed) = state.enqueue_deeplink(raw) {
+                Ok(json!({ "ok": true, "invite": parsed }))
+            } else {
+                state.trigger_window_show();
+                anyhow::bail!("无法识别 NodeDeck 邀请链接或邀请码")
+            }
+        }
+
+        ("GET", "/api/deeplink/pending") => {
+            let invite = state.take_pending_deeplink();
+            Ok(json!({ "ok": true, "invite": invite }))
+        }
+
+        // Accountless Guest Join for Cross-User Multiplayer Co-op Game Rooms
+        ("POST", "/api/rooms/guest-join") => {
+            let raw_code = body["room_code"].as_str().unwrap_or("").trim();
+            let parsed = nodedeck_core::parse_nodedeck_invite(raw_code);
+            let room_code = parsed
+                .as_ref()
+                .map(|p| p.code.clone())
+                .unwrap_or_else(|| raw_code.to_ascii_uppercase());
+            let server_url = body["server_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| parsed.as_ref().map(|p| p.server_url.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| state.default_control_plane_url());
+            let password = body["password"].as_str().unwrap_or("");
+            let guest_name = body["guest_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("访客");
+            let device_name = state.local_device_name();
+            let device_id = format!("guest-{}", state.identity.unique_id);
+            let res = state
+                .cp
+                .guest_join_room(
+                    &server_url,
+                    &room_code,
+                    password,
+                    guest_name,
+                    &device_id,
+                    &device_name,
+                    nodedeck_core::platform::current_platform_name(),
+                )
+                .await?;
+            let room = res.room.ok_or_else(|| anyhow::anyhow!("服务器未返回房间信息"))?;
+            let guest_sess = nodedeck_core::GuestRoomSession {
+                server_url: server_url.clone(),
+                guest_token: res.guest_token.clone(),
+                device_name,
+                room: room.clone(),
+            };
+            state.save_guest_room(&guest_sess)?;
+            Ok(json!({ "ok": true, "guest_token": res.guest_token, "room": room }))
+        }
+
+        ("GET", "/api/guest/room") => {
+            let Some(mut guest) = state.load_guest_room() else {
+                return Ok(json!({ "ok": true, "room": null }));
+            };
+            match state.cp.guest_get_room(&guest.server_url, &guest.guest_token).await {
+                Ok(resp) => {
+                    if let Some(r) = resp.room {
+                        if r.status == "ended" {
+                            state.clear_guest_room();
+                            Ok(json!({ "ok": true, "room": null, "ended": true }))
+                        } else {
+                            guest.room = r.clone();
+                            let _ = state.save_guest_room(&guest);
+                            Ok(json!({ "ok": true, "room": r }))
+                        }
+                    } else {
+                        state.clear_guest_room();
+                        Ok(json!({ "ok": true, "room": null }))
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("401") || msg.contains("404") || msg.contains("410") {
+                        state.clear_guest_room();
+                        Ok(json!({ "ok": true, "room": null, "revoked": true }))
+                    } else {
+                        Err(e.into())
+                    }
+                }
+            }
+        }
+
+        ("POST", "/api/guest/room/leave") => {
+            if let Some(guest) = state.load_guest_room() {
+                let _ = state
+                    .cp
+                    .guest_leave_room(&guest.server_url, &guest.guest_token)
+                    .await;
+            }
+            state.clear_guest_room();
+            Ok(json!({ "ok": true }))
+        }
+
+        // Cross-User Remote Collaboration (Initiator MUST be logged in; Collaborator can be Guest or Logged-in!)
+        ("POST", "/api/collab/create") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("发起远程协作必须先登录 NodeDeck 账号"),
+                }
+            };
+            let title = body["title"].as_str().unwrap_or("").trim();
+            let http_port = state.ensure_local_host_for_collab();
+            let res = state
+                .cp
+                .create_collab(&server_url, &token, title, http_port)
+                .await?;
+            let _ = state.sync_account_now().await;
+            Ok(json!({
+                "ok": true,
+                "invite_code": res.invite_code,
+                "share_url": res.share_url,
+                "share_text": res.share_text,
+                "room": res.room,
+            }))
+        }
+
+        ("POST", "/api/collab/inspect") => {
+            let raw = body["input"]
+                .as_str()
+                .or_else(|| body["code"].as_str())
+                .unwrap_or("")
+                .trim();
+            let parsed = nodedeck_core::parse_nodedeck_invite(raw)
+                .ok_or_else(|| anyhow::anyhow!("无法解析邀请码或链接，请粘贴完整的 [nodedeck][用户名][邀请你来协作][邀请码] 或房间码"))?;
+            let server_url = body["server_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| if parsed.server_url.is_empty() { None } else { Some(parsed.server_url.clone()) })
+                .unwrap_or_else(|| state.default_control_plane_url());
+            let info = state.cp.inspect_collab(&server_url, &parsed.code).await?;
+            Ok(json!({
+                "ok": true,
+                "parsed": parsed,
+                "server_url": server_url,
+                "info": info,
+            }))
+        }
+
+        ("POST", "/api/collab/accept") => {
+            let raw = body["input"]
+                .as_str()
+                .or_else(|| body["invite_code"].as_str())
+                .unwrap_or("")
+                .trim();
+            let parsed = nodedeck_core::parse_nodedeck_invite(raw);
+            let invite_code = parsed
+                .as_ref()
+                .map(|p| p.code.clone())
+                .unwrap_or_else(|| raw.to_ascii_uppercase());
+            let acct_opt = {
+                let acct = state.account.lock().unwrap();
+                acct.as_ref()
+                    .filter(|a| !a.token.is_empty())
+                    .map(|a| (a.server_url.clone(), a.token.clone()))
+            };
+            let server_url = body["server_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| parsed.as_ref().map(|p| p.server_url.clone()).filter(|s| !s.is_empty()))
+                .or_else(|| acct_opt.as_ref().map(|(s, _)| s.clone()))
+                .unwrap_or_else(|| state.default_control_plane_url());
+            let bearer = acct_opt.as_ref().map(|(_, t)| t.as_str());
+            let guest_name = body["guest_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("协作者");
+            let device_name = state.local_device_name();
+            let device_id = format!("collab-{}", state.identity.unique_id);
+            let res = state
+                .cp
+                .accept_collab(
+                    &server_url,
+                    bearer,
+                    &invite_code,
+                    guest_name,
+                    &device_id,
+                    &device_name,
+                    nodedeck_core::platform::current_platform_name(),
+                    &state.identity.unique_id,
+                    &state.identity.cert_pem,
+                )
+                .await?;
+            let room = res.room.ok_or_else(|| anyhow::anyhow!("服务器未返回协作会话信息"))?;
+            if !res.guest_token.is_empty() {
+                let guest_sess = nodedeck_core::GuestRoomSession {
+                    server_url: server_url.clone(),
+                    guest_token: res.guest_token.clone(),
+                    device_name,
+                    room: room.clone(),
+                };
+                state.save_guest_room(&guest_sess)?;
+            } else {
+                let _ = state.sync_account_now().await;
+            }
+            Ok(json!({
+                "ok": true,
+                "server_url": server_url,
+                "guest_token": res.guest_token,
+                "room": room,
+            }))
+        }
+
+        ("POST", "/api/collab/stream") => {
+            // Find the active collab room (either logged-in active_room or guest_room.json)
+            let (server_url, bearer_opt, guest_opt, room) = {
+                if let Some(guest) = state.load_guest_room() {
+                    if guest.room.is_collab() {
+                        (
+                            guest.server_url.clone(),
+                            None,
+                            Some(guest.guest_token.clone()),
+                            guest.room.clone(),
+                        )
+                    } else {
+                        anyhow::bail!("当前访客会话不是远程协作会话");
+                    }
+                } else {
+                    let acct = state.account.lock().unwrap().clone();
+                    let Some(a) = acct.filter(|a| !a.token.is_empty()) else {
+                        anyhow::bail!("当前没有已加入的远程协作会话");
+                    };
+                    let Some(r) = a.active_room.filter(|r| r.is_collab()) else {
+                        anyhow::bail!("当前没有活跃的远程协作会话");
+                    };
+                    (a.server_url, Some(a.token), None, r)
+                }
+            };
+            let msg = state
+                .start_collab_stream(&room, server_url, bearer_opt, guest_opt)
+                .await?;
+            Ok(json!({ "ok": true, "message": msg }))
+        }
+
+        ("POST", "/api/collab/end") => {
+            let room_id_arg = body["room_id"].as_str().unwrap_or("").trim().to_string();
+            state.kill_active_stream();
+            // Try guest session first if present
+            if let Some(guest) = state.load_guest_room() {
+                let rid = if room_id_arg.is_empty() {
+                    guest.room.id.clone()
+                } else {
+                    room_id_arg.clone()
+                };
+                let _ = state
+                    .cp
+                    .end_collab(&guest.server_url, None, Some(&guest.guest_token), &rid)
+                    .await;
+                state.clear_guest_room();
+            }
+            // Also try logged-in session if present
+            let acct_opt = {
+                let acct = state.account.lock().unwrap();
+                acct.as_ref()
+                    .filter(|a| !a.token.is_empty())
+                    .map(|a| {
+                        (
+                            a.server_url.clone(),
+                            a.token.clone(),
+                            a.active_room.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
+                        )
+                    })
+            };
+            if let Some((server_url, token, active_id)) = acct_opt {
+                let rid = if room_id_arg.is_empty() { active_id } else { room_id_arg };
+                if !rid.is_empty() {
+                    let _ = state
+                        .cp
+                        .end_collab(&server_url, Some(&token), None, &rid)
+                        .await;
+                }
+                let _ = state.sync_account_now().await;
+            }
+            Ok(json!({ "ok": true, "ended": true }))
         }
 
         ("POST", "/api/host/wake") => {

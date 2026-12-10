@@ -396,6 +396,7 @@ pub struct AppState {
     pub remembered_auth: Arc<crate::host_access::RememberedHostAuthStore>,
     pub transfers: Arc<crate::peer_fs::TransferManager>,
     pub updater: Arc<crate::updater::UpdateManager>,
+    pub pending_deeplink: Mutex<Option<nodedeck_core::ParsedInviteLink>>,
 }
 
 impl AppState {
@@ -478,6 +479,7 @@ impl AppState {
             remembered_auth,
             transfers: Arc::new(crate::peer_fs::TransferManager::default()),
             updater: crate::updater::UpdateManager::new(),
+            pending_deeplink: Mutex::new(None),
         });
         state.save_hosts();
         Ok(state)
@@ -2636,6 +2638,260 @@ $out = @{{
         Ok(format!("已连接 {}（{}x{} @ {}Hz · 画面已出帧）", host.alias, width, height, fps))
     }
 
+    // ---- v3.0.0 Deep Links, Accountless Guest Rooms & Cross-User Remote Collaboration ----
+
+    pub fn enqueue_deeplink(&self, raw: &str) -> Option<nodedeck_core::ParsedInviteLink> {
+        let parsed = nodedeck_core::parse_nodedeck_invite(raw)?;
+        *self.pending_deeplink.lock().unwrap() = Some(parsed.clone());
+        self.trigger_window_show();
+        Some(parsed)
+    }
+
+    pub fn take_pending_deeplink(&self) -> Option<nodedeck_core::ParsedInviteLink> {
+        self.pending_deeplink.lock().unwrap().take()
+    }
+
+    pub fn guest_room_path(&self) -> PathBuf {
+        self.state_dir.join("guest_room.json")
+    }
+
+    pub fn load_guest_room(&self) -> Option<nodedeck_core::GuestRoomSession> {
+        let raw = fs::read_to_string(self.guest_room_path()).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_guest_room(&self, guest: &nodedeck_core::GuestRoomSession) -> Result<()> {
+        let _ = fs::create_dir_all(&self.state_dir);
+        let path = self.guest_room_path();
+        fs::write(&path, serde_json::to_string_pretty(guest)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        self.ensure_mesh_daemon_running();
+        Ok(())
+    }
+
+    pub fn clear_guest_room(&self) {
+        let _ = fs::remove_file(self.guest_room_path());
+    }
+
+    pub fn default_control_plane_url(&self) -> String {
+        if let Some(ref acct) = *self.account.lock().unwrap() {
+            if !acct.server_url.trim().is_empty() {
+                return acct.server_url.clone();
+            }
+        }
+        nodedeck_core::DEFAULT_CONTROL_PLANE_URL.to_string()
+    }
+
+    pub fn local_device_name(&self) -> String {
+        if let Some(ref acct) = *self.account.lock().unwrap() {
+            if !acct.device.device_name.trim().is_empty() {
+                return acct.device.device_name.clone();
+            }
+        }
+        hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "NodeDeck-Guest".to_string())
+    }
+
+    pub fn ensure_local_host_for_collab(&self) -> u16 {
+        let st = self.inspect_local_host();
+        if !st.running {
+            let _ = self.start_local_host(false);
+        }
+        let st2 = self.inspect_local_host();
+        if st2.port > 0 { st2.port } else { 47989 }
+    }
+
+    pub fn kill_active_stream(&self) {
+        if let Some(pid) = self.active_stream_pid.lock().unwrap().take() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    /// Launches a temporary, isolated Remote Collaboration desktop stream to the Inviter Host
+    /// (`10.100.x.1:<host_sunshine_http_port>`). The moment `nodedeck-stream` exits for any reason,
+    /// this watcher immediately calls `POST /api/v1/collab/<id>/end`, tears down the guest session,
+    /// and permanently revokes control!
+    pub async fn start_collab_stream(
+        self: &Arc<Self>,
+        room: &nodedeck_core::CoopRoom,
+        server_url: String,
+        bearer_token: Option<String>,
+        guest_token: Option<String>,
+    ) -> Result<String> {
+        let stream_bin = resolve_stream_exe()
+            .ok_or_else(|| anyhow!(if cfg!(target_os = "windows") {
+                "nodedeck-stream.exe not found next to NodeDeck.exe"
+            } else {
+                "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+            }))?;
+
+        let host_ip = room
+            .host
+            .as_ref()
+            .map(|h| h.virtual_ip.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let prefix = room.mesh.subnet.trim_end_matches(".0/24");
+                format!("{prefix}.1")
+            });
+        let http_port = if room.host_sunshine_http_port > 0 {
+            room.host_sunshine_http_port
+        } else {
+            47989
+        };
+        let https_port = http_port.saturating_sub(5).max(1);
+        let host_alias = room
+            .host
+            .as_ref()
+            .map(|h| format!("{} ({})", h.device_name, room.owner_username))
+            .unwrap_or_else(|| format!("Collab {}", room.room_code));
+        let host_platform = room
+            .host
+            .as_ref()
+            .map(|h| h.platform.clone())
+            .unwrap_or_else(|| "macos".to_string());
+
+        let width: u32 = 1920;
+        let height: u32 = 1080;
+        let fps: u32 = 60;
+        let bitrate: u32 = 10_000;
+        let ui_lang = self.settings.lock().unwrap().language.clone();
+        let route_badge = "Collab P2P (Isolated)".to_string();
+        let route_file = self.state_dir.join("stream_route.txt");
+        let _ = fs::write(&route_file, &route_badge);
+        let exit_file = self.state_dir.join("stream_exit.json");
+        let stream_log_path = self.state_dir.join("stream-last.log");
+
+        // Wait up to 24s for the isolated 10.100.x.1 EasyTier tunnel + host ephemeral Sunshine cert reload!
+        let mut launched_opt = None;
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+            }
+            match sunshine::launch_stream(
+                &self.identity,
+                &host_ip,
+                http_port,
+                "Desktop",
+                width,
+                height,
+                fps,
+            )
+            .await
+            {
+                Ok(l) => {
+                    launched_opt = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        let launched = launched_opt.ok_or_else(|| {
+            anyhow!(
+                "无法连接临时协作桌面 ({}:{})：临时加密通道或发起人端远程桌面正在就绪中，请稍候重试 ({})",
+                host_ip,
+                http_port,
+                last_err
+            )
+        })?;
+
+        let _ = fs::remove_file(&exit_file);
+        let mut cmd = std::process::Command::new(&stream_bin);
+        cmd.args([
+            "--host", &launched.address,
+            "--alias", &host_alias,
+            "--appver", &launched.app_version,
+            "--gfever", &launched.gfe_version,
+            "--rtsp", &launched.rtsp_session_url,
+            "--rikey", &launched.rikey_hex,
+            "--rikeyid", &launched.rikey_id.to_string(),
+            "--width", &width.to_string(),
+            "--height", &height.to_string(),
+            "--fps", &fps.to_string(),
+            "--bitrate", &bitrate.to_string(),
+            "--codec-support", &launched.server_codec_mode_support.to_string(),
+            "--codec", "auto",
+            "--hwaccel", "auto",
+            "--remote-os", &host_platform,
+            "--lang", &ui_lang,
+            "--route", &route_badge,
+            "--route-file", &route_file.to_string_lossy(),
+            "--exit-file", &exit_file.to_string_lossy(),
+        ]);
+        let log_file_out = fs::File::create(&stream_log_path).ok();
+        let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
+        cmd.stdin(Stdio::null());
+        if let Some(f) = log_file_out {
+            cmd.stdout(Stdio::from(f));
+        } else {
+            cmd.stdout(Stdio::null());
+        }
+        if let Some(f) = log_file_err {
+            cmd.stderr(Stdio::from(f));
+        } else {
+            cmd.stderr(Stdio::null());
+        }
+        if let Some(dir) = stream_bin.parent() {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn().context("launch collab nodedeck-stream")?;
+        let pid = child.id();
+        *self.active_stream_pid.lock().unwrap() = Some(pid);
+
+        // Watch child exit: the INSTANT the stream window closes, permanently end collab & lose control!
+        let state_arc = Arc::clone(self);
+        let room_id = room.id.clone();
+        let host_ip_clone = host_ip.clone();
+        tokio::spawn(async move {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(400)).await,
+                }
+            }
+            if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
+                *state_arc.active_stream_pid.lock().unwrap() = None;
+            }
+            sunshine::cancel_session(&state_arc.identity, &host_ip_clone, https_port).await;
+            let _ = state_arc
+                .cp
+                .end_collab(
+                    &server_url,
+                    bearer_token.as_deref(),
+                    guest_token.as_deref(),
+                    &room_id,
+                )
+                .await;
+            state_arc.clear_guest_room();
+            let _ = state_arc.sync_account_now().await;
+        });
+
+        Ok(format!("已发起临时协作桌面：{host_alias}（断开窗口后自动失去控制权）"))
+    }
+
     pub fn upsert_host_record(&self, rec: HostRecord, write_to_ssh_config: bool) -> HostRecord {
         let mut hosts = self.hosts.lock().unwrap();
         if let Some(existing) = hosts.iter_mut().find(|h| h.id == rec.id) {
@@ -3409,6 +3665,12 @@ mod tests {
         assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
         assert!(html.contains("openCoopRoomsModal"), "must include cross-user co-op rooms UI");
         assert!(html.contains("/api/rooms/create"), "must wire room creation API");
+        assert!(html.contains("/api/rooms/guest-join"), "must wire accountless guest room join API");
+        assert!(html.contains("/api/collab/create"), "must wire collab invite creation API");
+        assert!(html.contains("/api/collab/accept"), "must wire collab invite accept API");
+        assert!(html.contains("/api/collab/end"), "must wire collab disconnect & revocation API");
+        assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
+        assert!(html.contains("[邀请你来协作]"), "must include exact Chinese share invite format");
     }
 
     #[test]

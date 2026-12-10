@@ -762,7 +762,7 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     <button class="sb-local-host" id="btnCoopRooms">
       <span class="dot idle lg" id="coopRoomsDot"></span>
       <span style="display:inline-flex;font-size:13px;">🎮</span>
-      <span class="sb-local-label" id="coopRoomsLabel">跨用户联机房间</span>
+      <span class="sb-local-label" id="coopRoomsLabel">联机房间 & 协作</span>
       <span id="icoCoopChevron" style="color:var(--tertiary);display:inline-flex;"></span>
     </button>
 
@@ -2547,8 +2547,14 @@ document.getElementById('modalBackdrop').onclick = e => { if (e.target.id === 'm
 // ---- Cross-User Secure Co-op Gaming Rooms ----
 let _coopPollTimer = null;
 let _coopRoomsCache = [];
+let _coopGuestRoomCache = null;
 let _coopPeersCache = [];
-let _coopTab = 'rooms'; // rooms | create | join
+let _coopLoggedIn = false;
+let _coopTab = 'rooms'; // rooms | collab | create | join
+let _collabLastInvite = null; // { invite_code, share_url, share_text, room }
+let _collabInspectResult = null; // { parsed, server_url, info }
+let _collabPrefillInput = '';
+let _roomPrefillCode = '';
 const COOP_GAME_PRESETS = {
   'Minecraft': [{ port: 25565, protocol: 'tcp', label: 'Minecraft' }],
   'Project Zomboid': [
@@ -2562,19 +2568,25 @@ const COOP_GAME_PRESETS = {
   'Custom': [{ port: 25565, protocol: 'tcp', label: 'Game' }],
 };
 
-function updateCoopSidebarBadge(rooms) {
-  const active = (rooms || []).find(r => r.is_active_on_this_device);
+function updateCoopSidebarBadge(rooms, guestRoom) {
+  const all = [...(rooms || [])];
+  if (guestRoom) all.push(guestRoom);
+  const active = all.find(r => r.is_active_on_this_device || r.is_guest_viewer);
   const dot = document.getElementById('coopRoomsDot');
   const lbl = document.getElementById('coopRoomsLabel');
   if (!dot || !lbl) return;
   if (active) {
     window._coopActiveSummary = active.name;
     dot.className = 'dot on lg';
-    lbl.textContent = (lang() === 'zh' ? '联机中 · ' : 'Co-op · ') + active.name;
+    if (active.room_type === 'collab') {
+      lbl.textContent = (lang() === 'zh' ? '协作中 · ' : 'Collab · ') + (active.owner_username || active.room_code);
+    } else {
+      lbl.textContent = (lang() === 'zh' ? '联机中 · ' : 'Co-op · ') + active.name;
+    }
   } else {
     window._coopActiveSummary = '';
     dot.className = 'dot idle lg';
-    lbl.textContent = lang() === 'zh' ? '跨用户联机房间' : 'Co-op Rooms';
+    lbl.textContent = lang() === 'zh' ? '联机房间 & 协作' : 'Co-op & Collab';
   }
 }
 
@@ -2583,17 +2595,17 @@ async function openCoopRoomsModal(initialTab = 'rooms') {
   const isZh = lang() === 'zh';
   openModal(`
     <div class="modal-hdr">
-      <span>🎮 ${isZh ? '跨用户安全联机房间（P2P 虚拟局域网）' : 'Cross-User Secure Co-op Rooms'}</span>
+      <span>🎮 ${isZh ? '跨用户安全联机 & 临时远程协作' : 'Cross-User Co-op Rooms & Remote Collab'}</span>
       <button onclick="closeModal(true)">×</button>
     </div>
     <div id="coopModalBody" style="max-height:76vh;overflow:auto;padding-right:4px;">
-      <div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载联机房间…' : 'Loading rooms…'}</div>
+      <div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载…' : 'Loading…'}</div>
     </div>
   `);
   await refreshCoopRoomsModal();
   if (_coopPollTimer) clearInterval(_coopPollTimer);
   _coopPollTimer = setInterval(() => {
-    if (document.getElementById('coopModalBody') && _coopTab === 'rooms') {
+    if (document.getElementById('coopModalBody') && (_coopTab === 'rooms' || _coopTab === 'collab')) {
       refreshCoopRoomsModal(true);
     }
   }, 4000);
@@ -2602,10 +2614,12 @@ async function openCoopRoomsModal(initialTab = 'rooms') {
 async function refreshCoopRoomsModal(silent = false) {
   try {
     const r = await api('/api/rooms');
+    _coopLoggedIn = r.logged_in !== false;
     _coopRoomsCache = r.rooms || [];
+    _coopGuestRoomCache = r.guest_room || null;
     _coopPeersCache = r.room_peers || [];
-    updateCoopSidebarBadge(_coopRoomsCache);
-    renderCoopRoomsBody(r.logged_in !== false);
+    updateCoopSidebarBadge(_coopRoomsCache, _coopGuestRoomCache);
+    renderCoopRoomsBody(_coopLoggedIn);
   } catch (e) {
     if (!silent) {
       const el = document.getElementById('coopModalBody');
@@ -2619,37 +2633,151 @@ function coopFindPeerTransport(vip, deviceName) {
   return _coopPeersCache.find(p => (vip && p.ipv4 === vip) || (deviceName && (p.hostname || '').toLowerCase() === deviceName.toLowerCase())) || null;
 }
 
+function getAllVisibleGameRooms() {
+  const list = (_coopRoomsCache || []).filter(r => r.room_type !== 'collab');
+  if (_coopGuestRoomCache && _coopGuestRoomCache.room_type !== 'collab') {
+    if (!list.some(r => r.id === _coopGuestRoomCache.id)) list.push(_coopGuestRoomCache);
+  }
+  return list;
+}
+
+function getActiveCollabRoom() {
+  const own = (_coopRoomsCache || []).find(r => r.room_type === 'collab' && r.status !== 'ended');
+  if (own) return own;
+  if (_coopGuestRoomCache && _coopGuestRoomCache.room_type === 'collab' && _coopGuestRoomCache.status !== 'ended') {
+    return _coopGuestRoomCache;
+  }
+  return null;
+}
+
 function renderCoopRoomsBody(loggedIn) {
   const el = document.getElementById('coopModalBody');
   if (!el) return;
   const isZh = lang() === 'zh';
-  if (!loggedIn) {
-    el.innerHTML = `
-      <div class="card card-pad" style="text-align:center;padding:24px;">
-        <div style="font-size:14px;font-weight:600;margin-bottom:8px;">${isZh ? '请先登录你的 NodeDeck 账号' : 'Sign in to your NodeDeck account first'}</div>
-        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '每位好友登录各自的独立账号后，通过 6 位房间码加入同一联机房间；无需共享个人账号，且房间底层强制 EasyTier ACL 仅放行声明的游戏端口。' : 'Each friend signs into their own account and joins via a 6-char Room Code — zero account sharing and strict EasyTier ACL port isolation.'}</div>
-        <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '去登录 / 注册' : 'Sign In / Register'}</button>
+  const gameRooms = getAllVisibleGameRooms();
+  const activeCollab = getActiveCollabRoom();
+
+  const tabsHtml = `
+    <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
+      <button class="btn ${_coopTab === 'rooms' ? 'primary' : 'secondary'}" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">🎮 ${isZh ? `游戏房间 (${gameRooms.length})` : `Game Rooms (${gameRooms.length})`}</button>
+      <button class="btn ${_coopTab === 'collab' ? 'primary' : 'secondary'}" onclick="_coopTab='collab';renderCoopRoomsBody(${loggedIn})">🤝 ${isZh ? (activeCollab ? '远程协作 (进行中)' : '远程协作') : (activeCollab ? 'Collab (Active)' : 'Remote Collab')}</button>
+      <button class="btn ${_coopTab === 'create' ? 'primary' : 'secondary'}" onclick="_coopTab='create';renderCoopRoomsBody(${loggedIn})">+ ${isZh ? '创建房间' : 'Create Room'}</button>
+      <button class="btn ${_coopTab === 'join' ? 'primary' : 'secondary'}" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">🔑 ${isZh ? '无账号/房间码加入' : 'Join Room'}</button>
+      <div style="flex:1"></div>
+      <button class="btn secondary" onclick="refreshCoopRoomsModal()">${isZh ? '刷新' : 'Refresh'}</button>
+    </div>
+    ${!loggedIn ? `
+      <div class="card card-pad" style="margin-bottom:10px;border-color:rgba(245,158,11,0.4);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span>👋 ${isZh ? '<strong>访客模式可用：</strong>无需登录账号即可凭房间码加入好友游戏房间，或粘贴协作邀请链接发起临时远控！创建房间 / 发起协作需先登录账号。' : '<strong>Guest Mode Ready:</strong> Join Co-op Rooms or accept Collab Invites without an account! Sign in to create rooms or host collab.'}</span>
+        <button class="btn secondary" style="padding:4px 10px;font-size:11.5px;" onclick="closeModal(true);openAccountModal();">${isZh ? '登录账号' : 'Sign In'}</button>
+      </div>` : ''}
+    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.35);font-size:12px;line-height:1.5;">
+      <strong>🔒 ${isZh ? '零信任隔离保护' : 'Zero-Trust Isolation'}：</strong>
+      ${isZh
+        ? '跨用户联机与远程协作均运行在独立 10.100.x.0/24 临时通道中（EasyTier 防火墙默认拒绝所有入站，SSH / SMB / RDP / 个人设备 10.99.0.x 全部硬隔离）；协作邀请一次性生效，<strong>断开后立即销毁隧道与临时证书并永久失去控制权</strong>。'
+        : 'Runs on an isolated 10.100.x.0/24 EasyTier ACL mesh (default DENY ALL; SSH/SMB/RDP & personal 10.99.0.x devices strictly isolated). Collaboration invites are single-use and control is permanently revoked on disconnect.'}
+    </div>
+  `;
+
+  if (_coopTab === 'collab') {
+    let activeHtml = '';
+    if (activeCollab) {
+      const isHost = activeCollab.my_role === 'host';
+      const peer = activeCollab.collab_peer;
+      const shareText = (_collabLastInvite && _collabLastInvite.invite_code === activeCollab.room_code)
+        ? _collabLastInvite.share_text
+        : `[nodedeck][${activeCollab.owner_username}][邀请你来协作][${activeCollab.room_code}]`;
+      activeHtml = `
+        <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.55);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:14.5px;">🤝 ${esc(activeCollab.name || '临时远程协作')}</strong>
+              <span class="capsule compact online" style="margin-left:6px;">${isHost ? (isZh ? '我是被控发起人 (Host)' : 'Host (Inviter)') : (isZh ? '我是受邀协作者' : 'Collaborator')}</span>
+              <span class="capsule compact mono" style="margin-left:6px;">${esc(activeCollab.room_code)}</span>
+            </div>
+            <button class="btn primary" style="background:#dc2626;border-color:#dc2626;" onclick="collabEndNow('${esc(activeCollab.id)}')">🛑 ${isZh ? '立即断开并收回控制权' : 'Disconnect & Revoke Control'}</button>
+          </div>
+          ${isHost ? `
+            <div style="background:rgba(128,128,128,0.08);padding:10px;border-radius:8px;margin-bottom:8px;">
+              <div style="font-size:12px;font-weight:600;margin-bottom:5px;">${isZh ? '把下面整段邀请发给好友（浏览器点击链接将自动唤起 NodeDeck 并开始临时协作）：' : 'Share this invite text with your collaborator:'}</div>
+              <div class="mono" style="font-size:12px;word-break:break-all;padding:6px 8px;background:var(--bg);border-radius:6px;border:1px solid var(--border);">${esc(shareText)}</div>
+              <div style="display:flex;gap:8px;margin-top:8px;">
+                <button class="btn primary" style="padding:4px 12px;font-size:12px;" onclick="coopCopy(${JSON.stringify(shareText)})">📋 ${isZh ? '复制完整邀请口令与链接' : 'Copy Share Invite'}</button>
+              </div>
+            </div>
+            <div style="font-size:12.5px;">
+              ${peer
+                ? `<span class="dot on"></span> <strong>${isZh ? '协作者已接入' : 'Collaborator Connected'}：</strong>${esc(peer.display_name || peer.device_name)} (${esc(peer.platform || '')}) · <span class="muted">${isZh ? '点击上方红色按钮可随时强制断开并销毁其临时证书' : 'Click red button anytime to revoke'}</span>`
+                : `<span class="dot idle"></span> <span class="muted">${isZh ? '等待协作者打开链接接入…（仅放行本机远程桌面流媒体端口，SSH/文件共享已锁死）' : 'Waiting for collaborator to open invite link…'}</span>`}
+            </div>
+          ` : `
+            <div style="font-size:12.5px;margin-bottom:10px;">
+              <strong>${isZh ? '发起人' : 'Inviter'}：</strong>${esc(activeCollab.owner_username)} · ${esc(activeCollab.host?.device_name || '')} (<span class="mono">${esc(activeCollab.host?.virtual_ip || '10.100.x.1')}</span>)
+              <div class="muted" style="margin-top:4px;">${isZh ? '安全提示：关闭远程桌面窗口后，本次临时组网与控制权限将自动销毁，需重新邀请才能再次接入。' : 'Security note: Closing the stream window permanently ends this session and revokes control.'}</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn primary" onclick="collabLaunchStream()">🖥️ ${isZh ? '开启远程协作桌面' : 'Open Remote Collab Desktop'}</button>
+              <button class="btn secondary" style="color:var(--err);" onclick="collabEndNow('${esc(activeCollab.id)}')">${isZh ? '断开并放弃控制权' : 'Disconnect & End'}</button>
+            </div>
+          `}
+        </div>`;
+    }
+
+    const inspectCard = _collabInspectResult ? `
+      <div class="card card-pad" style="margin-top:10px;border-color:rgba(10,132,255,0.45);background:rgba(10,132,255,0.05);">
+        <div style="font-weight:700;margin-bottom:6px;">📨 ${isZh ? '收到远程协作邀请' : 'Remote Collaboration Invite'}</div>
+        <div style="font-size:12.5px;line-height:1.7;">
+          <div><strong>${isZh ? '发起人' : 'Inviter'}：</strong>${esc(_collabInspectResult.info.inviter_username)}</div>
+          <div><strong>${isZh ? '目标设备' : 'Target Host'}：</strong>${esc(_collabInspectResult.info.host_device_name)} (${esc(_collabInspectResult.info.host_platform)})</div>
+          <div><strong>${isZh ? '邀请码' : 'Code'}：</strong><span class="mono">${esc(_collabInspectResult.info.invite_code)}</span> · <strong>${isZh ? '状态' : 'Status'}：</strong>${esc(_collabInspectResult.info.status)}</div>
+        </div>
+        ${!loggedIn ? `<div class="form-row" style="margin-top:8px;"><label>${isZh ? '你的显示昵称（无需账号）' : 'Your Display Name (No Account Needed)'}</label><input id="caGuestName" value="协作者" /></div>` : ''}
+        ${_collabInspectResult.info.has_password ? `<div class="form-row" style="margin-top:8px;"><label>${isZh ? '协作口令密码' : 'Invite Password'}</label><input id="caPwd" type="password" /></div>` : ''}
+        <div id="caErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+          <button class="btn secondary" onclick="_collabInspectResult=null;renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn primary" onclick="collabSubmitAcceptAndStream()">🚀 ${isZh ? '接受协作并开启远程桌面' : 'Accept & Open Remote Desktop'}</button>
+        </div>
+      </div>` : '';
+
+    el.innerHTML = tabsHtml + activeHtml + `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+        <div class="card card-pad">
+          <div style="font-weight:700;margin-bottom:8px;">📤 ${isZh ? '邀请好友来远程协助本机（发起人需登录账号）' : 'Invite Friend to Collaborate on This PC'}</div>
+          ${loggedIn ? `
+            <div class="form-row"><label>${isZh ? '协作说明（可选）' : 'Title (optional)'}</label><input id="ccTitle" placeholder="${isZh ? '例如：帮我调试代码 / 看下渲染报错' : 'e.g. Help debug build'}" /></div>
+            <div class="form-row"><label>${isZh ? '附加口令密码（可选）' : 'Optional Password'}</label><input id="ccPwd" type="password" placeholder="${isZh ? '留空则凭单次邀请码接入' : 'Optional'}" /></div>
+            <div id="ccErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
+            <button class="btn primary" style="margin-top:10px;width:100%;" onclick="collabSubmitCreate()">🔗 ${isZh ? '生成协作邀请链接并复制' : 'Generate & Copy Collab Invite'}</button>
+          ` : `
+            <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '为防止滥用，发起远程协作需要登录 NodeDeck 账号；但被邀请来协助你的朋友<strong>不需要账号</strong>也能一键接入。' : 'Initiating collaboration requires signing in, while invited collaborators can join without an account.'}</div>
+            <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '登录账号以发起协作' : 'Sign In to Host Collab'}</button>
+          `}
+        </div>
+        <div class="card card-pad">
+          <div style="font-weight:700;margin-bottom:8px;">📥 ${isZh ? '接受他人的协作邀请（无需登录账号）' : 'Accept Collaboration Invite (No Account Needed)'}</div>
+          <div class="form-row">
+            <label>${isZh ? '粘贴完整分享文案、浏览器链接或 C- 开头邀请码' : 'Paste [nodedeck] share text, URL, or invite code'}</label>
+            <textarea id="caInput" rows="3" class="mono" style="width:100%;font-size:12px;" placeholder="[nodedeck][用户名][邀请你来协作][C-XXXXXXXX] https://...">${esc(_collabPrefillInput)}</textarea>
+          </div>
+          <div id="caInspectErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
+          <button class="btn primary" style="margin-top:8px;width:100%;" onclick="collabInspectInput()">🔍 ${isZh ? '解析邀请信息' : 'Inspect Invite'}</button>
+          ${inspectCard}
+        </div>
       </div>`;
     return;
   }
 
-  const tabsHtml = `
-    <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
-      <button class="btn ${_coopTab === 'rooms' ? 'primary' : 'secondary'}" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? `我的房间 (${_coopRoomsCache.length})` : `My Rooms (${_coopRoomsCache.length})`}</button>
-      <button class="btn ${_coopTab === 'create' ? 'primary' : 'secondary'}" onclick="_coopTab='create';renderCoopRoomsBody(true)">+ ${isZh ? '创建房间 (当房主)' : 'Create Room (Host)'}</button>
-      <button class="btn ${_coopTab === 'join' ? 'primary' : 'secondary'}" onclick="_coopTab='join';renderCoopRoomsBody(true)">🔑 ${isZh ? '房间码加入' : 'Join by Code'}</button>
-      <div style="flex:1"></div>
-      <button class="btn secondary" onclick="refreshCoopRoomsModal()">${isZh ? '刷新' : 'Refresh'}</button>
-    </div>
-    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.35);font-size:12px;line-height:1.5;">
-      <strong>🔒 ${isZh ? '安全隔离保护已启用' : 'Zero-Trust Room Isolation Active'}：</strong>
-      ${isZh
-        ? '跨用户房间运行在独立 10.100.x.0/24 子网（与你的个人设备 10.99.0.x 并行互不干扰）；EasyTier 内置状态防火墙默认拒绝所有入站流量，房主仅放行下方明确声明的游戏端口，成员端零开放入站端口，SSH / SMB / RDP / 远程桌面 / 文件传输全部硬隔离；踢人自动轮换房间密钥。'
-        : 'Co-op rooms run on an isolated 10.100.x.0/24 mesh parallel to your personal 10.99.0.x devices. EasyTier stateful ACL defaults to DENY ALL inbound — only declared game ports on the Host are reachable; SSH/SMB/RDP/Remote Desktop/File Transfer are strictly blocked.'}
-    </div>
-  `;
-
   if (_coopTab === 'create') {
+    if (!loggedIn) {
+      el.innerHTML = tabsHtml + `
+        <div class="card card-pad" style="text-align:center;padding:24px;">
+          <div style="font-weight:700;margin-bottom:8px;">${isZh ? '创建跨用户联机房间需先登录账号' : 'Sign in required to create a room'}</div>
+          <div class="muted" style="font-size:12px;margin-bottom:12px;">${isZh ? '发起人需要有 NodeDeck 账号；你的好友拿到房间码后无需账号即可作为访客加入！' : 'Room hosts need a NodeDeck account, while friends can join as accountless guests.'}</div>
+          <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '去登录 / 注册' : 'Sign In / Register'}</button>
+        </div>`;
+      return;
+    }
     const presetOpts = Object.keys(COOP_GAME_PRESETS).map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
     el.innerHTML = tabsHtml + `
       <div class="card card-pad">
@@ -2666,7 +2794,7 @@ function renderCoopRoomsBody(loggedIn) {
         </div>
         <div id="crErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
-          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
           <button class="btn primary" onclick="coopSubmitCreate()">${isZh ? '创建并成为房主' : 'Create & Become Host'}</button>
         </div>
       </div>`;
@@ -2676,39 +2804,41 @@ function renderCoopRoomsBody(loggedIn) {
   if (_coopTab === 'join') {
     el.innerHTML = tabsHtml + `
       <div class="card card-pad">
-        <div style="font-weight:700;margin-bottom:10px;">${isZh ? '输入好友分享的房间码加入' : 'Join Friend’s Co-op Room'}</div>
-        <div class="form-row"><label>${isZh ? '6 位房间码' : '6-Char Room Code'}</label>
-          <input id="jrCode" class="mono" placeholder="例如 K7M9P2" style="text-transform:uppercase;letter-spacing:2px;font-size:15px;" />
+        <div style="font-weight:700;margin-bottom:10px;">${isZh ? (loggedIn ? '输入好友分享的房间码加入' : '访客免账号加入联机房间') : (loggedIn ? 'Join Friend’s Co-op Room' : 'Join Co-op Room as Guest (No Account)')}</div>
+        <div class="form-row"><label>${isZh ? '6 位房间码或房间链接' : '6-Char Room Code or Link'}</label>
+          <input id="jrCode" class="mono" value="${esc(_roomPrefillCode)}" placeholder="例如 K7M9P2" style="text-transform:uppercase;letter-spacing:2px;font-size:15px;" />
         </div>
+        ${!loggedIn ? `<div class="form-row"><label>${isZh ? '你的游戏昵称（房内成员可见）' : 'Your Nickname (Visible to Room)'}</label><input id="jrGuestName" placeholder="${isZh ? '例如：小王' : 'e.g. Alex'}" /></div>` : ''}
         <div class="form-row"><label>${isZh ? '入房密码（如房主设置了密码）' : 'Room Password (if required)'}</label>
           <input id="jrPwd" type="password" placeholder="${isZh ? '无密码请留空' : 'Leave blank if none'}" />
         </div>
         <div id="jrErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
-          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(true)">${isZh ? '取消' : 'Cancel'}</button>
-          <button class="btn primary" onclick="coopSubmitJoin()">${isZh ? '加入并接入联机网络' : 'Join & Connect'}</button>
+          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn primary" onclick="coopSubmitJoin()">${isZh ? (loggedIn ? '加入并接入联机网络' : '以访客身份免账号加入') : (loggedIn ? 'Join & Connect' : 'Join as Guest')}</button>
         </div>
       </div>`;
     return;
   }
 
-  if (!_coopRoomsCache.length) {
+  if (!gameRooms.length) {
     el.innerHTML = tabsHtml + `
       <div class="card card-pad" style="text-align:center;padding:28px;">
         <div style="font-size:28px;margin-bottom:8px;">🎮</div>
         <div style="font-weight:600;margin-bottom:6px;">${isZh ? '还没有加入任何联机房间' : 'No co-op rooms yet'}</div>
-        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '创建一个房间邀请好友联机 MC / 僵尸毁灭工程，或输入好友的 6 位房间码直接开黑！' : 'Create a room to host Minecraft / Project Zomboid, or join with a friend’s 6-char room code.'}</div>
-        <div style="display:flex;gap:8px;justify-content:center;">
-          <button class="btn primary" onclick="_coopTab='create';renderCoopRoomsBody(true)">+ ${isZh ? '创建房间' : 'Create Room'}</button>
-          <button class="btn secondary" onclick="_coopTab='join';renderCoopRoomsBody(true)">🔑 ${isZh ? '输入房间码加入' : 'Join by Code'}</button>
+        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '创建一个房间邀请好友联机 MC / 僵尸毁灭工程（好友可免账号加入），或直接切到「远程协作」发起临时远控！' : 'Create a room to host Minecraft / Project Zomboid, join by code without an account, or start a Remote Collaboration session.'}</div>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+          ${loggedIn ? `<button class="btn primary" onclick="_coopTab='create';renderCoopRoomsBody(true)">+ ${isZh ? '创建房间' : 'Create Room'}</button>` : ''}
+          <button class="btn ${loggedIn ? 'secondary' : 'primary'}" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">🔑 ${isZh ? '输入房间码加入' : 'Join by Code'}</button>
+          <button class="btn secondary" onclick="_coopTab='collab';renderCoopRoomsBody(${loggedIn})">🤝 ${isZh ? '跨用户远程协作' : 'Remote Collab'}</button>
         </div>
       </div>`;
     return;
   }
 
-  const cardsHtml = _coopRoomsCache.map(rm => {
+  const cardsHtml = gameRooms.map(rm => {
     const host = rm.host || {};
-    const canManage = rm.is_host || rm.is_owner;
+    const canManage = (rm.is_host || rm.is_owner) && !rm.is_guest_viewer;
     const portsHtml = (rm.exposed_ports || []).length
       ? rm.exposed_ports.map((p, idx) => `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(128,128,128,0.08);margin-top:6px;">
@@ -2734,6 +2864,7 @@ function renderCoopRoomsBody(loggedIn) {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="dot ${m.online ? 'on' : 'idle'}"></span>
             <strong>${esc(m.username)}</strong>
+            ${m.is_guest ? `<span class="capsule compact">${isZh ? '访客' : 'Guest'}</span>` : ''}
             <span class="muted">· ${esc(m.device_name)} (${esc(m.platform)})</span>
             <span class="mono muted">${esc(m.virtual_ip)}</span>
             ${m.role === 'host' ? `<span class="capsule compact" style="background:rgba(245,158,11,0.18);color:#d97706;border-color:rgba(245,158,11,0.4);">👑 ${isZh ? '房主 Host' : 'Host'}</span>` : ''}
@@ -2742,32 +2873,35 @@ function renderCoopRoomsBody(loggedIn) {
             ${tpBadge}
           </div>
           <div style="display:flex;gap:6px;">
-            ${canManage && m.role !== 'host' ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;" onclick="coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}')">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
-            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}', '${esc(m.username)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
+            ${canManage && m.role !== 'host' && !m.is_guest ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;" onclick="coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}')">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
+            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id || 0}, '${esc(m.device_id || '')}', ${m.guest_id || 0}, '${esc(m.username)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
           </div>
         </div>`;
     }).join('');
 
     return `
-      <div class="card card-pad" style="margin-bottom:12px;${rm.is_active_on_this_device ? 'border-color:rgba(16,185,129,0.55);' : ''}">
+      <div class="card card-pad" style="margin-bottom:12px;${(rm.is_active_on_this_device || rm.is_guest_viewer) ? 'border-color:rgba(16,185,129,0.55);' : ''}">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <strong style="font-size:15px;">${esc(rm.name)}</strong>
               <span class="capsule compact">${esc(rm.game_name || 'Co-op')}</span>
+              ${rm.is_guest_viewer ? `<span class="capsule compact online">${isZh ? '访客已连入' : 'Guest Connected'}</span>` : ''}
               ${rm.has_password ? `<span class="capsule compact">🔐 ${isZh ? '密码保护' : 'Password'}</span>` : ''}
               <span class="capsule compact mono" style="cursor:pointer;" title="Copy Room Code" onclick="coopCopy('${esc(rm.room_code)}')">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> 📋</span>
             </div>
             <div class="muted mono" style="font-size:11.5px;margin-top:3px;">
-              ${isZh ? '我的房间 IP' : 'My Room IP'}: ${esc(rm.my_virtual_ip)} · ${isZh ? '角色' : 'Role'}: ${rm.is_host ? '👑 Host' : (isZh ? '成员 Member' : 'Member')} · ACL v${rm.acl_revision}
+              ${isZh ? '我的房间 IP' : 'My Room IP'}: ${esc(rm.my_virtual_ip)} · ${isZh ? '角色' : 'Role'}: ${rm.is_host ? '👑 Host' : (rm.is_guest_viewer ? (isZh ? '访客 Guest' : 'Guest') : (isZh ? '成员 Member' : 'Member'))} · ACL v${rm.acl_revision}
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            ${rm.is_active_on_this_device
-              ? `<button class="btn secondary" onclick="coopDeactivate('${esc(rm.id)}')">${isZh ? '断开房间网络' : 'Disconnect'}</button>`
-              : `<button class="btn primary" onclick="coopActivate('${esc(rm.id)}')">${isZh ? '接入房间联机' : 'Connect Room'}</button>`}
-            <button class="btn secondary" onclick="coopLeave('${esc(rm.id)}')">${isZh ? '退出' : 'Leave'}</button>
-            ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="coopDelete('${esc(rm.id)}')">${isZh ? '解散' : 'Delete'}</button>` : ''}
+            ${rm.is_guest_viewer
+              ? `<button class="btn secondary" style="color:var(--err);" onclick="coopGuestLeave()">${isZh ? '断开并退出房间' : 'Leave Room'}</button>`
+              : `${rm.is_active_on_this_device
+                  ? `<button class="btn secondary" onclick="coopDeactivate('${esc(rm.id)}')">${isZh ? '断开房间网络' : 'Disconnect'}</button>`
+                  : `<button class="btn primary" onclick="coopActivate('${esc(rm.id)}')">${isZh ? '接入房间联机' : 'Connect Room'}</button>`}
+                 <button class="btn secondary" onclick="coopLeave('${esc(rm.id)}')">${isZh ? '退出' : 'Leave'}</button>
+                 ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="coopDelete('${esc(rm.id)}')">${isZh ? '解散' : 'Delete'}</button>` : ''}`}
           </div>
         </div>
 
@@ -2843,16 +2977,125 @@ async function coopSubmitCreate() {
 }
 
 async function coopSubmitJoin() {
-  const room_code = (document.getElementById('jrCode')?.value || '').trim().toUpperCase();
+  const room_code = (document.getElementById('jrCode')?.value || '').trim();
   const password = document.getElementById('jrPwd')?.value || '';
+  const guest_name = (document.getElementById('jrGuestName')?.value || '').trim() || '访客';
   const errEl = document.getElementById('jrErr');
   try {
-    await api('/api/rooms/join', { room_code, password });
+    if (_coopLoggedIn) {
+      await api('/api/rooms/join', { room_code: room_code.toUpperCase(), password });
+    } else {
+      await api('/api/rooms/guest-join', { room_code, password, guest_name });
+    }
+    _roomPrefillCode = '';
     _coopTab = 'rooms';
     await refreshCoopRoomsModal();
     showBanner('ok', lang() === 'zh' ? '已加入房间，安全联机隧道正在接入！' : 'Joined room! Connecting secure room tunnel.');
   } catch (e) { if (errEl) errEl.textContent = e.message; }
 }
+
+async function coopGuestLeave() {
+  await api('/api/guest/room/leave', {});
+  await refreshCoopRoomsModal();
+  showBanner('ok', lang() === 'zh' ? '已断开并退出联机房间' : 'Disconnected and left room.');
+}
+
+async function collabSubmitCreate() {
+  const title = (document.getElementById('ccTitle')?.value || '').trim();
+  const password = document.getElementById('ccPwd')?.value || '';
+  const errEl = document.getElementById('ccErr');
+  try {
+    const res = await api('/api/collab/create', { title, password, expires_minutes: 60 });
+    _collabLastInvite = res;
+    if (res.share_text) {
+      navigator.clipboard?.writeText(res.share_text).catch(() => {});
+    }
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '协作邀请链接已生成并复制到剪贴板！好友打开即可临时协作。' : 'Collab invite copied to clipboard!');
+  } catch (e) { if (errEl) errEl.textContent = e.message; }
+}
+
+async function collabInspectInput(overrideRaw) {
+  const raw = (overrideRaw !== undefined ? overrideRaw : (document.getElementById('caInput')?.value || '')).trim();
+  _collabPrefillInput = raw;
+  const errEl = document.getElementById('caInspectErr');
+  if (!raw) {
+    if (errEl) errEl.textContent = lang() === 'zh' ? '请粘贴协作邀请链接或邀请码' : 'Paste an invite link or code';
+    return;
+  }
+  try {
+    const res = await api('/api/collab/inspect', { input: raw });
+    _collabInspectResult = res;
+    renderCoopRoomsBody(_coopLoggedIn);
+  } catch (e) {
+    _collabInspectResult = null;
+    if (errEl) errEl.textContent = e.message;
+  }
+}
+
+async function collabSubmitAcceptAndStream() {
+  if (!_collabInspectResult) return;
+  const errEl = document.getElementById('caErr');
+  const guest_name = (document.getElementById('caGuestName')?.value || '').trim() || '协作者';
+  const password = document.getElementById('caPwd')?.value || '';
+  try {
+    await api('/api/collab/accept', {
+      input: _collabInspectResult.info.invite_code,
+      server_url: _collabInspectResult.server_url,
+      guest_name,
+      password,
+    });
+    _collabInspectResult = null;
+    _collabPrefillInput = '';
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '临时加密协作组网已建立，正在打开对方远程桌面…' : 'Temp collab mesh ready, launching remote desktop…');
+    const st = await api('/api/collab/stream', {});
+    showBanner('ok', st.message || 'Collab stream started');
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message;
+    else showBanner('err', e.message);
+  }
+}
+
+async function collabLaunchStream() {
+  try {
+    showBanner('ok', lang() === 'zh' ? '正在通过 10.100.x.1 临时协作通道连接远程桌面…' : 'Connecting via isolated collab tunnel…');
+    const st = await api('/api/collab/stream', {});
+    showBanner('ok', st.message || 'Collab stream started');
+  } catch (e) {
+    showBanner('err', e.message);
+  }
+}
+
+async function collabEndNow(room_id) {
+  try {
+    await api('/api/collab/end', { room_id: room_id || '' });
+    _collabLastInvite = null;
+    await refreshCoopRoomsModal();
+    showBanner('ok', lang() === 'zh' ? '已断开临时协作，隧道与临时控制权已永久销毁！' : 'Collaboration ended and control revoked.');
+  } catch (e) {
+    showBanner('err', e.message);
+  }
+}
+
+async function pollIncomingDeepLink() {
+  try {
+    const r = await api('/api/deeplink/pending');
+    if (r && r.invite && r.invite.code) {
+      const inv = r.invite;
+      if (inv.kind === 'collab') {
+        _collabPrefillInput = inv.code;
+        await openCoopRoomsModal('collab');
+        await collabInspectInput(inv.server_url ? `nodedeck://collab?code=${encodeURIComponent(inv.code)}&server=${encodeURIComponent(inv.server_url)}` : inv.code);
+      } else {
+        _roomPrefillCode = inv.code;
+        await openCoopRoomsModal('join');
+      }
+    }
+  } catch (_) {}
+}
+setInterval(pollIncomingDeepLink, 1600);
+setTimeout(pollIncomingDeepLink, 800);
 
 async function coopActivate(room_id) {
   await api('/api/rooms/activate', { room_id });
@@ -2891,10 +3134,10 @@ async function coopTransferHost(room_id, user_id, device_id) {
     showBanner('ok', lang() === 'zh' ? '房主已移交，ACL 防火墙规则已自动切换！' : 'Host transferred; ACL rules updated.');
   } catch (e) { showBanner('err', e.message); }
 }
-async function coopKickMember(room_id, user_id, device_id, uname) {
+async function coopKickMember(room_id, user_id, device_id, guest_id, uname) {
   if (!confirm(lang() === 'zh' ? `确定将 ${uname} 移出房间？系统将自动轮换房间密钥，对方会立即断开。` : `Kick ${uname}? Room mesh secret will rotate immediately.`)) return;
   try {
-    await api('/api/rooms/kick', { room_id, user_id, device_id });
+    await api('/api/rooms/kick', { room_id, user_id, device_id, guest_id });
     await refreshCoopRoomsModal();
     showBanner('ok', lang() === 'zh' ? `已移出 ${uname} 并轮换房间加密密钥` : `Removed ${uname} and rotated room key.`);
   } catch (e) { showBanner('err', e.message); }
@@ -3518,7 +3761,7 @@ function openSettingsModal() {
       <div class="form-row">
         <div class="switch-row-meta">
           <div class="switch-row-title">${isZh ? '软件版本与自动更新' : 'Software Update'}</div>
-          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '2.3.15')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
+          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '3.0.0')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
         </div>
         <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
           ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}

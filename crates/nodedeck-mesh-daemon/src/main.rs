@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
     build_easytier_runtime_toml_with_mode, build_room_easytier_runtime_toml, discover_lan_ips,
-    fetch_live_peer_transports, load_routing_mode, parse_host_conf, resolve_state_file_path,
-    sync_client_certs_to_state, AccountSession, ControlPlaneClient, ControlPlaneSshKey,
-    MeshRoutingMode, DEFAULT_CONTROL_PLANE_URL, ROOM_EASYTIER_RPC_PORTAL,
+    fetch_live_peer_transports, load_routing_mode, parse_host_conf, remove_client_cert_from_state,
+    resolve_state_file_path, sync_client_certs_to_state, AccountSession, ControlPlaneClient,
+    ControlPlaneClientCert, ControlPlaneSshKey, CoopRoom, GuestRoomSession, MeshRoutingMode,
+    DEFAULT_CONTROL_PLANE_URL, ROOM_EASYTIER_RPC_PORTAL,
 };
 #[cfg(not(target_os = "macos"))]
 use serde_json::json;
@@ -132,8 +133,38 @@ fn session_file(state_dir: &Path) -> PathBuf {
     state_dir.join("account.json")
 }
 
+fn guest_room_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("guest_room.json")
+}
+
+fn collab_cert_marker_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("collab-ephemeral-cert.pem")
+}
+
 fn runtime_toml_file(state_dir: &Path) -> PathBuf {
     state_dir.join("easytier-runtime.toml")
+}
+
+fn load_guest_room(state_dir: &Path) -> Option<GuestRoomSession> {
+    let raw = fs::read_to_string(guest_room_file(state_dir)).ok()?;
+    serde_json::from_str::<GuestRoomSession>(&raw).ok()
+}
+
+fn save_guest_room(state_dir: &Path, guest: &GuestRoomSession) {
+    let _ = fs::create_dir_all(state_dir);
+    let path = guest_room_file(state_dir);
+    if let Ok(data) = serde_json::to_string_pretty(guest) {
+        let _ = fs::write(&path, data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn clear_guest_room(state_dir: &Path) {
+    let _ = fs::remove_file(guest_room_file(state_dir));
 }
 
 fn load_session(state_dir: &Path) -> Option<AccountSession> {
@@ -208,7 +239,25 @@ impl RoomTunnelSupervisor {
         sess: &AccountSession,
         mode: MeshRoutingMode,
     ) {
-        let Some(ref room) = sess.active_room else {
+        self.reconcile_room(
+            et_bin,
+            state_dir,
+            sess.active_room.as_ref(),
+            &sess.device.device_name,
+            mode,
+        )
+        .await;
+    }
+
+    async fn reconcile_room(
+        &mut self,
+        et_bin: &Path,
+        state_dir: &Path,
+        room_opt: Option<&CoopRoom>,
+        device_name: &str,
+        mode: MeshRoutingMode,
+    ) {
+        let Some(room) = room_opt else {
             if self.child.is_some() || self.active_key.is_some() {
                 self.stop(state_dir).await;
             }
@@ -236,7 +285,7 @@ impl RoomTunnelSupervisor {
         let room_toml_path = state_dir.join("room-easytier.toml");
         let toml = build_room_easytier_runtime_toml(
             room,
-            &sess.device.device_name,
+            device_name,
             platform_room_dev_name(),
             mode,
         );
@@ -249,8 +298,13 @@ impl RoomTunnelSupervisor {
             let _ = fs::set_permissions(&room_toml_path, fs::Permissions::from_mode(0o600));
         }
         println!(
-            "[nodedeck-mesh-daemon] starting co-op room easytier-core room={} ({}) role={} ip={} acl_rev={}",
-            room.room_code, room.name, room.my_role, room.my_virtual_cidr, room.acl_revision
+            "[nodedeck-mesh-daemon] starting {} easytier-core room={} ({}) role={} ip={} acl_rev={}",
+            if room.is_collab() { "collab" } else { "co-op room" },
+            room.room_code,
+            room.name,
+            room.my_role,
+            room.my_virtual_cidr,
+            room.acl_revision
         );
         let mut cmd = Command::new(et_bin);
         cmd.args([
@@ -271,6 +325,194 @@ impl RoomTunnelSupervisor {
             Err(err) => {
                 eprintln!("[nodedeck-mesh-daemon] failed to spawn room easytier-core: {err}");
                 self.active_key = None;
+            }
+        }
+    }
+}
+
+/// Manages the ephemeral Sunshine client certificate for an active Cross-User Remote Collaboration
+/// session on the Host machine. On disconnect or daemon restart/shutdown, the certificate is
+/// immediately removed from `host_state.json` and Sunshine is reloaded so control is permanently lost.
+struct CollabCertGuard {
+    active_cert_pem: Option<String>,
+}
+
+impl CollabCertGuard {
+    fn new() -> Self {
+        Self {
+            active_cert_pem: None,
+        }
+    }
+
+    fn scrub_stale_on_startup(&mut self, state_dir: &Path) {
+        let marker = collab_cert_marker_file(state_dir);
+        if let Ok(stale_pem) = fs::read_to_string(&marker) {
+            if !stale_pem.trim().is_empty() {
+                Self::remove_from_sunshine(state_dir, stale_pem.trim());
+            }
+            let _ = fs::remove_file(&marker);
+        }
+    }
+
+    fn clear(&mut self, state_dir: &Path) {
+        if let Some(old_pem) = self.active_cert_pem.take() {
+            Self::remove_from_sunshine(state_dir, &old_pem);
+        }
+        let _ = fs::remove_file(collab_cert_marker_file(state_dir));
+    }
+
+    fn reconcile(&mut self, state_dir: &Path, active_room: Option<&CoopRoom>) {
+        // On macOS, NodeDeck.app runs in the user's Aqua session and owns Sunshine host_state.json + reload.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (state_dir, active_room);
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let desired_peer = active_room
+                .filter(|r| r.is_collab() && r.my_role == "host" && r.is_active_on_this_device && r.status != "ended")
+                .and_then(|r| r.collab_peer.as_ref())
+                .filter(|p| !p.cert_pem.trim().is_empty());
+
+            match desired_peer {
+                Some(peer) => {
+                    let pem = peer.cert_pem.trim().to_string();
+                    if self.active_cert_pem.as_deref() == Some(pem.as_str()) {
+                        return;
+                    }
+                    if let Some(old_pem) = self.active_cert_pem.take() {
+                        Self::remove_from_sunshine(state_dir, &old_pem);
+                    }
+                    let state_path = resolve_state_file_path(state_dir);
+                    let cert = ControlPlaneClientCert {
+                        device_id: format!("collab-ephemeral-{}", peer.device_name),
+                        device_name: format!("Collab: {}", peer.device_name),
+                        cert_pem: pem.clone(),
+                        unique_id: peer.unique_id.clone(),
+                    };
+                    match sync_client_certs_to_state(&state_path, &[cert]) {
+                        Ok(changed) => {
+                            let _ = fs::write(collab_cert_marker_file(state_dir), &pem);
+                            self.active_cert_pem = Some(pem);
+                            if changed {
+                                println!(
+                                    "[nodedeck-mesh-daemon] injected ephemeral collab cert for {} -> reloading Sunshine",
+                                    peer.device_name
+                                );
+                                Self::reload_local_sunshine(state_dir);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[nodedeck-mesh-daemon] failed to inject ephemeral collab cert: {err}");
+                        }
+                    }
+                }
+                None => {
+                    if self.active_cert_pem.is_some() {
+                        println!("[nodedeck-mesh-daemon] collab session ended -> revoking ephemeral Sunshine cert");
+                        self.clear(state_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_from_sunshine(state_dir: &Path, cert_pem: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (state_dir, cert_pem);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state_path = resolve_state_file_path(state_dir);
+            match remove_client_cert_from_state(&state_path, cert_pem) {
+                Ok(true) => {
+                    println!(
+                        "[nodedeck-mesh-daemon] removed ephemeral collab cert -> reloading Sunshine"
+                    );
+                    Self::reload_local_sunshine(state_dir);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("[nodedeck-mesh-daemon] failed to remove ephemeral collab cert: {err}");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn reload_local_sunshine(state_dir: &Path) {
+        let (_, sun_http, _) = detect_local_sunshine(state_dir);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = StdCommand::new("pkill").args(["-f", "sunshine|nodedeck-host"]).status();
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = nodedeck_core::platform::linux::activate_user_sunshine(sun_http);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = StdCommand::new("taskkill")
+                .args(["/F", "/IM", "nodedeck-host.exe"])
+                .status();
+            let _ = StdCommand::new("taskkill")
+                .args(["/F", "/IM", "sunshine.exe"])
+                .status();
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = nodedeck_core::platform::windows::activate_local_sunshine(state_dir, sun_http);
+        }
+    }
+}
+
+async fn poll_and_reconcile_guest_room(
+    cp: &ControlPlaneClient,
+    et_bin: &Path,
+    state_dir: &Path,
+    room_sup: &mut RoomTunnelSupervisor,
+    mode: MeshRoutingMode,
+) {
+    let Some(mut guest) = load_guest_room(state_dir) else {
+        if room_sup.child.is_some() || room_sup.active_key.is_some() {
+            room_sup.stop(state_dir).await;
+        }
+        return;
+    };
+    if guest.guest_token.is_empty() || guest.server_url.is_empty() {
+        clear_guest_room(state_dir);
+        room_sup.stop(state_dir).await;
+        return;
+    }
+    match cp.guest_get_room(&guest.server_url, &guest.guest_token).await {
+        Ok(resp) => {
+            if let Some(room) = resp.room {
+                if room.status == "ended" {
+                    println!("[nodedeck-mesh-daemon] guest room {} ended -> tearing down tunnel", room.room_code);
+                    clear_guest_room(state_dir);
+                    room_sup.stop(state_dir).await;
+                    return;
+                }
+                guest.room = room.clone();
+                save_guest_room(state_dir, &guest);
+                room_sup
+                    .reconcile_room(et_bin, state_dir, Some(&room), &guest.device_name, mode)
+                    .await;
+            } else {
+                println!("[nodedeck-mesh-daemon] guest room cleared on server -> tearing down tunnel");
+                clear_guest_room(state_dir);
+                room_sup.stop(state_dir).await;
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("401") || msg.contains("403") || msg.contains("404") || msg.contains("410") {
+                println!("[nodedeck-mesh-daemon] guest token revoked ({msg}) -> tearing down tunnel");
+                clear_guest_room(state_dir);
+                room_sup.stop(state_dir).await;
+            } else {
+                // Transient network blip — keep existing guest room tunnel alive
+                room_sup
+                    .reconcile_room(et_bin, state_dir, Some(&guest.room), &guest.device_name, mode)
+                    .await;
             }
         }
     }
@@ -549,28 +791,37 @@ async fn main() -> Result<()> {
                 .context("easytier-core binary not found")?;
             let toml_path = runtime_toml_file(&state_dir);
             let mut room_sup = RoomTunnelSupervisor::new();
+            let mut collab_guard = CollabCertGuard::new();
+            collab_guard.scrub_stale_on_startup(&state_dir);
 
             loop {
                 if is_shutdown_requested() {
+                    collab_guard.clear(&state_dir);
                     room_sup.stop(&state_dir).await;
                     return Ok(());
                 }
-                let Some(mut sess) = load_session(&state_dir) else {
-                    room_sup.stop(&state_dir).await;
+                let loaded = load_session(&state_dir).filter(|s| !s.token.is_empty());
+                let Some(mut sess) = loaded else {
+                    // Accountless Guest mode: even when not signed in, supervise any active
+                    // guest_room.json (Co-op Game Room or Remote Collaboration session)!
+                    collab_guard.clear(&state_dir);
+                    let mode = load_routing_mode(&state_dir);
+                    poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, mode).await;
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                        _ = shutdown_notify().notified() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        _ = shutdown_notify().notified() => {
+                            collab_guard.clear(&state_dir);
+                            room_sup.stop(&state_dir).await;
+                            return Ok(());
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            collab_guard.clear(&state_dir);
+                            room_sup.stop(&state_dir).await;
+                            return Ok(());
+                        }
                     }
                     continue;
                 };
-                if sess.token.is_empty() {
-                    room_sup.stop(&state_dir).await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                        _ = shutdown_notify().notified() => return Ok(()),
-                    }
-                    continue;
-                }
 
                 let active_ips = discover_lan_ips(&sess.device.virtual_cidr);
                 let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
@@ -633,13 +884,19 @@ async fn main() -> Result<()> {
                 let mut child = et_cmd
                     .spawn()
                     .context("failed to spawn easytier-core")?;
-                room_sup.reconcile(&et_bin, &state_dir, &sess, active_mode).await;
+                collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
+                if sess.active_room.is_some() {
+                    room_sup.reconcile(&et_bin, &state_dir, &sess, active_mode).await;
+                } else {
+                    poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, active_mode).await;
+                }
 
                 let mut hb_ticks: u32 = 0;
                 loop {
                     tokio::select! {
                         status = child.wait() => {
                             if is_shutdown_requested() {
+                                collab_guard.clear(&state_dir);
                                 room_sup.stop(&state_dir).await;
                                 return Ok(());
                             }
@@ -647,6 +904,7 @@ async fn main() -> Result<()> {
                             if let Ok(ref st) = status {
                                 if is_windows_shutdown_exit_code(st) {
                                     eprintln!("[nodedeck-mesh-daemon] easytier-core exited with OS shutdown code ({st:?}); waiting cleanly");
+                                    collab_guard.clear(&state_dir);
                                     room_sup.stop(&state_dir).await;
                                     tokio::select! {
                                         _ = tokio::time::sleep(Duration::from_secs(8)) => {}
@@ -662,6 +920,7 @@ async fn main() -> Result<()> {
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                                 _ = shutdown_notify().notified() => {
+                                    collab_guard.clear(&state_dir);
                                     room_sup.stop(&state_dir).await;
                                     return Ok(());
                                 }
@@ -670,6 +929,7 @@ async fn main() -> Result<()> {
                         }
                         _ = shutdown_notify().notified() => {
                             let _ = child.kill().await;
+                            collab_guard.clear(&state_dir);
                             room_sup.stop(&state_dir).await;
                             return Ok(());
                         }
@@ -692,11 +952,13 @@ async fn main() -> Result<()> {
                             let Some(disk_sess) = load_session(&state_dir) else {
                                 println!("[nodedeck-mesh-daemon] signed out, stopping easytier-core");
                                 let _ = child.kill().await;
+                                collab_guard.clear(&state_dir);
                                 room_sup.stop(&state_dir).await;
                                 break;
                             };
                             if disk_sess.token.is_empty() {
                                 let _ = child.kill().await;
+                                collab_guard.clear(&state_dir);
                                 room_sup.stop(&state_dir).await;
                                 break;
                             }
@@ -724,7 +986,12 @@ async fn main() -> Result<()> {
                                 sess = AccountSession::from_response(&sess.server_url, &sess.token, &sess.ssh_user, resp);
                                 let _ = save_session(&state_dir, &sess);
                                 handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
-                                room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
+                                collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
+                                if sess.active_room.is_some() {
+                                    room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
+                                } else {
+                                    poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, now_mode).await;
+                                }
                                 if sess.mesh_identity_key() != active_key {
                                     println!("[nodedeck-mesh-daemon] mesh identity or seed_uri changed -> reloading easytier-core");
                                     let _ = child.kill().await;
@@ -734,6 +1001,7 @@ async fn main() -> Result<()> {
                         }
                         _ = tokio::signal::ctrl_c() => {
                             let _ = child.kill().await;
+                            collab_guard.clear(&state_dir);
                             room_sup.stop(&state_dir).await;
                             return Ok(());
                         }

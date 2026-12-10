@@ -14,8 +14,69 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+fn extract_cli_deeplink(args: &[String]) -> Option<String> {
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.starts_with("nodedeck://")
+            || trimmed.starts_with("NODEDECK://")
+            || trimmed.contains("[nodedeck][")
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
-fn try_handoff_existing_instance(cli_silent: bool) -> bool {
+fn register_windows_url_scheme() {
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let cmd_val = format!("\"{exe_str}\" \"%1\"");
+    let run_reg = |args: &[&str]| {
+        let _ = std::process::Command::new("reg.exe")
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .output();
+    };
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\nodedeck",
+        "/ve",
+        "/d",
+        "URL:NodeDeck Protocol",
+        "/f",
+    ]);
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\nodedeck",
+        "/v",
+        "URL Protocol",
+        "/d",
+        "",
+        "/f",
+    ]);
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\nodedeck\DefaultIcon",
+        "/ve",
+        "/d",
+        &format!("\"{exe_str}\",0"),
+        "/f",
+    ]);
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\nodedeck\shell\open\command",
+        "/ve",
+        "/d",
+        &cmd_val,
+        "/f",
+    ]);
+}
+
+fn try_handoff_existing_instance(cli_silent: bool, deeplink: Option<&str>) -> bool {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
 
@@ -37,10 +98,17 @@ fn try_handoff_existing_instance(cli_silent: bool) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let req = if cli_silent {
-        "GET /api/window/poll HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let req = if let Some(dl) = deeplink {
+        let payload = serde_json::json!({ "url": dl }).to_string();
+        format!(
+            "POST /api/deeplink HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        )
+    } else if cli_silent {
+        "GET /api/window/poll HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_string()
     } else {
-        "POST /api/window/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/window/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
     };
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
@@ -69,11 +137,19 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    let cli_deeplink = extract_cli_deeplink(&args);
     let cli_silent = args.iter().any(|a| a == "--silent" || a == "--background");
-    let cli_show = args.iter().any(|a| a == "--show");
+    let cli_show = args.iter().any(|a| a == "--show") || cli_deeplink.is_some();
 
     #[cfg(target_os = "windows")]
-    if try_handoff_existing_instance(cli_silent && !cli_show) {
+    register_windows_url_scheme();
+
+    #[cfg(target_os = "windows")]
+    if try_handoff_existing_instance(cli_silent && !cli_show, cli_deeplink.as_deref()) {
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if cli_deeplink.is_some() && try_handoff_existing_instance(false, cli_deeplink.as_deref()) {
         return;
     }
 
@@ -89,6 +165,9 @@ fn main() {
             return;
         }
     };
+    if let Some(ref dl) = cli_deeplink {
+        state.enqueue_deeplink(dl);
+    }
 
     state.ensure_mesh_daemon_running();
 

@@ -76,8 +76,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showCoopRooms = MutableStateFlow(false)
     val showCoopRooms: StateFlow<Boolean> = _showCoopRooms.asStateFlow()
 
+    private val _pendingDeepLink = MutableStateFlow<String?>(null)
+    val pendingDeepLink: StateFlow<String?> = _pendingDeepLink.asStateFlow()
+
     fun openCoopRooms() { _showCoopRooms.value = true }
     fun closeCoopRooms() { _showCoopRooms.value = false }
+
+    fun handleIncomingDeepLink(url: String?) {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isNotEmpty() && (trimmed.startsWith("nodedeck://", ignoreCase = true) || trimmed.contains("[nodedeck]["))) {
+            _pendingDeepLink.value = trimmed
+            _showCoopRooms.value = true
+        }
+    }
+
+    fun consumePendingDeepLink(): String? {
+        val v = _pendingDeepLink.value
+        _pendingDeepLink.value = null
+        return v
+    }
+
+    suspend fun getPublicIdentityForCollab(): Pair<String, String> = withContext(Dispatchers.IO) {
+        runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+    }
 
     fun acceptUserAgreement() {
         store.setAcceptedTermsVersion(CURRENT_TERMS_VERSION)

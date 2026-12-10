@@ -8,11 +8,12 @@ struct CoopRoomsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable {
-        case rooms, create, join
+        case rooms, collab, create, join
     }
 
     @State private var tab: Tab = .rooms
     @State private var rooms: [CoopRoom] = []
+    @State private var guestRoom: CoopRoom?
     @State private var roomPeers: [MeshPeerTransport] = []
     @State private var isLoading = false
     @State private var errorMsg: String?
@@ -24,9 +25,18 @@ struct CoopRoomsSheet: View {
     @State private var createPortsText = "25565/tcp/Minecraft"
     @State private var createPassword = ""
 
-    // Join form
+    // Join form (account or guest)
     @State private var joinCode = ""
     @State private var joinPassword = ""
+    @State private var joinGuestName = "访客"
+
+    // Collab form
+    @State private var collabNote = ""
+    @State private var collabShareText = ""
+    @State private var collabInviteInput = ""
+    @State private var collabGuestName = "协作者"
+    @State private var collabInspectInfo: CollabInspectResponse?
+    @State private var collabInspectServerUrl = CoopRoomClient.defaultControlPlaneURL
 
     // Add port inline per room
     @State private var addPortNumber = ""
@@ -35,58 +45,94 @@ struct CoopRoomsSheet: View {
 
     @State private var pollTask: Task<Void, Never>?
 
+    private var visibleGameRooms: [CoopRoom] {
+        var list = rooms.filter { !$0.isCollab }
+        if let g = guestRoom, !g.isCollab, !list.contains(where: { $0.id == g.id }) {
+            list.append(g)
+        }
+        return list
+    }
+
+    private var activeCollabRoom: CoopRoom? {
+        if let own = rooms.first(where: { $0.isCollab && $0.status != "ended" }) {
+            return own
+        }
+        if let g = guestRoom, g.isCollab, g.status != "ended" {
+            return g
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
 
-            if !store.accountSession.isLoggedIn {
-                notSignedInView
-            } else {
-                VStack(spacing: 10) {
-                    toolbarRow
-                    securityBanner
-                    if let errorMsg {
-                        Text(errorMsg)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let infoMsg {
-                        Text(infoMsg)
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            switch tab {
-                            case .rooms: roomsListView
-                            case .create: createFormView
-                            case .join: joinFormView
-                            }
-                        }
-                        .padding(.bottom, 8)
-                    }
+            VStack(spacing: 10) {
+                toolbarRow
+                if !store.accountSession.isLoggedIn {
+                    guestModeBanner
                 }
-                .padding(16)
+                securityBanner
+                if let errorMsg {
+                    Text(errorMsg)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let infoMsg {
+                    Text(infoMsg)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ScrollView {
+                    VStack(spacing: 12) {
+                        switch tab {
+                        case .rooms: roomsListView
+                        case .collab: collabView
+                        case .create: createFormView
+                        case .join: joinFormView
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
             }
+            .padding(16)
         }
-        .frame(width: 720, height: 600)
+        .frame(width: 740, height: 640)
         .onAppear {
+            consumePendingDeepLinkIfNeeded()
             Task { await refreshRooms() }
             pollTask = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(4))
-                    if tab == .rooms {
+                    if tab == .rooms || tab == .collab {
                         await refreshRooms(silent: true)
                     }
                 }
             }
         }
+        .onChange(of: store.pendingDeepLinkInvite) { _, _ in
+            consumePendingDeepLinkIfNeeded()
+        }
         .onDisappear {
             pollTask?.cancel()
             pollTask = nil
+        }
+    }
+
+    private func consumePendingDeepLinkIfNeeded() {
+        guard let inv = store.pendingDeepLinkInvite else { return }
+        store.pendingDeepLinkInvite = nil
+        if inv.kind == "collab" {
+            tab = .collab
+            collabInviteInput = inv.code
+            collabInspectServerUrl = inv.serverUrl
+            Task { await performInspectCollab(rawOverride: inv.code, serverOverride: inv.serverUrl) }
+        } else {
+            tab = .join
+            joinCode = inv.code
         }
     }
 
@@ -95,7 +141,7 @@ struct CoopRoomsSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: "gamecontroller.fill")
                     .foregroundStyle(AppTheme.accent)
-                Text(l10n.t("跨用户安全联机房间（P2P 虚拟局域网）", "Cross-User Secure Co-op Rooms"))
+                Text(l10n.t("跨用户安全联机 & 临时远程协作", "Cross-User Co-op Rooms & Remote Collab"))
                     .font(.headline)
             }
             Spacer()
@@ -110,50 +156,51 @@ struct CoopRoomsSheet: View {
         .padding(.vertical, 12)
     }
 
-    private var notSignedInView: some View {
-        VStack(spacing: 14) {
-            Spacer()
-            Image(systemName: "person.2.badge.key.fill")
-                .font(.system(size: 36))
-                .foregroundStyle(AppTheme.accent)
-            Text(l10n.t("请先登录你的 NodeDeck 账号", "Sign in to your NodeDeck account"))
-                .font(.title3.weight(.semibold))
+    private var guestModeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.badge.plus").foregroundStyle(.orange)
             Text(l10n.t(
-                "每位好友登录各自的独立账号后，通过 6 位房间码加入同一联机房间；无需共享个人账号，且房间强制启用 EasyTier ACL 仅放行声明的游戏端口。",
-                "Each friend signs into their own account and joins via a 6-character Room Code — zero account sharing and strict EasyTier ACL port isolation."
+                "访客模式可用：无需账号即可凭房间码加入游戏房间，或打开协作邀请链接发起临时远控！创建房间 / 发起协作需登录账号。",
+                "Guest Mode Ready: Join Co-op Rooms or accept Collab Invites without an account! Sign in to host."
             ))
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 460)
-            Button(l10n.t("打开账号登录 / 注册", "Open Sign In / Register")) {
+            .font(.caption)
+            Spacer()
+            Button(l10n.t("登录账号", "Sign In")) {
                 dismiss()
                 store.isShowingAccountSheet = true
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.accent)
-            Spacer()
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
         }
-        .padding(24)
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.orange.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.35), lineWidth: 1))
     }
 
     private var toolbarRow: some View {
         HStack(spacing: 8) {
-            Button(l10n.t("我的房间 (\(rooms.count))", "My Rooms (\(rooms.count))")) {
+            Button(l10n.t("游戏房间 (\(visibleGameRooms.count))", "Rooms (\(visibleGameRooms.count))")) {
                 tab = .rooms
                 errorMsg = nil
             }
             .buttonStyle(.borderedProminent)
             .tint(tab == .rooms ? AppTheme.accent : .secondary.opacity(0.35))
 
-            Button(l10n.t("+ 创建房间 (当房主)", "+ Create Room (Host)")) {
+            Button(l10n.t(activeCollabRoom != nil ? "🤝 远程协作 (进行中)" : "🤝 远程协作", activeCollabRoom != nil ? "Collab (Active)" : "Remote Collab")) {
+                tab = .collab
+                errorMsg = nil
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(tab == .collab ? AppTheme.accent : .secondary.opacity(0.35))
+
+            Button(l10n.t("+ 创建房间", "+ Create")) {
                 tab = .create
                 errorMsg = nil
             }
             .buttonStyle(.borderedProminent)
             .tint(tab == .create ? AppTheme.accent : .secondary.opacity(0.35))
 
-            Button(l10n.t("房间码加入", "Join by Code")) {
+            Button(l10n.t("房间码加入", "Join Room")) {
                 tab = .join
                 errorMsg = nil
             }
@@ -192,21 +239,25 @@ struct CoopRoomsSheet: View {
 
     @ViewBuilder
     private var roomsListView: some View {
-        if rooms.isEmpty {
+        if visibleGameRooms.isEmpty {
             VStack(spacing: 12) {
                 Image(systemName: "gamecontroller")
                     .font(.system(size: 32))
                     .foregroundStyle(.secondary)
                 Text(l10n.t("还没有加入任何联机房间", "No co-op rooms yet"))
                     .font(.headline)
-                Text(l10n.t("创建一个房间邀请好友联机 MC / 僵尸毁灭工程，或输入好友的 6 位房间码直接开黑。", "Create a room to host Minecraft / Project Zomboid, or join with a friend's 6-char room code."))
+                Text(l10n.t("创建一个房间邀请好友联机 MC / 僵尸毁灭工程（好友可免账号加入），或直接切到「远程协作」发起临时远控。", "Create a room to host games, join by code without an account, or use Remote Collab."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    Button(l10n.t("+ 创建房间", "+ Create Room")) { tab = .create }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.accent)
+                    if store.accountSession.isLoggedIn {
+                        Button(l10n.t("+ 创建房间", "+ Create Room")) { tab = .create }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.accent)
+                    }
                     Button(l10n.t("输入房间码加入", "Join by Code")) { tab = .join }
+                        .buttonStyle(.bordered)
+                    Button(l10n.t("🤝 远程协作", "Remote Collab")) { tab = .collab }
                         .buttonStyle(.bordered)
                 }
             }
@@ -214,14 +265,14 @@ struct CoopRoomsSheet: View {
             .padding(32)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
         } else {
-            ForEach(rooms) { rm in
+            ForEach(visibleGameRooms) { rm in
                 roomCard(rm)
             }
         }
     }
 
     private func roomCard(_ rm: CoopRoom) -> some View {
-        let canManage = rm.isHost || rm.isOwner
+        let canManage = (rm.isHost || rm.isOwner) && !rm.isGuestViewer
         return VStack(alignment: .leading, spacing: 10) {
             // Top bar
             HStack(alignment: .center, spacing: 8) {
@@ -232,6 +283,13 @@ struct CoopRoomsSheet: View {
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                        if rm.isGuestViewer {
+                            Text(l10n.t("访客已连入", "Guest"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.14)))
+                        }
                         if rm.hasPassword {
                             Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.secondary)
                         }
@@ -249,38 +307,46 @@ struct CoopRoomsSheet: View {
                         .buttonStyle(.plain)
                     }
                     Text(l10n.t(
-                        "我的房间 IP: \(rm.myVirtualIp) · 角色: \(rm.isHost ? "👑 房主 Host" : "成员 Member") · ACL v\(rm.aclRevision)",
-                        "My Room IP: \(rm.myVirtualIp) · Role: \(rm.isHost ? "👑 Host" : "Member") · ACL v\(rm.aclRevision)"
+                        "我的房间 IP: \(rm.myVirtualIp) · 角色: \(rm.isHost ? "👑 房主 Host" : (rm.isGuestViewer ? "访客 Guest" : "成员 Member")) · ACL v\(rm.aclRevision)",
+                        "My Room IP: \(rm.myVirtualIp) · Role: \(rm.isHost ? "👑 Host" : (rm.isGuestViewer ? "Guest" : "Member")) · ACL v\(rm.aclRevision)"
                     ))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if rm.isActiveOnThisDevice {
-                    Button(l10n.t("断开房间网络", "Disconnect")) {
-                        Task { await performDeactivate(rm.id) }
+                if rm.isGuestViewer {
+                    Button(l10n.t("断开并退出", "Leave Room"), role: .destructive) {
+                        Task { await performGuestLeave() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } else {
-                    Button(l10n.t("接入房间联机", "Connect")) {
-                        Task { await performActivate(rm.id) }
+                    if rm.isActiveOnThisDevice {
+                        Button(l10n.t("断开房间网络", "Disconnect")) {
+                            Task { await performDeactivate(rm.id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button(l10n.t("接入房间联机", "Connect")) {
+                            Task { await performActivate(rm.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .controlSize(.small)
-                }
-                Button(l10n.t("退出", "Leave")) {
-                    Task { await performLeave(rm.id) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                if rm.isOwner {
-                    Button(l10n.t("解散", "Delete"), role: .destructive) {
-                        Task { await performDelete(rm.id) }
+                    Button(l10n.t("退出", "Leave")) {
+                        Task { await performLeave(rm.id) }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    if rm.isOwner {
+                        Button(l10n.t("解散", "Delete"), role: .destructive) {
+                            Task { await performDelete(rm.id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
 
@@ -389,6 +455,12 @@ struct CoopRoomsSheet: View {
                 .fill(m.online ? Color.green : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
             Text(m.username).font(.callout.weight(.semibold))
+            if m.isGuest {
+                Text(l10n.t("访客", "Guest"))
+                    .font(.caption2)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+            }
             Text("· \(m.deviceName) (\(m.platform))")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -415,7 +487,7 @@ struct CoopRoomsSheet: View {
                     .background(Capsule().fill((tp.isP2P ? Color.green : Color.secondary).opacity(0.14)))
             }
             Spacer()
-            if canManage && m.role != "host" {
+            if canManage && m.role != "host" && !m.isGuest {
                 Button(l10n.t("设为房主", "Make Host")) {
                     Task { await performTransferHost(rm.id, member: m) }
                 }
@@ -485,15 +557,178 @@ struct CoopRoomsSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.subtleBorder, lineWidth: 1))
     }
 
+    @ViewBuilder
+    private var collabView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let active = activeCollabRoom {
+                activeCollabCard(active)
+            }
+            collabCreateCard
+            collabAcceptCard
+        }
+    }
+
+    private func activeCollabCard(_ rm: CoopRoom) -> some View {
+        let isHost = rm.myRole == "host"
+        let shareStr = collabShareText.isEmpty
+            ? "[nodedeck][\(rm.ownerUsername)][邀请你来协作][\(rm.roomCode)]"
+            : collabShareText
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("🤝 \(rm.name.isEmpty ? "临时远程协作" : rm.name)").font(.headline)
+                Text(isHost ? l10n.t("我是发起人 (Host)", "Host") : l10n.t("我是协作者", "Collaborator"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.green.opacity(0.14)))
+                Text(rm.roomCode).font(.caption.monospaced().weight(.bold))
+                Spacer()
+                Button(l10n.t("🛑 立即断开并收回控制权", "Disconnect & Revoke"), role: .destructive) {
+                    Task { await performEndCollab(rm.id) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+
+            if isHost {
+                Text(shareStr)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor)))
+                HStack {
+                    Button(l10n.t("📋 复制完整邀请口令与链接", "Copy Share Invite")) {
+                        copyText(shareStr)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                    .controlSize(.small)
+                    Spacer()
+                    if let peer = rm.collabPeer {
+                        Text(l10n.t("🟢 协作者已接入：\(peer.displayName) (\(peer.deviceName))", "🟢 Connected: \(peer.displayName)"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Text(l10n.t("等待对方打开链接接入…", "Waiting for collaborator…"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text(l10n.t(
+                    "发起人：\(rm.ownerUsername) · \(rm.host?.deviceName ?? "") (\(rm.host?.virtualIp ?? "10.100.x.1")) — 关闭远程桌面窗口后将自动销毁临时隧道并失去控制权。",
+                    "Inviter: \(rm.ownerUsername) — closing the stream window automatically ends the session and revokes control."
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                HStack {
+                    Button(l10n.t("🖥️ 开启远程协作桌面", "Open Collab Desktop")) {
+                        launchActiveCollabStream(rm)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.green.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.green.opacity(0.45), lineWidth: 1))
+    }
+
+    private var collabCreateCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.t("📤 邀请好友远程协助本机（发起人需登录账号）", "📤 Invite Friend to Collaborate on This Mac"))
+                .font(.headline)
+            if store.accountSession.isLoggedIn {
+                TextField(l10n.t("协作备注（可选，例如：帮我看看报错）", "Optional note"), text: $collabNote)
+                    .textFieldStyle(.roundedBorder)
+                Button(l10n.t("🔗 生成协作邀请链接并复制", "Generate & Copy Collab Invite")) {
+                    Task { await performCreateCollab() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+            } else {
+                Text(l10n.t("发起协作需要登录 NodeDeck 账号；受邀协助他人的朋友无需账号。", "Hosting collaboration requires an account; collaborators can join as guests."))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(l10n.t("登录账号", "Sign In")) {
+                    dismiss()
+                    store.isShowingAccountSheet = true
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.subtleBorder, lineWidth: 1))
+    }
+
+    private var collabAcceptCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.t("📥 接受他人的协作邀请（无需账号即可加入）", "📥 Accept Collaboration Invite (No Account Needed)"))
+                .font(.headline)
+            TextField("[nodedeck][用户名][邀请你来协作][C-XXXXXXXX] https://...", text: $collabInviteInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            HStack {
+                if !store.accountSession.isLoggedIn {
+                    TextField(l10n.t("你的显示昵称", "Your Display Name"), text: $collabGuestName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 160)
+                }
+                Button(l10n.t("🔍 解析邀请信息", "Inspect Invite")) {
+                    Task { await performInspectCollab() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(collabInviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let info = collabInspectInfo {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.t("📨 发起人：\(info.inviterUsername) · 设备：\(info.hostDeviceName) (\(info.hostPlatform)) · 状态：\(info.status)",
+                                "📨 Inviter: \(info.inviterUsername) · Host: \(info.hostDeviceName) (\(info.hostPlatform))"))
+                        .font(.caption.weight(.semibold))
+                    HStack {
+                        Button(l10n.t("🚀 接受协作并开启远程桌面", "Accept & Open Remote Desktop")) {
+                            Task { await performAcceptCollabAndStream(info) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AppTheme.accent)
+                        Button(l10n.t("取消", "Cancel")) {
+                            collabInspectInfo = nil
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(AppTheme.accent.opacity(0.08)))
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.subtleBorder, lineWidth: 1))
+    }
+
     private var joinFormView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(l10n.t("输入好友分享的房间码加入", "Join Friend's Co-op Room"))
-                .font(.headline)
+            Text(l10n.t(
+                store.accountSession.isLoggedIn ? "输入好友分享的房间码加入" : "访客免账号加入联机房间",
+                store.accountSession.isLoggedIn ? "Join Friend's Co-op Room" : "Join Co-op Room as Guest"
+            ))
+            .font(.headline)
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("6 位房间码", "6-Character Room Code")).font(.caption).foregroundStyle(.secondary)
+                Text(l10n.t("6 位房间码或房间链接", "6-Character Room Code or Link")).font(.caption).foregroundStyle(.secondary)
                 TextField("K7M9P2", text: $joinCode)
                     .textFieldStyle(.roundedBorder)
                     .font(.title3.monospaced())
+            }
+            if !store.accountSession.isLoggedIn {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.t("你的游戏昵称（房内成员可见）", "Your Display Name")).font(.caption).foregroundStyle(.secondary)
+                    TextField(l10n.t("例如：小王", "e.g. Alex"), text: $joinGuestName)
+                        .textFieldStyle(.roundedBorder)
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(l10n.t("入房密码（如有）", "Room Password (if required)")).font(.caption).foregroundStyle(.secondary)
@@ -503,7 +738,7 @@ struct CoopRoomsSheet: View {
             HStack {
                 Spacer()
                 Button(l10n.t("取消", "Cancel")) { tab = .rooms }.buttonStyle(.bordered)
-                Button(l10n.t("加入并接入联机网络", "Join & Connect")) {
+                Button(l10n.t(store.accountSession.isLoggedIn ? "加入并接入联机网络" : "以访客身份免账号加入", store.accountSession.isLoggedIn ? "Join & Connect" : "Join as Guest")) {
                     Task { await performJoin() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -581,23 +816,58 @@ struct CoopRoomsSheet: View {
     }
 
     private func refreshRooms(silent: Bool = false) async {
-        guard let (url, tok) = creds() else { return }
         if !silent { isLoading = true }
         defer { if !silent { isLoading = false } }
-        do {
-            let list = try await CoopRoomClient.listRooms(serverURL: url, token: tok)
-            let peers = await Task.detached { CoopRoomClient.fetchLiveRoomPeerTransports() }.value
-            rooms = list
-            roomPeers = peers
-            store.activeCoopRoomName = list.first(where: { $0.isActiveOnThisDevice })?.name
-            if !silent { errorMsg = nil }
-        } catch {
-            if !silent { errorMsg = error.localizedDescription }
+
+        let peers = await Task.detached { CoopRoomClient.fetchLiveRoomPeerTransports() }.value
+        roomPeers = peers
+
+        // Refresh accountless guest session if saved
+        if var gs = CoopRoomClient.loadGuestRoomSession() {
+            do {
+                if let r = try await CoopRoomClient.guestGetRoom(serverURL: gs.serverUrl, guestToken: gs.guestToken), r.status != "ended" {
+                    gs.room = r
+                    CoopRoomClient.saveGuestRoomSession(gs)
+                    guestRoom = r
+                } else {
+                    CoopRoomClient.clearGuestRoomSession()
+                    guestRoom = nil
+                }
+            } catch {
+                let msg = error.localizedDescription
+                if msg.contains("401") || msg.contains("404") || msg.contains("410") {
+                    CoopRoomClient.clearGuestRoomSession()
+                    guestRoom = nil
+                } else {
+                    guestRoom = gs.room
+                }
+            }
+        } else {
+            guestRoom = nil
         }
+
+        if let (url, tok) = creds() {
+            do {
+                let list = try await CoopRoomClient.listRooms(serverURL: url, token: tok)
+                rooms = list
+                if !silent { errorMsg = nil }
+            } catch {
+                if !silent { errorMsg = error.localizedDescription }
+            }
+        } else {
+            rooms = []
+        }
+
+        let active = rooms.first(where: { $0.isActiveOnThisDevice }) ?? guestRoom
+        store.activeCoopRoomName = active?.name
+        store.reconcileEphemeralCollabCert(activeCollabRoom: activeCollabRoom)
     }
 
     private func performCreate() async {
-        guard let (url, tok) = creds() else { return }
+        guard let (url, tok) = creds() else {
+            errorMsg = l10n.t("创建跨用户联机房间需先登录 NodeDeck 账号", "Sign in required to create a room")
+            return
+        }
         isLoading = true; errorMsg = nil
         defer { isLoading = false }
         do {
@@ -618,11 +888,36 @@ struct CoopRoomsSheet: View {
     }
 
     private func performJoin() async {
-        guard let (url, tok) = creds() else { return }
         isLoading = true; errorMsg = nil
         defer { isLoading = false }
+        let parsed = CoopRoomClient.parseInviteLink(joinCode)
+        let code = parsed?.code ?? joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         do {
-            _ = try await CoopRoomClient.joinRoom(serverURL: url, token: tok, roomCode: joinCode, password: joinPassword)
+            if let (url, tok) = creds() {
+                _ = try await CoopRoomClient.joinRoom(serverURL: url, token: tok, roomCode: code, password: joinPassword)
+            } else {
+                let serverUrl = parsed?.serverUrl ?? CoopRoomClient.defaultControlPlaneURL
+                let devName = Host.current().localizedName ?? "Mac-Guest"
+                let devId = "guest-mac-\(UUID().uuidString.prefix(8))"
+                let gName = joinGuestName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let res = try await CoopRoomClient.guestJoinRoom(
+                    serverURL: serverUrl,
+                    roomCode: code,
+                    password: joinPassword,
+                    guestName: gName.isEmpty ? "访客" : gName,
+                    deviceId: devId,
+                    deviceName: devName,
+                    platform: "macos"
+                )
+                if let rm = res.room, let tok = res.guestToken, !tok.isEmpty {
+                    CoopRoomClient.saveGuestRoomSession(GuestRoomSession(
+                        serverUrl: serverUrl,
+                        guestToken: tok,
+                        deviceName: devName,
+                        room: rm
+                    ))
+                }
+            }
             joinCode = ""; joinPassword = ""
             tab = .rooms
             infoMsg = l10n.t("已加入房间，安全联机隧道正在接入！", "Joined room! Connecting secure tunnel.")
@@ -630,6 +925,130 @@ struct CoopRoomsSheet: View {
         } catch {
             errorMsg = error.localizedDescription
         }
+    }
+
+    private func performGuestLeave() async {
+        if let gs = CoopRoomClient.loadGuestRoomSession() {
+            try? await CoopRoomClient.guestLeaveRoom(serverURL: gs.serverUrl, guestToken: gs.guestToken)
+        }
+        CoopRoomClient.clearGuestRoomSession()
+        guestRoom = nil
+        infoMsg = l10n.t("已断开并退出联机房间", "Left room.")
+        await refreshRooms()
+    }
+
+    private func performCreateCollab() async {
+        guard let (url, tok) = creds() else {
+            errorMsg = l10n.t("发起远程协作必须先登录 NodeDeck 账号", "Sign in required to host collaboration")
+            return
+        }
+        isLoading = true; errorMsg = nil
+        defer { isLoading = false }
+        // Ensure macOS built-in Sunshine host is running so collaborator can connect once accepted
+        if SunshineHostManager.shared.currentState() != .running {
+            _ = try? SunshineHostManager.shared.startHost()
+        }
+        do {
+            let res = try await CoopRoomClient.createCollab(
+                serverURL: url,
+                token: tok,
+                note: collabNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                sunshineHttpPort: 47989
+            )
+            collabShareText = res.shareText
+            copyText(res.shareText)
+            infoMsg = l10n.t("协作邀请已生成并复制到剪贴板！好友打开链接即可临时协作。", "Collab invite created & copied!")
+            await refreshRooms()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func performInspectCollab(rawOverride: String? = nil, serverOverride: String? = nil) async {
+        let raw = (rawOverride ?? collabInviteInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = CoopRoomClient.parseInviteLink(raw) else {
+            errorMsg = l10n.t("无法解析邀请链接或邀请码", "Invalid invite link or code")
+            return
+        }
+        let srv = serverOverride ?? parsed.serverUrl
+        isLoading = true; errorMsg = nil
+        defer { isLoading = false }
+        do {
+            let info = try await CoopRoomClient.inspectCollab(serverURL: srv, inviteCode: parsed.code)
+            collabInspectInfo = info
+            collabInspectServerUrl = srv
+        } catch {
+            collabInspectInfo = nil
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func performAcceptCollabAndStream(_ info: CollabInspectResponse) async {
+        isLoading = true; errorMsg = nil
+        defer { isLoading = false }
+        guard let iden = SunshineClient.shared.ensurePublicIdentity() else {
+            errorMsg = l10n.t("无法初始化本机客户端加密证书", "Failed to initialize client certificate")
+            return
+        }
+        let devName = Host.current().localizedName ?? "Mac-Collab"
+        let devId = "collab-mac-\(iden.uniqueId.prefix(8))"
+        let gName = collabGuestName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bearer = creds()?.1
+        do {
+            let res = try await CoopRoomClient.acceptCollab(
+                serverURL: collabInspectServerUrl,
+                bearerToken: bearer,
+                inviteCode: info.inviteCode,
+                guestName: gName.isEmpty ? "协作者" : gName,
+                deviceId: devId,
+                deviceName: devName,
+                platform: "macos",
+                uniqueId: iden.uniqueId,
+                certPem: iden.certPem
+            )
+            guard let rm = res.room else {
+                errorMsg = l10n.t("服务器未返回协作会话信息", "Missing collab room response")
+                return
+            }
+            if let gTok = res.guestToken, !gTok.isEmpty {
+                CoopRoomClient.saveGuestRoomSession(GuestRoomSession(
+                    serverUrl: collabInspectServerUrl,
+                    guestToken: gTok,
+                    deviceName: devName,
+                    room: rm
+                ))
+            }
+            collabInspectInfo = nil
+            collabInviteInput = ""
+            await refreshRooms()
+            infoMsg = l10n.t("临时加密协作组网已建立，正在打开对方远程桌面…", "Temp collab mesh ready, launching remote desktop…")
+            launchActiveCollabStream(rm)
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func launchActiveCollabStream(_ rm: CoopRoom) {
+        let gs = CoopRoomClient.loadGuestRoomSession()
+        let srv = gs?.serverUrl ?? creds()?.0 ?? CoopRoomClient.defaultControlPlaneURL
+        let bearer = creds()?.1
+        let gTok = gs?.guestToken
+        store.launchCollabDesktop(room: rm, serverURL: srv, bearerToken: bearer, guestToken: gTok)
+    }
+
+    private func performEndCollab(_ roomId: String) async {
+        MoonlightStreamWindowController.shared.closeCurrentWindow()
+        if let gs = CoopRoomClient.loadGuestRoomSession() {
+            try? await CoopRoomClient.endCollab(serverURL: gs.serverUrl, bearerToken: nil, guestToken: gs.guestToken, roomId: roomId)
+            CoopRoomClient.clearGuestRoomSession()
+        }
+        if let (url, tok) = creds() {
+            try? await CoopRoomClient.endCollab(serverURL: url, bearerToken: tok, guestToken: nil, roomId: roomId)
+        }
+        collabShareText = ""
+        store.reconcileEphemeralCollabCert(activeCollabRoom: nil)
+        infoMsg = l10n.t("已断开临时协作并永久收回控制权！", "Collaboration ended and control revoked!")
+        await refreshRooms()
     }
 
     private func performActivate(_ id: String) async {
@@ -686,7 +1105,7 @@ struct CoopRoomsSheet: View {
     private func performKick(_ roomId: String, member: CoopRoomMemberInfo) async {
         guard let (url, tok) = creds() else { return }
         do {
-            _ = try await CoopRoomClient.kickMember(serverURL: url, token: tok, roomId: roomId, userId: member.userId, deviceId: member.deviceId)
+            _ = try await CoopRoomClient.kickMember(serverURL: url, token: tok, roomId: roomId, userId: member.userId, deviceId: member.deviceId, guestId: member.guestId)
             infoMsg = l10n.t("已移出 \(member.username) 并轮换房间加密密钥", "Removed \(member.username) and rotated room key")
             await refreshRooms()
         } catch {

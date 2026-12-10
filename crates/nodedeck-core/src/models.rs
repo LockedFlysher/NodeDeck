@@ -140,9 +140,33 @@ pub struct RoomHostInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollabPeerCert {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub platform: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub virtual_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unique_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cert_pem: String,
+    #[serde(default)]
+    pub is_guest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomMemberInfo {
     #[serde(default)]
     pub user_id: i64,
+    #[serde(default)]
+    pub guest_id: i64,
+    #[serde(default)]
+    pub is_guest: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -170,8 +194,20 @@ pub struct RoomMemberInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoopRoom {
     pub id: String,
+    #[serde(default = "default_room_type")]
+    pub room_type: String,
+    #[serde(default = "default_room_status")]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub room_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invite_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_text: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -186,6 +222,8 @@ pub struct CoopRoom {
     pub is_owner: bool,
     #[serde(default)]
     pub is_host: bool,
+    #[serde(default)]
+    pub is_guest_viewer: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub my_role: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -198,6 +236,10 @@ pub struct CoopRoom {
     pub acl_revision: i64,
     #[serde(default)]
     pub max_members: i64,
+    #[serde(default = "default_sunshine_http")]
+    pub host_sunshine_http_port: u16,
+    #[serde(default)]
+    pub collab_peer: Option<CollabPeerCert>,
     #[serde(default)]
     pub host: Option<RoomHostInfo>,
     #[serde(default)]
@@ -211,13 +253,234 @@ pub struct CoopRoom {
     pub updated_at: i64,
 }
 
+fn default_room_type() -> String {
+    "game".to_string()
+}
+
+fn default_room_status() -> String {
+    "active".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestRoomSession {
+    pub server_url: String,
+    pub guest_token: String,
+    pub device_name: String,
+    pub room: CoopRoom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestJoinResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub guest_token: String,
+    #[serde(default)]
+    pub room: Option<CoopRoom>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollabCreateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invite_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_text: String,
+    #[serde(default)]
+    pub room: Option<CoopRoom>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollabInspectResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub room_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invite_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub inviter_username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub room_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub host_device_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub host_platform: String,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub share_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParsedInviteLink {
+    pub kind: String, // "collab" | "room"
+    pub code: String,
+    pub inviter: String,
+    pub server_url: String,
+}
+
+/// Parses any NodeDeck share text, browser landing URL, custom `nodedeck://` deep link, or raw code:
+/// - `nodedeck://collab?code=C-8K4M9P2X&inviter=alice&server=https%3A%2F%2F...`
+/// - `nodedeck://room?code=K7M9P2&server=...`
+/// - `[nodedeck][alice][邀请你来协作][C-8K4M9P2X] https://.../collab/C-8K4M9P2X`
+/// - `https://lockedflysher.duckdns.org:8443/nodedeck-api/collab/C-8K4M9P2X`
+/// - `C-8K4M9P2X` or `K7M9P2`
+pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Custom URL scheme: nodedeck://collab?... or nodedeck://room?...
+    if let Some(rest) = trimmed
+        .strip_prefix("nodedeck://")
+        .or_else(|| trimmed.strip_prefix("NODEDECK://"))
+    {
+        let (host_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+        let kind = if host_part.trim_end_matches('/').eq_ignore_ascii_case("collab") {
+            "collab"
+        } else {
+            "room"
+        };
+        let mut code = String::new();
+        let mut inviter = String::new();
+        let mut server_url = String::new();
+        for pair in query_part.split('&') {
+            let Some((k, v)) = pair.split_once('=') else { continue };
+            let decoded = url_decode_simple(v);
+            match k {
+                "code" => code = decoded.trim().to_ascii_uppercase(),
+                "inviter" => inviter = decoded.trim().to_string(),
+                "server" => server_url = decoded.trim().trim_end_matches('/').to_string(),
+                _ => {}
+            }
+        }
+        if !code.is_empty() {
+            let resolved_kind = if code.starts_with("C-") { "collab" } else { kind };
+            return Some(ParsedInviteLink {
+                kind: resolved_kind.to_string(),
+                code,
+                inviter,
+                server_url: if server_url.is_empty() {
+                    DEFAULT_CONTROL_PLANE_URL.to_string()
+                } else {
+                    server_url
+                },
+            });
+        }
+    }
+
+    // 2. Bracket share token: [nodedeck][username][邀请你来协作][C-XXXXXXXX]
+    let mut inviter = String::new();
+    let mut code = String::new();
+    let mut server_url = String::new();
+    if let Some(pos) = trimmed.to_ascii_lowercase().find("[nodedeck]") {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut s = &trimmed[pos..];
+        while let Some(open) = s.find('[') {
+            let after = &s[open + 1..];
+            let Some(close) = after.find(']') else { break };
+            segs.push(after[..close].trim());
+            s = &after[close + 1..];
+            if segs.len() >= 4 {
+                break;
+            }
+        }
+        if segs.len() >= 4 {
+            inviter = segs[1].to_string();
+            code = segs[3].to_ascii_uppercase();
+        }
+    }
+
+    // 3. Extract http(s) landing URL if present (for custom server_url or code)
+    for tok in trimmed.split_whitespace() {
+        if tok.starts_with("https://") || tok.starts_with("http://") {
+            let clean = tok.trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';'));
+            if let Some((base, c)) = clean.rsplit_once("/collab/") {
+                if server_url.is_empty() { server_url = base.to_string(); }
+                if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
+            } else if let Some((base, c)) = clean.rsplit_once("/room/") {
+                if server_url.is_empty() { server_url = base.to_string(); }
+                if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
+            }
+        }
+    }
+
+    // 4. Bare invite/room code fallback
+    if code.is_empty() {
+        let bare = trimmed.to_ascii_uppercase();
+        if bare.len() >= 5
+            && bare.len() <= 24
+            && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            code = bare;
+        }
+    }
+
+    if code.is_empty() {
+        return None;
+    }
+    let kind = if code.starts_with("C-") { "collab" } else { "room" };
+    Some(ParsedInviteLink {
+        kind: kind.to_string(),
+        code,
+        inviter,
+        server_url: if server_url.is_empty() {
+            DEFAULT_CONTROL_PLANE_URL.to_string()
+        } else {
+            server_url
+        },
+    })
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 impl CoopRoom {
+    pub fn is_collab(&self) -> bool {
+        self.room_type.eq_ignore_ascii_case("collab")
+    }
+
     pub fn tunnel_identity_key(&self) -> (String, String, String, String, String, i64, Vec<(u16, String)>) {
-        let ports: Vec<(u16, String)> = self
+        let mut ports: Vec<(u16, String)> = self
             .exposed_ports
             .iter()
             .map(|p| (p.port, p.protocol.clone()))
             .collect();
+        if self.is_collab() {
+            ports.push((self.host_sunshine_http_port, "collab".to_string()));
+        }
         (
             self.id.clone(),
             self.mesh.network_name.clone(),
