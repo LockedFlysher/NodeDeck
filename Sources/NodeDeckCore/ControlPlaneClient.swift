@@ -843,18 +843,24 @@ public enum EmbeddedEasyTierManager {
         return nil
     }
 
-    /// Returns true once the self-healing pure-Rust `nodedeck-mesh-daemon` LaunchDaemon is installed
-    /// (which automatically tracks Control Plane seed_uri & LAN IP changes without further user clicks).
+    /// Returns true once the self-healing pure-Rust `nodedeck-mesh-daemon` LaunchDaemon is installed,
+    /// points directly at the unified `appSupportDir` (so rooms, guest mode, collab certs, and account
+    /// switching share one state directory with NodeDeck.app), and runs a modern room-aware daemon build.
     public static func isAutoMeshDaemonInstalled() -> Bool {
         let plistPath = "/Library/LaunchDaemons/io.nodedeck.mesh.plist"
         guard let txt = try? String(contentsOfFile: plistPath, encoding: .utf8) else {
             return false
         }
-        return txt.contains("nodedeck-mesh-daemon")
+        guard txt.contains("nodedeck-mesh-daemon"), txt.contains(appSupportDir.path) else {
+            return false
+        }
+        let verMarker = appSupportDir.appendingPathComponent(".daemon-version")
+        return FileManager.default.fileExists(atPath: verMarker.path)
     }
 
     /// Installs or upgrades the macOS system LaunchDaemon (`io.nodedeck.mesh`) ONCE via macOS Admin prompt.
-    /// Uses the pure-Rust `nodedeck-mesh-daemon` so future seed_uri / Wi-Fi / account updates reload
+    /// Uses the pure-Rust `nodedeck-mesh-daemon` pointing directly at `appSupportDir` so future
+    /// upgrades, seed_uri / Wi-Fi / account / Co-op Room / Remote Assist updates reload
     /// `easytier-core` 100% automatically with zero user interaction.
     public static func installAndStartSystemMeshDaemon(tomlURL: URL) async throws {
         let daemonBin = resolveMeshDaemonBinary()
@@ -862,34 +868,50 @@ public enum EmbeddedEasyTierManager {
             throw ControlPlaneError.serverError("Built-in easytier-core binary not found")
         }
         let plistPath = "/Library/LaunchDaemons/io.nodedeck.mesh.plist"
-        let confDst = "/etc/nodedeck/easytier-runtime.toml"
-        let acctSrc = appSupportDir.appendingPathComponent("account.json").path.replacingOccurrences(of: "'", with: "'\\''")
-        let acctDst = "/etc/nodedeck/account.json"
+        let stateDirPath = appSupportDir.path
+        let escapedStateDir = stateDirPath.replacingOccurrences(of: "'", with: "'\\''")
+        let xmlStateDir = stateDirPath
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let confDst = appSupportDir.appendingPathComponent("easytier-runtime.toml").path
+        let escapedConfDst = confDst.replacingOccurrences(of: "'", with: "'\\''")
         let escapedSrc = tomlURL.path.replacingOccurrences(of: "'", with: "'\\''")
 
         let programArgsXml: String
         if let daemonBin {
-            let escapedDaemon = daemonBin.replacingOccurrences(of: "'", with: "'\\''")
+            let xmlDaemon = daemonBin
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
             programArgsXml = """
-            <string>\(escapedDaemon)</string>
+            <string>\(xmlDaemon)</string>
             <string>--state-dir</string>
-            <string>/etc/nodedeck</string>
+            <string>\(xmlStateDir)</string>
             <string>daemon</string>
             """
         } else {
-            let escapedBin = etBin.replacingOccurrences(of: "'", with: "'\\''")
+            let xmlBin = etBin
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let xmlConf = confDst
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
             programArgsXml = """
-            <string>\(escapedBin)</string>
+            <string>\(xmlBin)</string>
             <string>-c</string>
-            <string>\(confDst)</string>
+            <string>\(xmlConf)</string>
             """
         }
 
         let shellCmd = """
-        mkdir -p /etc/nodedeck && chmod 700 /etc/nodedeck && \
-        cp '\(escapedSrc)' '\(confDst)' && chmod 600 '\(confDst)' && \
-        ([ -f '\(acctSrc)' ] && cp '\(acctSrc)' '\(acctDst)' && chmod 600 '\(acctDst)' || true) && \
+        mkdir -p '\(escapedStateDir)' && \
+        ([ '\(escapedSrc)' != '\(escapedConfDst)' ] && cp '\(escapedSrc)' '\(escapedConfDst)' || true) && \
         launchctl bootout system '\(plistPath)' 2>/dev/null || true; \
+        pkill -x nodedeck-mesh-daemon 2>/dev/null || true; \
+        pkill -x easytier-core 2>/dev/null || true; \
         cat > '\(plistPath)' <<'PLIST'
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

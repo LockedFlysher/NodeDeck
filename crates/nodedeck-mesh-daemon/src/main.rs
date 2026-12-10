@@ -160,6 +160,7 @@ fn save_guest_room(state_dir: &Path, guest: &GuestRoomSession) {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
+        preserve_dir_owner(&path);
     }
 }
 
@@ -297,6 +298,7 @@ impl RoomTunnelSupervisor {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&room_toml_path, fs::Permissions::from_mode(0o600));
         }
+        preserve_dir_owner(&room_toml_path);
         println!(
             "[nodedeck-mesh-daemon] starting {} easytier-core room={} ({}) role={} ip={} acl_rev={}",
             if room.is_collab() { "collab" } else { "co-op room" },
@@ -518,6 +520,30 @@ async fn poll_and_reconcile_guest_room(
     }
 }
 
+#[cfg(unix)]
+fn preserve_dir_owner(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::metadata(parent) {
+            let uid = meta.uid();
+            let gid = meta.gid();
+            if uid != 0 {
+                let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn preserve_dir_owner(_path: &Path) {}
+
+fn current_exe_fingerprint() -> Option<(std::time::SystemTime, u64)> {
+    let exe = std::env::current_exe().ok()?;
+    let meta = fs::metadata(exe).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
 fn save_session(state_dir: &Path, session: &AccountSession) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let path = session_file(state_dir);
@@ -528,6 +554,7 @@ fn save_session(state_dir: &Path, session: &AccountSession) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
+    preserve_dir_owner(&path);
     Ok(())
 }
 
@@ -787,6 +814,12 @@ async fn main() -> Result<()> {
             #[cfg(target_os = "windows")]
             install_windows_shutdown_guards();
 
+            let boot_exe_fp = current_exe_fingerprint();
+            let _ = fs::create_dir_all(&state_dir);
+            let ver_marker = state_dir.join(".daemon-version");
+            let _ = fs::write(&ver_marker, env!("CARGO_PKG_VERSION"));
+            preserve_dir_owner(&ver_marker);
+
             let et_bin = resolve_first_executable(&paths.easytier_core_candidates)
                 .context("easytier-core binary not found")?;
             let toml_path = runtime_toml_file(&state_dir);
@@ -796,6 +829,12 @@ async fn main() -> Result<()> {
 
             loop {
                 if is_shutdown_requested() {
+                    collab_guard.clear(&state_dir);
+                    room_sup.stop(&state_dir).await;
+                    return Ok(());
+                }
+                if boot_exe_fp.is_some() && current_exe_fingerprint() != boot_exe_fp {
+                    println!("[nodedeck-mesh-daemon] binary updated on disk -> exiting cleanly so supervisor respawns new version");
                     collab_guard.clear(&state_dir);
                     room_sup.stop(&state_dir).await;
                     return Ok(());
@@ -887,6 +926,7 @@ async fn main() -> Result<()> {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&toml_path, fs::Permissions::from_mode(0o600));
                 }
+                preserve_dir_owner(&toml_path);
 
                 println!(
                     "[nodedeck-mesh-daemon] starting easytier-core for {} ({}) mode={} seed={}",
@@ -955,6 +995,16 @@ async fn main() -> Result<()> {
                         }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
                             hb_ticks += 1;
+                            // Auto-restart on app upgrade: if the on-disk binary changed, exit cleanly
+                            // so launchd (KeepAlive) / systemd (Restart=always) respawns the new binary
+                            // without requiring any user admin prompt.
+                            if hb_ticks % 5 == 0 && boot_exe_fp.is_some() && current_exe_fingerprint() != boot_exe_fp {
+                                println!("[nodedeck-mesh-daemon] binary updated on disk -> stopping easytier-core and exiting for respawn");
+                                let _ = child.kill().await;
+                                collab_guard.clear(&state_dir);
+                                room_sup.stop(&state_dir).await;
+                                return Ok(());
+                            }
                             // Instant (<2s) hot-reload when the user switches Latency vs Quality mode in the GUI.
                             let now_mode = load_routing_mode(&state_dir);
                             if now_mode != active_mode {
