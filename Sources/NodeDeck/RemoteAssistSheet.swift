@@ -508,14 +508,70 @@ struct RemoteAssistSheet: View {
             collabInspectInfo = nil
             collabInviteInput = ""
             await refreshCollab()
-            infoMsg = l10n.t("临时加密隧道已建立，正在连接远程桌面…", "Encrypted tunnel ready, connecting desktop…")
-            launchActiveCollabStream(rm)
+            await waitAndLaunchCollabStream(rm)
         } catch {
             errorMsg = error.localizedDescription
         }
     }
 
     private func launchActiveCollabStream(_ rm: CoopRoom) {
+        Task {
+            isLoading = true
+            errorMsg = nil
+            defer { isLoading = false }
+            await waitAndLaunchCollabStream(rm)
+        }
+    }
+
+    /// Waits for BOTH the isolated `10.100.x.0/24` EasyTier collab tunnel AND the remote host's
+    /// ephemeral Sunshine certificate injection + reload (`HTTPS PairStatus=1`) before opening the
+    /// streaming window, eliminating the `PairStatus=0` race condition on slow or freshly restarted hosts.
+    private func waitAndLaunchCollabStream(_ rm: CoopRoom) async {
+        let hostIp = rm.host?.virtualIp.isEmpty == false
+            ? rm.host!.virtualIp
+            : (rm.mesh.subnet.replacingOccurrences(of: ".0/24", with: "") + ".1")
+        let httpPort = rm.hostSunshineHttpPort > 0 ? rm.hostSunshineHttpPort : 47989
+
+        var pairedReady = false
+        var reachedHostUnpaired = false
+        for attempt in 1...24 {
+            let elapsed = attempt * 2 - 1
+            if reachedHostUnpaired {
+                infoMsg = l10n.t(
+                    "已连通对方主机（\(hostIp)），等待对方写入并生效临时授权证书（\(elapsed)s）…",
+                    "Connected to host (\(hostIp)), waiting for ephemeral cert reload (\(elapsed)s)…"
+                )
+            } else {
+                infoMsg = l10n.t(
+                    "正在建立安全协助隧道并等待对方主机就绪（\(elapsed)s）…",
+                    "Establishing isolated tunnel & waiting for host (\(elapsed)s)…"
+                )
+            }
+            if let serverInfo = try? await SunshineClient.shared.fetchServerInfo(address: hostIp, httpPort: httpPort) {
+                if serverInfo.pairStatus {
+                    pairedReady = true
+                    break
+                } else {
+                    reachedHostUnpaired = true
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(1600))
+        }
+
+        guard pairedReady else {
+            errorMsg = reachedHostUnpaired
+                ? l10n.t(
+                    "已连通对方临时隧道（\(hostIp)），但对方主机临时授权证书仍在重载中。请稍等片刻后点击「连接远程桌面」重试。",
+                    "Reached host (\(hostIp)) but ephemeral pairing cert is still reloading. Wait a moment and click Connect again."
+                )
+                : l10n.t(
+                    "暂未连通对方协助隧道（\(hostIp):\(httpPort)）。请确认双方 NodeDeck 在线且已启用组网，稍后点击「连接远程桌面」重试。",
+                    "Could not reach collab host (\(hostIp):\(httpPort)) yet. Ensure both sides are online and try Connect again."
+                )
+            return
+        }
+
+        infoMsg = l10n.t("临时加密隧道与单次授权已就绪，正在打开对方远程桌面…", "Tunnel & ephemeral authorization ready, opening desktop…")
         let gs = CoopRoomClient.loadGuestRoomSession()
         let srv = gs?.serverUrl ?? creds()?.0 ?? CoopRoomClient.defaultControlPlaneURL
         let bearer = creds()?.1

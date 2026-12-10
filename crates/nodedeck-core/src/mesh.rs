@@ -357,6 +357,8 @@ pub fn build_room_easytier_runtime_toml(
         }
     }
 
+    // EasyTier `acl.acl_v1` Protobuf `enum Protocol` values (NOT IP protocol numbers!):
+    //   0 = Unspecified (any), 1 = TCP, 2 = UDP, 3 = ICMP, 4 = ICMPv6
     out.push_str(&format!(
         "\n[acl.acl_v1.group]\n\
          members = [\"{role_tag}\"]\n\n\
@@ -371,7 +373,7 @@ pub fn build_room_easytier_runtime_toml(
          priority = 1000\n\
          action = 1\n\
          enabled = true\n\
-         protocol = 1\n\
+         protocol = 3\n\
          ports = []\n\
          stateful = true\n"
     ));
@@ -384,7 +386,7 @@ pub fn build_room_easytier_runtime_toml(
              priority = 990\n\
              action = 1\n\
              enabled = true\n\
-             protocol = 17\n\
+             protocol = 2\n\
              ports = [\"{ROOM_VOICE_UDP_PORT}\"]\n\
              stateful = true\n"
         ));
@@ -414,7 +416,7 @@ pub fn build_room_easytier_runtime_toml(
                  priority = 900\n\
                  action = 1\n\
                  enabled = true\n\
-                 protocol = 6\n\
+                 protocol = 1\n\
                  ports = [{tcp_ports}]\n\
                  stateful = true\n\n\
                  [[acl.acl_v1.chains.rules]]\n\
@@ -422,7 +424,7 @@ pub fn build_room_easytier_runtime_toml(
                  priority = 899\n\
                  action = 1\n\
                  enabled = true\n\
-                 protocol = 17\n\
+                 protocol = 2\n\
                  ports = [{udp_ports}]\n\
                  stateful = true\n"
             ));
@@ -433,9 +435,9 @@ pub fn build_room_easytier_runtime_toml(
                 }
                 let proto_lc = p.protocol.trim().to_ascii_lowercase();
                 let protos: &[(&str, u8)] = match proto_lc.as_str() {
-                    "udp" => &[("udp", 17)],
-                    "both" => &[("tcp", 6), ("udp", 17)],
-                    _ => &[("tcp", 6)],
+                    "udp" => &[("udp", 2)],
+                    "both" => &[("tcp", 1), ("udp", 2)],
+                    _ => &[("tcp", 1)],
                 };
                 for (tag, proto_num) in protos {
                     out.push_str(&format!(
@@ -874,7 +876,9 @@ mod tests {
         };
         let host_toml = build_room_easytier_runtime_toml(&room, "mac", Some("et-ndroom"), MeshRoutingMode::Latency);
         assert!(host_toml.contains("default_action = 2"));
-        assert!(host_toml.contains("ports = [\"25565\"]"));
+        assert!(host_toml.contains("name = \"allow_room_icmp\"\npriority = 1000\naction = 1\nenabled = true\nprotocol = 3\nports = []"));
+        assert!(host_toml.contains("name = \"allow_room_voice_udp\"\npriority = 990\naction = 1\nenabled = true\nprotocol = 2\nports = [\"28445\"]"));
+        assert!(host_toml.contains("protocol = 1\nports = [\"25565\"]"));
         assert!(!host_toml.contains("ports = [\"22\"]"), "SSH port 22 must NEVER be allowed!");
         assert!(!host_toml.contains("ports = [\"48025\"]"), "PeerFS port 48025 must NEVER be allowed!");
         assert!(host_toml.contains("rpc_portal = \"127.0.0.1:15889\""));
@@ -883,8 +887,9 @@ mod tests {
         room.room_type = "collab".into();
         let collab_host_toml = build_room_easytier_runtime_toml(&room, "mac", None, MeshRoutingMode::Latency);
         assert!(collab_host_toml.contains("default_action = 2"));
-        assert!(collab_host_toml.contains("allow_collab_sunshine_tcp"));
-        assert!(collab_host_toml.contains("\"47989\", \"47984\", \"48010\""));
+        assert!(collab_host_toml.contains("name = \"allow_room_icmp\"\npriority = 1000\naction = 1\nenabled = true\nprotocol = 3\nports = []"));
+        assert!(collab_host_toml.contains("name = \"allow_collab_sunshine_tcp\"\npriority = 900\naction = 1\nenabled = true\nprotocol = 1\nports = [\"47989\", \"47984\", \"48010\"]"));
+        assert!(collab_host_toml.contains("name = \"allow_collab_sunshine_udp\"\npriority = 899\naction = 1\nenabled = true\nprotocol = 2\nports = [\"47998\", \"47999\", \"48000\", \"48010\"]"));
         assert!(!collab_host_toml.contains("\"22\""));
         assert!(!collab_host_toml.contains("\"445\""));
 

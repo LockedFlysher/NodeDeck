@@ -444,25 +444,74 @@ impl CollabCertGuard {
     }
 
     #[cfg(not(target_os = "macos"))]
+    fn try_reload_sunshine_via_ui_api(state_dir: &Path) -> bool {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+
+        let Ok(raw_port) = fs::read_to_string(state_dir.join("ui-port.txt")) else {
+            return false;
+        };
+        let Ok(port) = raw_port.trim().parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let body = "{\"restart\":true}";
+        let req = format!(
+            "POST /api/local_host/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn reload_local_sunshine(state_dir: &Path) {
-        let (_, sun_http, _) = detect_local_sunshine(state_dir);
-        #[cfg(target_os = "linux")]
-        {
-            let _ = StdCommand::new("pkill").args(["-f", "sunshine|nodedeck-host"]).status();
-            std::thread::sleep(Duration::from_millis(400));
-            let _ = nodedeck_core::platform::linux::activate_user_sunshine(sun_http);
+        use std::sync::atomic::AtomicBool;
+        static RELOADING: AtomicBool = AtomicBool::new(false);
+        if RELOADING.swap(true, Ordering::SeqCst) {
+            return;
         }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = StdCommand::new("taskkill")
-                .args(["/F", "/IM", "nodedeck-host.exe"])
-                .status();
-            let _ = StdCommand::new("taskkill")
-                .args(["/F", "/IM", "sunshine.exe"])
-                .status();
-            std::thread::sleep(Duration::from_millis(400));
-            let _ = nodedeck_core::platform::windows::activate_local_sunshine(state_dir, sun_http);
-        }
+        let dir = state_dir.to_path_buf();
+        std::thread::spawn(move || {
+            // Prefer delegating restart to the interactive GUI process (Windows Session 1 / desktop user)
+            // so Sunshine always spawns inside the user's interactive desktop session with GPU & display capture.
+            if Self::try_reload_sunshine_via_ui_api(&dir) {
+                println!("[nodedeck-mesh-daemon] reloaded local Sunshine via interactive UI API");
+                RELOADING.store(false, Ordering::SeqCst);
+                return;
+            }
+            let (_, sun_http, _) = detect_local_sunshine(&dir);
+            #[cfg(target_os = "linux")]
+            {
+                let _ = StdCommand::new("pkill").args(["-f", "sunshine|nodedeck-host"]).status();
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = nodedeck_core::platform::linux::activate_user_sunshine(sun_http);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let mut k1 = StdCommand::new("taskkill");
+                k1.args(["/F", "/IM", "nodedeck-host.exe", "/IM", "sunshine.exe"])
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = k1.status();
+                std::thread::sleep(Duration::from_millis(450));
+                let _ = nodedeck_core::platform::windows::activate_local_sunshine(&dir, sun_http);
+            }
+            RELOADING.store(false, Ordering::SeqCst);
+        });
     }
 }
 
@@ -944,12 +993,12 @@ async fn main() -> Result<()> {
                 let mut child = et_cmd
                     .spawn()
                     .context("failed to spawn easytier-core")?;
-                collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
                 if sess.active_room.is_some() {
                     room_sup.reconcile(&et_bin, &state_dir, &sess, active_mode).await;
                 } else {
                     poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, active_mode).await;
                 }
+                collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
 
                 let mut hb_ticks: u32 = 0;
                 loop {
@@ -1016,7 +1065,10 @@ async fn main() -> Result<()> {
                                 let _ = child.kill().await;
                                 break;
                             }
-                            if hb_ticks % 2 != 0 {
+                            // During active remote assistance, poll every 2s so ephemeral cert injection
+                            // happens almost instantaneously once the collaborator clicks Accept.
+                            let fast_collab_poll = sess.active_room.as_ref().map(|r| r.is_collab()).unwrap_or(false);
+                            if !fast_collab_poll && hb_ticks % 2 != 0 {
                                 continue;
                             }
                             let Some(disk_sess) = load_session(&state_dir) else {
@@ -1080,12 +1132,12 @@ async fn main() -> Result<()> {
                                     sess = AccountSession::from_response(&sess.server_url, &sess.token, &sess.ssh_user, resp);
                                     let _ = save_session(&state_dir, &sess);
                                     handle_certs_keys_and_commands(&cp, &state_dir, &sess, &pending).await;
-                                    collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
                                     if sess.active_room.is_some() {
                                         room_sup.reconcile(&et_bin, &state_dir, &sess, now_mode).await;
                                     } else {
                                         poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, now_mode).await;
                                     }
+                                    collab_guard.reconcile(&state_dir, sess.active_room.as_ref());
                                     if sess.mesh_identity_key() != active_key {
                                         println!("[nodedeck-mesh-daemon] mesh identity or seed_uri changed -> reloading easytier-core");
                                         let _ = child.kill().await;

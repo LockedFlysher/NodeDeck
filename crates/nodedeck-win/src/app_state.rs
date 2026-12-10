@@ -2893,12 +2893,12 @@ $out = @{{
         let exit_file = self.state_dir.join("stream_exit.json");
         let stream_log_path = self.state_dir.join("stream-last.log");
 
-        // Wait up to 24s for the isolated 10.100.x.1 EasyTier tunnel + host ephemeral Sunshine cert reload!
+        // Wait up to 30s for the isolated 10.100.x.1 EasyTier tunnel + host ephemeral Sunshine cert reload!
         let mut launched_opt = None;
         let mut last_err = String::new();
-        for attempt in 0..8 {
+        for attempt in 0..15 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(2500)).await;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
             }
             match sunshine::launch_stream(
                 &self.identity,
