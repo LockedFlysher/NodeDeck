@@ -1687,7 +1687,7 @@ final class MoonlightStreamSession: ObservableObject {
             }
         }()
 
-        let isMesh = currentIsMeshTunnel || session.address == "127.0.0.1"
+        let isMesh = currentIsMeshTunnel || session.address == "127.0.0.1" || session.address.hasPrefix("10.99.") || session.address.hasPrefix("10.100.")
         let packetSize: Int32 = isMesh ? 1024 : 1392
         let remoteFlag: Int32 = isMesh ? Int32(STREAM_CFG_REMOTE) : Int32(STREAM_CFG_LOCAL)
 

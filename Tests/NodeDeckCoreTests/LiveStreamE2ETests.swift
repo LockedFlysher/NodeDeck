@@ -94,6 +94,13 @@ final class LiveStreamE2ETests: XCTestCase {
         let alias = env["NODEDECK_LIVE_ALIAS"] ?? targetHost
 
         let client = SunshineClient.shared
+        if let pin = env["NODEDECK_LIVE_PIN"], !pin.isEmpty {
+            let preInfo = try await client.fetchServerInfo(address: targetHost, httpPort: httpPort)
+            if !preInfo.pairStatus {
+                let paired = try await client.pairWithPin(address: targetHost, httpPort: httpPort, pin: pin)
+                print("[macOS-E2E] ZERO-RESTART PIN PAIRING OK: server=\(paired.serverName) httpsPort=\(paired.httpsPort)")
+            }
+        }
         let info = try await client.fetchServerInfo(address: targetHost, httpPort: httpPort)
         XCTAssertTrue(info.pairStatus, "macOS client is not paired (mTLS PairStatus!=1) with \(alias) (\(targetHost):\(httpPort))")
 
@@ -131,7 +138,7 @@ final class LiveStreamE2ETests: XCTestCase {
                         streamConfig.fps = 60
                         streamConfig.clientRefreshRateX100 = 6000
                         streamConfig.bitrate = 12000
-                        if targetHost.hasPrefix("10.99.") {
+                        if targetHost.hasPrefix("10.99.") || targetHost.hasPrefix("10.100.") {
                             streamConfig.packetSize = 1024
                             streamConfig.streamingRemotely = STREAM_CFG_REMOTE
                         } else {

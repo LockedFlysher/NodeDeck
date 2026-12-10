@@ -2893,12 +2893,31 @@ $out = @{{
         let exit_file = self.state_dir.join("stream_exit.json");
         let stream_log_path = self.state_dir.join("stream-last.log");
 
-        // Wait up to 30s for the isolated 10.100.x.1 EasyTier tunnel + host ephemeral Sunshine cert reload!
+        // Wait for the isolated 10.100.x.1 EasyTier tunnel, perform zero-restart standard Moonlight PIN
+        // pairing (approved in ~0.3s by Host's /api/pin), and launch the encrypted desktop stream!
+        let my_ip = if !room.my_virtual_ip.trim().is_empty() {
+            room.my_virtual_ip.trim().to_string()
+        } else {
+            let prefix = room.mesh.subnet.trim_end_matches(".0/24");
+            format!("{prefix}.2")
+        };
+        let collab_pin = nodedeck_core::derive_collab_pin(
+            &room.id,
+            &room.mesh.network_secret,
+            &my_ip,
+        );
         let mut launched_opt = None;
         let mut last_err = String::new();
+        let mut pin_attempts = 0u8;
         for attempt in 0..15 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(2000)).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &host_ip, http_port, 3, true).await {
+                if !info.pair_status && pin_attempts < 3 {
+                    pin_attempts += 1;
+                    let _ = sunshine::pair_with_pin(&self.identity, &host_ip, http_port, &collab_pin).await;
+                }
             }
             match sunshine::launch_stream(
                 &self.identity,

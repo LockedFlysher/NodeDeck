@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "Limelight.h"
+#include "SunshinePairingCrypto.h"
 
 #ifdef __cplusplus
 extern "C" {

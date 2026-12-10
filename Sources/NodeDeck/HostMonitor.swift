@@ -110,9 +110,18 @@ final class HostMonitor: ObservableObject {
         }
     }
 
-    /// Injects an ephemeral collaborator Sunshine certificate on the macOS Host while a Cross-User
-    /// Collaboration session is active, and immediately revokes it + reloads Sunshine the instant it ends.
+    /// Manages ephemeral collaborator authorization on macOS Host.
+    /// Primary path: `nodedeck-mesh-daemon` handles live zero-restart `/api/pin` + `/api/clients/unpair`
+    /// via Sunshine's localhost Web API (no Sunshine restart needed!). We only fall back to editing
+    /// `host_state.json` if `sunshine_api_auth.json` has not been established by the daemon.
     func reconcileEphemeralCollabCert(activeCollabRoom: CoopRoom?) {
+        let apiAuthMarker = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/NodeDeck/sunshine_api_auth.json")
+        if FileManager.default.fileExists(atPath: apiAuthMarker.path) {
+            // Live Sunshine Web API is owned by nodedeck-mesh-daemon (zero-restart /api/pin & /api/clients/unpair).
+            activeCollabEphemeralCertPem = nil
+            return
+        }
         let desiredPem: String? = {
             guard let rm = activeCollabRoom,
                   rm.isCollab,

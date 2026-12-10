@@ -314,6 +314,275 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].trim().to_string())
 }
 
+/// Prefix used for all ephemeral cross-user collaboration clients paired via Sunshine's live API.
+pub const COLLAB_CLIENT_NAME_PREFIX: &str = "NodeDeck-Collab:";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LocalSunshineApiAuth {
+    username: String,
+    password: String,
+}
+
+fn local_sunshine_https_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .ok()
+}
+
+fn load_or_create_local_api_auth(state_dir: &Path) -> Option<LocalSunshineApiAuth> {
+    let auth_path = state_dir.join("sunshine_api_auth.json");
+    if let Ok(raw) = fs::read_to_string(&auth_path) {
+        if let Ok(parsed) = serde_json::from_str::<LocalSunshineApiAuth>(&raw) {
+            if !parsed.username.is_empty() && !parsed.password.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(format!("nd-sun-api:{}:{}:{:?}", std::process::id(), nanos, state_dir).as_bytes());
+    let hex_pw: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let creds = LocalSunshineApiAuth {
+        username: "nodedeck-local".to_string(),
+        password: format!("Nd!{hex_pw}"),
+    };
+    let _ = fs::create_dir_all(state_dir);
+    if let Ok(body) = serde_json::to_string_pretty(&creds) {
+        let _ = fs::write(&auth_path, body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    Some(creds)
+}
+
+/// Ensures NodeDeck can authenticate against local Sunshine's Web API (`https://127.0.0.1:<api_port>`)
+/// with ZERO restart. If Sunshine has no admin credentials configured yet, initializes them in-memory
+/// via `POST /api/password`. Returns `None` if Sunshine is unreachable or already has custom user creds.
+pub async fn ensure_sunshine_api_creds(state_dir: &Path, api_port: u16) -> Option<(String, String)> {
+    let client = local_sunshine_https_client()?;
+    let creds = load_or_create_local_api_auth(state_dir)?;
+    let list_url = format!("https://127.0.0.1:{api_port}/api/clients/list");
+    if let Ok(resp) = client
+        .get(&list_url)
+        .basic_auth(&creds.username, Some(&creds.password))
+        .send()
+        .await
+    {
+        if resp.status() == reqwest::StatusCode::OK {
+            if let Ok(val) = resp.json::<Value>().await {
+                if val.get("named_certs").is_some() {
+                    return Some((creds.username, creds.password));
+                }
+            }
+        }
+    } else {
+        return None;
+    }
+
+    // Attempt first-boot local credential initialization (succeeds ONLY if Sunshine has no password yet).
+    let pw_url = format!("https://127.0.0.1:{api_port}/api/password");
+    let body = serde_json::json!({
+        "currentUsername": "",
+        "currentPassword": "",
+        "newUsername": creds.username,
+        "newPassword": creds.password,
+        "confirmNewPassword": creds.password,
+    });
+    let resp = client.post(&pw_url).json(&body).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::OK {
+        if let Ok(val) = resp.json::<Value>().await {
+            if val.get("status").and_then(Value::as_bool).unwrap_or(false) {
+                return Some((creds.username, creds.password));
+            }
+        }
+    }
+    None
+}
+
+fn address_matches_peer_ip(addr: &str, peer_ip: &str) -> bool {
+    let target = peer_ip.trim().split('/').next().unwrap_or("").trim();
+    if target.is_empty() {
+        return false;
+    }
+    let trimmed = addr.trim();
+    let ip_only = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        sa.ip().to_string()
+    } else {
+        trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string()
+    };
+    let clean = ip_only.trim_start_matches("::ffff:");
+    clean == target || clean.ends_with(&format!(":{target}"))
+}
+
+/// Polls Sunshine's live `GET /api/pin` endpoint and approves any pending pairing request arriving
+/// strictly from `peer_ip` (the verified collaborator IP inside `10.100.x.0/24`) using `expected_pin`.
+/// Completes standard Moonlight cryptographic pairing IN MEMORY (~100ms, ZERO Sunshine restart!).
+/// Returns `Some(true)` if approved, `Some(false)` if API reachable but no matching pending request yet,
+/// or `None` if Sunshine Web API is unavailable/unauthenticated.
+pub async fn approve_collab_pin_if_pending(
+    state_dir: &Path,
+    api_port: u16,
+    peer_ip: &str,
+    peer_name: &str,
+    expected_pin: &str,
+) -> Option<bool> {
+    let (user, pass) = ensure_sunshine_api_creds(state_dir, api_port).await?;
+    let client = local_sunshine_https_client()?;
+    let pin_url = format!("https://127.0.0.1:{api_port}/api/pin");
+    let resp = client
+        .get(&pin_url)
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let pairings = val.get("pairings").and_then(Value::as_array)?;
+    let mut approved_any = false;
+    let display_name = format!("{COLLAB_CLIENT_NAME_PREFIX} {}", peer_name.trim());
+    for item in pairings {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let addr = item.get("address").and_then(Value::as_str).unwrap_or("");
+        if id.len() != 32 {
+            continue;
+        }
+        if address_matches_peer_ip(addr, peer_ip) {
+            let payload = serde_json::json!({
+                "pairing_id": id,
+                "pin": expected_pin,
+                "name": display_name,
+            });
+            if let Ok(post_resp) = client
+                .post(&pin_url)
+                .basic_auth(&user, Some(&pass))
+                .json(&payload)
+                .send()
+                .await
+            {
+                if post_resp.status().is_success() {
+                    if let Ok(json_res) = post_resp.json::<Value>().await {
+                        if json_res.get("status").and_then(Value::as_bool).unwrap_or(false) {
+                            approved_any = true;
+                        }
+                    }
+                }
+            }
+        } else if addr.contains("10.100.") {
+            // Auto-evict stale pending pairing from a previous/abandoned 10.100.x.y collab session
+            // so Sunshine never rejects a fresh session with HTTP 409 ALREADY_EXISTS!
+            let _ = client
+                .delete(&pin_url)
+                .basic_auth(&user, Some(&pass))
+                .json(&serde_json::json!({ "pairing_id": id }))
+                .send()
+                .await;
+        }
+    }
+    Some(approved_any)
+}
+
+/// Immediately terminates any active stream and unpairs ALL temporary `NodeDeck-Collab:` clients
+/// in Sunshine's live memory via `POST /api/apps/close` + `POST /api/clients/unpair` (ZERO restart!).
+/// Returns `Some(removed_count)` on success or `None` if the Sunshine Web API is unavailable.
+pub async fn revoke_collab_clients_live(state_dir: &Path, api_port: u16) -> Option<usize> {
+    let (user, pass) = ensure_sunshine_api_creds(state_dir, api_port).await?;
+    let client = local_sunshine_https_client()?;
+    // Also evict any lingering pending pairings originating from 10.100.x.y collab tunnels.
+    let pin_url = format!("https://127.0.0.1:{api_port}/api/pin");
+    if let Ok(pin_resp) = client
+        .get(&pin_url)
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+    {
+        if let Ok(pin_val) = pin_resp.json::<Value>().await {
+            if let Some(pairings) = pin_val.get("pairings").and_then(Value::as_array) {
+                for item in pairings {
+                    let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                    let addr = item.get("address").and_then(Value::as_str).unwrap_or("");
+                    if id.len() == 32 && addr.contains("10.100.") {
+                        let _ = client
+                            .delete(&pin_url)
+                            .basic_auth(&user, Some(&pass))
+                            .json(&serde_json::json!({ "pairing_id": id }))
+                            .send()
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let list_url = format!("https://127.0.0.1:{api_port}/api/clients/list");
+    let resp = client
+        .get(&list_url)
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let certs = val.get("named_certs").and_then(Value::as_array)?;
+    let collab_uuids: Vec<String> = certs
+        .iter()
+        .filter_map(|c| {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            let uuid = c.get("uuid").and_then(Value::as_str).unwrap_or("");
+            if !uuid.is_empty() && name.starts_with(COLLAB_CLIENT_NAME_PREFIX) {
+                Some(uuid.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if collab_uuids.is_empty() {
+        return Some(0);
+    }
+
+    // Terminate any active collab stream immediately before revoking the cert.
+    let close_url = format!("https://127.0.0.1:{api_port}/api/apps/close");
+    let _ = client
+        .post(&close_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({}))
+        .send()
+        .await;
+
+    let unpair_url = format!("https://127.0.0.1:{api_port}/api/clients/unpair");
+    let mut removed = 0usize;
+    for uuid in collab_uuids {
+        if let Ok(r) = client
+            .post(&unpair_url)
+            .basic_auth(&user, Some(&pass))
+            .json(&serde_json::json!({ "uuid": uuid }))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                removed += 1;
+            }
+        }
+    }
+    Some(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

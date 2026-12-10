@@ -1665,8 +1665,8 @@ int main(int argc, char **argv) {
     }
     if (route_label && route_label[0]) {
         set_live_route(route_label, classify_route_kind(route_label));
-    } else if (strncmp(host, "10.99.", 6) == 0) {
-        set_live_route("Mesh", ROUTE_DIRECT);
+    } else if (strncmp(host, "10.99.", 6) == 0 || strncmp(host, "10.100.", 7) == 0) {
+        set_live_route(strncmp(host, "10.100.", 7) == 0 ? "Room Mesh" : "Mesh", ROUTE_DIRECT);
     }
     SDL_Thread *route_thr = SDL_CreateThread(route_poll_thread, "nd-route-poll", NULL);
     char title[256];
@@ -1696,7 +1696,7 @@ int main(int argc, char **argv) {
     streamConfig.fps = fps;
     streamConfig.clientRefreshRateX100 = fps * 100;
     streamConfig.bitrate = bitrate;
-    if (strncmp(host, "10.99.", 6) == 0) {
+    if (strncmp(host, "10.99.", 6) == 0 || strncmp(host, "10.100.", 7) == 0) {
         /* EasyTier mesh TUN MTU is 1360; cap RTP payload to 1024 to prevent UDP IP fragmentation & packet loss */
         streamConfig.packetSize = 1024;
         streamConfig.streamingRemotely = STREAM_CFG_REMOTE;

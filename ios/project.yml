@@ -16,7 +16,7 @@ settings:
     CODE_SIGNING_ALLOWED: NO
     DEVELOPMENT_TEAM: ""
     PRODUCT_NAME: NodeDeck
-    MARKETING_VERSION: "3.1.5"
+    MARKETING_VERSION: "3.1.6"
     CURRENT_PROJECT_VERSION: "248"
 
 targets:
@@ -28,6 +28,9 @@ targets:
       - path: NodeDeckiOS
       - path: NativeBridge
       - path: ../Sources/CMoonlightCommon
+        excludes:
+          - src/SunshinePairingCrypto.c
+          - include/SunshinePairingCrypto.h
         compilerFlags:
           - -DHAS_FCNTL=1
           - -DHAS_IOCTL=1

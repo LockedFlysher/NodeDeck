@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.1.5-0ea5e9?style=flat-square" alt="v3.1.5" />
+  <img src="https://img.shields.io/badge/Version-v3.1.6-0ea5e9?style=flat-square" alt="v3.1.6" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
   <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20Direct-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
 > [!IMPORTANT]
-> **Latest Release `v3.1.5` — Windows Pairing Fix, Offline Activation, Co-op Room P2P Voice, Profiles & Cloud Device Sync!**
+> **Latest Release `v3.1.6` — Windows Pairing Fix, Offline Activation, Co-op Room P2P Voice, Profiles & Cloud Device Sync!**
 > - **🔧 Windows `HTTPS PairStatus=0` Fix + Instant Offline Activation**: Fixes the Sunshine state path mismatch on Windows (`host_state.json`) so entering the Access Password pairs cleanly every time; decouples OpenSSH download from 1-click activation (Firewall + Remote Desktop activate offline in <2s, with OpenSSH as a separate optional button).
 > - **🎙️ Co-op Room Encrypted P2P Voice & Custom Profiles**: Built-in low-latency P2P room voice over UDP `28445` (`10.100.x.0/24`) with system microphone selector, mute/VAD controls, live **"Speaking"** glow indicators, plus editable Nickname & Avatar (emoji presets or custom photo) visible to all room members.
 > - **☁️ Cloud Device Deletion Sync & Color Coding**: Deleting a Cloud-synced device now revokes it from the Control Plane so it never re-syncs back; Cloud devices (**Sky Blue `☁️ Cloud`**) and Local SSH config devices (**Warm Amber `💻 SSH`**) are visually color-coded across all 5 platforms.
@@ -64,15 +64,15 @@ NodeDeck embeds a pure-Rust **EasyTier full-mesh P2P virtual LAN**:
 
 ## Install & Upgrade
 
-Download `v3.1.5` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
+Download `v3.1.6` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.1.5.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
-| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.1.5.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
-| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.1.5_amd64.deb` | `sudo apt install ./nodedeck_3.1.5_amd64.deb` |
-| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.1.5.ipa` | Install via AltStore / SideStore / TrollStore |
-| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.1.5.apk` | Direct APK install |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.1.6.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.1.6.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.1.6_amd64.deb` | `sudo apt install ./nodedeck_3.1.6_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.1.6.ipa` | Install via AltStore / SideStore / TrollStore |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.1.6.apk` | Direct APK install |
 
 ---
 

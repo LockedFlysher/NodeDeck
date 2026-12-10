@@ -277,8 +277,13 @@ JNIEXPORT jint JNICALL Java_com_nodedeck_android_stream_MoonlightNative_nativeSt
     streamConfig.fps = fps;
     streamConfig.clientRefreshRateX100 = fps * 100;
     streamConfig.bitrate = bitrateKbps;
-    streamConfig.packetSize = 1392;
-    streamConfig.streamingRemotely = STREAM_CFG_AUTO;
+    if (address != NULL && (strncmp(address, "10.99.", 6) == 0 || strncmp(address, "10.100.", 7) == 0)) {
+        streamConfig.packetSize = 1024;
+        streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
+    } else {
+        streamConfig.packetSize = 1392;
+        streamConfig.streamingRemotely = STREAM_CFG_AUTO;
+    }
     streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     streamConfig.supportedVideoFormats = enableHevc ? (VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264) : VIDEO_FORMAT_H264;
     streamConfig.colorSpace = COLORSPACE_REC_709;

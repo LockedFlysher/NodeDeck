@@ -392,24 +392,39 @@ pub fn build_room_easytier_runtime_toml(
         ));
     }
 
+    let http_p = if room.host_sunshine_http_port >= 1024 {
+        room.host_sunshine_http_port
+    } else {
+        47989
+    };
+    let https_p = http_p.saturating_sub(5);
+    let rtsp_p = http_p.saturating_add(21);
+    let ctrl_p = http_p.saturating_add(10);
+    let video_p = http_p.saturating_add(9);
+    let audio_p = http_p.saturating_add(11);
+    let tcp_ports = format!("\"{http_p}\", \"{https_p}\", \"{rtsp_p}\"");
+    let udp_ports = format!("\"{video_p}\", \"{ctrl_p}\", \"{audio_p}\", \"{rtsp_p}\"");
+
+    let host_ip_cidr: Option<String> = room
+        .host
+        .as_ref()
+        .map(|h| h.virtual_ip.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            room.members
+                .iter()
+                .find(|m| m.role == "host")
+                .map(|m| m.virtual_ip.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .map(|ip| if ip.contains('/') { ip } else { format!("{ip}/32") });
+
     if is_host {
         let mut prio: u32 = 900;
         if room.room_type.eq_ignore_ascii_case("collab") {
             // Temporary Remote Collaboration Host ACL:
             // ONLY permit Sunshine streaming ports (derived from host_sunshine_http_port) + ICMP.
             // SSH (22), SMB (445), RDP (3389), VNC (5900), and all other services remain HARD-BLOCKED!
-            let http_p = if room.host_sunshine_http_port >= 1024 {
-                room.host_sunshine_http_port
-            } else {
-                47989
-            };
-            let https_p = http_p.saturating_sub(5);
-            let rtsp_p = http_p.saturating_add(21);
-            let ctrl_p = http_p.saturating_add(10);
-            let video_p = http_p.saturating_add(9);
-            let audio_p = http_p.saturating_add(11);
-            let tcp_ports = format!("\"{http_p}\", \"{https_p}\", \"{rtsp_p}\"");
-            let udp_ports = format!("\"{video_p}\", \"{ctrl_p}\", \"{audio_p}\", \"{rtsp_p}\"");
             out.push_str(&format!(
                 "\n[[acl.acl_v1.chains.rules]]\n\
                  name = \"allow_collab_sunshine_tcp\"\n\
@@ -455,9 +470,97 @@ pub fn build_room_easytier_runtime_toml(
                 }
             }
         }
+    } else if room.room_type.eq_ignore_ascii_case("collab") {
+        // EasyTier ACL stateful conntrack ONLY tracks TCP (EasyTier/EasyTier#1564), NOT UDP.
+        // Collaborator keeps default-deny inbound (all local ports remain closed), while permitting
+        // return UDP video/audio/ENet datagrams originating strictly from the Host's Sunshine ports.
+        let src_ips_line = host_ip_cidr
+            .as_deref()
+            .map(|c| format!("source_ips = [\"{c}\"]\n"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n[[acl.acl_v1.chains.rules]]\n\
+             name = \"allow_collab_sunshine_udp_return\"\n\
+             priority = 950\n\
+             action = 1\n\
+             enabled = true\n\
+             protocol = 2\n\
+             {src_ips_line}\
+             source_ports = [{udp_ports}]\n\
+             ports = []\n\
+             stateful = true\n"
+        ));
+    } else {
+        // Co-op Game Room member: permit return UDP datagrams originating strictly from the Host's
+        // declared UDP/both game ports so UDP games work cleanly under default-deny inbound ACL.
+        let udp_game_ports: Vec<String> = room
+            .exposed_ports
+            .iter()
+            .filter(|p| {
+                p.port != 0
+                    && !FORBIDDEN_ROOM_PORTS.contains(&p.port)
+                    && matches!(p.protocol.trim().to_ascii_lowercase().as_str(), "udp" | "both")
+            })
+            .map(|p| format!("\"{}\"", p.port))
+            .collect();
+        if !udp_game_ports.is_empty() {
+            let src_ips_line = host_ip_cidr
+                .as_deref()
+                .map(|c| format!("source_ips = [\"{c}\"]\n"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n[[acl.acl_v1.chains.rules]]\n\
+                 name = \"allow_game_udp_return\"\n\
+                 priority = 950\n\
+                 action = 1\n\
+                 enabled = true\n\
+                 protocol = 2\n\
+                 {src_ips_line}\
+                 source_ports = [{}]\n\
+                 ports = []\n\
+                 stateful = true\n",
+                udp_game_ports.join(", ")
+            ));
+        }
     }
 
+    // Explicit Outbound chain (`chain_type = 2`) with stateful TCP tracking so TCP return traffic
+    // for outbound connections initiated by this node is ALWAYS tracked in EasyTier ConnTrack.
+    out.push_str(
+        "\n[[acl.acl_v1.chains]]\n\
+         name = \"nodedeck_room_outbound\"\n\
+         chain_type = 2\n\
+         description = \"Allow outbound room traffic with stateful TCP conntrack\"\n\
+         enabled = true\n\
+         default_action = 1\n\n\
+         [[acl.acl_v1.chains.rules]]\n\
+         name = \"allow_room_outbound_tcp_stateful\"\n\
+         priority = 1000\n\
+         action = 1\n\
+         enabled = true\n\
+         protocol = 1\n\
+         ports = []\n\
+         stateful = true\n",
+    );
+
     out
+}
+
+/// Derives a cryptographically-bound 4-digit ephemeral Sunshine pairing PIN shared solely between
+/// the Host and Collaborator from the room's 192-bit secret, room ID, and collaborator virtual IP.
+pub fn derive_collab_pin(room_id: &str, network_secret: &str, peer_virtual_ip: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let clean_ip = peer_virtual_ip
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut hasher = Sha256::new();
+    hasher.update(format!("nd-collab-pin:{}:{}:{}", room_id.trim(), network_secret.trim(), clean_ip).as_bytes());
+    let digest = hasher.finalize();
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
+    format!("{n:04}")
 }
 
 /// Parses `easytier-cli -o json peer` and optional `easytier-cli -o json route` JSON outputs
@@ -898,7 +1001,17 @@ mod tests {
         let member_toml = build_room_easytier_runtime_toml(&room, "bob-pc", None, MeshRoutingMode::Latency);
         assert!(member_toml.contains("default_action = 2"));
         assert!(member_toml.contains("allow_room_icmp"));
-        assert!(!member_toml.contains("allow_collab_sunshine_tcp"), "Collaborator must NOT open inbound ports!");
+        assert!(member_toml.contains("allow_collab_sunshine_udp_return"));
+        assert!(member_toml.contains("source_ports = [\"47998\", \"47999\", \"48000\", \"48010\"]"));
+        assert!(member_toml.contains("chain_type = 2"));
+        assert!(!member_toml.contains("allow_collab_sunshine_tcp"), "Collaborator must NOT open inbound TCP ports!");
+
+        // Deterministic PIN derivation parity across CIDR and bare IP
+        let pin_a = derive_collab_pin("cl-abc123", "secret-xyz", "10.100.5.2/24");
+        let pin_b = derive_collab_pin("cl-abc123", "secret-xyz", "10.100.5.2");
+        assert_eq!(pin_a.len(), 4);
+        assert_eq!(pin_a, pin_b);
+        assert!(pin_a.chars().all(|c| c.is_ascii_digit()));
 
         // Share text & deep link parser tests
         let p1 = parse_nodedeck_invite("[nodedeck][alice][邀请你来协作][C-8K4M9P2X] https://example.com/nodedeck-api/collab/C-8K4M9P2X").unwrap();

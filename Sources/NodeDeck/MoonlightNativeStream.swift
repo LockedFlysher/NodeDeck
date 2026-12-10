@@ -827,8 +827,8 @@ final class MoonlightStreamSession: ObservableObject {
         if addr == "127.0.0.1" || addr == "::1" || addr == "localhost" {
             return ("SSH Tunnel", .tcpRelay)
         }
-        if addr.hasPrefix("10.99.") {
-            return ("Mesh (Probing…)", .direct)
+        if addr.hasPrefix("10.99.") || addr.hasPrefix("10.100.") {
+            return (addr.hasPrefix("10.100.") ? "Room / Collab Mesh" : "Mesh (Probing…)", .direct)
         }
         if addr.hasPrefix("100.") {
             return ("Mesh / Tailscale", .direct)
@@ -1418,7 +1418,7 @@ final class MoonlightStreamSession: ObservableObject {
                 streamConfig.fps = Int32(fps)
                 streamConfig.clientRefreshRateX100 = Int32(fps * 100)
                 streamConfig.bitrate = Int32(bitrateKbps)
-                if session.address.hasPrefix("10.99.") {
+                if session.address.hasPrefix("10.99.") || session.address.hasPrefix("10.100.") {
                     // EasyTier TUN MTU is 1360; cap RTP payload to 1024 to prevent UDP IP fragmentation
                     streamConfig.packetSize = 1024
                     streamConfig.streamingRemotely = STREAM_CFG_REMOTE

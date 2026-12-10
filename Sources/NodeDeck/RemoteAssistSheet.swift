@@ -523,23 +523,31 @@ struct RemoteAssistSheet: View {
         }
     }
 
-    /// Waits for BOTH the isolated `10.100.x.0/24` EasyTier collab tunnel AND the remote host's
-    /// ephemeral Sunshine certificate injection + reload (`HTTPS PairStatus=1`) before opening the
-    /// streaming window, eliminating the `PairStatus=0` race condition on slow or freshly restarted hosts.
+    /// Waits for the isolated `10.100.x.0/24` EasyTier collab tunnel and completes zero-restart
+    /// standard Moonlight PIN pairing (`POST /api/pin` on Host, ~0.5s) before opening the stream!
     private func waitAndLaunchCollabStream(_ rm: CoopRoom) async {
         let hostIp = rm.host?.virtualIp.isEmpty == false
             ? rm.host!.virtualIp
             : (rm.mesh.subnet.replacingOccurrences(of: ".0/24", with: "") + ".1")
+        let myIp = rm.myVirtualIp.isEmpty
+            ? (rm.mesh.subnet.replacingOccurrences(of: ".0/24", with: "") + ".2")
+            : rm.myVirtualIp
         let httpPort = rm.hostSunshineHttpPort > 0 ? rm.hostSunshineHttpPort : 47989
+        let collabPin = SunshineClient.deriveCollabPin(
+            roomId: rm.id,
+            networkSecret: rm.mesh.networkSecret,
+            peerVirtualIp: myIp
+        )
 
         var pairedReady = false
         var reachedHostUnpaired = false
-        for attempt in 1...24 {
+        var pinAttempts = 0
+        for attempt in 1...18 {
             let elapsed = attempt * 2 - 1
             if reachedHostUnpaired {
                 infoMsg = l10n.t(
-                    "已连通对方主机（\(hostIp)），等待对方写入并生效临时授权证书（\(elapsed)s）…",
-                    "Connected to host (\(hostIp)), waiting for ephemeral cert reload (\(elapsed)s)…"
+                    "已连通对方主机（\(hostIp)），正在完成无重启加密配对（\(elapsed)s）…",
+                    "Connected to host (\(hostIp)), completing live encrypted pairing (\(elapsed)s)…"
                 )
             } else {
                 infoMsg = l10n.t(
@@ -553,9 +561,17 @@ struct RemoteAssistSheet: View {
                     break
                 } else {
                     reachedHostUnpaired = true
+                    // Trigger standard zero-restart Moonlight PIN handshake; Host daemon approves via /api/pin in ~0.3s!
+                    if pinAttempts < 3 {
+                        pinAttempts += 1
+                        if (try? await SunshineClient.shared.pairWithPin(address: hostIp, httpPort: httpPort, pin: collabPin)) != nil {
+                            pairedReady = true
+                            break
+                        }
+                    }
                 }
             }
-            try? await Task.sleep(for: .milliseconds(1600))
+            try? await Task.sleep(for: .milliseconds(1200))
         }
 
         guard pairedReady else {

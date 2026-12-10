@@ -1445,19 +1445,20 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nodedeck-core"
-version = "3.1.5"
+version = "3.1.6"
 dependencies = [
  "dirs",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "nodedeck-win"
-version = "3.1.5"
+version = "3.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

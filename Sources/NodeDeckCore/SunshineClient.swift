@@ -1,4 +1,5 @@
 import CMoonlightCommon
+import CryptoKit
 import Foundation
 import Security
 
@@ -490,6 +491,264 @@ public final class SunshineClient: @unchecked Sendable {
             appId: app.id,
             appTitle: app.title
         )
+    }
+
+    /// Derives the exact 4-digit ephemeral Sunshine pairing PIN shared solely between the Host
+    /// and Collaborator from the room's 192-bit secret, room ID, and collaborator virtual IP.
+    /// Byte-for-byte identical to Rust `nodedeck_core::derive_collab_pin`.
+    public static func deriveCollabPin(roomId: String, networkSecret: String, peerVirtualIp: String) -> String {
+        let cleanIp = peerVirtualIp
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/")
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let seed = "nd-collab-pin:\(roomId.trimmingCharacters(in: .whitespacesAndNewlines)):\(networkSecret.trimmingCharacters(in: .whitespacesAndNewlines)):\(cleanIp)"
+        let digest = Array(SHA256.hash(data: Data(seed.utf8)))
+        let val = (UInt32(digest[0]) << 24) | (UInt32(digest[1]) << 16) | (UInt32(digest[2]) << 8) | UInt32(digest[3])
+        return String(format: "%04u", val % 10_000)
+    }
+
+    /// Standard Moonlight 5-step cryptographic PIN pairing (works with Sunshine's live `POST /api/pin`
+    /// with ZERO Sunshine restart!).
+    public func pairWithPin(
+        address: String,
+        httpPort: Int = 47989,
+        pin: String
+    ) async throws -> (serverName: String, httpsPort: Int) {
+        let (certPEM, uniqueId, session) = try ensureIdentity()
+        let keyPath = lock.withLock {
+            cachedKeyPath ?? Self.storageDirectoryURL.appendingPathComponent("client.key").path
+        }
+        let info = try await fetchServerInfo(address: address, httpPort: httpPort)
+        let salt = Self.randomBytes(count: 16)
+        var keySeed = Data()
+        keySeed.append(salt)
+        keySeed.append(Data(pin.utf8))
+        let aesKey = Data(SHA256.hash(data: keySeed).prefix(16))
+        let clientCertHex = Self.toHex(Data(certPEM.utf8))
+
+        // Step 1: getservercert (Host approves live via `POST /api/pin`)
+        let step1XML = try await requestXML(
+            session: session,
+            scheme: "http",
+            address: address,
+            port: httpPort,
+            path: "/pair",
+            query: [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "devicename": "roth",
+                "updateState": "1",
+                "phrase": "getservercert",
+                "salt": Self.toHex(salt),
+                "clientcert": clientCertHex
+            ],
+            timeout: 20
+        )
+        let step1 = SimpleXMLParser.parse(step1XML)
+        guard step1.firstText("paired") == "1" else {
+            throw SunshineError.pairingFailed("Host declined pairing step 1 (PIN mismatch or not armed).")
+        }
+        guard let serverCertHex = step1.firstText("plaincert"),
+              let serverCertData = Self.fromHex(serverCertHex),
+              let serverCertPEM = String(data: serverCertData, encoding: .utf8)
+        else {
+            throw SunshineError.pairingFailed("Missing server certificate in pairing response.")
+        }
+
+        // Step 2: clientchallenge
+        let clientChallenge = Self.randomBytes(count: 16)
+        let encClientChallenge = try Self.aes128ECBCrypt(key: aesKey, input: clientChallenge, encrypt: true)
+        let step2XML = try await requestXML(
+            session: session,
+            scheme: "http",
+            address: address,
+            port: httpPort,
+            path: "/pair",
+            query: [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "devicename": "roth",
+                "updateState": "1",
+                "clientchallenge": Self.toHex(encClientChallenge)
+            ],
+            timeout: 12
+        )
+        let step2 = SimpleXMLParser.parse(step2XML)
+        guard step2.firstText("paired") == "1",
+              let encRespHex = step2.firstText("challengeresponse"),
+              let encResp = Self.fromHex(encRespHex)
+        else {
+            throw SunshineError.pairingFailed("Pairing step 2 failed (wrong PIN or protocol mismatch).")
+        }
+        let decResp = try Self.aes128ECBCrypt(key: aesKey, input: encResp, encrypt: false)
+        guard decResp.count >= 48 else {
+            throw SunshineError.pairingFailed("Unexpected challenge response length.")
+        }
+        let serverChallenge = decResp.subdata(in: 32..<48)
+
+        // Step 3: serverchallengeresp
+        let clientCertSig = try Self.extractCertSignature(certPEM: certPEM)
+        let clientSecret = Self.randomBytes(count: 16)
+        var hashInput = Data()
+        hashInput.append(serverChallenge)
+        hashInput.append(clientCertSig)
+        hashInput.append(clientSecret)
+        let clientHash = Data(SHA256.hash(data: hashInput))
+        let encClientHash = try Self.aes128ECBCrypt(key: aesKey, input: clientHash, encrypt: true)
+        let step3XML = try await requestXML(
+            session: session,
+            scheme: "http",
+            address: address,
+            port: httpPort,
+            path: "/pair",
+            query: [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "devicename": "roth",
+                "updateState": "1",
+                "serverchallengeresp": Self.toHex(encClientHash)
+            ],
+            timeout: 12
+        )
+        let step3 = SimpleXMLParser.parse(step3XML)
+        guard step3.firstText("paired") == "1" else {
+            throw SunshineError.pairingFailed("Pairing step 3 failed.")
+        }
+
+        // Step 4: clientpairingsecret
+        let rsaSig = try Self.rsaSHA256Sign(keyPath: keyPath, data: clientSecret)
+        var secretAndSig = Data()
+        secretAndSig.append(clientSecret)
+        secretAndSig.append(rsaSig)
+        let step4XML = try await requestXML(
+            session: session,
+            scheme: "http",
+            address: address,
+            port: httpPort,
+            path: "/pair",
+            query: [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "devicename": "roth",
+                "updateState": "1",
+                "clientpairingsecret": Self.toHex(secretAndSig)
+            ],
+            timeout: 12
+        )
+        let step4 = SimpleXMLParser.parse(step4XML)
+        guard step4.firstText("paired") == "1" else {
+            throw SunshineError.pairingFailed("Pairing step 4 failed.")
+        }
+
+        // Step 5: HTTPS mutual-TLS pairchallenge
+        let step5XML = try await requestXML(
+            session: session,
+            scheme: "https",
+            address: address,
+            port: info.httpsPort,
+            path: "/pair",
+            query: [
+                "uniqueid": uniqueId,
+                "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                "devicename": "roth",
+                "updateState": "1",
+                "phrase": "pairchallenge"
+            ],
+            timeout: 12
+        )
+        let step5 = SimpleXMLParser.parse(step5XML)
+        guard step5.firstText("paired") == "1" else {
+            throw SunshineError.pairingFailed("HTTPS pairchallenge failed.")
+        }
+
+        let cn = Self.extractCertCN(certPEM: serverCertPEM) ?? info.hostname
+        return (cn.isEmpty ? info.hostname : cn, info.httpsPort)
+    }
+
+    private static func fromHex(_ hex: String) -> Data? {
+        let chars = Array(hex.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard chars.count % 2 == 0 else { return nil }
+        var data = Data(capacity: chars.count / 2)
+        var idx = 0
+        while idx < chars.count {
+            guard let byte = UInt8(String(chars[idx...(idx + 1)]), radix: 16) else { return nil }
+            data.append(byte)
+            idx += 2
+        }
+        return data
+    }
+
+    private static func aes128ECBCrypt(key: Data, input: Data, encrypt: Bool) throws -> Data {
+        guard key.count == 16, !input.isEmpty, input.count % 16 == 0 else {
+            throw SunshineError.pairingFailed("Invalid AES-128-ECB input length.")
+        }
+        var out = Data(count: input.count)
+        let written: Int32 = key.withUnsafeBytes { keyRaw in
+            input.withUnsafeBytes { inRaw in
+                out.withUnsafeMutableBytes { outRaw in
+                    nd_aes128_ecb_crypt(
+                        keyRaw.bindMemory(to: UInt8.self).baseAddress,
+                        inRaw.bindMemory(to: UInt8.self).baseAddress,
+                        input.count,
+                        outRaw.bindMemory(to: UInt8.self).baseAddress,
+                        encrypt ? 1 : 0
+                    )
+                }
+            }
+        }
+        guard written == Int32(input.count) else {
+            throw SunshineError.pairingFailed("AES-128-ECB operation failed (rc=\(written)).")
+        }
+        return out
+    }
+
+    private static func extractCertSignature(certPEM: String) throws -> Data {
+        var buf = Data(count: 1024)
+        let maxLen = buf.count
+        let n: Int32 = certPEM.withCString { cstr in
+            buf.withUnsafeMutableBytes { raw in
+                nd_x509_get_signature(cstr, raw.bindMemory(to: UInt8.self).baseAddress, maxLen)
+            }
+        }
+        guard n > 0 else {
+            throw SunshineError.pairingFailed("Failed to extract client X.509 signature (rc=\(n)).")
+        }
+        return buf.prefix(Int(n))
+    }
+
+    private static func rsaSHA256Sign(keyPath: String, data: Data) throws -> Data {
+        var buf = Data(count: 1024)
+        let maxLen = buf.count
+        let n: Int32 = keyPath.withCString { kp in
+            data.withUnsafeBytes { rawIn in
+                buf.withUnsafeMutableBytes { rawOut in
+                    nd_rsa_sha256_sign_file(
+                        kp,
+                        rawIn.bindMemory(to: UInt8.self).baseAddress,
+                        data.count,
+                        rawOut.bindMemory(to: UInt8.self).baseAddress,
+                        maxLen
+                    )
+                }
+            }
+        }
+        guard n > 0 else {
+            throw SunshineError.pairingFailed("Failed to sign pairing secret (rc=\(n)).")
+        }
+        return buf.prefix(Int(n))
+    }
+
+    private static func extractCertCN(certPEM: String) -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        let maxLen = buf.count
+        let rc: Int32 = certPEM.withCString { cstr in
+            nd_x509_get_subject_cn(cstr, &buf, maxLen)
+        }
+        guard rc == 0 else { return nil }
+        let s = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
     }
 
     public func pairViaSudoerSSH(
