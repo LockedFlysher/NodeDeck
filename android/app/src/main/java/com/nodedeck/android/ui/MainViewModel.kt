@@ -76,17 +76,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showCoopRooms = MutableStateFlow(false)
     val showCoopRooms: StateFlow<Boolean> = _showCoopRooms.asStateFlow()
 
+    private val _showRemoteAssist = MutableStateFlow(false)
+    val showRemoteAssist: StateFlow<Boolean> = _showRemoteAssist.asStateFlow()
+
     private val _pendingDeepLink = MutableStateFlow<String?>(null)
     val pendingDeepLink: StateFlow<String?> = _pendingDeepLink.asStateFlow()
 
     fun openCoopRooms() { _showCoopRooms.value = true }
     fun closeCoopRooms() { _showCoopRooms.value = false }
+    fun openRemoteAssist() { _showRemoteAssist.value = true }
+    fun closeRemoteAssist() { _showRemoteAssist.value = false }
 
     fun handleIncomingDeepLink(url: String?) {
         val trimmed = url?.trim().orEmpty()
-        if (trimmed.isNotEmpty() && (trimmed.startsWith("nodedeck://", ignoreCase = true) || trimmed.contains("[nodedeck]["))) {
+        if (trimmed.isNotEmpty() && (trimmed.startsWith("nodedeck://", ignoreCase = true) || trimmed.contains("/collab/") || trimmed.contains("/room/") || trimmed.contains("[nodedeck]["))) {
             _pendingDeepLink.value = trimmed
-            _showCoopRooms.value = true
+            if (trimmed.lowercase().contains("collab") || trimmed.uppercase().contains("C-")) {
+                _showRemoteAssist.value = true
+            } else {
+                _showCoopRooms.value = true
+            }
         }
     }
 

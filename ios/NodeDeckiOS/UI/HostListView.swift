@@ -158,12 +158,16 @@ struct HostListView: View {
                 } header: {
                     HStack(spacing: 8) {
                         Text(L("Hosts (\(filteredHosts.count))", "主机列表 (\(filteredHosts.count))"))
-                        Text("☁️ 云端")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
-                        Text("💻 SSH")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
+                        HStack(spacing: 3) {
+                            Image(systemName: "cloud.fill").font(.system(size: 9))
+                            Text(L("Cloud", "云端")).font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
+                        HStack(spacing: 3) {
+                            Image(systemName: "terminal.fill").font(.system(size: 9))
+                            Text("SSH").font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
                         Spacer()
                         Text(L("\(store.onlineCount)/\(store.hosts.count) online", "\(store.onlineCount)/\(store.hosts.count) 在线"))
                             .font(.caption2)
@@ -225,6 +229,13 @@ struct HostListView: View {
                     }
                 } label: {
                     Image(systemName: "gearshape")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    store.isShowingRemoteAssist = true
+                } label: {
+                    Image(systemName: "person.2.wave.2.fill")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -393,12 +404,16 @@ private struct HostRowView: View {
                 }
 
                 HStack(spacing: 5) {
-                    Text(isCloud ? L("☁️ Cloud", "☁️ 云端") : L("💻 SSH", "💻 SSH"))
-                        .font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(sourceAccent.opacity(0.16), in: Capsule())
-                        .foregroundStyle(sourceAccent)
+                    HStack(spacing: 3) {
+                        Image(systemName: isCloud ? "cloud.fill" : "terminal.fill")
+                            .font(.system(size: 8))
+                        Text(isCloud ? L("Cloud", "云端") : "SSH")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(sourceAccent.opacity(0.16), in: Capsule())
+                    .foregroundStyle(sourceAccent)
 
                     Text(probe?.isMeshTunnel == true ? (host.virtualIP.isEmpty ? host.primaryDisplayAddress : host.virtualIP) : (probe?.activeAddress ?? host.primaryDisplayAddress))
                         .font(.caption.monospaced())

@@ -600,7 +600,26 @@ public enum CoopRoomClient {
             }
         }
 
-        let finalCode = !bracketCode.isEmpty ? bracketCode : (!urlCode.isEmpty ? urlCode : trimmed.uppercased())
+        // 3b. Extract from natural-language labels ("协作口令：C-XXXX" / "房间码：K7M9P2")
+        var labeledCode = ""
+        if bracketCode.isEmpty && urlCode.isEmpty {
+            for marker in ["协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:"] {
+                if let r = trimmed.range(of: marker) {
+                    let after = trimmed[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let allowedChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
+                    var chars = ""
+                    for sc in after.unicodeScalars {
+                        if allowedChars.contains(sc) { chars.unicodeScalars.append(sc) } else { break }
+                    }
+                    if chars.count >= 4 && chars.count <= 24 {
+                        labeledCode = chars.uppercased()
+                        break
+                    }
+                }
+            }
+        }
+
+        let finalCode = !bracketCode.isEmpty ? bracketCode : (!urlCode.isEmpty ? urlCode : (!labeledCode.isEmpty ? labeledCode : trimmed.uppercased()))
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
         guard finalCode.count >= 4, finalCode.count <= 24, finalCode.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
             return nil

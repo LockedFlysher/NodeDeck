@@ -817,7 +817,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 .unwrap_or("")
                 .trim();
             let parsed = nodedeck_core::parse_nodedeck_invite(raw)
-                .ok_or_else(|| anyhow::anyhow!("无法解析邀请码或链接，请粘贴完整的 [nodedeck][用户名][邀请你来协作][邀请码] 或房间码"))?;
+                .ok_or_else(|| anyhow::anyhow!("无法解析邀请内容，请粘贴好友分享的链接、协作口令（如 C-XXXXXXXX）或房间码"))?;
             let server_url = body["server_url"]
                 .as_str()
                 .map(str::trim)

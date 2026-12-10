@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -288,6 +289,14 @@ fun HostListScreen(
                         Icon(
                             imageVector = Icons.Default.Groups,
                             contentDescription = "Co-op Rooms",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = { viewModel.openRemoteAssist() }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.ScreenShare,
+                            contentDescription = "Remote Assistance",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(18.dp)
                         )
@@ -876,7 +885,7 @@ private fun HostCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         BadgeChip(
-                            if (isCloud) AppLocalization.t("☁️ 云端", "☁️ Cloud", lang) else AppLocalization.t("💻 SSH", "💻 SSH", lang),
+                            if (isCloud) AppLocalization.t("云端", "Cloud", lang) else "SSH",
                             sourceAccent.copy(alpha = 0.16f),
                             sourceAccent
                         )

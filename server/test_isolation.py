@@ -260,20 +260,21 @@ def main():
         st, _ = req(base, "POST", "/api/v1/collab/create", {"note": "Unauthorized"})
         assert st == 401, "SECURITY BUG: Unauthenticated user created collab invite!"
 
-        # 19. Logged-in Alice creates Collab Invite -> exact [nodedeck][alice][邀请你来协作][C-...] share text & landing page
+        # 19. Logged-in Alice creates Collab Invite -> warm human share text & SVG landing page
         st, cc = req(base, "POST", "/api/v1/collab/create", {"note": "帮我看下报错", "sunshine_http_port": 47989}, tok_a1)
         assert st == 201, f"Collab create failed: {st} {cc}"
         cid = cc["room"]["id"]
         ccode = cc["invite_code"]
         assert ccode.startswith("C-")
-        assert f"[nodedeck][alice][邀请你来协作][{ccode}]" in cc["share_text"], f"Bad share_text: {cc['share_text']}"
+        assert "alice" in cc["share_text"] and ccode in cc["share_text"] and cc["share_url"] in cc["share_text"], f"Bad share_text: {cc['share_text']}"
+        assert "[nodedeck][" not in cc["share_text"], f"Robotic bracket syntax leaked: {cc['share_text']}"
         assert cc["share_url"].endswith(f"/collab/{ccode}")
 
         # Browser landing page GET /collab/<ccode> returns 200 HTML with nodedeck://collab?code=...
         with urllib.request.urlopen(base + f"/collab/{ccode}", timeout=5) as resp:
             landing_html = resp.read().decode("utf-8")
             assert resp.status == 200
-        assert f"[nodedeck][alice][邀请你来协作][{ccode}]" in landing_html
+        assert "alice" in landing_html and ccode in landing_html and "<svg" in landing_html
         assert f"nodedeck://collab?code={ccode}" in landing_html
 
         # Public inspect endpoint does NOT leak mesh secret

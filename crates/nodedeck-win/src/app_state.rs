@@ -3732,7 +3732,8 @@ mod tests {
         assert!(html.contains("/api/collab/accept"), "must wire collab invite accept API");
         assert!(html.contains("/api/collab/end"), "must wire collab disconnect & revocation API");
         assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
-        assert!(html.contains("[邀请你来协作]"), "must include exact Chinese share invite format");
+        assert!(html.contains("openRemoteAssistModal"), "must separate remote assistance into its own modal");
+        assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
     }
 
     #[test]

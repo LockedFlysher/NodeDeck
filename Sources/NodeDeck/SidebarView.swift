@@ -24,14 +24,18 @@ struct SidebarView: View {
 
             HStack(spacing: 10) {
                 HStack(spacing: 4) {
-                    Circle().fill(Color(red: 0.055, green: 0.647, blue: 0.914)).frame(width: 6, height: 6)
-                    Text(l10n.t("☁️ 云端设备", "☁️ Cloud"))
+                    Image(systemName: "cloud.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
+                    Text(l10n.t("云端设备", "Cloud"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
                 }
                 HStack(spacing: 4) {
-                    Circle().fill(Color(red: 0.961, green: 0.620, blue: 0.043)).frame(width: 6, height: 6)
-                    Text(l10n.t("💻 本地 SSH", "💻 Local SSH"))
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
+                    Text(l10n.t("本地 SSH", "Local SSH"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
                 }
@@ -61,6 +65,8 @@ struct SidebarView: View {
 
             Divider()
             coopRoomsQuickBar
+            Divider()
+            remoteAssistQuickBar
             Divider()
             localHostQuickBar
             Divider()
@@ -381,6 +387,38 @@ struct SidebarView: View {
         .help(l10n.t("与不同账号的好友安全组网开黑（可见成员、房主与开放端口，EasyTier ACL 硬隔离）", "Secure cross-user multiplayer rooms with Host, Open Ports & EasyTier ACL firewall"))
     }
 
+    private var remoteAssistQuickBar: some View {
+        let activeName = store.activeRemoteAssistName
+        let isActive = activeName != nil && !(activeName?.isEmpty ?? true)
+        return Button {
+            store.isShowingRemoteAssistSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 8, height: 8)
+                Image(systemName: "person.2.wave.2.fill")
+                    .font(.caption)
+                    .foregroundStyle(isActive ? Color.green : AppTheme.accent)
+                Text(isActive
+                     ? l10n.t("协助中 · \(activeName ?? "")", "Assisting · \(activeName ?? "")")
+                     : l10n.t("临时远程协助", "Remote Assistance"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(l10n.t("邀请好友临时远程协助本机，或通过分享链接协助他人（断开即刻收回权限）", "Invite a friend for temporary remote assistance or join via link (auto-revoked on disconnect)"))
+    }
+
     private var localHostQuickBar: some View {
         let running = store.localSunshineHostState == .running
         let needsPerm = running && (!store.localHostPermissions.screenRecording || store.localHostPermissions.lastLogHint == "TCC_DENIED")
@@ -607,15 +645,19 @@ private struct HostRow: View {
                 }
 
                 HStack(spacing: 5) {
-                    Text(isCloud ? AppLocalization.shared.t("☁️ 云端", "☁️ Cloud") : AppLocalization.shared.t("💻 SSH", "💻 SSH"))
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(sourceAccent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(sourceAccent.opacity(0.15))
-                        )
+                    HStack(spacing: 3) {
+                        Image(systemName: isCloud ? "cloud.fill" : "terminal.fill")
+                            .font(.system(size: 7.5))
+                        Text(isCloud ? AppLocalization.shared.t("云端", "Cloud") : "SSH")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(sourceAccent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(sourceAccent.opacity(0.14))
+                    )
                     RouteBadge(route: snapshot.host.routeKind, compact: true)
                     Text(snapshot.host.shortEndpoint)
                         .font(.system(size: 11, design: .monospaced))

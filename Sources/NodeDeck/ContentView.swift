@@ -59,6 +59,10 @@ struct ContentView: View {
             CoopRoomsSheet()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $store.isShowingRemoteAssistSheet) {
+            RemoteAssistSheet()
+                .environmentObject(store)
+        }
         .sheet(isPresented: $store.isShowingUserAgreementSheet) {
             UserAgreementSheet(requireAcceptance: !store.hasAcceptedUserAgreement)
                 .environmentObject(store)
@@ -93,13 +97,13 @@ struct ContentView: View {
                 : ""
             if isCloud {
                 Text(l10n.t(
-                    "☁️ 这是云端账号同步设备。确认后将同时从云端账号设备列表中永久删除（不会再自动同步回来），并移除本地 SSH 配置。\(extra)",
-                    "☁️ This is a Cloud-synced device. Deleting it will permanently revoke it from your Cloud account (so it won't re-sync) and remove its local entry.\(extra)"
+                    "这是云端账号同步设备。确认后将同时从云端账号设备列表中永久删除（不会再自动同步回来），并移除本地 SSH 配置。\(extra)",
+                    "This is a Cloud-synced device. Deleting it will permanently revoke it from your Cloud account (so it won't re-sync) and remove its local entry.\(extra)"
                 ))
             } else {
                 Text(l10n.t(
-                    "💻 此操作将从本地 ~/.ssh/config 中移除 \"Host \(host.allAliases.joined(separator: " "))\" 配置块。\(extra)",
-                    "💻 This removes the \"Host \(host.allAliases.joined(separator: " "))\" block from local ~/.ssh/config.\(extra)"
+                    "此操作将从本地 ~/.ssh/config 中移除 \"Host \(host.allAliases.joined(separator: " "))\" 配置块。\(extra)",
+                    "This removes the \"Host \(host.allAliases.joined(separator: " "))\" block from local ~/.ssh/config.\(extra)"
                 ))
             }
         }

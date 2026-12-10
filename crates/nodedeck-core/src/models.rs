@@ -428,6 +428,23 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
         }
     }
 
+    // 3b. Extract code from friendly Chinese/English labels like "协作口令：C-XXXXXXXX" or "房间码：K7M9P2"
+    if code.is_empty() {
+        for marker in ["协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:"] {
+            if let Some(pos) = trimmed.find(marker) {
+                let after = trimmed[pos + marker.len()..].trim();
+                let cand: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                if cand.len() >= 4 && cand.len() <= 24 {
+                    code = cand.to_ascii_uppercase();
+                    break;
+                }
+            }
+        }
+    }
+
     // 4. Bare invite/room code fallback
     if code.is_empty() {
         let bare = trimmed.to_ascii_uppercase();

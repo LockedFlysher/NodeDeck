@@ -484,14 +484,27 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val pendingDeepLink by viewModel.pendingDeepLink.collectAsState()
+                val showRemoteAssist by viewModel.showRemoteAssist.collectAsState()
                 if (showCoopRooms) {
                     CoopRoomsDialog(
                         accountSession = accountSession,
                         lang = lang,
+                        isAssistOnly = false,
                         pendingDeepLink = pendingDeepLink,
                         onConsumeDeepLink = { viewModel.consumePendingDeepLink() },
                         getClientIdentity = { viewModel.getPublicIdentityForCollab() },
                         onDismiss = { viewModel.closeCoopRooms() }
+                    )
+                }
+                if (showRemoteAssist) {
+                    CoopRoomsDialog(
+                        accountSession = accountSession,
+                        lang = lang,
+                        isAssistOnly = true,
+                        pendingDeepLink = pendingDeepLink,
+                        onConsumeDeepLink = { viewModel.consumePendingDeepLink() },
+                        getClientIdentity = { viewModel.getPublicIdentityForCollab() },
+                        onDismiss = { viewModel.closeRemoteAssist() }
                     )
                 }
             }

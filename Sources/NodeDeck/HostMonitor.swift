@@ -93,14 +93,20 @@ final class HostMonitor: ObservableObject {
     @Published var updateState: AppUpdateState = .idle
     @Published var isShowingUpdateSheet = false
     @Published var isShowingCoopRoomsSheet = false
+    @Published var isShowingRemoteAssistSheet = false
     @Published var activeCoopRoomName: String?
+    @Published var activeRemoteAssistName: String?
     @Published var pendingDeepLinkInvite: ParsedNodeDeckInvite?
     private var activeCollabEphemeralCertPem: String?
 
     func handleIncomingDeepLink(_ url: URL) {
         if let parsed = CoopRoomClient.parseInviteLink(url.absoluteString) {
             pendingDeepLinkInvite = parsed
-            isShowingCoopRoomsSheet = true
+            if parsed.kind == "collab" {
+                isShowingRemoteAssistSheet = true
+            } else {
+                isShowingCoopRoomsSheet = true
+            }
         }
     }
 

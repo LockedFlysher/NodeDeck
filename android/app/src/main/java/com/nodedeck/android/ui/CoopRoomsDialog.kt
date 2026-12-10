@@ -179,6 +179,20 @@ internal fun parseNodeDeckInvite(raw: String): ParsedInviteLink? {
         }
     }
     if (code.isEmpty()) {
+        for (marker in listOf("协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:")) {
+            val idx = s.indexOf(marker)
+            if (idx >= 0) {
+                val after = s.substring(idx + marker.length).trim()
+                val cand = after.takeWhile { it.isLetterOrDigit() || it == '-' }.uppercase()
+                if (cand.length in 4..24) {
+                    code = cand
+                    if (code.startsWith("C-")) kind = "collab"
+                    break
+                }
+            }
+        }
+    }
+    if (code.isEmpty()) {
         code = s.uppercase()
         if (code.startsWith("C-")) kind = "collab"
     }
@@ -321,6 +335,7 @@ private fun parsePortsSpec(raw: String): JSONArray {
 fun CoopRoomsDialog(
     accountSession: AccountSession?,
     lang: AppLanguage,
+    isAssistOnly: Boolean = false,
     pendingDeepLink: String? = null,
     onConsumeDeepLink: () -> String? = { null },
     getClientIdentity: suspend () -> Pair<String, String> = { "" to "" },
@@ -331,7 +346,7 @@ fun CoopRoomsDialog(
     val prefs = remember { context.getSharedPreferences("nodedeck_guest_room", Context.MODE_PRIVATE) }
     val isLoggedIn = accountSession != null && accountSession.token.isNotBlank()
 
-    var mode by remember { mutableIntStateOf(0) } // 0=rooms, 1=collab, 2=create, 3=join
+    var mode by remember(isAssistOnly) { mutableIntStateOf(if (isAssistOnly) 1 else 0) } // 0=rooms, 1=assist, 2=create, 3=join
     var rooms by remember { mutableStateOf<List<CoopRoomItem>>(emptyList()) }
     var guestRoom by remember { mutableStateOf<CoopRoomItem?>(null) }
     var guestToken by remember { mutableStateOf(prefs.getString("guest_token", "").orEmpty()) }
@@ -464,7 +479,12 @@ fun CoopRoomsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(AppLocalization.t("🎮 联机房间 & 🤝 远程协作", "🎮 Co-op Rooms & 🤝 Collab", lang)) },
+        title = {
+            Text(
+                if (isAssistOnly) AppLocalization.t("临时远程协助", "Remote Assistance", lang)
+                else AppLocalization.t("跨用户联机房间", "Co-op Rooms", lang)
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -473,34 +493,41 @@ fun CoopRoomsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    OutlinedButton(onClick = { mode = 0; errMsg = null }) {
-                        Text(AppLocalization.t("房间(${visibleGameRooms.size})", "Rooms(${visibleGameRooms.size})", lang))
-                    }
-                    OutlinedButton(onClick = { mode = 1; errMsg = null }) {
-                        Text(AppLocalization.t("协作", "Collab", lang))
-                    }
-                    OutlinedButton(onClick = { mode = 2; errMsg = null }) {
-                        Text(AppLocalization.t("创建", "New", lang))
-                    }
-                    OutlinedButton(onClick = { mode = 3; errMsg = null }) {
-                        Text(AppLocalization.t("加入", "Join", lang))
+                if (!isAssistOnly) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { mode = 0; errMsg = null }) {
+                            Text(AppLocalization.t("房间(${visibleGameRooms.size})", "Rooms(${visibleGameRooms.size})", lang))
+                        }
+                        OutlinedButton(onClick = { mode = 2; errMsg = null }) {
+                            Text(AppLocalization.t("创建", "New", lang))
+                        }
+                        OutlinedButton(onClick = { mode = 3; errMsg = null }) {
+                            Text(AppLocalization.t("加入", "Join", lang))
+                        }
                     }
                 }
 
                 if (!isLoggedIn) {
                     Text(
-                        AppLocalization.t(
-                            "👋 访客模式可用：无需账号即可凭房间码加入好友房间，或粘贴协作链接接受临时远控！创建房间需先登录。",
-                            "👋 Guest mode ready: join game rooms or accept collab invites without an account! Sign in to host.",
-                            lang
-                        ),
+                        if (isAssistOnly) {
+                            AppLocalization.t(
+                                "访客模式可用：无需账号即可粘贴好友的邀请链接或协作口令开始远程协助。",
+                                "Guest mode ready: paste a friend's invite link or code to assist without an account.",
+                                lang
+                            )
+                        } else {
+                            AppLocalization.t(
+                                "访客模式可用：无需账号即可凭房间码加入好友房间；创建新房间需登录账号。",
+                                "Guest mode ready: join game rooms by code without an account; sign in to host.",
+                                lang
+                            )
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
 
-                if (isLoggedIn || guestToken.isNotBlank()) {
+                if (!isAssistOnly && (isLoggedIn || guestToken.isNotBlank())) {
                     var editingProfile by remember { mutableStateOf(false) }
                     var nickDraft by remember(accountSession?.displayName, accountSession?.username, guestRoom) {
                         mutableStateOf(
@@ -514,7 +541,16 @@ fun CoopRoomsDialog(
                             else guestRoom?.members?.firstOrNull { it.isSelf }?.avatar.orEmpty()
                         )
                     }
-                    val emojiPresets = remember { listOf("🎮", "🕹️", "🐱", "🦊", "🐼", "🚀", "⚡", "🔥", "🌟", "👾", "🤖", "🎧") }
+                    val badgePresets = remember {
+                        listOf(
+                            "badge:gamepad:#1f6f78" to "G",
+                            "badge:bolt:#0ea5e9" to "B",
+                            "badge:crown:#f59e0b" to "C",
+                            "badge:mic:#10b981" to "M",
+                            "badge:shield:#14b8a6" to "S",
+                            "badge:cpu:#ec4899" to "X"
+                        )
+                    }
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
@@ -526,14 +562,14 @@ fun CoopRoomsDialog(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    "${if (avatarDraft.isNotBlank() && !avatarDraft.startsWith("data:")) "$avatarDraft " else "👤 "}${nickDraft.ifBlank { "NodeDeck" }}",
+                                    nickDraft.ifBlank { "NodeDeck" },
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 TextButton(onClick = { editingProfile = !editingProfile }) {
                                     Text(
                                         if (editingProfile) AppLocalization.t("收起", "Done", lang)
-                                        else AppLocalization.t("✏️ 修改昵称 / 头像", "✏️ Edit Profile", lang)
+                                        else AppLocalization.t("修改资料", "Edit Profile", lang)
                                     )
                                 }
                             }
@@ -546,13 +582,8 @@ fun CoopRoomsDialog(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    emojiPresets.take(6).forEach { em ->
-                                        TextButton(onClick = { avatarDraft = em }) { Text(em) }
-                                    }
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    emojiPresets.drop(6).forEach { em ->
-                                        TextButton(onClick = { avatarDraft = em }) { Text(em) }
+                                    badgePresets.forEach { (code, tag) ->
+                                        OutlinedButton(onClick = { avatarDraft = code }) { Text(tag) }
                                     }
                                 }
                                 Button(
@@ -572,7 +603,7 @@ fun CoopRoomsDialog(
                                             }
                                             res.onSuccess {
                                                 editingProfile = false
-                                                infoMsg = AppLocalization.t("昵称与头像已同步！", "Profile synced!", lang)
+                                                infoMsg = AppLocalization.t("昵称与头像已同步。", "Profile synced.", lang)
                                                 reload()
                                             }.onFailure { errMsg = it.message }
                                             busy = false
@@ -580,7 +611,7 @@ fun CoopRoomsDialog(
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(AppLocalization.t("保存昵称与头像", "Save Profile", lang))
+                                    Text(AppLocalization.t("保存资料", "Save Profile", lang))
                                 }
                             }
                         }
@@ -588,11 +619,19 @@ fun CoopRoomsDialog(
                 }
 
                 Text(
-                    AppLocalization.t(
-                        "🔒 独立 10.100.x.0/24 临时网段 + EasyTier ACL 默认拒绝入站；协作邀请单次生效，断开后自动销毁并失去控制权。",
-                        "🔒 Isolated 10.100.x.0/24 EasyTier ACL mesh. Collab invites are single-use and control is revoked on disconnect.",
-                        lang
-                    ),
+                    if (isAssistOnly) {
+                        AppLocalization.t(
+                            "安全隔离：临时协助屏蔽 SSH / SMB / 文件传输，断开后立即收回全部控制权。",
+                            "Zero-Trust Isolation: Blocks SSH/SMB/File Shares; control is revoked immediately on disconnect.",
+                            lang
+                        )
+                    } else {
+                        AppLocalization.t(
+                            "安全隔离：独立 10.100.x.0/24 虚拟子网 + EasyTier ACL 默认拒绝入站，仅放行声明的游戏端口。",
+                            "Zero-Trust Isolation: Isolated 10.100.x.0/24 EasyTier ACL mesh; only declared game ports open.",
+                            lang
+                        )
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -604,7 +643,7 @@ fun CoopRoomsDialog(
                     Text(infoMsg!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                 }
 
-                when (mode) {
+                when (if (isAssistOnly) 1 else mode) {
                     1 -> {
                         if (activeCollab != null) {
                             Card(
@@ -612,9 +651,9 @@ fun CoopRoomsDialog(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("🤝 ${activeCollab.name.ifBlank { activeCollab.roomCode }} (${activeCollab.roomCode})", fontWeight = FontWeight.Bold)
+                                    Text("${activeCollab.name.ifBlank { activeCollab.roomCode }} (${activeCollab.roomCode})", fontWeight = FontWeight.Bold)
                                     Text(
-                                        "Host: ${activeCollab.ownerUsername} · ${activeCollab.host?.virtualIp ?: "10.100.x.1"}",
+                                        "Host: ${activeCollab.ownerUsername} · ${activeCollab.host?.deviceName ?: ""}",
                                         fontFamily = FontFamily.Monospace,
                                         style = MaterialTheme.typography.labelSmall
                                     )
@@ -629,12 +668,12 @@ fun CoopRoomsDialog(
                                                 if (isLoggedIn && accountSession != null) {
                                                     runCatching { CoopRoomApi.request(accountSession, "POST", "/api/v1/collab/${activeCollab.id}/end", JSONObject()) }
                                                 }
-                                                infoMsg = AppLocalization.t("已断开临时协作并销毁控制权！", "Collab ended & control revoked!", lang)
+                                                infoMsg = AppLocalization.t("已断开临时协助并收回控制权。", "Session ended & control revoked.", lang)
                                                 reload()
                                             }
                                         },
                                         modifier = Modifier.fillMaxWidth()
-                                    ) { Text(AppLocalization.t("🛑 立即断开并放弃控制权", "🛑 Disconnect & Revoke", lang)) }
+                                    ) { Text(AppLocalization.t("断开并收回控制权", "Disconnect & Revoke", lang)) }
                                 }
                             }
                         }
@@ -642,7 +681,7 @@ fun CoopRoomsDialog(
                         OutlinedTextField(
                             value = collabInput,
                             onValueChange = { collabInput = it },
-                            label = { Text(AppLocalization.t("粘贴 [nodedeck][用户名][邀请你来协作][邀请码] 或链接", "Paste [nodedeck] invite text or URL", lang)) },
+                            label = { Text(AppLocalization.t("粘贴好友分享的邀请消息、链接或协作口令", "Paste invite message, link, or code", lang)) },
                             modifier = Modifier.fillMaxWidth()
                         )
                         if (!isLoggedIn) {
@@ -856,7 +895,7 @@ fun CoopRoomsDialog(
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                             Text("${rm.name} (${rm.gameName})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                                             TextButton(onClick = { copyText(rm.roomCode) }) {
-                                                Text("${rm.roomCode} 📋", fontFamily = FontFamily.Monospace)
+                                                Text(AppLocalization.t("复制 ${rm.roomCode}", "Copy ${rm.roomCode}", lang), fontFamily = FontFamily.Monospace)
                                             }
                                         }
                                         Text(
@@ -865,16 +904,15 @@ fun CoopRoomsDialog(
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                         rm.host?.let { h ->
-                                            val hAv = if (h.avatar.isNotBlank() && !h.avatar.startsWith("data:")) "${h.avatar} " else ""
                                             Text(
-                                                "👑 Host: $hAv${h.effectiveDisplayName} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
+                                                "Host: ${h.effectiveDisplayName} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.primary
                                             )
                                         }
                                         HorizontalDivider()
-                                        Text(AppLocalization.t("🔌 开放端口：", "🔌 Open Ports:", lang), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                        Text(AppLocalization.t("开放端口：", "Open Ports:", lang), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                                         rm.exposedPorts.forEachIndexed { idx, p ->
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                                 Text(
@@ -923,14 +961,13 @@ fun CoopRoomsDialog(
                                         }
                                         HorizontalDivider()
                                         Text(
-                                            AppLocalization.t("👥 成员 (${rm.members.size}/${rm.maxMembers})：", "👥 Members (${rm.members.size}/${rm.maxMembers}):", lang),
+                                            AppLocalization.t("房间成员 (${rm.members.size}/${rm.maxMembers})：", "Members (${rm.members.size}/${rm.maxMembers}):", lang),
                                             style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold
                                         )
                                         rm.members.forEach { m ->
-                                            val mAv = if (m.avatar.isNotBlank() && !m.avatar.startsWith("data:")) "${m.avatar} " else ""
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                                 Text(
-                                                    "${if (m.online) "🟢" else "⚪"} $mAv${m.effectiveDisplayName}${if (m.isGuest) " (访客)" else ""} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " 👑" else ""}",
+                                                    "${if (m.online) "●" else "○"} ${m.effectiveDisplayName}${if (m.isGuest) " (访客)" else ""} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " [Host]" else ""}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     modifier = Modifier.weight(1f)
                                                 )

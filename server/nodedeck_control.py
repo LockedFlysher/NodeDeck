@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
@@ -536,14 +536,43 @@ def generate_room_code(conn: sqlite3.Connection, prefix: str = "", length: int =
     return prefix + secrets.token_hex(4).upper()
 
 
-def build_share_metadata(room_type: str, owner_username: str, room_code: str, base_url: str | None = None) -> tuple[str, str]:
+def build_share_metadata(
+    room_type: str,
+    owner_name: str,
+    room_code: str,
+    room_name: str = "",
+    game_name: str = "",
+    base_url: str | None = None,
+) -> tuple[str, str]:
     base = (base_url or PUBLIC_BASE_URL).rstrip("/")
+    who = (owner_name or "好友").strip()
+    note = (room_name or "").strip()
     if room_type == "collab":
         share_url = f"{base}/collab/{room_code}"
-        share_text = f"[nodedeck][{owner_username}][邀请你来协作][{room_code}] {share_url}"
+        is_generic_note = (not note) or note.startswith(f"{who} 的远程协作") or note.endswith("的远程协作")
+        if not is_generic_note:
+            share_text = (
+                f"嘿，我是 {who}，想请你通过 NodeDeck 帮我远程看一下电脑（{note}）。\n"
+                f"点击下方链接即可直接连接，结束后权限会自动收回：\n"
+                f"{share_url}\n"
+                f"协作口令：{room_code}"
+            )
+        else:
+            share_text = (
+                f"嘿，我是 {who}，邀请你通过 NodeDeck 临时远程协助我的电脑。\n"
+                f"点击下方链接即可直接连接，断开后权限会自动收回：\n"
+                f"{share_url}\n"
+                f"协作口令：{room_code}"
+            )
     else:
         share_url = f"{base}/room/{room_code}"
-        share_text = f"[nodedeck][{owner_username}][邀请你联机][{room_code}] {share_url}"
+        g = (game_name or "联机游戏").strip()
+        r = note or room_code
+        share_text = (
+            f"{who} 邀请你一起玩「{g}」，房间「{r}」已就绪，无需账号也能直接加入：\n"
+            f"{share_url}\n"
+            f"房间码：{room_code}"
+        )
     return share_url, share_text
 
 
@@ -768,7 +797,15 @@ def format_room_payload(
         and int(room["host_user_id"]) == viewer_user_id
         and room["host_device_id"] == viewer_device_id
     )
-    share_url, share_text = build_share_metadata(room_type, owner_username, room["room_code"])
+    owner_row_disp = conn.execute("SELECT display_name FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+    owner_display = ((owner_row_disp["display_name"] if owner_row_disp else "") or "").strip() or owner_username
+    share_url, share_text = build_share_metadata(
+        room_type,
+        owner_display,
+        room["room_code"],
+        room_name=room["name"] or "",
+        game_name=room["game_name"] or "",
+    )
     collab_peer_raw = json.loads(room["collab_peer_json"] or "{}")
     collab_peer = collab_peer_raw if (viewer_is_host and collab_peer_raw.get("cert_pem")) else None
 
@@ -851,44 +888,54 @@ def render_invite_landing_html(
     scheme_action = "collab" if room_type == "collab" else "room"
     qs = urllib.parse.urlencode({"code": code, "inviter": inviter, "server": server_url})
     deep_link = f"nodedeck://{scheme_action}?{qs}"
-    title_badge = f"[nodedeck][{inviter}][{'邀请你来协作' if room_type == 'collab' else '邀请你联机'}][{code}]"
+    page_title = (
+        f"{inviter} 邀请你远程协助 · NodeDeck"
+        if room_type == "collab"
+        else f"{inviter} 邀请你加入联机房间 · NodeDeck"
+    )
+    badge_label = "NodeDeck 临时远程协助" if room_type == "collab" else "NodeDeck 联机房间邀请"
     is_valid = (status == "active")
     esc = html_lib.escape
     auto_js = f'setTimeout(function(){{ window.location.href = {json.dumps(deep_link)}; }}, 350);' if is_valid else ""
+    svg_shield = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;margin-top:2px"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>'
+    svg_open = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>'
+    svg_copy = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
+    svg_dl = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'
     return f"""<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{esc(title_badge)}</title>
+<title>{esc(page_title)}</title>
 <style>
-  :root {{ color-scheme: dark; --bg:#0b1020; --card:#131b2e; --border:#273452; --text:#eef2ff; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --err:#fb7185; }}
+  :root {{ color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#2b3441; --text:#f0f6fc; --muted:#8b949e; --accent:#2ba0ab; --accent-fg:#061a1d; --ok:#3fb950; --err:#f85149; }}
   * {{ box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
-  body {{ margin:0; background:radial-gradient(circle at top,#172554,#0b1020 65%); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }}
-  .card {{ width:100%; max-width:520px; background:var(--card); border:1px solid var(--border); border-radius:18px; padding:26px; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
-  .pill {{ display:inline-block; font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,.16); color:var(--accent); font-family:ui-monospace,monospace; }}
-  h1 {{ margin:14px 0 8px; font-size:21px; line-height:1.35; }}
+  body {{ margin:0; background:radial-gradient(circle at top,#132a30,#0d1117 65%); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }}
+  .card {{ width:100%; max-width:520px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:26px; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
+  .pill {{ display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; background:rgba(43,160,171,.16); color:var(--accent); }}
+  h1 {{ margin:14px 0 8px; font-size:21px; line-height:1.35; font-weight:650; }}
   .sub {{ color:var(--muted); font-size:13.5px; line-height:1.6; }}
-  .box {{ margin:16px 0; padding:12px 14px; border-radius:12px; background:rgba(15,23,42,.75); border:1px solid var(--border); font-size:13px; }}
-  .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-all; }}
-  .btn {{ display:block; width:100%; text-align:center; padding:12px 16px; border-radius:11px; border:0; font-weight:700; font-size:15px; cursor:pointer; text-decoration:none; margin-top:10px; }}
-  .btn.primary {{ background:var(--accent); color:#08101c; }}
+  .box {{ margin:16px 0; padding:12px 14px; border-radius:11px; background:rgba(13,17,23,.85); border:1px solid var(--border); font-size:13px; }}
+  .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre-wrap; word-break:break-word; line-height:1.55; }}
+  .btn {{ display:flex; align-items:center; justify-content:center; gap:8px; width:100%; text-align:center; padding:11px 16px; border-radius:10px; border:0; font-weight:650; font-size:14.5px; cursor:pointer; text-decoration:none; margin-top:10px; }}
+  .btn.primary {{ background:var(--accent); color:var(--accent-fg); }}
   .btn.secondary {{ background:transparent; border:1px solid var(--border); color:var(--text); font-size:13.5px; }}
-  .shield {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(52,211,153,.10); border:1px solid rgba(52,211,153,.32); color:#a7f3d0; font-size:12.5px; line-height:1.55; }}
-  .err {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(251,113,133,.12); border:1px solid rgba(251,113,133,.38); color:#fecdd3; font-size:13px; }}
+  .shield {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(63,185,80,.10); border:1px solid rgba(63,185,80,.28); color:#aff5b4; font-size:12.5px; line-height:1.55; display:flex; gap:8px; align-items:flex-start; }}
+  .err {{ margin-top:14px; padding:10px 12px; border-radius:10px; background:rgba(248,81,73,.12); border:1px solid rgba(248,81,73,.36); color:#ffdcd7; font-size:13px; }}
 </style></head><body>
 <div class="card">
-  <span class="pill">{esc(title_badge)}</span>
-  <h1>{esc(inviter)} {'邀请你发起临时远程协作' if room_type == 'collab' else f'邀请你加入联机房间「{room_name}」'}</h1>
-  <p class="sub">目标主机：<strong>{esc(device_name)}</strong> ({esc(platform)}) · 无需注册 NodeDeck 账号，打开客户端即可一键加入。</p>
+  <span class="pill">{esc(badge_label)} · {esc(code)}</span>
+  <h1>{esc(inviter)} {'邀请你临时远程协助' if room_type == 'collab' else f'邀请你加入「{room_name}」'}</h1>
+  <p class="sub">目标主机：<strong>{esc(device_name)}</strong> ({esc(platform)}) · 无需注册账号，打开 NodeDeck 即可直接加入。</p>
   <div class="box">
-    <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">邀请口令（也可直接粘贴进 NodeDeck）：</div>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">邀请内容（可直接复制到 NodeDeck 中粘贴）：</div>
     <div class="mono" id="shareTxt">{esc(share_text)}</div>
   </div>
-  {'<a class="btn primary" href="' + esc(deep_link) + '">🚀 打开 NodeDeck ' + ('接受远程协作' if room_type == 'collab' else '加入联机房间') + '</a>' if is_valid else '<div class="err">⚠️ 该邀请链接已失效、已使用或已结束，请让发起人重新生成。</div>'}
-  <button class="btn secondary" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('shareTxt').textContent);this.textContent='✅ 已复制邀请口令';">📋 复制邀请口令</button>
-  <a class="btn secondary" href="https://lockedflysher.github.io/NodeDeck/" target="_blank" rel="noreferrer">⬇️ 尚未安装 NodeDeck？前往下载（五端全支持）</a>
+  {'<a class="btn primary" href="' + esc(deep_link) + '">' + svg_open + ('打开 NodeDeck 开始远程协助' if room_type == 'collab' else '打开 NodeDeck 加入联机房间') + '</a>' if is_valid else '<div class="err">该邀请链接已失效、已使用或已结束，请让发起人重新生成。</div>'}
+  <button class="btn secondary" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('shareTxt').textContent);this.textContent='已复制到剪贴板';">{svg_copy} 复制邀请内容</button>
+  <a class="btn secondary" href="https://lockedflysher.github.io/NodeDeck/" target="_blank" rel="noreferrer">{svg_dl} 尚未安装 NodeDeck？前往下载（五端支持）</a>
   <div class="shield">
-    🔒 <strong>零信任临时隔离保障：</strong>{'本次协作采用独立 10.100.x.0/24 临时 P2P 加密网段与 EasyTier ACL 防火墙（屏蔽 SSH/SMB/RDP），且远程桌面凭证仅限本次有效——<strong>任意一方断开后，受邀方立即永久失去全部控制权</strong>。' if room_type == 'collab' else '联机房间运行在独立 10.100.x.0/24 虚拟局域网，EasyTier ACL 默认拒绝所有入站，仅放行房主声明的游戏端口，绝不暴露双方个人设备与文件。'}
+    {svg_shield}
+    <div><strong>零信任临时隔离保障：</strong>{'本次协助采用独立临时 P2P 加密隧道与 EasyTier ACL 防火墙（屏蔽 SSH / SMB / RDP），且远程桌面凭证仅限本次有效——<strong>任意一方断开后，权限立即自动收回</strong>。' if room_type == 'collab' else '联机房间运行在独立虚拟局域网，EasyTier ACL 默认拒绝所有入站，仅放行房主声明的游戏端口，绝不暴露双方个人设备与文件。'}</div>
   </div>
 </div>
 <script>{auto_js}</script>
@@ -1485,8 +1532,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             if len(val) > 65536:
                 raise ValueError("Avatar image too large (max 64KB)")
             return val
-        if len(val) > 24:
-            raise ValueError("Avatar emoji/preset too long")
+        if len(val) > 64:
+            raise ValueError("Avatar preset too long")
         return val
 
     def _handle_update_account_profile(self, body: dict[str, Any]) -> None:
@@ -2280,8 +2327,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     )
                     self._send_html(HTTPStatus.NOT_FOUND, html_doc)
                     return
-                owner = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
-                inviter = owner["username"] if owner else "NodeDeck"
+                owner = conn.execute("SELECT username, display_name FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+                inviter = ((owner["display_name"] if owner else "") or "").strip() or (owner["username"] if owner else "NodeDeck")
                 host_mem = conn.execute(
                     "SELECT device_name, platform FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
                     (room["id"], room["host_user_id"], room["host_device_id"]),
@@ -2296,7 +2343,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     peer_obj = json.loads(room["collab_peer_json"] or "{}")
                     if status == "active" and peer_obj.get("cert_pem"):
                         status = "already_accepted"
-                _, share_text = build_share_metadata(room["room_type"] or "game", inviter, room["room_code"])
+                _, share_text = build_share_metadata(
+                    room["room_type"] or "game",
+                    inviter,
+                    room["room_code"],
+                    room_name=room["name"] or "",
+                    game_name=room["game_name"] or "",
+                )
                 html_doc = render_invite_landing_html(
                     room_type=room["room_type"] or "game",
                     inviter=inviter,
@@ -2524,8 +2577,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     _record_auth_failure(client_ip)
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invite code not found"})
                     return
-                owner = conn.execute("SELECT username FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
-                inviter = owner["username"] if owner else ""
+                owner = conn.execute("SELECT username, display_name FROM users WHERE id = ?", (room["owner_user_id"],)).fetchone()
+                inviter = ((owner["display_name"] if owner else "") or "").strip() or (owner["username"] if owner else "")
                 host_mem = conn.execute(
                     "SELECT device_name, platform FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
                     (room["id"], room["host_user_id"], room["host_device_id"]),
@@ -2537,7 +2590,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 peer_obj = json.loads(room["collab_peer_json"] or "{}")
                 if (room["room_type"] or "game") == "collab" and status == "active" and peer_obj.get("cert_pem"):
                     status = "already_accepted"
-                share_url, share_text = build_share_metadata(room["room_type"] or "game", inviter, room["room_code"])
+                share_url, share_text = build_share_metadata(
+                    room["room_type"] or "game",
+                    inviter,
+                    room["room_code"],
+                    room_name=room["name"] or "",
+                    game_name=room["game_name"] or "",
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {
