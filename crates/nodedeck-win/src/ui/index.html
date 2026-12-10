@@ -244,11 +244,22 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 [data-theme="dark"] .src-badge-cloud { color:#38bdf8; }
 .src-badge-local { font-size:9px; padding:1px 5px; border-radius:999px; background:rgba(245,158,11,0.16); color:#b45309; border:1px solid rgba(245,158,11,0.35); font-weight:600; flex-shrink:0; }
 [data-theme="dark"] .src-badge-local { color:#fbbf24; }
-.voice-avatar { width:28px; height:28px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:15px; background:rgba(128,128,128,0.15); border:2px solid transparent; overflow:hidden; flex-shrink:0; transition:all .15s; }
-.voice-avatar img { width:100%; height:100%; object-fit:cover; }
-.voice-avatar.speaking { border-color:#10b981; box-shadow:0 0 0 3px rgba(16,185,129,0.35); }
-.speaking-pill { font-size:10px; padding:1px 6px; border-radius:999px; background:rgba(16,185,129,0.2); color:#059669; font-weight:700; border:1px solid rgba(16,185,129,0.45); }
+.voice-avatar { position:relative; width:28px; height:28px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:15px; background:rgba(128,128,128,0.15); border:2px solid transparent; flex-shrink:0; transition:border-color .18s, box-shadow .18s, transform .18s; }
+.voice-avatar img { width:100%; height:100%; object-fit:cover; border-radius:50%; }
+.voice-avatar.speaking { border-color:#10b981; box-shadow:0 0 0 3px rgba(16,185,129,0.28); }
+.voice-avatar.speaking::after { content:''; position:absolute; inset:-4px; border-radius:50%; border:2px solid rgba(16,185,129,0.75); animation:ndVoiceRipple 0.95s ease-out infinite; pointer-events:none; }
+@keyframes ndVoiceRipple { 0% { transform:scale(0.95); opacity:0.8; } 100% { transform:scale(1.45); opacity:0; } }
+.voice-member-row { transition:background-color .18s ease; }
+.voice-member-row.speaking { background:rgba(16,185,129,0.09); }
+.speaking-pill { font-size:10px; padding:2px 7px; border-radius:999px; background:rgba(16,185,129,0.18); color:#059669; font-weight:700; border:1px solid rgba(16,185,129,0.42); display:inline-flex; align-items:center; gap:5px; }
 [data-theme="dark"] .speaking-pill { color:#34d399; }
+.voice-eq { display:inline-flex; align-items:center; gap:2px; height:11px; }
+.voice-eq i { display:block; width:2.2px; border-radius:99px; background:#10b981; animation:ndVoiceEq 0.72s ease-in-out infinite; }
+.voice-eq i:nth-child(1) { height:5px; animation-delay:0s; }
+.voice-eq i:nth-child(2) { height:10px; animation-delay:0.16s; }
+.voice-eq i:nth-child(3) { height:7px; animation-delay:0.32s; }
+.voice-eq i:nth-child(4) { height:9px; animation-delay:0.48s; }
+@keyframes ndVoiceEq { 0%, 100% { transform:scaleY(0.35); opacity:0.75; } 50% { transform:scaleY(1.0); opacity:1; } }
 .host-row.active {
   background: rgba(20, 133, 117, 0.16);
   border-color: rgba(20, 133, 117, 0.28);
@@ -2795,7 +2806,7 @@ async function startRoomVoice() {
     await api('/api/rooms/voice/start', {});
     const constraints = {
       audio: {
-        deviceId: _voiceState.micDeviceId ? { exact: _voiceState.micDeviceId } : undefined,
+        deviceId: _voiceState.micDeviceId ? { ideal: _voiceState.micDeviceId } : undefined,
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
@@ -2803,10 +2814,18 @@ async function startRoomVoice() {
       },
       video: false,
     };
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (_) {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
     await refreshVoiceMicList();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (_) {}
+    }
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(1024, 1, 1);
     const silentGain = ctx.createGain();
@@ -2931,15 +2950,29 @@ function setVoiceVadThreshold(val) {
 }
 
 function updateSpeakingIndicatorsInDom() {
+  const speakingNames = [];
   document.querySelectorAll('[data-voice-ip]').forEach(row => {
     const ip = row.getAttribute('data-voice-ip');
     const isSelf = row.getAttribute('data-voice-self') === '1';
+    const name = row.getAttribute('data-voice-name') || '';
     const speaking = isSelf ? _voiceState.localSpeaking : _voiceState.speakingIps.has(ip);
+    row.classList.toggle('speaking', speaking);
     const av = row.querySelector('.voice-avatar');
     if (av) av.classList.toggle('speaking', speaking);
     const badge = row.querySelector('.voice-speaking-badge');
     if (badge) badge.style.display = speaking ? 'inline-flex' : 'none';
+    if (speaking && name && !speakingNames.includes(name)) speakingNames.push(name);
   });
+  const headerPill = document.getElementById('voiceActiveSpeakersPill');
+  if (headerPill) {
+    if (speakingNames.length > 0) {
+      headerPill.style.display = 'inline-flex';
+      const txt = headerPill.querySelector('.voice-speakers-text');
+      if (txt) txt.textContent = (lang() === 'zh' ? '正在发言：' : 'Speaking: ') + speakingNames.join(lang() === 'zh' ? '、' : ', ');
+    } else {
+      headerPill.style.display = 'none';
+    }
+  }
 }
 const COOP_GAME_PRESETS = {
   'Minecraft': [{ port: 25565, protocol: 'tcp', label: 'Minecraft' }],
@@ -3222,6 +3255,7 @@ function renderCoopRoomsBody(loggedIn) {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <strong style="font-size:13px;display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--accent);display:inline-flex;">${_voiceState.muted ? ICO.micOff : ICO.mic}</span>${isZh ? '房间加密语音' : 'Room P2P Voice'}</strong>
+          <span id="voiceActiveSpeakersPill" class="speaking-pill" style="display:none;"><span class="voice-eq"><i></i><i></i><i></i><i></i></span><span class="voice-speakers-text"></span></span>
           <select id="voiceMicSelect" onchange="selectVoiceMic(this.value)" style="max-width:210px;padding:4px 8px;font-size:12px;">${micOptionsHtml}</select>
           <button class="btn secondary" style="padding:4px 7px;display:inline-flex;align-items:center;" onclick="refreshVoiceMicList()" title="${isZh ? '刷新麦克风列表' : 'Refresh Mics'}">${ICO.refresh}</button>
         </div>
@@ -3361,12 +3395,12 @@ function renderCoopRoomsBody(loggedIn) {
         ? `<span class="capsule compact">${isZh ? '本机' : 'This Device'}</span>`
         : (tp ? `<span class="capsule compact ${tp.is_p2p ? 'online' : ''}">${esc(tp.is_p2p ? 'P2P UDP' : 'Relay')}${tp.latency_ms != null ? ' · ' + Math.round(tp.latency_ms) + 'ms' : ''}</span>` : '');
       return `
-        <div data-voice-ip="${esc(m.virtual_ip || '')}" data-voice-self="${m.is_self ? '1' : '0'}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
+        <div class="voice-member-row ${isSpk ? 'speaking' : ''}" data-voice-ip="${esc(m.virtual_ip || '')}" data-voice-self="${m.is_self ? '1' : '0'}" data-voice-name="${esc(shownName)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             ${renderAvatarChipHtml(m.avatar, shownName, isSpk)}
             <span class="dot ${m.online ? 'on' : 'idle'}"></span>
             <strong>${esc(shownName)}</strong>
-            <span class="speaking-pill voice-speaking-badge" style="display:${isSpk ? 'inline-flex' : 'none'};align-items:center;gap:4px;">${ICO.wave} ${isZh ? '发言中' : 'Speaking'}</span>
+            <span class="speaking-pill voice-speaking-badge" style="display:${isSpk ? 'inline-flex' : 'none'};"><span class="voice-eq"><i></i><i></i><i></i><i></i></span> ${isZh ? '发言中' : 'Speaking'}</span>
             ${m.is_guest ? `<span class="capsule compact">${isZh ? '访客' : 'Guest'}</span>` : ''}
             <span class="muted">· ${esc(m.device_name)} (${esc(m.platform)})</span>
             <span class="mono muted">${esc(m.virtual_ip)}</span>

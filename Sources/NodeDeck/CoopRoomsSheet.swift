@@ -4,6 +4,55 @@ import NodeDeckCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Smooth 4-bar live audio equalizer animation shown next to anyone currently speaking.
+private struct SpeakingWaveBars: View {
+    let level: Double
+    var barColor: Color = .green
+    var height: CGFloat = 12
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            let amp = max(0.32, min(1.0, level))
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let phase = Double(idx) * 1.15
+                    let wave = 0.5 + 0.5 * sin(t * (7.2 + Double(idx) * 1.1) + phase)
+                    let barH = max(3, height * CGFloat(0.25 + 0.75 * amp * wave))
+                    Capsule(style: .continuous)
+                        .fill(barColor)
+                        .frame(width: 2.2, height: barH)
+                }
+            }
+            .frame(height: height)
+        }
+    }
+}
+
+/// Concentric animated pulse ring radiating around a speaking member's avatar.
+private struct SpeakingAvatarPulse: View {
+    let size: CGFloat
+    let level: Double
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.green.opacity(pulse ? 0.0 : 0.65), lineWidth: 2)
+                .frame(width: size, height: size)
+                .scaleEffect(pulse ? CGFloat(1.34 + min(0.2, level * 0.2)) : 1.0)
+                .animation(.easeOut(duration: 0.95).repeatForever(autoreverses: false), value: pulse)
+
+            Circle()
+                .stroke(Color.green.opacity(pulse ? 0.15 : 0.45), lineWidth: 1.5)
+                .frame(width: size, height: size)
+                .scaleEffect(pulse ? 1.18 : 1.0)
+                .animation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true), value: pulse)
+        }
+        .onAppear { pulse = true }
+    }
+}
+
 struct CoopRoomsSheet: View {
     @EnvironmentObject private var store: HostMonitor
     @ObservedObject private var l10n = AppLocalization.shared
@@ -380,8 +429,11 @@ struct CoopRoomsSheet: View {
     }
 
     @ViewBuilder
-    private func memberAvatarView(avatar: String, name: String, size: CGFloat, speaking: Bool) -> some View {
+    private func memberAvatarView(avatar: String, name: String, size: CGFloat, speaking: Bool, level: Double = 0.6) -> some View {
         ZStack {
+            if speaking {
+                SpeakingAvatarPulse(size: size, level: level)
+            }
             if avatar.hasPrefix("data:image/"), let img = decodeBase64Image(avatar) {
                 Image(nsImage: img)
                     .resizable()
@@ -418,7 +470,8 @@ struct CoopRoomsSheet: View {
             Circle()
                 .stroke(speaking ? Color.green : Color.clear, lineWidth: speaking ? 2.5 : 0)
         )
-        .shadow(color: speaking ? Color.green.opacity(0.5) : .clear, radius: speaking ? 5 : 0)
+        .shadow(color: speaking ? Color.green.opacity(0.48) : .clear, radius: speaking ? 6 : 0)
+        .animation(.easeInOut(duration: 0.16), value: speaking)
     }
 
     private func parseSFAvatar(_ raw: String) -> (symbol: String, color: Color)? {
@@ -458,15 +511,20 @@ struct CoopRoomsSheet: View {
                 Text(l10n.t("房间加密语音", "Encrypted Room Voice"))
                     .font(.caption.weight(.semibold))
                 if !speakingNames.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 9))
+                    let peakLevel = max(
+                        voice.localSpeaking ? voice.localLevel : 0,
+                        voice.speakingMemberLevels.values.max() ?? 0.55
+                    )
+                    HStack(spacing: 5) {
+                        SpeakingWaveBars(level: peakLevel, barColor: .green, height: 11)
                         Text(l10n.t("正在发言：\(speakingNames.joined(separator: "、"))", "Speaking: \(speakingNames.joined(separator: ", "))"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(.green)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Capsule().fill(Color.green.opacity(0.14)))
+                    .padding(.horizontal, 8).padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.green.opacity(0.15)))
+                    .overlay(Capsule().stroke(Color.green.opacity(0.35), lineWidth: 1))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
                 Spacer()
                 if isThisRoomJoined {
@@ -731,7 +789,12 @@ struct CoopRoomsSheet: View {
                     Text(l10n.t("当前房主：", "Host:"))
                         .font(.callout.weight(.semibold))
                     if let h = rm.host {
-                        memberAvatarView(avatar: h.avatar, name: h.effectiveDisplayName, size: 20, speaking: voice.speakingMemberIPs.contains(h.virtualIp))
+                        let hostIsSelf = rm.members.first(where: { $0.isSelf })?.virtualIp == h.virtualIp
+                        let hostSpeaking = hostIsSelf
+                            ? (voice.isJoined && voice.localSpeaking)
+                            : voice.speakingMemberIPs.contains(h.virtualIp)
+                        let hostLevel = hostIsSelf ? voice.localLevel : (voice.speakingMemberLevels[h.virtualIp] ?? 0.55)
+                        memberAvatarView(avatar: h.avatar, name: h.effectiveDisplayName, size: 20, speaking: hostSpeaking, level: hostLevel)
                         Text("\(h.effectiveDisplayName) · \(h.deviceName)")
                             .font(.callout)
                         Text(h.virtualIp)
@@ -840,22 +903,26 @@ struct CoopRoomsSheet: View {
         let isSpeaking = m.isSelf
             ? (voice.isJoined && voice.localSpeaking)
             : voice.speakingMemberIPs.contains(m.virtualIp)
+        let speakingLevel = m.isSelf
+            ? voice.localLevel
+            : (voice.speakingMemberLevels[m.virtualIp] ?? 0.55)
         return HStack(spacing: 8) {
-            memberAvatarView(avatar: m.avatar, name: m.effectiveDisplayName, size: 28, speaking: isSpeaking)
+            memberAvatarView(avatar: m.avatar, name: m.effectiveDisplayName, size: 28, speaking: isSpeaking, level: speakingLevel)
             Circle()
                 .fill(m.online ? Color.green : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
             Text(m.effectiveDisplayName).font(.callout.weight(.semibold))
             if isSpeaking {
-                HStack(spacing: 3) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 9))
+                HStack(spacing: 5) {
+                    SpeakingWaveBars(level: speakingLevel, barColor: .green, height: 11)
                     Text(l10n.t("发言中", "Speaking"))
                         .font(.caption2.weight(.semibold))
                 }
                 .foregroundStyle(.green)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.green.opacity(0.15)))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Capsule().fill(Color.green.opacity(0.16)))
+                .overlay(Capsule().stroke(Color.green.opacity(0.35), lineWidth: 1))
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
             if m.isGuest {
                 Text(l10n.t("访客", "Guest"))
@@ -907,7 +974,8 @@ struct CoopRoomsSheet: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(isSpeaking ? Color.green.opacity(0.055) : Color.clear)
+        .background(isSpeaking ? Color.green.opacity(0.085) : Color.clear)
+        .animation(.easeInOut(duration: 0.18), value: isSpeaking)
     }
 
     private var createFormView: some View {

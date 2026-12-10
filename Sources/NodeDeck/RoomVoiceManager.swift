@@ -60,6 +60,38 @@ private final class VoiceTxState: @unchecked Sendable {
     }
 }
 
+/// Thread-safe dynamic converter holder so macOS CoreAudio tap callbacks always match
+/// whatever native sample rate / channel layout the chosen microphone delivers (48kHz, 44.1kHz, 16kHz, stereo, etc.).
+private final class MicConverterCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastSampleRate: Double = 0
+    private var lastChannels: AVAudioChannelCount = 0
+    private var lastCommonFormat: AVAudioCommonFormat = .otherFormat
+    private var lastInterleaved: Bool = false
+    private var converter: AVAudioConverter?
+
+    func converter(from src: AVAudioFormat, to dst: AVAudioFormat) -> AVAudioConverter? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = converter,
+           lastSampleRate == src.sampleRate,
+           lastChannels == src.channelCount,
+           lastCommonFormat == src.commonFormat,
+           lastInterleaved == src.isInterleaved {
+            return existing
+        }
+        guard let created = AVAudioConverter(from: src, to: dst) else {
+            return nil
+        }
+        converter = created
+        lastSampleRate = src.sampleRate
+        lastChannels = src.channelCount
+        lastCommonFormat = src.commonFormat
+        lastInterleaved = src.isInterleaved
+        return created
+    }
+}
+
 @MainActor
 final class RoomVoiceManager: ObservableObject {
     static let shared = RoomVoiceManager()
@@ -79,6 +111,7 @@ final class RoomVoiceManager: ObservableObject {
     @Published private(set) var localLevel: Double = 0.0
     @Published private(set) var localSpeaking = false
     @Published private(set) var speakingMemberIPs: Set<String> = []
+    @Published private(set) var speakingMemberLevels: [String: Double] = [:]
     @Published private(set) var activeRoomId: String = ""
     @Published private(set) var lastError: String?
 
@@ -86,13 +119,17 @@ final class RoomVoiceManager: ObservableObject {
     private var selfName: String = ""
     private var udpFD: Int32 = -1
     private var rxSource: DispatchSourceRead?
-    private var audioEngine: AVAudioEngine?
+    /// Separate input-only and output-only AVAudioEngines prevent macOS AUHAL error -10875
+    /// when selecting an input-only microphone (e.g. MacBook Pro Built-in Mic with 0 output channels).
+    private var captureEngine: AVAudioEngine?
+    private var playbackEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
     private var pruneTimer: Timer?
     private var speakingTimestamps: [String: Date] = [:]
     private let netQueue = DispatchQueue(label: "io.nodedeck.roomvoice.net", qos: .userInteractive)
     private let txState = VoiceTxState()
+    private let converterCache = MicConverterCache()
 
     private init() {
         refreshMicrophones()
@@ -272,7 +309,7 @@ final class RoomVoiceManager: ObservableObject {
     func leaveVoice() {
         pruneTimer?.invalidate()
         pruneTimer = nil
-        stopAudioEngine()
+        stopAudioEngines()
         closeUDPSocket()
         isJoined = false
         activeRoomId = ""
@@ -280,11 +317,17 @@ final class RoomVoiceManager: ObservableObject {
         localSpeaking = false
         speakingTimestamps.removeAll()
         speakingMemberIPs.removeAll()
+        speakingMemberLevels.removeAll()
     }
 
     private func restartAudioCapture() {
-        stopAudioEngine()
-        _ = startAudioEngine()
+        lastError = nil
+        stopCaptureEngine()
+        if !startCaptureEngineWithFallback() {
+            // Keep playbackEngine alive so user can still hear friends while picking another mic
+            localLevel = 0
+            localSpeaking = false
+        }
     }
 
     private func closeUDPSocket() {
@@ -298,13 +341,82 @@ final class RoomVoiceManager: ObservableObject {
     }
 
     private func startAudioEngine() -> Bool {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
+        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) else {
+            lastError = "音频格式初始化失败"
+            return false
+        }
+        playbackFormat = targetFormat
 
-        // Apply chosen CoreAudio microphone device ID if specified
-        if selectedMicID != 0, let audioUnit = inputNode.audioUnit {
-            var devID = selectedMicID
-            _ = AudioUnitSetProperty(
+        // 1. Start output-only playback engine first (uses system default speakers/headphones; never touches inputNode)
+        let playbackOk = startPlaybackEngine(targetFormat: targetFormat)
+
+        // 2. Start input-only capture engine (never touches mainMixerNode/outputNode -> avoids macOS AUHAL -10875)
+        let captureOk = startCaptureEngineWithFallback()
+
+        if !captureOk && !playbackOk {
+            stopAudioEngines()
+            return false
+        }
+        if captureOk {
+            lastError = nil
+        }
+        return true
+    }
+
+    private func startPlaybackEngine(targetFormat: AVAudioFormat) -> Bool {
+        stopPlaybackEngine()
+        let play = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        play.attach(player)
+        play.connect(player, to: play.mainMixerNode, format: targetFormat)
+        do {
+            try play.start()
+            player.play()
+            playbackEngine = play
+            playerNode = player
+            return true
+        } catch {
+            lastError = "启动扬声器播放引擎失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func startCaptureEngineWithFallback() -> Bool {
+        guard let targetFormat = playbackFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) else {
+            lastError = "音频格式初始化失败"
+            return false
+        }
+        playbackFormat = targetFormat
+
+        // First try the user's selected microphone device ID
+        if startCaptureEngine(deviceID: selectedMicID, targetFormat: targetFormat) {
+            lastError = nil
+            return true
+        }
+
+        // If a specific device ID failed (e.g. unplugged headset), fall back to system default input
+        if selectedMicID != 0 {
+            let firstErr = lastError
+            if startCaptureEngine(deviceID: 0, targetFormat: targetFormat) {
+                lastError = nil
+                return true
+            }
+            if let firstErr {
+                lastError = firstErr
+            }
+        }
+        return false
+    }
+
+    private func startCaptureEngine(deviceID: AudioDeviceID, targetFormat: AVAudioFormat) -> Bool {
+        stopCaptureEngine()
+        let cap = AVAudioEngine()
+        let inputNode = cap.inputNode
+
+        // Apply chosen CoreAudio microphone device ID ONLY on this input-only engine
+        if deviceID != 0, let audioUnit = inputNode.audioUnit {
+            var devID = deviceID
+            let status = AudioUnitSetProperty(
                 audioUnit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -312,40 +424,29 @@ final class RoomVoiceManager: ObservableObject {
                 &devID,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
+            if status != noErr {
+                lastError = "切换麦克风设备失败（CoreAudio 错误 \(status)）"
+                return false
+            }
         }
 
-        let hwFormat = inputNode.outputFormat(forBus: 0)
+        let hwFormat = inputNode.inputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             lastError = "未检测到可用麦克风输入设备"
             return false
         }
 
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) else {
-            lastError = "音频格式初始化失败"
-            return false
-        }
-        playbackFormat = targetFormat
-
-        let player = AVAudioPlayerNode()
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: targetFormat)
-
-        guard let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-            lastError = "无法创建 16kHz 音频转换器"
-            return false
-        }
-
         let tapBufferSize = AVAudioFrameCount(max(512, Int(hwFormat.sampleRate * 0.02)))
         let capturedTx = txState
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
-            self?.handleMicBuffer(buffer, converter: converter, targetFormat: targetFormat, tx: capturedTx)
+        let cache = converterCache
+        // Passing `format: nil` tells AVAudioEngine to use the exact native bus format (no format mismatch crashes)
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: nil) { [weak self] buffer, _ in
+            self?.handleMicBuffer(buffer, converterCache: cache, targetFormat: targetFormat, tx: capturedTx)
         }
 
         do {
-            try engine.start()
-            player.play()
-            audioEngine = engine
-            playerNode = player
+            try cap.start()
+            captureEngine = cap
             return true
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -354,22 +455,33 @@ final class RoomVoiceManager: ObservableObject {
         }
     }
 
-    private func stopAudioEngine() {
-        if let engine = audioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            playerNode?.stop()
-            engine.stop()
+    private func stopCaptureEngine() {
+        if let cap = captureEngine {
+            cap.inputNode.removeTap(onBus: 0)
+            cap.stop()
         }
+        captureEngine = nil
+    }
+
+    private func stopPlaybackEngine() {
+        playerNode?.stop()
+        playbackEngine?.stop()
         playerNode = nil
-        audioEngine = nil
+        playbackEngine = nil
+    }
+
+    private func stopAudioEngines() {
+        stopCaptureEngine()
+        stopPlaybackEngine()
     }
 
     private nonisolated func handleMicBuffer(
         _ buffer: AVAudioPCMBuffer,
-        converter: AVAudioConverter,
+        converterCache: MicConverterCache,
         targetFormat: AVAudioFormat,
         tx: VoiceTxState
     ) {
+        guard let converter = converterCache.converter(from: buffer.format, to: targetFormat) else { return }
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
         let outCap = AVAudioFrameCount(max(64, Int(Double(buffer.frameLength) * ratio) + 32))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
@@ -463,6 +575,7 @@ final class RoomVoiceManager: ObservableObject {
             guard n >= 11 else { continue }
             guard buf[0] == 0x4E, buf[1] == 0x44, buf[2] == 0x56, buf[3] == 0x43, buf[4] == 1 else { continue }
             let flags = buf[5]
+            let levelByte = buf[8]
             let nameLen = Int(buf[9])
             let audioOffset = 10 + nameLen
             guard audioOffset <= n else { continue }
@@ -473,14 +586,18 @@ final class RoomVoiceManager: ObservableObject {
             let senderIP = String(cString: ipBuf)
 
             let audioLen = n - audioOffset
-            let isSpeaking = (flags & 1) != 0 && audioLen > 0
+            let isSpeaking = (flags & 1) != 0 && (audioLen > 0 || levelByte > 0)
             if isSpeaking {
-                let muLawSlice = Array(buf[audioOffset..<n])
+                let muLawSlice = audioLen > 0 ? Array(buf[audioOffset..<n]) : []
+                let normLevel = min(1.0, max(0.18, Double(levelByte) / 255.0))
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.speakingTimestamps[senderIP] = Date()
                     self.speakingMemberIPs.insert(senderIP)
-                    self.playIncomingMuLaw(muLawSlice)
+                    self.speakingMemberLevels[senderIP] = normLevel
+                    if !muLawSlice.isEmpty {
+                        self.playIncomingMuLaw(muLawSlice)
+                    }
                 }
             }
         }
@@ -504,6 +621,7 @@ final class RoomVoiceManager: ObservableObject {
             if now.timeIntervalSince(ts) > 0.48 {
                 speakingTimestamps.removeValue(forKey: ip)
                 speakingMemberIPs.remove(ip)
+                speakingMemberLevels.removeValue(forKey: ip)
                 changed = true
             }
         }

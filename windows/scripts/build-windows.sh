@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEPS="$ROOT/.build/win-deps"
 OUT_DIR="$ROOT/dist/NodeDeck-windows-x86_64"
-VERSION="${NODEDECK_VERSION:-$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo '3.1.2')}"
+VERSION="${NODEDECK_VERSION:-$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo '3.1.3')}"
 MSI_PATH="$ROOT/artifacts/NodeDeck-windows-x86_64-v${VERSION}.msi"
 MSI_LATEST="$ROOT/artifacts/NodeDeck-windows-x86_64.msi"
 
