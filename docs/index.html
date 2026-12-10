@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NodeDeck — 跨平台私有组网 · 朋友局域网开黑 · 硬件加速远程桌面</title>
+  <meta name="description" content="NodeDeck 集私有 P2P 虚拟局域网（MC / 僵尸毁灭工程等好友联机神器）、4K/120Hz 硬件加速远程桌面、无感双向剪贴板、零 SSH 文件互传与跨端监控于一体，原生覆盖 macOS / Windows / Linux / iOS / Android。" />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-card: #121826;
+      --bg-card-2: #161f32;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #eef2f7;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(900px 500px at 15% -10%, rgba(56, 189, 248, 0.16), transparent 60%),
+        radial-gradient(800px 500px at 85% 0%, rgba(52, 211, 153, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Urgent Release Banner */
+    .alert-bar {
+      background: linear-gradient(90deg, rgba(251, 191, 36, 0.16), rgba(248, 113, 113, 0.16));
+      border-bottom: 1px solid rgba(251, 191, 36, 0.35);
+      padding: 12px 20px;
+      text-align: center;
+      font-size: 14px;
+    }
+    .alert-bar strong { color: var(--warn); }
+    .alert-bar a {
+      display: inline-block;
+      margin-left: 10px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--warn);
+      color: #0b0f17;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+
+    /* Nav */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(14px);
+      background: rgba(11, 15, 23, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--text);
+    }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; color: var(--muted); }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .lang-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      text-align: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      color: #7dd3fc;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 auto 18px;
+      max-width: 840px;
+      font-size: clamp(32px, 5vw, 52px);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+    .grad {
+      background: linear-gradient(95deg, #38bdf8, #34d399);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero p.lead {
+      max-width: 720px;
+      margin: 0 auto 28px;
+      font-size: 17px;
+      color: var(--muted);
+    }
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 12px;
+      font-weight: 650;
+      font-size: 15px;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+    .btn-primary {
+      background: linear-gradient(135deg, #38bdf8, #0ea5e9);
+      color: #071019;
+    }
+    .btn-secondary {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .platform-badges {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .platform-badges span {
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+    }
+
+    /* Sections */
+    section { padding: 48px 0; }
+    .section-title {
+      font-size: 28px;
+      margin: 0 0 10px;
+      letter-spacing: -0.01em;
+    }
+    .section-sub {
+      margin: 0 0 28px;
+      color: var(--muted);
+      font-size: 15.5px;
+    }
+
+    /* Gaming Highlight Spotlight */
+    .spotlight {
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.10), rgba(56, 189, 248, 0.10));
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      border-radius: 22px;
+      padding: 34px;
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 28px;
+      align-items: center;
+    }
+    .spotlight-tag {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(52, 211, 153, 0.18);
+      color: #6ee7b7;
+      font-size: 12.5px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .spotlight h2 { margin: 0 0 12px; font-size: 28px; line-height: 1.25; }
+    .spotlight p { margin: 0 0 16px; color: #cbd5e1; font-size: 15px; }
+    .game-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 16px 0;
+    }
+    .game-chip {
+      padding: 6px 12px;
+      border-radius: 10px;
+      background: rgba(11, 15, 23, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      font-size: 13px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .steps-box {
+      background: rgba(11, 15, 23, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px 22px;
+    }
+    .steps-box h3 { margin: 0 0 14px; font-size: 16px; color: #7dd3fc; }
+    .step-item {
+      display: flex;
+      gap: 12px;
+      margin-bottom: 12px;
+      font-size: 14px;
+      color: #cbd5e1;
+    }
+    .step-item:last-child { margin-bottom: 0; }
+    .step-num {
+      flex: 0 0 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 2px;
+    }
+
+    /* Feature Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    .card .icon { font-size: 22px; margin-bottom: 10px; display: block; }
+
+    /* Download Grid */
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .dl-card {
+      background: var(--bg-card-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      text-align: center;
+    }
+    .dl-card h4 { margin: 0 0 6px; font-size: 15px; }
+    .dl-card .meta { font-size: 12px; color: var(--muted); margin-bottom: 12px; min-height: 36px; }
+    .dl-card a {
+      display: inline-block;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      color: #7dd3fc;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .dl-card a:hover { background: rgba(56, 189, 248, 0.24); text-decoration: none; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 44px;
+      color: var(--muted);
+      font-size: 13.5px;
+      text-align: center;
+    }
+
+    @media (max-width: 920px) {
+      .spotlight { grid-template-columns: 1fr; }
+      .grid { grid-template-columns: 1fr 1fr; }
+      .dl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .grid, .dl-grid { grid-template-columns: 1fr; }
+      .nav-links a { display: none; }
+    }
+    [data-lang="en"] .zh { display: none; }
+    [data-lang="zh"] .en { display: none; }
+  </style>
+</head>
+<body data-lang="zh">
+  <div class="alert-bar">
+    <span class="zh">
+      <strong>⚠️ 重要升级公告（v2.3.12）：</strong>
+      已彻底修复旧版 Windows 监控内存泄露、托盘显存占用与关机 <code>0xc0000142</code> 报错，旧版 Release 已下架，请所有用户立即更新！
+      <a href="https://github.com/LockedFlysher/NodeDeck/releases/latest">立即下载 v2.3.12</a>
+    </span>
+    <span class="en">
+      <strong>⚠️ Critical Update (v2.3.12):</strong>
+      Fixes the Windows SSH monitor memory leak, tray VRAM usage, and shutdown <code>0xc0000142</code> popups. Earlier buggy releases have been revoked — please upgrade now!
+      <a href="https://github.com/LockedFlysher/NodeDeck/releases/latest">Download v2.3.12</a>
+    </span>
+  </div>
+
+  <header>
+    <div class="container nav">
+      <div class="brand">
+        <img src="icon.png" alt="NodeDeck" />
+        <span>NodeDeck</span>
+      </div>
+      <div class="nav-links">
+        <a href="#gaming"><span class="zh">朋友联机开黑</span><span class="en">LAN Co-op Gaming</span></a>
+        <a href="#features"><span class="zh">核心特性</span><span class="en">Features</span></a>
+        <a href="#download"><span class="zh">全端下载</span><span class="en">Downloads</span></a>
+        <a href="https://github.com/LockedFlysher/NodeDeck">GitHub</a>
+        <button class="lang-btn" onclick="toggleLang()" id="langBtn">English</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill">
+        <span class="zh">v2.3.12 全五端正式发布 · P2P 私有组网 + 硬件远程桌面</span>
+        <span class="en">v2.3.12 All-5-Platform Release · P2P Private Mesh + Hardware Streaming</span>
+      </div>
+      <h1>
+        <span class="zh">把所有设备与好友电脑，连成一张<span class="grad">超低延迟私有局域网</span></span>
+        <span class="en">Unite your machines &amp; friends into one <span class="grad">ultra-low-latency private LAN</span></span>
+      </h1>
+      <p class="lead">
+        <span class="zh">
+          既是 <strong>Minecraft / 僵尸毁灭工程</strong> 等局域网游戏免服务器的开黑利器，也是支持 4K/120Hz 硬件串流、无感双向剪贴板、零 SSH 文件互传与全卡 GPU 监控的五端工作台。
+        </span>
+        <span class="en">
+          Play <strong>Minecraft, Project Zomboid, Terraria &amp; Palworld</strong> with friends over a zero-config P2P virtual LAN — and stream 4K/120Hz remote desktops with seamless clipboard sync and full GPU monitoring across all 5 platforms.
+        </span>
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/LockedFlysher/NodeDeck/releases/latest">
+          <span class="zh">下载最新版本 v2.3.12</span>
+          <span class="en">Download v2.3.12</span>
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/LockedFlysher/NodeDeck">
+          <span class="zh">查看 GitHub 源码</span>
+          <span class="en">View on GitHub</span>
+        </a>
+      </div>
+      <div class="platform-badges">
+        <span>macOS (Apple Silicon)</span>
+        <span>Windows x64 (0 MB VRAM 托盘)</span>
+        <span>Linux (Ubuntu / Debian)</span>
+        <span>iOS / iPadOS</span>
+        <span>Android</span>
+      </div>
+    </section>
+
+    <!-- Core Highlight: Friends LAN Co-op Gaming -->
+    <section id="gaming">
+      <div class="spotlight">
+        <div>
+          <span class="spotlight-tag">
+            <span class="zh">🎮 一大核心亮点 · 朋友异地局域网联机神器</span>
+            <span class="en">🎮 Headline Highlight · Zero-Server Co-op LAN Gaming</span>
+          </span>
+          <h2>
+            <span class="zh">MC、僵尸毁灭工程开黑，再也不用租服务器或折腾公网 IP</span>
+            <span class="en">Host Minecraft &amp; Project Zomboid directly from your PC — no VPS, no port forwarding</span>
+          </h2>
+          <p class="zh">
+            NodeDeck 内置纯 Rust 驱动的 <strong>EasyTier 全互联 P2P 虚拟局域网</strong>。你和朋友登录同一私有组网后，所有人的电脑会自动分配固定的虚拟局域网 IP（例如 <code>10.99.0.x</code>），跨运营商自动 UDP NAT 打洞直连，延迟几乎等同于在同一个宿舍连 Wi-Fi。
+          </p>
+          <p class="en">
+            NodeDeck embeds a pure-Rust <strong>EasyTier P2P virtual LAN</strong>. Once you and your friends sign in to the same private mesh, every PC receives a stable LAN IP (e.g., <code>10.99.0.x</code>) with automatic UDP NAT hole-punching — zero router port-forwarding, zero monthly server bills.
+          </p>
+          <div class="game-chips">
+            <span class="game-chip">⛏️ Minecraft (MC / 整合包)</span>
+            <span class="game-chip">🧟 僵尸毁灭工程 (Project Zomboid)</span>
+            <span class="game-chip">🌳 泰拉瑞亚 (Terraria)</span>
+            <span class="game-chip">🐾 幻兽帕鲁 (Palworld)</span>
+            <span class="game-chip">🌾 星露谷物语 (Stardew Valley)</span>
+            <span class="game-chip">🔥 饥荒 / 文明 / 群星 / 局域网联机</span>
+          </div>
+          <p class="zh" style="font-size:13.5px; color:#94a3b8; margin-bottom:0;">
+            💡 <strong>进阶玩法</strong>：朋友轻薄本或 iPad 带不动大型整合包？直接用 NodeDeck 的 <strong>4K/120Hz 硬件加速远程桌面</strong>，用你的高配台式机远程串流一起玩！
+          </p>
+          <p class="en" style="font-size:13.5px; color:#94a3b8; margin-bottom:0;">
+            💡 <strong>Bonus</strong>: Friend stuck on a thin laptop or iPad? Stream your desktop GPU over NodeDeck's built-in <strong>4K/120Hz hardware remote desktop</strong> with relative mouse lock!
+          </p>
+        </div>
+
+        <div class="steps-box">
+          <h3>
+            <span class="zh">三步开启好友异地局域网联机</span>
+            <span class="en">Play Together in 3 Steps</span>
+          </h3>
+          <div class="step-item">
+            <div class="step-num">1</div>
+            <div>
+              <span class="zh"><strong>加入同一私有组网</strong>：房主与好友安装 NodeDeck 并登录同组私有网络，几秒内自动完成 P2P UDP 打洞直连。</span>
+              <span class="en"><strong>Join the Same Mesh</strong>: Host and friends install NodeDeck and join your private mesh — P2P UDP tunnels form in seconds.</span>
+            </div>
+          </div>
+          <div class="step-item">
+            <div class="step-num">2</div>
+            <div>
+              <span class="zh"><strong>房主一键开房</strong>：在 Minecraft 点击「对局域网开放」，或在《僵尸毁灭工程》直接点击「主机（Host）」启动存档，无需公网 IP。</span>
+              <span class="en"><strong>Host Locally</strong>: Click "Open to LAN" in Minecraft or "Host" in Project Zomboid — no router config needed.</span>
+            </div>
+          </div>
+          <div class="step-item">
+            <div class="step-num">3</div>
+            <div>
+              <span class="zh"><strong>直填虚拟 IP 进服</strong>：好友在多人游戏中输入房主的 NodeDeck 虚拟 IP + 端口（如 <code>10.99.0.8:25565</code> 或 <code>16261</code>）即可丝滑开黑！</span>
+              <span class="en"><strong>Connect via Virtual IP</strong>: Friends join using the host's NodeDeck IP + port (e.g., <code>10.99.0.8:25565</code> or <code>16261</code>).</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features">
+      <h2 class="section-title">
+        <span class="zh">全栈原生能力矩阵</span>
+        <span class="en">Built for Speed, Reliability &amp; Zero Friction</span>
+      </h2>
+      <p class="section-sub">
+        <span class="zh">不依赖第三方远程桌面客户端，开箱即用，端到端加密。</span>
+        <span class="en">All-in-one client + headless host — end-to-end encrypted, zero third-party bloat.</span>
+      </p>
+      <div class="grid">
+        <div class="card">
+          <span class="icon">🖥️</span>
+          <h3><span class="zh">4K / 120Hz 硬件远程桌面</span><span class="en">4K / 120Hz Hardware Streaming</span></h3>
+          <p class="zh">内置客户端与无头被控端（VideoToolbox / D3D11VA / VAAPI / NVDEC），iPad 与手机支持延迟优先自动降画质防卡死与悬浮键盘直输。</p>
+          <p class="en">Built-in client &amp; headless host (VideoToolbox / D3D11VA / VAAPI / NVDEC) with latency-first adaptive quality and direct mobile keyboard input.</p>
+        </div>
+        <div class="card">
+          <span class="icon">📋</span>
+          <h3><span class="zh">五端无感双向剪贴板</span><span class="en">Seamless 5-Platform Clipboard</span></h3>
+          <p class="zh">无需手动点“发送/拉取”：通过加密 Mesh <code>TCP 48025</code> 毫秒级自动双向同步（自动回退 SSH），复制即粘贴，窗口失焦照样实时同步。</p>
+          <p class="en">Zero manual Push/Pull buttons: automatic sub-20ms bidirectional sync over encrypted Mesh TCP 48025 (with hardened SSH fallback).</p>
+        </div>
+        <div class="card">
+          <span class="icon">⚡</span>
+          <h3><span class="zh">Windows 托盘 0 MB 显存 &amp; 零泄露</span><span class="en">0 MB VRAM Windows Tray &amp; Leak-Free</span></h3>
+          <p class="zh">Windows 端静默驻留仅占 ~6 MB 内存与 0.0 MB 显存，绝不抢占游戏/AI 显存；全面支持 NVIDIA / AMD / Intel 64 位真实显存与实时 GPU 监控。</p>
+          <p class="en">Windows tray idling consumes ~6 MB RAM &amp; 0.0 MB GPU VRAM — never steals VRAM from games or AI. Live 64-bit VRAM &amp; WDDM GPU telemetry for NVIDIA, AMD, and Intel.</p>
+        </div>
+        <div class="card">
+          <span class="icon">📁</span>
+          <h3><span class="zh">零 SSH 跨端文件互传</span><span class="en">Zero-SSH Peer File Transfer</span></h3>
+          <p class="zh">手机、平板、Mac、Windows、Linux 之间直接走私有 P2P 高速互传大文件与游戏整合包，支持进度条、断点取消与重命名冲突策略。</p>
+          <p class="en">Direct high-speed file &amp; modpack transfer between macOS, Windows, Linux, iOS, and Android over your P2P mesh.</p>
+        </div>
+        <div class="card">
+          <span class="icon">🌙</span>
+          <h3><span class="zh">全端息屏唤醒 &amp; WoL 远程开机</span><span class="en">Display Wake &amp; 5-Platform WoL</span></h3>
+          <p class="zh">Windows / macOS / Linux 三端连接时自动唤醒熄屏并保持防休眠；五端支持一键发送 Wake-on-LAN 魔术包远程开机。</p>
+          <p class="en">Automatic display wake &amp; sleep prevention on Windows/macOS/Linux plus one-click Wake-on-LAN magic packets from all 5 platforms.</p>
+        </div>
+        <div class="card">
+          <span class="icon">🔄</span>
+          <h3><span class="zh">一键热更新 + 开发者运维套件</span><span class="en">One-Click Updater &amp; DevOps Suite</span></h3>
+          <p class="zh">五端内置 SHA-256 校验一键更新；同时保留完整的 SSH 终端、端口转发、VS Code Remote-SSH 与 Linux 多用户 <code>:99</code> 虚拟桌面隔离。</p>
+          <p class="en">SHA-256 verified in-app updates across all platforms, plus SSH terminal, port forwarding, VS Code workspaces, and Linux multi-user <code>:99</code> isolation.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download -->
+    <section id="download">
+      <h2 class="section-title">
+        <span class="zh">全五端下载（v2.3.12）</span>
+        <span class="en">Download for All 5 Platforms (v2.3.12)</span>
+      </h2>
+      <p class="section-sub">
+        <span class="zh">所有安装包均附带 <code>SHA256SUMS.txt</code> 校验，并支持应用内后续一键升级。</span>
+        <span class="en">All installers are verified with <code>SHA256SUMS.txt</code> and support in-app one-click updates.</span>
+      </p>
+      <div class="dl-grid">
+        <div class="dl-card">
+          <h4>macOS</h4>
+          <div class="meta">Apple Silicon · macOS 14+<br/>All-in-One .zip</div>
+          <a href="https://github.com/LockedFlysher/NodeDeck/releases/download/v2.3.12/NodeDeck-macos-arm64-v2.3.12.zip">Download .zip</a>
+        </div>
+        <div class="dl-card">
+          <h4>Windows</h4>
+          <div class="meta">Windows 10 / 11 x64<br/>0 MB VRAM 托盘 · .msi</div>
+          <a href="https://github.com/LockedFlysher/NodeDeck/releases/download/v2.3.12/NodeDeck-windows-x86_64-v2.3.12.msi">Download .msi</a>
+        </div>
+        <div class="dl-card">
+          <h4>Linux</h4>
+          <div class="meta">Ubuntu / Debian amd64<br/>All-in-One .deb</div>
+          <a href="https://github.com/LockedFlysher/NodeDeck/releases/download/v2.3.12/nodedeck_2.3.12_amd64.deb">Download .deb</a>
+        </div>
+        <div class="dl-card">
+          <h4>iOS / iPadOS</h4>
+          <div class="meta">iOS 17+ · 无 TUN 组网<br/>Sideload .ipa</div>
+          <a href="https://github.com/LockedFlysher/NodeDeck/releases/download/v2.3.12/NodeDeck-ios-arm64-v2.3.12.ipa">Download .ipa</a>
+        </div>
+        <div class="dl-card">
+          <h4>Android</h4>
+          <div class="meta">Android 9+ arm64<br/>Signed .apk</div>
+          <a href="https://github.com/LockedFlysher/NodeDeck/releases/download/v2.3.12/NodeDeck-android-arm64-v2.3.12.apk">Download .apk</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      NodeDeck · MIT + GPL-3.0 · <a href="https://github.com/LockedFlysher/NodeDeck">GitHub Repository</a> ·
+      <a href="https://github.com/LockedFlysher/NodeDeck/releases/latest">Latest Release (v2.3.12)</a>
+    </div>
+  </footer>
+
+  <script>
+    function toggleLang() {
+      const b = document.body;
+      const next = b.getAttribute('data-lang') === 'zh' ? 'en' : 'zh';
+      b.setAttribute('data-lang', next);
+      document.getElementById('langBtn').textContent = next === 'zh' ? 'English' : '简体中文';
+    }
+  </script>
+</body>
+</html>

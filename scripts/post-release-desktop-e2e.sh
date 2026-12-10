@@ -49,8 +49,8 @@ while [[ $# -gt 0 ]]; do
     --all)
       RUN_MACOS=1
       WIN_HOSTS+=("DA48")
-      LINUX_SPECS+=("5090:~/nodedeck-build/artifacts/nodedeck_2.3.11_amd64.deb")
-      RELEASE_TAG="${RELEASE_TAG:-v2.3.11}"
+      LINUX_SPECS+=("5090:~/nodedeck-build/artifacts/nodedeck_2.3.12_amd64.deb")
+      RELEASE_TAG="${RELEASE_TAG:-v2.3.12}"
       shift
       ;;
     -h|--help)

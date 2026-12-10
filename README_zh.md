@@ -6,144 +6,92 @@
 
 <p align="center">
   <a href="README.md"><strong>English</strong></a> ·
+  <a href="https://lockedflysher.github.io/NodeDeck/"><strong>项目主页 (Pages)</strong></a> ·
+  <a href="#朋友联机开黑神器">朋友联机开黑</a> ·
   <a href="#核心特性">核心特性</a> ·
-  <a href="#技术架构与安全透明">技术架构与安全透明</a> ·
-  <a href="#安装方式">安装方式</a> ·
-  <a href="#从源码构建">源码构建</a>
+  <a href="#安装与升级">安装与升级</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B-1f6f78?style=flat-square" alt="macOS 14+" />
-  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian-2b5876?style=flat-square" alt="Linux" />
-  <img src="https://img.shields.io/badge/零云端-纯本地架构-2d6a4f?style=flat-square" alt="Zero Cloud" />
+  <img src="https://img.shields.io/badge/Version-v2.3.12-0ea5e9?style=flat-square" alt="v2.3.12" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
+  <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20直连-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
-**NodeDeck** 是一款面向 GPU 工作站、实验室服务器、组网节点与 HPC 集群的**零云端、纯本地**跨平台运维与远程桌面工作台，原生支持 **macOS（SwiftUI + VideoToolbox）** 与 **Linux（GTK3 + FFmpeg VAAPI/CUDA + SDL2）**。
+> [!IMPORTANT]
+> **强烈建议所有用户立即升级至 `v2.3.12`！**
+> 旧版本（`v2.3.11` 及更早版本）存在 Windows SSH 监控残留 `powershell.exe` 进程导致内存/显存提交耗尽，以及关机时 `easytier` 弹出 `0xc0000142` 错误的严重缺陷。为避免更多设备受到影响，**已撤销此前的有缺陷 Release**。`v2.3.12` 已彻底根治内存泄露、将 Windows 托盘显存占用降至 **0.0 MB**（内存仅 ~6 MB），并带来全五端无感双向剪贴板与 Windows AMD/Intel/NVIDIA 64 位真实显存监控。
 
-它将 OpenSSH 设备管理、实时 CPU/GPU/Slurm/进程监控、内置硬件加速远程桌面（Moonlight/Sunshine 协议）、SSH 端口转发、VS Code Remote-SSH 工作区与访达目录挂载整合在同一轻量桌面端中——**无云端中转、免账号登录、零遥测上报**。
+**NodeDeck** 是一款原生覆盖 **macOS / Windows / Linux / iOS & iPadOS / Android** 全五端的私有 P2P 组网、硬件加速远程桌面与跨端设备工作台。
+
+它既能让**朋友之间免云服务器、免公网 IP 直接组建低延迟虚拟局域网开黑联机（MC、僵尸毁灭工程等）**，又能以 4K/120Hz 低延迟串流你的主力电脑、实验室 GPU 工作站与服务器，配合无感剪贴板同步、零 SSH 文件互传、息屏唤醒与远程 WoL 开机，一套软件全部搞定。
+
+---
+
+## 🎮 朋友联机开黑神器（一大核心亮点）
+
+厌倦了为玩联机游戏每月租昂贵的云服务器、折腾公网 IP、配置路由器端口转发，或是忍受公共联机平台的高延迟与限速？
+
+NodeDeck 内置纯 Rust 驱动的 **EasyTier 全互联 P2P 虚拟局域网**：
+- **免云服务器 · 免公网 IP · 免端口映射**：你和朋友各自安装 NodeDeck 并登录同一私有组网后，每台电脑自动获得固定的虚拟局域网 IP（如 `10.99.0.x`），跨网自动完成 **UDP NAT 打洞 P2P 直连**，延迟几乎等同局域网。
+- **天然适配所有局域网 / 自建服联机游戏**：
+  - **Minecraft（我的世界 / 大型整合包）**：房主单人存档直接点「对局域网开放」或本机开服，好友输入 `10.99.0.x:端口` 即可直连满速开黑。
+  - **僵尸毁灭工程（Project Zomboid）**：房主游戏内直接点「主机（Host）」开房，朋友填房主虚拟 IP + `16261` 端口即刻进服，模组自动同步不卡顿。
+  - **泰拉瑞亚（Terraria）、幻兽帕鲁（Palworld）、星露谷物语（Stardew Valley）、饥荒联机版、文明 / 群星 / 红警** 等任何支持局域网或 IP 直连的游戏开箱即用。
+- **低配电脑 / iPad 也能一起玩 3A 与大型整合包**：如果朋友手头只有轻薄本或平板，直接通过 NodeDeck 内置的 **4K/120Hz 硬件加速远程桌面**（支持相对鼠标锁定）远控你的高配主机就能流畅同玩！
 
 ---
 
 ## 核心特性
 
-- **极简标签页布局 + 免重启中英文切换（`简体中文 / English`）**
-  - 详情页清晰拆分为 **概览**、**远程与网络**、**工作区** 三个标签页并带实时计数徽章，首屏直达核心监控，告别重复按钮与冗余堆砌。
-  - macOS 与 Linux 双端均支持一键实时切换 **跟随系统 / 简体中文 / English**，无需重启应用。
-- **全栈内置主控端 + 无头被控端（无需额外安装 Moonlight 或 Sunshine）**
-  - **内置主控端（Client）**：内置开源 `moonlight-common-c` 协议栈（`RTSP + ENet + FEC`），macOS 调用原生 **VideoToolbox** 硬解 HEVC/H.264，Linux 自动探测 **FFmpeg VAAPI（Intel/AMD）→ CUDA/NVDEC（NVIDIA）** 硬件解码并直出 NV12 纹理。
-  - **内置无头被控端（`nodedeck-host`）**：直接从开源 `third_party/sunshine` 源码以 `-DSUNSHINE_ENABLE_TRAY=OFF` 编译内置（**零 Qt6、零多余托盘/DMG 臃肿包**）。macOS（`NodeDeckHost.app`，`LSUIElement=true` 静默后台）与 Linux（`/opt/nodedeck/host` + `systemd --user`）均支持在应用内一键启停本机被控端。
-  - 原生低延迟键盘引擎（完整 Win32 VK + 扩展键 + 过滤重复按键 + 失焦全键抬起防卡键）、**相对鼠标锁定模式**（`⌃⌥⇧M` / `Ctrl+Alt+Shift+M`，适配 3D/CAD/游戏）、**自动双向 SSH 剪贴板同步**（自动识别 X11 `:99`/`:0` 与 Wayland）、**隐私屏**，以及实时 RTT / 码率 / 传输路径 HUD。
-- **SSH 免 PIN 证书配对 & Linux 多用户隔离配置**
-  - 在本机生成 RSA-2048 证书，通过你已认证的 SSH 通道直接注入远端 `host_state.json`，完全跳过浏览器输入 PIN 码。
-  - 内置 Linux 多用户宿主机隔离配置管理（独立虚拟 Xorg `:99`、独立 `CUDA_VISIBLE_DEVICES`、静音虚拟音频汇 `sunshine_virtual_sink`、多用户错开端口池），启动时通过 SHA-256 自动检测差异并同步远端服务。
-- **完整 SSH 设备管理 & ControlMaster 高速实时监控**
-  - 支持图形化新增、编辑、置顶、筛选与删除 `~/.ssh/config` 主机配置（完整保留注释、`Include` 文件与自定义字段）。
-  - 采用隔离的 SSH `ControlMaster` 短连接复用（`/tmp/ndmux-<uid>/%C`，60 秒空闲自动退出），高速采集 CPU、内存、磁盘、NVIDIA/AMD 显卡、Slurm（`sinfo`）集群状态及**带完整启动参数的高负载进程列表**。
-- **SSH 端口转发（`-L` / `-R` / `-D`）、VS Code 与目录挂载**
-  - 一键管理本地/远程/SOCKS5 端口转发（Jupyter、TensorBoard、WebUI、API），支持自启与浏览器直达。
-  - 自动发现 VS Code Remote-SSH 工作区，并支持 macOS 原生 **SMB3 + `rclone nfsmount`** 挂载远端目录到访达。
+- **全五端原生覆盖（macOS · Windows · Linux · iOS/iPadOS · Android）**
+  - **macOS**：SwiftUI + 原生 VideoToolbox 硬解 + 内置无头被控端 `nodedeck-host`。
+  - **Windows**：原生 Rust + D3D11/SDL2 串流 + **0 MB 显存 / 6 MB 内存** 轻量托盘驻留（窗口关闭到托盘立即销毁 WebView2，绝不抢占游戏/AI 显存）。
+  - **Linux**：原生 Rust + FFmpeg VAAPI/NVDEC + SDL2 + 多用户 `:99` 独立虚拟桌面隔离。
+  - **iOS / iPadOS & Android**：内置无 TUN 组网、延迟优先自动降画质防卡死、键盘弹出画面自动居中直输。
+- **五端真正无感双向剪贴板同步**
+  - 彻底告别手动“发送/拉取”按钮：优先通过加密 Mesh 通道（`TCP 48025` `/peer/v1/clipboard`）实现 **<20ms 毫秒级无感双向同步**（`?since=<hash>` 零带宽校验，自动回退加固 SSH），窗口失焦同样实时同步。
+- **全显卡 64 位真实显存与实时 GPU 监控**
+  - Linux 与 Windows 现均支持 **NVIDIA（`nvidia-smi`）+ AMD / Intel（64 位注册表 `qwMemorySize` + 原生 WDDM 实时性能计数器）**，彻底消除旧版 Windows 4095 MB 溢出与虚拟显示器误报。
+- **零 SSH 跨端文件互传**
+  - 五端间直接通过 P2P Mesh 通道高速传输大文件与游戏整合包，支持进度条、冲突重命名/跳过/覆盖与一键取消。
+- **全三端息屏唤醒 & 五端 WoL 远程开机**
+  - 连接时自动唤醒 Windows / macOS / Linux 熄屏并在串流期间阻止系统休眠；支持五端一键发送 Wake-on-LAN 魔术包唤醒局域网离线主机。
+- **一键自动更新 & 开发者运维套件**
+  - 内置 GitHub Release SHA-256 校验一键更新；同时提供 SSH 终端、`-L/-R/-D` 端口转发、VS Code Remote-SSH 工作区发现与 macOS 访达目录挂载。
 
 ---
 
-## 技术架构与安全透明
+## 安装与升级
 
-应用内置 **「技术原理与安全透明」** 交互面板（点击侧边栏盾牌图标或 Linux 标题栏按钮即可打开），让每一处本地配置路径与底层安全边界清晰可见、随时可审：
+前往 [GitHub Releases 最新版（v2.3.12）](https://github.com/LockedFlysher/NodeDeck/releases/latest) 下载对应平台安装包（均附 `SHA256SUMS.txt` 校验）：
 
-```text
-┌─────────────────────────────┐         局域网直连 / WireGuard / SSH         ┌─────────────────────────────┐
-│        本机 NodeDeck        │ ◄══════════════════════════════════════════► │    你的 Linux / Mac 主机    │
-│ • VideoToolbox / VAAPI/CUDA │          SSH · TLS · AES-GCM · Opus          │ • OpenSSH (ControlMaster)   │
-│ • 本机 RSA-2048 证书        │            （零云端 · 零遥测）               │ • nodedeck-host (Sunshine)  │
-│ • ~/.ssh/config 托管        │                                              │ • 多用户 :99 独立虚拟屏隔离 │
-└─────────────────────────────┘                                              └─────────────────────────────┘
-```
-
-- **零云端、无账号**：主机列表（`~/.ssh/config`）、客户端证书（macOS 位于 `~/Library/Application Support/NodeDeck`，Linux 位于 `~/.config/nodedeck`）与全部设置均严格保存在本机。
-- **绝不保存明文密码**：后台监控统一使用 `BatchMode=yes` 与你的 SSH 公钥认证；免 PIN 配对时输入的可选密码仅用于当次 SSH 校验，绝不落盘或外发。
-- **默认隐私保护**：不包含任何统计埋点、遥测或云端中转；双向剪贴板同步仅经由你本机的 SSH 通道传输，可在串流控制栏随时开关。
-
----
-
-## 安装方式
-
-两个平台的发布包均为 **All-in-One 一体包**，同时内置 Moonlight 主控端与源码编译的无头 Sunshine 被控端（`nodedeck-host`）——无需单独安装 Moonlight 或 Sunshine。
-
-### macOS（14.0+，Apple Silicon）
-
-1. 前往 [GitHub Releases](../../releases/latest) 下载 `NodeDeck-macos-arm64.zip`。
-2. 解压后将 `NodeDeck.app` 拖入 `/Applications`。
-3. 发布包采用本地自签名（未经 Apple 公证），首次打开若提示拦截，可右键点击 **打开** 或执行：
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"
-```
-
-> 如需让其他设备远程连接本台 Mac，在 NodeDeck 中首次开启 **本机被控端** 时，请在系统设置 -> 隐私与安全性中为 **NodeDeck Host** 授予 **录屏与系统录音** 与 **辅助功能** 权限。
-
-### Linux（Ubuntu 22.04 / 24.04 & Debian x86_64）
-
-前往 [GitHub Releases](../../releases/latest) 下载 `nodedeck_2.0.0_amd64.deb`，使用 `apt` 安装（自动补齐 GTK3、SDL2、FFmpeg、Opus 及 `nodedeck-host` 运行依赖）：
-
-```bash
-sudo apt install ./nodedeck_2.0.0_amd64.deb
-nodedeck
-```
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v2.3.12.zip` | 解压拖入 `/Applications`，首次打开若拦截可执行 `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v2.3.12.msi` | 双击一键安装，含零显存托盘主程序 + 守护进程 + 被控端 |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_2.3.12_amd64.deb` | `sudo apt install ./nodedeck_2.3.12_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v2.3.12.ipa` | AltStore / SideStore / TrollStore 侧载安装 |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v2.3.12.apk` | 直接安装即可 |
 
 ---
 
 ## 从源码构建
-
-请携带子模块拉取仓库，以包含开源 `third_party/sunshine` 被控端源码：
 
 ```bash
 git clone --recursive https://github.com/LockedFlysher/NodeDeck.git
 cd NodeDeck
 ```
 
-### macOS
-
-需安装 Xcode / Swift 6 工具链与 Homebrew 依赖（`openssl@3`、`opus`、`cmake`、`ninja`、`pkgconf`、`boost`、`miniupnpc`）：
-
-```bash
-brew install openssl@3 opus cmake ninja pkgconf boost miniupnpc
-# 1. 从 third_party/sunshine 源码编译零 Qt 无头被控端
-./scripts/build-host-macos.sh
-# 2. 运行单测并打包 All-in-One NodeDeck.app（自动内置 NodeDeckHost.app）
-swift test
-UNIVERSAL=0 INSTALL=1 ./scripts/build-app.sh release
-open "/Applications/NodeDeck.app"
-```
-
-> `Package.swift` 会自动探测 `HOMEBREW_PREFIX`、`/opt/homebrew` 与 `/usr/local` 下的 OpenSSL 3 和 Opus（也可通过 `NODEDECK_OPENSSL_PREFIX` / `NODEDECK_OPUS_PREFIX` 自定义）。
-
-### Linux
-
-```bash
-# 1. 从 third_party/sunshine 源码编译零 Qt 无头被控端（输出至 .build/host-linux）
-./linux/build-host-linux.sh
-
-# 2. 打包生成 All-in-One 标准 .deb 安装包（主控端 + 内置 nodedeck-host）至 artifacts/
-BUNDLE_HOST=1 ./linux/build-deb.sh
-```
-
----
-
-## SSH 配置示例
-
-NodeDeck 直接兼容并管理标准 `~/.ssh/config`：
-
-```sshconfig
-Host gpu-workstation
-  HostName 203.0.113.10
-  Port 22
-  User ubuntu
-  IdentityFile ~/.ssh/id_ed25519
-```
+- **macOS**：`swift test && INSTALL=1 zsh scripts/build-app.sh release`
+- **Windows / Linux (Rust)**：`cargo test --manifest-path crates/nodedeck-win/Cargo.toml` / `BUNDLE_HOST=1 ./linux/build-deb.sh`
+- **Android**：`cd android && ./gradlew testDebugUnitTest assembleRelease`
+- **iOS**：`xcodebuild -project ios/NodeDeckiOS.xcodeproj -scheme NodeDeck -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`
 
 ---
 
 ## 开源协议与第三方声明
 
-- NodeDeck 一方 Swift / Python 代码采用 **MIT 协议**（详见 [LICENSE](LICENSE)）。
-- 内置串流协议层 `moonlight-common-c`（**GPL-3.0**）与源码编译内置的无头宿主机服务 `Sunshine`（`third_party/sunshine` → `nodedeck-host`，**GPL-3.0**）的完整组件清单与分发说明详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+- NodeDeck 一方 Swift / Rust / Kotlin 代码采用 **MIT 协议**（详见 [LICENSE](LICENSE)）。
+- 内置串流协议层 `moonlight-common-c`（**GPL-3.0**）与源码编译内置的无头宿主机服务 `Sunshine`（`third_party/sunshine` → `nodedeck-host`，**GPL-3.0**）详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
