@@ -374,6 +374,7 @@ pub struct AppState {
     pub last_stream_notice: Mutex<Option<StreamExitNotice>>,
     pub pending_window_show: AtomicBool,
     pub pending_app_quit: AtomicBool,
+    pub shutting_down: AtomicBool,
     pub on_window_show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub on_app_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub peer_server: Mutex<Option<crate::peer_fs::PeerFileServerHandle>>,
@@ -446,6 +447,7 @@ impl AppState {
             last_stream_notice: Mutex::new(None),
             pending_window_show: AtomicBool::new(false),
             pending_app_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             on_window_show: Mutex::new(None),
             on_app_quit: Mutex::new(None),
             peer_server: Mutex::new(None),
@@ -794,6 +796,9 @@ impl AppState {
     }
 
     pub fn refresh_mesh_peers(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
         let paths = default_platform_paths();
         let cli = resolve_sibling_exe(if cfg!(target_os = "windows") { "easytier-cli.exe" } else { "easytier-cli" })
             .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
@@ -801,6 +806,14 @@ impl AppState {
             let peers = fetch_live_peer_transports(&cli_path);
             *self.mesh_peers.lock().unwrap() = peers;
         }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
     }
 
     // ---- Account & Control Plane ----
@@ -1767,6 +1780,9 @@ $out = @{{
     }
 
     pub async fn probe_all_hosts(self: &Arc<Self>) {
+        if self.is_shutting_down() {
+            return;
+        }
         if self
             .probing_all
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2275,16 +2291,54 @@ $out = @{{
             );
         };
 
-        // Background task: sync clipboard <-> remote SSH while stream runs, update route file, surface forced-disconnect reason, and restore privacy screen on exit
+        // Background task: seamless Zero-SSH + SSH-fallback bidirectional clipboard sync while stream runs,
+        // update route file, surface forced-disconnect reason, and restore privacy screen on exit.
         let state_arc = Arc::clone(self);
         let host_clone = host.clone();
         let addr_clone = addr.clone();
         let exit_file_clone = exit_file.clone();
         tokio::spawn(async move {
-            let mut last_local_clip = ssh_ops::get_windows_clipboard_text().unwrap_or_default();
-            let mut last_remote_clip = String::new();
+            let mut last_local_seq = ssh_ops::clipboard_sequence_number();
+            let initial_local = tokio::task::spawn_blocking(ssh_ops::get_windows_clipboard_text)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let mut last_synced_hash = String::new();
+            let mut last_remote_hash = String::new();
             let mut initialized_remote = false;
+            let mut peer_unavailable_until = std::time::Instant::now();
             let mut exit_status: Option<std::process::ExitStatus> = None;
+            let mut tick: u64 = 0;
+
+            // If user already had text on local clipboard when starting stream, push it once on start
+            let initial_peer_tok = state_arc.current_peer_auth_token();
+            let has_ssh = !ssh_target.user.is_empty();
+            if host_clone.clipboard_sync
+                && !initial_local.is_empty()
+                && initial_local.len() <= crate::peer_fs::MAX_CLIPBOARD_BYTES
+                && (!initial_peer_tok.is_empty() || has_ssh)
+            {
+                let h = crate::peer_fs::clipboard_hash(&initial_local);
+                let mut pushed = false;
+                if !initial_peer_tok.is_empty() {
+                    if let Ok(rh) = crate::peer_fs::peer_set_clipboard(&addr_clone, &initial_peer_tok, &initial_local).await {
+                        last_synced_hash = h.clone();
+                        last_remote_hash = if rh.is_empty() { h.clone() } else { rh };
+                        initialized_remote = true;
+                        pushed = true;
+                    } else {
+                        peer_unavailable_until = std::time::Instant::now() + Duration::from_secs(30);
+                    }
+                }
+                if !pushed && has_ssh {
+                    if ssh_ops::push_remote_clipboard(&ssh_target, &initial_local).await.is_ok() {
+                        last_synced_hash = h.clone();
+                        last_remote_hash = h;
+                        initialized_remote = true;
+                    }
+                }
+            }
 
             loop {
                 match child.try_wait() {
@@ -2295,45 +2349,153 @@ $out = @{{
                     Err(_) => break,
                     Ok(None) => {}
                 }
-                // Update live route file for floating HUD
-                let peers = state_arc.mesh_peers.lock().unwrap().clone();
-                if let Some(p) = match_peer_transport(
-                    &peers,
-                    &host_clone.virtual_ip,
-                    Some(host_clone.alias.as_str()),
-                ) {
-                    let badge = if addr_clone != host_clone.virtual_ip {
-                        "LAN".to_string()
-                    } else {
-                        p.short_badge()
-                    };
-                    let _ = fs::write(&route_file, badge);
+
+                // Update live route file for floating HUD every ~1.8s
+                if tick % 4 == 0 {
+                    let peers = state_arc.mesh_peers.lock().unwrap().clone();
+                    if let Some(p) = match_peer_transport(
+                        &peers,
+                        &host_clone.virtual_ip,
+                        Some(host_clone.alias.as_str()),
+                    ) {
+                        let badge = if addr_clone != host_clone.virtual_ip {
+                            "LAN".to_string()
+                        } else {
+                            p.short_badge()
+                        };
+                        let _ = fs::write(&route_file, badge);
+                    }
                 }
 
-                // Bidirectional clipboard sync
-                if host_clone.clipboard_sync && !ssh_target.user.is_empty() {
-                    if let Some(cur_local) = ssh_ops::get_windows_clipboard_text() {
-                        if !cur_local.is_empty() && cur_local != last_local_clip && cur_local.len() <= 65536 {
-                            if ssh_ops::push_remote_clipboard(&ssh_target, &cur_local).await.is_ok() {
-                                last_local_clip = cur_local.clone();
-                                last_remote_clip = cur_local;
+                // Seamless bidirectional clipboard sync (Zero-SSH Peer Agent primary, SSH automatic fallback)
+                let sync_enabled = state_arc
+                    .hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|h| h.id == host_clone.id)
+                    .map(|h| h.clipboard_sync)
+                    .unwrap_or(host_clone.clipboard_sync);
+                let peer_tok = state_arc.current_peer_auth_token();
+                let try_peer = !peer_tok.is_empty() && std::time::Instant::now() >= peer_unavailable_until;
+
+                if sync_enabled && (try_peer || has_ssh) {
+                    // 1. Local -> Remote push (instant sequence-number check on Windows, fast poll on Linux)
+                    let cur_seq = ssh_ops::clipboard_sequence_number();
+                    let should_read_local = match (cur_seq, last_local_seq) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => true,
+                    };
+                    let mut pushed_this_tick = false;
+                    if should_read_local {
+                        last_local_seq = cur_seq;
+                        if let Ok(Some(cur_local)) = tokio::task::spawn_blocking(ssh_ops::get_windows_clipboard_text).await {
+                            if !cur_local.is_empty() && cur_local.len() <= crate::peer_fs::MAX_CLIPBOARD_BYTES {
+                                let h = crate::peer_fs::clipboard_hash(&cur_local);
+                                if h != last_synced_hash {
+                                    let mut ok = false;
+                                    if try_peer {
+                                        match crate::peer_fs::peer_set_clipboard(&addr_clone, &peer_tok, &cur_local).await {
+                                            Ok(rh) => {
+                                                last_synced_hash = h.clone();
+                                                last_remote_hash = if rh.is_empty() { h.clone() } else { rh };
+                                                initialized_remote = true;
+                                                ok = true;
+                                            }
+                                            Err(_) => {
+                                                peer_unavailable_until = std::time::Instant::now() + Duration::from_secs(30);
+                                            }
+                                        }
+                                    }
+                                    if !ok && has_ssh {
+                                        if ssh_ops::push_remote_clipboard(&ssh_target, &cur_local).await.is_ok() {
+                                            last_synced_hash = h.clone();
+                                            last_remote_hash = h;
+                                            initialized_remote = true;
+                                            ok = true;
+                                        }
+                                    }
+                                    pushed_this_tick = ok;
+                                }
                             }
                         }
                     }
-                    if let Ok(cur_remote) = ssh_ops::pull_remote_clipboard(&ssh_target).await {
-                        if !cur_remote.is_empty() && cur_remote.len() <= 65536 {
-                            if !initialized_remote {
-                                initialized_remote = true;
-                                last_remote_clip = cur_remote;
-                            } else if cur_remote != last_remote_clip && cur_remote != last_local_clip {
-                                ssh_ops::set_windows_clipboard_text(&cur_remote);
-                                last_local_clip = cur_remote.clone();
-                                last_remote_clip = cur_remote;
+
+                    // 2. Remote -> Local pull (every ~450ms over Zero-SSH Peer Agent, ~1.8s over SSH fallback)
+                    if !pushed_this_tick {
+                        let try_peer_now = !peer_tok.is_empty() && std::time::Instant::now() >= peer_unavailable_until;
+                        if try_peer_now {
+                            let since = if initialized_remote && !last_remote_hash.is_empty() {
+                                Some(last_remote_hash.as_str())
+                            } else {
+                                None
+                            };
+                            match crate::peer_fs::peer_get_clipboard(&addr_clone, &peer_tok, since).await {
+                                Ok(snap) => {
+                                    if snap.empty {
+                                        initialized_remote = true;
+                                        last_remote_hash.clear();
+                                    } else if !initialized_remote {
+                                        initialized_remote = true;
+                                        last_remote_hash = snap.hash;
+                                    } else if snap.changed {
+                                        if let Some(remote_text) = snap.text.filter(|t| !t.is_empty() && t.len() <= crate::peer_fs::MAX_CLIPBOARD_BYTES) {
+                                            let h = if snap.hash.is_empty() {
+                                                crate::peer_fs::clipboard_hash(&remote_text)
+                                            } else {
+                                                snap.hash
+                                            };
+                                            if h != last_remote_hash && h != last_synced_hash {
+                                                let text_for_write = remote_text.clone();
+                                                if tokio::task::spawn_blocking(move || ssh_ops::set_local_clipboard_text_checked(&text_for_write))
+                                                    .await
+                                                    .unwrap_or(false)
+                                                {
+                                                    last_local_seq = ssh_ops::clipboard_sequence_number();
+                                                    last_synced_hash = h.clone();
+                                                    last_remote_hash = h;
+                                                }
+                                            } else {
+                                                last_remote_hash = h;
+                                            }
+                                        }
+                                    } else if !snap.hash.is_empty() {
+                                        last_remote_hash = snap.hash;
+                                    }
+                                }
+                                Err(_) => {
+                                    peer_unavailable_until = std::time::Instant::now() + Duration::from_secs(30);
+                                }
+                            }
+                        } else if has_ssh && tick % 4 == 0 {
+                            if let Ok(cur_remote) = ssh_ops::pull_remote_clipboard(&ssh_target).await {
+                                if cur_remote.is_empty() {
+                                    initialized_remote = true;
+                                    last_remote_hash.clear();
+                                } else if cur_remote.len() <= crate::peer_fs::MAX_CLIPBOARD_BYTES {
+                                    let h = crate::peer_fs::clipboard_hash(&cur_remote);
+                                    if !initialized_remote {
+                                        initialized_remote = true;
+                                        last_remote_hash = h;
+                                    } else if h != last_remote_hash && h != last_synced_hash {
+                                        let text_for_write = cur_remote.clone();
+                                        if tokio::task::spawn_blocking(move || ssh_ops::set_local_clipboard_text_checked(&text_for_write))
+                                            .await
+                                            .unwrap_or(false)
+                                        {
+                                            last_local_seq = ssh_ops::clipboard_sequence_number();
+                                            last_synced_hash = h.clone();
+                                            last_remote_hash = h;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+
+                tick = tick.wrapping_add(1);
+                tokio::time::sleep(Duration::from_millis(450)).await;
             }
 
             if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
@@ -2465,6 +2627,7 @@ $out = @{{
     }
 
     pub fn shutdown_all(&self) {
+        self.mark_shutting_down();
         self.forwards_sup.stop_all();
         self.stop_mesh_daemon();
     }

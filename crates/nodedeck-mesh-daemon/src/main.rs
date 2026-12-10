@@ -18,8 +18,66 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Notify;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn shutdown_notify() -> &'static Notify {
+    SHUTDOWN_NOTIFY.get_or_init(Notify::new)
+}
+
+fn is_shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+#[allow(dead_code)]
+fn trigger_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    shutdown_notify().notify_waiters();
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_shutdown_guards() {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    extern "system" {
+        fn SetErrorMode(uMode: u32) -> u32;
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+        // CTRL_C(0), CTRL_BREAK(1), CTRL_CLOSE(2), CTRL_LOGOFF(5), CTRL_SHUTDOWN(6)
+        match ctrl_type {
+            0 | 1 | 2 | 5 | 6 => {
+                trigger_shutdown();
+                1
+            }
+            _ => 0,
+        }
+    }
+    unsafe {
+        // Inherited by child easytier-core.exe / easytier-cli.exe so OS shutdown NEVER pops up 0xc0000142 dialogs.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_shutdown_exit_code(status: &std::process::ExitStatus) -> bool {
+    // 0xC0000142 (STATUS_DLL_INIT_FAILED during desktop shutdown), 0x40010004 (DBG_TERMINATE_PROCESS),
+    // 0xC000013A (STATUS_CONTROL_C_EXIT), 0xC000004B (STATUS_THREAD_IS_TERMINATING)
+    matches!(
+        status.code().map(|c| c as u32),
+        Some(0xC000_0142 | 0x4001_0004 | 0xC000_013A | 0xC000_004B)
+    )
+}
 
 #[derive(Parser)]
 #[command(name = "nodedeck-mesh", version, about = "NodeDeck Pure-Rust Mesh Agent & CLI")]
@@ -369,17 +427,29 @@ async fn main() -> Result<()> {
         }
 
         Commands::Daemon => {
+            #[cfg(target_os = "windows")]
+            install_windows_shutdown_guards();
+
             let et_bin = resolve_first_executable(&paths.easytier_core_candidates)
                 .context("easytier-core binary not found")?;
             let toml_path = runtime_toml_file(&state_dir);
 
             loop {
+                if is_shutdown_requested() {
+                    return Ok(());
+                }
                 let Some(mut sess) = load_session(&state_dir) else {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = shutdown_notify().notified() => return Ok(()),
+                    }
                     continue;
                 };
                 if sess.token.is_empty() {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = shutdown_notify().notified() => return Ok(()),
+                    }
                     continue;
                 }
 
@@ -449,9 +519,33 @@ async fn main() -> Result<()> {
                 loop {
                     tokio::select! {
                         status = child.wait() => {
+                            if is_shutdown_requested() {
+                                return Ok(());
+                            }
+                            #[cfg(target_os = "windows")]
+                            if let Ok(ref st) = status {
+                                if is_windows_shutdown_exit_code(st) {
+                                    eprintln!("[nodedeck-mesh-daemon] easytier-core exited with OS shutdown code ({st:?}); waiting cleanly");
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+                                        _ = shutdown_notify().notified() => return Ok(()),
+                                    }
+                                    if is_shutdown_requested() {
+                                        return Ok(());
+                                    }
+                                    break;
+                                }
+                            }
                             eprintln!("[nodedeck-mesh-daemon] easytier-core exited ({status:?}), restarting in 2s");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                _ = shutdown_notify().notified() => return Ok(()),
+                            }
                             break;
+                        }
+                        _ = shutdown_notify().notified() => {
+                            let _ = child.kill().await;
+                            return Ok(());
                         }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
                             hb_ticks += 1;

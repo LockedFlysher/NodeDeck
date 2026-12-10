@@ -777,6 +777,9 @@ struct ActiveStreamTarget: Identifiable, Sendable {
     let privateKeyName: String?
     let privateKeyPassphrase: String?
     let preferredDisplay: String?
+    let peerClipboardHost: String?
+    let peerClipboardPort: Int
+    let peerClipboardToken: String
 }
 
 // MARK: - Formatting Helpers

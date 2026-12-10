@@ -110,6 +110,7 @@ public final class FileTransferCancellationToken: @unchecked Sendable {
 
 public enum PeerFileAgentProtocol {
     public static let defaultPort: Int = 48025
+    public static let maxClipboardBytes: Int = 256 * 1024
 
     /// Deterministic auth token shared across all same-account desktop devices on the EasyTier Mesh.
     public static func deriveAuthToken(networkName: String, networkSecret: String) -> String {
@@ -118,6 +119,13 @@ public enum PeerFileAgentProtocol {
         guard !name.isEmpty, !secret.isEmpty else { return "" }
         let material = "nodedeck-peer-fs-v1:\(name):\(secret)"
         let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Canonical SHA-256 hex digest of UTF-8 clipboard text (empty string -> "").
+    public static func clipboardHash(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -180,7 +188,23 @@ public struct PeerFileAgentPing: Decodable, Sendable {
     public let home: String?
 }
 
-/// Authenticated Zero-SSH Peer File Server (TCP 48025) running inside NodeDeck on macOS.
+public struct PeerClipboardResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let changed: Bool
+    public let text: String?
+    public let hash: String
+    public let empty: Bool
+
+    public init(ok: Bool, changed: Bool, text: String?, hash: String, empty: Bool) {
+        self.ok = ok
+        self.changed = changed
+        self.text = text
+        self.hash = hash
+        self.empty = empty
+    }
+}
+
+/// Authenticated Zero-SSH Peer File & Clipboard Server (TCP 48025) running inside NodeDeck on macOS.
 public final class PeerFileTransferServer: @unchecked Sendable {
     public static let shared = PeerFileTransferServer()
 
@@ -189,19 +213,40 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         var listenFd: Int32 = -1
         var port: Int = PeerFileAgentProtocol.defaultPort
         var running: Bool = false
+        var clipboardReader: (@Sendable () -> String?)? = nil
+        var clipboardWriter: (@Sendable (String) -> Bool)? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let acceptQueue = DispatchQueue(label: "com.nodedeck.peerfs.accept", qos: .utility)
 
-    private init() {}
+    public init() {}
 
     public var currentAuthToken: String {
         lock.withLock { $0.authToken }
     }
 
+    public var boundPort: Int {
+        lock.withLock { $0.port }
+    }
+
+    /// Optional hooks allowing the macOS GUI app (AppKit) or unit tests to override OS clipboard access.
+    public func setClipboardHandlers(
+        reader: (@Sendable () -> String?)?,
+        writer: (@Sendable (String) -> Bool)?
+    ) {
+        lock.withLock { st in
+            st.clipboardReader = reader
+            st.clipboardWriter = writer
+        }
+    }
+
     public func configure(networkName: String, networkSecret: String, port: Int = PeerFileAgentProtocol.defaultPort) {
         let token = PeerFileAgentProtocol.deriveAuthToken(networkName: networkName, networkSecret: networkSecret)
+        configure(authToken: token, port: port)
+    }
+
+    public func configure(authToken token: String, port: Int = PeerFileAgentProtocol.defaultPort) {
         let shouldStart: Bool = lock.withLock { st in
             st.authToken = token
             st.port = port
@@ -211,6 +256,55 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             startListening(port: port)
         } else if token.isEmpty {
             stop()
+        }
+    }
+
+    private func readLocalClipboardText() -> String? {
+        if let reader = lock.withLock({ $0.clipboardReader }) {
+            return reader()
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pbpaste")
+        var env = ProcessInfo.processInfo.environment
+        env["LC_CTYPE"] = "UTF-8"
+        env["LANG"] = "en_US.UTF-8"
+        proc.environment = env
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
+    }
+
+    private func writeLocalClipboardText(_ text: String) -> Bool {
+        if let writer = lock.withLock({ $0.clipboardWriter }) {
+            return writer(text)
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
+        var env = ProcessInfo.processInfo.environment
+        env["LC_CTYPE"] = "UTF-8"
+        env["LANG"] = "en_US.UTF-8"
+        proc.environment = env
+        let inPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            inPipe.fileHandleForWriting.write(Data(text.utf8))
+            try? inPipe.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
         }
     }
 
@@ -249,8 +343,22 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             return
         }
 
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let actualPort: Int
+        if withUnsafeMutablePointer(to: &boundAddr, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &boundLen) == 0
+            }
+        }) {
+            actualPort = Int(UInt16(bigEndian: boundAddr.sin_port))
+        } else {
+            actualPort = port
+        }
+
         lock.withLock { st in
             st.listenFd = fd
+            st.port = actualPort
             st.running = true
         }
 
@@ -354,7 +462,73 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 "protocol": 1,
                 "platform": "macos",
                 "hostname": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
-                "home": FileTransferService.localHomeDirectory()
+                "home": FileTransferService.localHomeDirectory(),
+                "clipboard": true
+            ])
+
+        case ("GET", "/peer/v1/clipboard"):
+            let since = (query["since"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let text = readLocalClipboardText() ?? ""
+            if text.isEmpty {
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true,
+                    "changed": false,
+                    "text": "",
+                    "hash": "",
+                    "empty": true
+                ])
+            } else if text.utf8.count > PeerFileAgentProtocol.maxClipboardBytes {
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true,
+                    "changed": false,
+                    "hash": "",
+                    "empty": true
+                ])
+            } else {
+                let hash = PeerFileAgentProtocol.clipboardHash(text)
+                if !since.isEmpty && since == hash {
+                    Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                        "ok": true,
+                        "changed": false,
+                        "hash": hash,
+                        "empty": false
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                        "ok": true,
+                        "changed": true,
+                        "text": text,
+                        "hash": hash,
+                        "empty": false
+                    ])
+                }
+            }
+
+        case ("POST", "/peer/v1/clipboard"):
+            let maxBody = UInt64(PeerFileAgentProtocol.maxClipboardBytes + 128 * 1024)
+            guard contentLength <= maxBody else {
+                Self.sendJSON(fd: fd, status: 413, reason: "Payload Too Large", payload: ["ok": false, "error": "Clipboard payload exceeds 256 KB limit"])
+                return
+            }
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: contentLength),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let text = obj["text"] as? String else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Invalid JSON body (missing text)"])
+                return
+            }
+            guard text.utf8.count <= PeerFileAgentProtocol.maxClipboardBytes else {
+                Self.sendJSON(fd: fd, status: 413, reason: "Payload Too Large", payload: ["ok": false, "error": "Clipboard text exceeds 256 KB limit"])
+                return
+            }
+            guard writeLocalClipboardText(text) else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "error": "Failed to write local clipboard"])
+                return
+            }
+            let hash = PeerFileAgentProtocol.clipboardHash(text)
+            Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                "ok": true,
+                "hash": hash,
+                "bytes": text.utf8.count
             ])
 
         case ("POST", "/peer/v1/list"):
@@ -797,6 +971,59 @@ public enum PeerFileTransferClient {
                 host: host, port: port, authToken: authToken,
                 method: "POST", path: "/peer/v1/delete", body: ["path": path], timeoutMs: 5000
             )
+        }.value
+    }
+
+    private struct PeerClipboardSetResponse: Decodable {
+        let ok: Bool
+        let hash: String?
+    }
+
+    /// Reads the remote peer's clipboard over Zero-SSH TCP 48025.
+    /// Pass `sinceHash` to skip transferring payload when remote clipboard is unchanged.
+    public static func getClipboard(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        sinceHash: String? = nil,
+        timeoutMs: Int32 = 1200
+    ) async throws -> PeerClipboardResponse {
+        try await Task.detached(priority: .utility) {
+            let path: String
+            if let since = sinceHash, !since.isEmpty {
+                path = "/peer/v1/clipboard?since=\(urlQueryEncode(since))"
+            } else {
+                path = "/peer/v1/clipboard"
+            }
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "GET", path: path, timeoutMs: timeoutMs
+            )
+            return try JSONDecoder().decode(PeerClipboardResponse.self, from: data)
+        }.value
+    }
+
+    /// Writes plain UTF-8 text to the remote peer's clipboard over Zero-SSH TCP 48025.
+    @discardableResult
+    public static func setClipboard(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        text: String,
+        timeoutMs: Int32 = 1800
+    ) async throws -> String {
+        guard text.utf8.count <= PeerFileAgentProtocol.maxClipboardBytes else {
+            throw FileTransferError.transferFailed("Clipboard text exceeds 256 KB limit")
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken,
+                method: "POST", path: "/peer/v1/clipboard",
+                body: ["text": text],
+                timeoutMs: timeoutMs
+            )
+            let resp = try JSONDecoder().decode(PeerClipboardSetResponse.self, from: data)
+            return resp.hash ?? PeerFileAgentProtocol.clipboardHash(text)
         }.value
     }
 

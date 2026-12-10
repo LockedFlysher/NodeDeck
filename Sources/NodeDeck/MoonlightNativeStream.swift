@@ -738,12 +738,28 @@ final class MoonlightStreamSession: ObservableObject {
     private var meshRoutePollTask: Task<Void, Never>?
     private var liveMeshTransport: MeshPeerTransport?
     private var lastSyncedChangeCount: Int = NSPasteboard.general.changeCount
-    private var lastSyncedText: String?
-    private var lastRemoteText: String?
+    private var lastSyncedHash: String = ""
+    private var lastRemoteHash: String = ""
     private var hasInitializedRemoteClipboardBaseline = false
     private var isClipboardSyncInFlight = false
+    private var peerClipboardUnavailableUntil: Date = .distantPast
     private var isStreamWindowKey = true
-    var canSyncClipboard: Bool { !(sshHostAlias ?? "").isEmpty }
+
+    private var peerAuthToken: String {
+        PeerFileTransferServer.shared.currentAuthToken
+    }
+
+    private var hasPeerClipboardEndpoint: Bool {
+        !currentAddress.isEmpty && !peerAuthToken.isEmpty
+    }
+
+    private var hasSSHClipboardFallback: Bool {
+        !(sshHostAlias ?? "").isEmpty
+    }
+
+    var canSyncClipboard: Bool {
+        hasPeerClipboardEndpoint || hasSSHClipboardFallback
+    }
 
     init() {
         pipeline.onStatsUpdate = { [weak self] newStats in
@@ -1008,68 +1024,80 @@ final class MoonlightStreamSession: ObservableObject {
         }
     }
 
-    func pushMacClipboardToRemote() {
-        guard let alias = sshHostAlias, !alias.isEmpty else {
-            clipboardStatusMessage = AppLocalization.shared.t("未绑定 SSH 别名", "No SSH alias bound")
-            return
-        }
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
-            clipboardStatusMessage = AppLocalization.shared.t("本机剪贴板无文本", "Mac clipboard has no text")
-            return
-        }
-        clipboardStatusMessage = AppLocalization.shared.t("发送中…", "Pushing…")
-        Task {
-            do {
-                try await ClipboardSyncManager.pushText(text, to: alias)
-                lastSyncedText = text
-                lastRemoteText = text
-                lastSyncedChangeCount = NSPasteboard.general.changeCount
-                clipboardStatusMessage = AppLocalization.shared.t("已发送到远端 (\(text.count) 字)", "Pushed to host (\(text.count) chars)")
-            } catch {
-                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
-        }
-    }
-
-    func pullRemoteClipboardToMac() {
-        guard let alias = sshHostAlias, !alias.isEmpty else {
-            clipboardStatusMessage = AppLocalization.shared.t("未绑定 SSH 别名", "No SSH alias bound")
-            return
-        }
-        clipboardStatusMessage = AppLocalization.shared.t("拉取中…", "Pulling…")
-        Task {
-            do {
-                let text = try await ClipboardSyncManager.pullText(from: alias)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                lastSyncedChangeCount = NSPasteboard.general.changeCount
-                lastSyncedText = text
-                lastRemoteText = text
-                hasInitializedRemoteClipboardBaseline = true
-                clipboardStatusMessage = AppLocalization.shared.t("已拉取到 Mac (\(text.count) 字)", "Pulled to Mac (\(text.count) chars)")
-            } catch {
-                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
-        }
-    }
-
     func handleWindowDidBecomeKey() {
         isStreamWindowKey = true
-        guard clipboardAutoSync, state == .streaming, let alias = sshHostAlias, !alias.isEmpty else { return }
+        guard clipboardAutoSync, state == .streaming, canSyncClipboard else { return }
         Task {
-            await syncMacClipboardIfChanged(to: alias, forceIfUnsynced: true)
+            await syncMacClipboardIfChanged(forceIfUnsynced: true)
         }
     }
 
     func handleWindowDidResignKey() {
         isStreamWindowKey = false
-        guard clipboardAutoSync, state == .streaming, let alias = sshHostAlias, !alias.isEmpty else { return }
+        guard clipboardAutoSync, state == .streaming, canSyncClipboard else { return }
         Task {
-            await syncRemoteClipboardIfChanged(from: alias)
+            await syncRemoteClipboardIfChanged()
         }
     }
 
-    private func syncMacClipboardIfChanged(to alias: String, forceIfUnsynced: Bool = false) async {
+    private func shouldTryPeerClipboard() -> Bool {
+        hasPeerClipboardEndpoint && Date() >= peerClipboardUnavailableUntil
+    }
+
+    private func pushClipboardText(_ text: String) async throws -> String {
+        if shouldTryPeerClipboard() {
+            do {
+                return try await PeerFileTransferClient.setClipboard(
+                    host: currentAddress,
+                    authToken: peerAuthToken,
+                    text: text
+                )
+            } catch {
+                // Temporarily fall back to SSH if Peer Agent 48025 is unavailable or outdated
+                peerClipboardUnavailableUntil = Date().addingTimeInterval(30)
+                if !hasSSHClipboardFallback {
+                    throw error
+                }
+            }
+        }
+        guard let alias = sshHostAlias, !alias.isEmpty else {
+            throw ClipboardSyncError.sshFailed("Peer Agent unavailable")
+        }
+        try await ClipboardSyncManager.pushText(text, to: alias)
+        return PeerFileAgentProtocol.clipboardHash(text)
+    }
+
+    private func pullClipboardText(sinceHash: String?) async throws -> PeerClipboardResponse {
+        if shouldTryPeerClipboard() {
+            do {
+                return try await PeerFileTransferClient.getClipboard(
+                    host: currentAddress,
+                    authToken: peerAuthToken,
+                    sinceHash: sinceHash
+                )
+            } catch {
+                peerClipboardUnavailableUntil = Date().addingTimeInterval(30)
+                if !hasSSHClipboardFallback {
+                    throw error
+                }
+            }
+        }
+        guard let alias = sshHostAlias, !alias.isEmpty else {
+            throw ClipboardSyncError.sshFailed("Peer Agent unavailable")
+        }
+        do {
+            let remoteText = try await ClipboardSyncManager.pullText(from: alias)
+            let hash = PeerFileAgentProtocol.clipboardHash(remoteText)
+            if let since = sinceHash, !since.isEmpty, since == hash {
+                return PeerClipboardResponse(ok: true, changed: false, text: nil, hash: hash, empty: false)
+            }
+            return PeerClipboardResponse(ok: true, changed: true, text: remoteText, hash: hash, empty: false)
+        } catch ClipboardSyncError.emptyClipboard {
+            return PeerClipboardResponse(ok: true, changed: false, text: "", hash: "", empty: true)
+        }
+    }
+
+    private func syncMacClipboardIfChanged(forceIfUnsynced: Bool = false) async {
         guard !isClipboardSyncInFlight else { return }
         let count = NSPasteboard.general.changeCount
         guard forceIfUnsynced || count != lastSyncedChangeCount else { return }
@@ -1077,50 +1105,64 @@ final class MoonlightStreamSession: ObservableObject {
 
         guard let text = NSPasteboard.general.string(forType: .string),
               !text.isEmpty,
-              text.utf8.count <= ClipboardSyncManager.maxBytes,
-              text != lastSyncedText
+              text.utf8.count <= PeerFileAgentProtocol.maxClipboardBytes
         else {
             return
         }
+        let hash = PeerFileAgentProtocol.clipboardHash(text)
+        guard hash != lastSyncedHash else { return }
 
         isClipboardSyncInFlight = true
         defer { isClipboardSyncInFlight = false }
         do {
-            try await ClipboardSyncManager.pushText(text, to: alias)
-            lastSyncedText = text
-            lastRemoteText = text
-            clipboardStatusMessage = AppLocalization.shared.t("已自动同步到远端 (\(text.count) 字)", "Synced to host (\(text.count) chars)")
+            let remoteHash = try await pushClipboardText(text)
+            lastSyncedHash = hash
+            lastRemoteHash = remoteHash.isEmpty ? hash : remoteHash
+            hasInitializedRemoteClipboardBaseline = true
+            clipboardStatusMessage = AppLocalization.shared.t("已无感同步到远端 (\(text.count) 字)", "Synced to host (\(text.count) chars)")
         } catch {
-            clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            // Keep transient hiccups quiet during automatic seamless sync
         }
     }
 
-    private func syncRemoteClipboardIfChanged(from alias: String) async {
+    private func syncRemoteClipboardIfChanged() async {
         guard !isClipboardSyncInFlight else { return }
         isClipboardSyncInFlight = true
         defer { isClipboardSyncInFlight = false }
 
         do {
-            let remoteText = try await ClipboardSyncManager.pullText(from: alias)
+            let since = hasInitializedRemoteClipboardBaseline ? (lastRemoteHash.isEmpty ? nil : lastRemoteHash) : nil
+            let resp = try await pullClipboardText(sinceHash: since)
+            if resp.empty {
+                hasInitializedRemoteClipboardBaseline = true
+                lastRemoteHash = ""
+                return
+            }
             if !hasInitializedRemoteClipboardBaseline {
                 hasInitializedRemoteClipboardBaseline = true
-                lastRemoteText = remoteText
+                lastRemoteHash = resp.hash
                 return
             }
-            guard remoteText != lastRemoteText, remoteText != lastSyncedText else {
+            guard resp.changed, let remoteText = resp.text, !remoteText.isEmpty else {
+                if !resp.hash.isEmpty {
+                    lastRemoteHash = resp.hash
+                }
                 return
             }
-            guard remoteText.utf8.count <= ClipboardSyncManager.maxBytes else { return }
+            let hash = resp.hash.isEmpty ? PeerFileAgentProtocol.clipboardHash(remoteText) : resp.hash
+            guard hash != lastRemoteHash, hash != lastSyncedHash else {
+                lastRemoteHash = hash
+                return
+            }
+            guard remoteText.utf8.count <= PeerFileAgentProtocol.maxClipboardBytes else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(remoteText, forType: .string)
             lastSyncedChangeCount = NSPasteboard.general.changeCount
-            lastSyncedText = remoteText
-            lastRemoteText = remoteText
-            clipboardStatusMessage = AppLocalization.shared.t("已自动同步到 Mac (\(remoteText.count) 字)", "Synced to Mac (\(remoteText.count) chars)")
-        } catch ClipboardSyncError.emptyClipboard {
-            hasInitializedRemoteClipboardBaseline = true
+            lastSyncedHash = hash
+            lastRemoteHash = hash
+            clipboardStatusMessage = AppLocalization.shared.t("已无感同步到本机 (\(remoteText.count) 字)", "Synced to Mac (\(remoteText.count) chars)")
         } catch {
-            // Keep transient network hiccups quiet unless user manually triggers
+            // Keep transient network hiccups quiet
         }
     }
 
@@ -1128,28 +1170,35 @@ final class MoonlightStreamSession: ObservableObject {
         clipboardPollTask?.cancel()
         clipboardPollTask = nil
         hasInitializedRemoteClipboardBaseline = false
-        lastRemoteText = nil
-        lastSyncedText = nil
-        guard clipboardAutoSync, let alias = sshHostAlias, !alias.isEmpty else { return }
+        lastRemoteHash = ""
+        lastSyncedHash = ""
+        peerClipboardUnavailableUntil = .distantPast
+        guard clipboardAutoSync, canSyncClipboard else {
+            clipboardStatusMessage = nil
+            return
+        }
         lastSyncedChangeCount = NSPasteboard.general.changeCount
+        clipboardStatusMessage = AppLocalization.shared.t("已开启 · 双向无感同步", "Active · Seamless bidirectional sync")
 
         clipboardPollTask = Task { [weak self] in
-            // Initial push if user already had text on Mac clipboard when opening remote desktop
             guard let self else { return }
             if self.state == .streaming {
-                await self.syncMacClipboardIfChanged(to: alias, forceIfUnsynced: true)
+                await self.syncMacClipboardIfChanged(forceIfUnsynced: true)
             }
             var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 800_000_000)
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 guard !Task.isCancelled, self.state == .streaming, self.clipboardAutoSync else { continue }
-                // Local-only NSPasteboard changeCount check (0 syscalls unless user actually copied on Mac)
-                await self.syncMacClipboardIfChanged(to: alias)
+                // Local-only NSPasteboard changeCount check (zero syscalls unless user copied on Mac)
+                await self.syncMacClipboardIfChanged()
                 tick += 1
-                // Pull remote clipboard every ~2.4s while window is active (plus instant pull on window blur)
-                if self.isStreamWindowKey && tick % 3 == 0 {
+                // Peer Agent fast path: poll remote every ~450ms (70-byte ?since=<hash> check) even when unfocused,
+                // so Cmd+C on remote -> Cmd+Tab -> Cmd+V on Mac works instantaneously with zero delay.
+                // SSH fallback: poll every ~1.8s (4 ticks) to keep SSH overhead minimal.
+                let useFastPeer = self.shouldTryPeerClipboard()
+                if useFastPeer || (tick % 4 == 0) {
                     guard !Task.isCancelled, self.state == .streaming, self.clipboardAutoSync else { continue }
-                    await self.syncRemoteClipboardIfChanged(from: alias)
+                    await self.syncRemoteClipboardIfChanged()
                 }
             }
         }
@@ -2278,37 +2327,21 @@ private struct MoonlightStreamContentView: View {
                 .foregroundStyle(.white.opacity(0.88))
 
             if session.canSyncClipboard {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Label(l10n.t("剪贴板同步", "Clipboard Sync"), systemImage: "doc.on.clipboard")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.8))
+                        Label(l10n.t("剪贴板无感同步", "Seamless Clipboard Sync"), systemImage: "doc.on.clipboard")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.88))
                         Spacer()
-                        Toggle(l10n.t("自动双向同步", "Auto Sync"), isOn: $session.clipboardAutoSync)
+                        Toggle("", isOn: $session.clipboardAutoSync)
+                            .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
                     }
-                    HStack(spacing: 6) {
-                        Button(l10n.t("发到远端 →", "Push to Host →")) {
-                            session.pushMacClipboardToRemote()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
-
-                        Button(l10n.t("← 拉到 Mac", "← Pull to Mac")) {
-                            session.pullRemoteClipboardToMac()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
-                    }
-                    if let msg = session.clipboardStatusMessage {
+                    if session.clipboardAutoSync, let msg = session.clipboardStatusMessage {
                         Text(msg)
                             .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(.white.opacity(0.62))
                             .lineLimit(1)
                     }
                 }

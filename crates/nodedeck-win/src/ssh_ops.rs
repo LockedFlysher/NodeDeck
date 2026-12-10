@@ -245,9 +245,13 @@ pub async fn run_ssh_command(
     timeout_secs: u64,
 ) -> Result<(i32, String, String)> {
     let mut cmd = Command::new(ssh_binary());
+    cmd.kill_on_drop(true);
     configure_ssh_cmd(&mut cmd, target, timeout_secs.min(10));
-    cmd.arg("-T")
-        .arg(ssh_destination(target))
+    cmd.arg("-T");
+    if stdin_bytes.is_none() {
+        cmd.arg("-n");
+    }
+    cmd.arg(ssh_destination(target))
         .arg(remote_cmd)
         .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -521,94 +525,6 @@ for ln in ps_all.splitlines():
 print(json.dumps(out))
 "#;
 
-const WINDOWS_FULL_METRICS_PS: &str = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-$os = Get-CimInstance Win32_OperatingSystem
-$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
-$upSec = if ($os.LastBootUpTime) { [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds } else { 0 }
-$d = [int]($upSec / 86400); $h = [int](($upSec % 86400) / 3600); $m = [int](($upSec % 3600) / 60)
-$upTxt = if ($d -gt 0) { "${d}d ${h}h ${m}m" } else { "${h}h ${m}m" }
-$memTotMb = [math]::Round([double]$os.TotalVisibleMemorySize / 1024.0, 1)
-$memFreeMb = [math]::Round([double]$os.FreePhysicalMemory / 1024.0, 1)
-$memUsedMb = [math]::Max(0.0, [math]::Round($memTotMb - $memFreeMb, 1))
-$dtGb = if ($disk -and $disk.Size -gt 0) { [math]::Round([double]$disk.Size / 1GB, 1) } else { 0.0 }
-$dfGb = if ($disk) { [math]::Round([double]$disk.FreeSpace / 1GB, 1) } else { 0.0 }
-$duGb = [math]::Max(0.0, [math]::Round($dtGb - $dfGb, 1))
-$dpct = if ($dtGb -gt 0) { [math]::Round(($duGb * 100.0) / $dtGb, 1) } else { 0.0 }
-$loadPct = if ($null -ne $cpu.LoadPercentage) { [double]$cpu.LoadPercentage } else { 0.0 }
-$gpus = @()
-$nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if ($nv) {
-  & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | ForEach-Object {
-    $p = $_.Split(',')
-    if ($p.Count -ge 6) {
-      $gpus += @{
-        name = $p[0].Trim()
-        utilization_pct = [double]($p[1].Trim() -replace '[^0-9.]','')
-        vram_used_mb = [double]($p[2].Trim() -replace '[^0-9.]','')
-        vram_total_mb = [double]($p[3].Trim() -replace '[^0-9.]','')
-        temperature_c = if ($p[4].Trim() -match '^[0-9.]+$') { [double]$p[4].Trim() } else { $null }
-        power_w = if ($p[5].Trim() -match '^[0-9.]+$') { [double]$p[5].Trim() } else { $null }
-        sleeping = $false
-      }
-    }
-  }
-} else {
-  Get-CimInstance Win32_VideoController | ForEach-Object {
-    if ($_.Name) {
-      $gpus += @{
-        name = $_.Name.Trim()
-        utilization_pct = 0.0
-        vram_used_mb = 0.0
-        vram_total_mb = if ($_.AdapterRAM -gt 0) { [math]::Round([double]$_.AdapterRAM / 1MB, 1) } else { 0.0 }
-        temperature_c = $null
-        power_w = $null
-        sleeping = $false
-      }
-    }
-  }
-}
-$memTotBytes = [math]::Max(1.0, [double]$os.TotalVisibleMemorySize * 1024.0)
-$procs = @()
-Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 6 | ForEach-Object {
-  $procs += @{
-    command = $_.ProcessName
-    cpu_pct = 0.0
-    mem_pct = [math]::Round(([double]$_.WorkingSet64 * 100.0) / $memTotBytes, 1)
-  }
-}
-$sunRun = $null -ne (Get-Process -Name sunshine -ErrorAction SilentlyContinue)
-$obj = @{
-  os_name = (($os.Caption -replace 'Microsoft ', '').Trim())
-  kernel = ("Windows " + $os.Version)
-  arch = $env:PROCESSOR_ARCHITECTURE
-  uptime_text = $upTxt
-  cpu_model = ($cpu.Name).Trim()
-  cpu_cores = [Environment]::ProcessorCount
-  cpu_pct = [math]::Round($loadPct, 1)
-  load_1m = [math]::Round(($loadPct / 100.0) * [Environment]::ProcessorCount, 2)
-  load_5m = 0.0
-  load_15m = 0.0
-  mem_used_mb = $memUsedMb
-  mem_total_mb = $memTotMb
-  swap_used_mb = 0.0
-  swap_total_mb = 0.0
-  disk_used_gb = $duGb
-  disk_total_gb = $dtGb
-  disk_pct = $dpct
-  gpus = $gpus
-  slurm_nodes = @()
-  top_processes = $procs
-  sunshine_running = $sunRun
-  sunshine_port = 47989
-}
-$obj | ConvertTo-Json -Compress -Depth 5
-"#;
-
 pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(FULL_METRICS_PY.as_bytes());
     let cmd = format!(
@@ -621,19 +537,14 @@ pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics>
             return Ok(metrics);
         }
     }
-    // Windows OpenSSH fallback: run a tiny -EncodedCommand stdin-eval wrapper so PowerShell 5.1
-    // executes the full UTF-8 script as one block (avoids BOTH `-Command -` REPL truncation AND cmd.exe's 8191-char limit).
-    let ps_runner_enc = encode_ps_utf16le_b64(
-        "[Console]::InputEncoding=[Text.Encoding]::UTF8; Invoke-Expression ([Console]::In.ReadToEnd())",
+    // Compact self-contained Windows PowerShell metrics probe passed inline via -EncodedCommand with `-InputFormat None`.
+    // NEVER uses `[Console]::In.ReadToEnd()` (prevents zombie powershell.exe/conhost.exe leaks on Windows OpenSSH).
+    const COMPACT_WIN_METRICS_PS: &str = r#"$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$os=Get-CimInstance Win32_OperatingSystem;$cpu=Get-CimInstance Win32_Processor|Select -First 1;$d=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'";$u=if($os.LastBootUpTime){[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds}else{0};$ut=if([int]($u/86400)-gt 0){"$([int]($u/86400))d $([int](($u%86400)/3600))h $([int](($u%3600)/60))m"}else{"$([int](($u%86400)/3600))h $([int](($u%3600)/60))m"};$mt=[math]::Round([double]$os.TotalVisibleMemorySize/1024,1);$mf=[math]::Round([double]$os.FreePhysicalMemory/1024,1);$mu=[math]::Max(0.0,[math]::Round($mt-$mf,1));$dt=if($d -and $d.Size -gt 0){[math]::Round([double]$d.Size/1GB,1)}else{0.0};$df=if($d){[math]::Round([double]$d.FreeSpace/1GB,1)}else{0.0};$du=[math]::Max(0.0,[math]::Round($dt-$df,1));$dp=if($dt -gt 0){[math]::Round($du*100/$dt,1)}else{0.0};$lp=if($null -ne $cpu.LoadPercentage){[double]$cpu.LoadPercentage}else{0.0};$g=@();if(Get-Command nvidia-smi){& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null|%{$p=$_.Split(',');if($p.Count -ge 6){$g+=@{name=$p[0].Trim();utilization_pct=[double]($p[1].Trim()-replace'[^0-9.]','');vram_used_mb=[double]($p[2].Trim()-replace'[^0-9.]','');vram_total_mb=[double]($p[3].Trim()-replace'[^0-9.]','');temperature_c=if($p[4].Trim()-match'^[0-9.]+$'){[double]$p[4].Trim()}else{$null};power_w=if($p[5].Trim()-match'^[0-9.]+$'){[double]$p[5].Trim()}else{$null};sleeping=$false}}}}else{Get-CimInstance Win32_VideoController|%{if($_.Name){$g+=@{name=$_.Name.Trim();utilization_pct=0.0;vram_used_mb=0.0;vram_total_mb=if($_.AdapterRAM -gt 0){[math]::Round([double]$_.AdapterRAM/1MB,1)}else{0.0};temperature_c=$null;power_w=$null;sleeping=$false}}}};$mb=[math]::Max(1.0,[double]$os.TotalVisibleMemorySize*1024);$pr=@();Get-Process|Sort WorkingSet64 -Desc|Select -First 6|%{$pr+=@{command=$_.ProcessName;cpu_pct=0.0;mem_pct=[math]::Round([double]$_.WorkingSet64*100/$mb,1)}};@{os_name=(($os.Caption-replace'Microsoft ','').Trim());kernel="Windows $($os.Version)";arch=$env:PROCESSOR_ARCHITECTURE;uptime_text=$ut;cpu_model=$cpu.Name.Trim();cpu_cores=[Environment]::ProcessorCount;cpu_pct=[math]::Round($lp,1);load_1m=[math]::Round($lp/100*[Environment]::ProcessorCount,2);load_5m=0.0;load_15m=0.0;mem_used_mb=$mu;mem_total_mb=$mt;swap_used_mb=0.0;swap_total_mb=0.0;disk_used_gb=$du;disk_total_gb=$dt;disk_pct=$dp;gpus=$g;slurm_nodes=@();top_processes=$pr;sunshine_running=($null -ne (Get-Process -Name sunshine));sunshine_port=47989}|ConvertTo-Json -Compress -Depth 5"#;
+    let ps_enc = encode_ps_utf16le_b64(COMPACT_WIN_METRICS_PS);
+    let ps_cmd = format!(
+        "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand {ps_enc}"
     );
-    let ps_cmd = format!("powershell -NoProfile -NonInteractive -EncodedCommand {ps_runner_enc}");
-    let (ps_code, ps_out, ps_err) = run_ssh_command(
-        target,
-        &ps_cmd,
-        Some(WINDOWS_FULL_METRICS_PS.as_bytes()),
-        12,
-    )
-    .await?;
+    let (ps_code, ps_out, ps_err) = run_ssh_command(target, &ps_cmd, None, 12).await?;
     if ps_code == 0 && !ps_out.trim().is_empty() {
         let last_line = ps_out.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or(&ps_out);
         if let Ok(metrics) = serde_json::from_str::<FullHostMetrics>(last_line) {
@@ -1012,34 +923,114 @@ pub async fn set_privacy_screen(target: &SshTarget, enabled: bool) -> bool {
         .unwrap_or(false)
 }
 
-pub async fn push_remote_clipboard(target: &SshTarget, text: &str) -> Result<()> {
-    let remote_cmd = r#"
-if command -v pbcopy >/dev/null 2>&1; then pbcopy
-elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy
-elif command -v xclip >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xclip -selection clipboard
-elif command -v xsel >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xsel --clipboard --input
-else exit 1; fi
+const POSIX_CLIPBOARD_ENV_PREFIX: &str = r#"
+export LC_CTYPE=UTF-8 LANG=en_US.UTF-8
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  UID_NUM="$(id -u 2>/dev/null || echo 1000)"
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_NUM}"
+  if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then
+    SYS_ENV="$(systemctl --user show-environment 2>/dev/null || true)"
+    if [ -n "$SYS_ENV" ]; then
+      D_VAL="$(printf '%s\n' "$SYS_ENV" | sed -n 's/^DISPLAY=//p' | head -n1)"
+      W_VAL="$(printf '%s\n' "$SYS_ENV" | sed -n 's/^WAYLAND_DISPLAY=//p' | head -n1)"
+      X_VAL="$(printf '%s\n' "$SYS_ENV" | sed -n 's/^XAUTHORITY=//p' | head -n1)"
+      [ -n "$D_VAL" ] && export DISPLAY="$D_VAL"
+      [ -n "$W_VAL" ] && export WAYLAND_DISPLAY="$W_VAL"
+      [ -n "$X_VAL" ] && export XAUTHORITY="$X_VAL"
+    fi
+  fi
+  if [ -z "$WAYLAND_DISPLAY" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    for ws in "$XDG_RUNTIME_DIR"/wayland-*; do
+      case "$ws" in *.lock) continue ;; esac
+      if [ -S "$ws" ]; then export WAYLAND_DISPLAY="$(basename "$ws")"; break; fi
+    done
+  fi
+  if [ -z "$DISPLAY" ] && [ -d /tmp/.X11-unix ]; then
+    for xs in /tmp/.X11-unix/X99 /tmp/.X11-unix/X0 /tmp/.X11-unix/X*; do
+      if [ -S "$xs" ]; then export DISPLAY=":$(basename "$xs" | sed 's/^X//')"; break; fi
+    done
+  fi
+  if [ -z "$XAUTHORITY" ] || [ ! -r "$XAUTHORITY" ]; then
+    for xa in "$HOME/.Xauthority" "/run/user/$UID_NUM/gdm/Xauthority" "/run/user/$UID_NUM/xauth_"*; do
+      if [ -r "$xa" ]; then export XAUTHORITY="$xa"; break; fi
+    done
+  fi
+fi
 "#;
-    let (code, _, stderr) = run_ssh_command(target, remote_cmd, Some(text.as_bytes()), 6).await?;
-    if code != 0 {
-        bail!("Push clipboard failed: {}", stderr.trim());
+
+pub async fn push_remote_clipboard(target: &SshTarget, text: &str) -> Result<()> {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let posix_cmd = format!(
+        "{POSIX_CLIPBOARD_ENV_PREFIX}
+printf '%s' '{b64}' | base64 -d 2>/dev/null | {{
+  if command -v pbcopy >/dev/null 2>&1; then pbcopy
+  elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy >/dev/null 2>&1
+  elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null 2>&1; then xclip -i -selection clipboard >/dev/null 2>&1
+  elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null 2>&1; then xsel --clipboard --input >/dev/null 2>&1
+  else exit 127; fi
+}}
+"
+    );
+    let (code, _, stderr) = run_ssh_command(target, &posix_cmd, None, 6).await?;
+    if code == 0 {
+        return Ok(());
     }
-    Ok(())
+    // Fallback for Windows OpenSSH remote host (cmd.exe / PowerShell)
+    let ps = format!(
+        "$t=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); Set-Clipboard -Value $t"
+    );
+    let win_cmd = format!(
+        "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand {}",
+        encode_ps_utf16le_b64(&ps)
+    );
+    let (wcode, _, werr) = run_ssh_command(target, &win_cmd, None, 8).await?;
+    if wcode == 0 {
+        return Ok(());
+    }
+    bail!(
+        "Push clipboard failed: {}",
+        if !werr.trim().is_empty() { werr.trim() } else { stderr.trim() }
+    );
 }
 
 pub async fn pull_remote_clipboard(target: &SshTarget) -> Result<String> {
-    let remote_cmd = r#"
-if command -v pbpaste >/dev/null 2>&1; then pbpaste
-elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste --no-newline
-elif command -v xclip >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xclip -o -selection clipboard 2>/dev/null
-elif command -v xsel >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xsel --clipboard --output 2>/dev/null
-else exit 1; fi
-"#;
-    let (code, stdout, _) = run_ssh_command(target, remote_cmd, None, 6).await?;
-    if code != 0 {
-        return Ok(String::new());
+    let posix_cmd = format!(
+        "{POSIX_CLIPBOARD_ENV_PREFIX}
+if command -v pbpaste >/dev/null 2>&1; then pbpaste | base64 | tr -d '\\n'
+elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste --no-newline 2>/dev/null | base64 | tr -d '\\n'
+elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null 2>&1; then xclip -o -selection clipboard 2>/dev/null | base64 | tr -d '\\n'
+elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null 2>&1; then xsel --clipboard --output 2>/dev/null | base64 | tr -d '\\n'
+else exit 127; fi
+"
+    );
+    let (code, stdout, _) = run_ssh_command(target, &posix_cmd, None, 6).await?;
+    if code == 0 {
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        return Ok(stdout);
     }
-    Ok(stdout)
+    // Fallback for Windows OpenSSH remote host
+    let ps = "$t=Get-Clipboard -Raw; if($null -ne $t){[System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$t))}";
+    let win_cmd = format!(
+        "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand {}",
+        encode_ps_utf16le_b64(ps)
+    );
+    let (wcode, wout, _) = run_ssh_command(target, &win_cmd, None, 8).await?;
+    if wcode == 0 {
+        let trimmed = wout.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    Ok(String::new())
 }
 
 // ---- Local Filesystem + Cross-OS SFTP/SCP File Transfer (POSIX & Windows OpenSSH) ----
@@ -1964,15 +1955,35 @@ fn kill_pid(pid: u32) {
     }
 }
 
-// ---- Native Win32 Clipboard Helpers (for Bidirectional Clipboard Sync) ----
+// ---- Native Local OS Clipboard Helpers (Windows Win32 / Linux X11+Wayland / macOS) ----
+
+#[cfg(target_os = "windows")]
+pub fn clipboard_sequence_number() -> Option<u32> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    Some(unsafe { GetClipboardSequenceNumber() })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clipboard_sequence_number() -> Option<u32> {
+    None
+}
 
 #[cfg(target_os = "windows")]
 pub fn get_windows_clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
+    const MAX_UTF16_UNITS: usize = 262_144;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if !opened {
             return None;
         }
         let h = GetClipboardData(CF_UNICODETEXT);
@@ -1983,7 +1994,7 @@ pub fn get_windows_clipboard_text() -> Option<String> {
         let ptr = GlobalLock(h) as *const u16;
         let res = if !ptr.is_null() {
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 65536 {
+            while len < MAX_UTF16_UNITS && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -1999,60 +2010,222 @@ pub fn get_windows_clipboard_text() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn set_windows_clipboard_text(text: &str) {
+pub fn set_local_clipboard_text_checked(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if !opened {
+            return false;
         }
         EmptyClipboard();
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
         if !h.is_null() {
             let ptr = GlobalLock(h) as *mut u16;
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                 GlobalUnlock(h);
-                SetClipboardData(CF_UNICODETEXT, h);
+                ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
             }
         }
         CloseClipboard();
+        ok
     }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn set_windows_clipboard_text(text: &str) {
+    let _ = set_local_clipboard_text_checked(text);
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_clipboard_env() -> Vec<(String, String)> {
+    let mut env_pairs: Vec<(String, String)> = vec![
+        ("LC_CTYPE".into(), "UTF-8".into()),
+        ("LANG".into(), "en_US.UTF-8".into()),
+    ];
+    let mut display = std::env::var("DISPLAY").unwrap_or_default();
+    let mut xauthority = std::env::var("XAUTHORITY").unwrap_or_default();
+    let mut wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let uid = std::fs::metadata("/proc/self")
+        .ok()
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.uid()
+        })
+        .unwrap_or(1000);
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("/run/user/{uid}"));
+
+    if display.is_empty() && wayland.is_empty() {
+        if let Ok(out) = std::process::Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(v) = line.strip_prefix("DISPLAY=") {
+                        if display.is_empty() && !v.is_empty() {
+                            display = v.to_string();
+                        }
+                    } else if let Some(v) = line.strip_prefix("WAYLAND_DISPLAY=") {
+                        if wayland.is_empty() && !v.is_empty() {
+                            wayland = v.to_string();
+                        }
+                    } else if let Some(v) = line.strip_prefix("XAUTHORITY=") {
+                        if xauthority.is_empty() && !v.is_empty() {
+                            xauthority = v.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if wayland.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(&runtime_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                    wayland = name;
+                    break;
+                }
+            }
+        }
+    }
+
+    if display.is_empty() {
+        for preferred in ["X99", "X0", "X1"] {
+            let p = PathBuf::from("/tmp/.X11-unix").join(preferred);
+            if p.exists() {
+                display = format!(":{}", &preferred[1..]);
+                break;
+            }
+        }
+        if display.is_empty() {
+            if let Ok(rd) = std::fs::read_dir("/tmp/.X11-unix") {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if let Some(num) = name.strip_prefix('X') {
+                        display = format!(":{num}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if xauthority.is_empty() || !Path::new(&xauthority).exists() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut candidates = vec![
+            PathBuf::from(&home).join(".Xauthority"),
+            PathBuf::from(format!("/run/user/{uid}/gdm/Xauthority")),
+        ];
+        if let Ok(rd) = std::fs::read_dir(&runtime_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("xauth_") {
+                    candidates.push(ent.path());
+                }
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                xauthority = c.to_string_lossy().into_owned();
+                break;
+            }
+        }
+    }
+
+    env_pairs.push(("XDG_RUNTIME_DIR".into(), runtime_dir));
+    if !wayland.is_empty() {
+        env_pairs.push(("WAYLAND_DISPLAY".into(), wayland));
+    }
+    if !display.is_empty() {
+        env_pairs.push(("DISPLAY".into(), display));
+    }
+    if !xauthority.is_empty() {
+        env_pairs.push(("XAUTHORITY".into(), xauthority));
+    }
+    env_pairs
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn get_windows_clipboard_text() -> Option<String> {
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-paste", &["--no-newline"]),
-        ("xclip", &["-o", "-selection", "clipboard"]),
-        ("xsel", &["-ob"]),
-    ];
-    for (bin, args) in candidates {
-        if let Ok(out) = std::process::Command::new(bin).args(*args).output() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/bin/pbpaste")
+            .env("LC_CTYPE", "UTF-8")
+            .env("LANG", "en_US.UTF-8")
+            .output()
+        {
             if out.status.success() {
                 if let Ok(s) = String::from_utf8(out.stdout) {
                     return Some(s);
                 }
             }
         }
+        return None;
     }
-    None
+
+    #[cfg(target_os = "linux")]
+    {
+        let env_pairs = detect_linux_clipboard_env();
+        let has_wayland = env_pairs.iter().any(|(k, v)| k == "WAYLAND_DISPLAY" && !v.is_empty());
+        let has_display = env_pairs.iter().any(|(k, v)| k == "DISPLAY" && !v.is_empty());
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if has_wayland {
+            candidates.push(("wl-paste", &["--no-newline"]));
+        }
+        if has_display {
+            candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+            candidates.push(("xsel", &["-ob"]));
+        }
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args);
+            for (k, v) in &env_pairs {
+                cmd.env(k, v);
+            }
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    if let Ok(s) = String::from_utf8(out.stdout) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn set_windows_clipboard_text(text: &str) {
+pub fn set_local_clipboard_text_checked(text: &str) -> bool {
     use std::io::Write;
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-i", "-selection", "clipboard"]),
-        ("xsel", &["-ib"]),
-    ];
-    for (bin, args) in candidates {
-        if let Ok(mut child) = std::process::Command::new(bin)
-            .args(*args)
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+            .env("LC_CTYPE", "UTF-8")
+            .env("LANG", "en_US.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2061,8 +2234,54 @@ pub fn set_windows_clipboard_text(text: &str) {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
-            let _ = child.wait();
-            return;
+            return child.wait().map(|s| s.success()).unwrap_or(false);
         }
+        return false;
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let env_pairs = detect_linux_clipboard_env();
+        let has_wayland = env_pairs.iter().any(|(k, v)| k == "WAYLAND_DISPLAY" && !v.is_empty());
+        let has_display = env_pairs.iter().any(|(k, v)| k == "DISPLAY" && !v.is_empty());
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if has_wayland {
+            candidates.push(("wl-copy", &[]));
+        }
+        if has_display {
+            candidates.push(("xclip", &["-i", "-selection", "clipboard"]));
+            candidates.push(("xsel", &["-ib"]));
+        }
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for (k, v) in &env_pairs {
+                cmd.env(k, v);
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub fn set_windows_clipboard_text(text: &str) {
+    let _ = set_local_clipboard_text_checked(text);
 }

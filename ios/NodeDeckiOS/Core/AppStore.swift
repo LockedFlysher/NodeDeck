@@ -1162,6 +1162,7 @@ final class AppStore: ObservableObject {
         let sshConn = resolvedSSHConnection(for: host)
         let profile = hostProfile(for: host)
         let prefDisplay = (profile.mode == .isolatedVirtualDesktop) ? profile.display : nil
+        let peerEp = resolvedPeerFileEndpoint(for: host)
 
         activeStream = ActiveStreamTarget(
             host: host,
@@ -1186,7 +1187,10 @@ final class AppStore: ObservableObject {
             sshPassword: sshConn.password,
             privateKeyName: sshConn.keyName,
             privateKeyPassphrase: sshConn.keyPassphrase,
-            preferredDisplay: prefDisplay
+            preferredDisplay: prefDisplay,
+            peerClipboardHost: peerEp?.host,
+            peerClipboardPort: peerEp?.port ?? PeerFileClient.defaultPort,
+            peerClipboardToken: peerEp?.token ?? ""
         )
     }
 

@@ -6,6 +6,7 @@ import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.ClipboardSyncManager
 import com.nodedeck.android.core.ControlPlaneClient
 import com.nodedeck.android.core.LinuxHostProfileManager
+import com.nodedeck.android.core.PeerFileClient
 import com.nodedeck.android.core.SecureStore
 import com.nodedeck.android.core.SshManager
 import com.nodedeck.android.core.SunshineClient
@@ -19,6 +20,8 @@ class NodeDeckApp : Application() {
         private set
     lateinit var clipboardSyncManager: ClipboardSyncManager
         private set
+    lateinit var peerFileClient: PeerFileClient
+        private set
     lateinit var hostProfileManager: LinuxHostProfileManager
         private set
     lateinit var controlPlaneClient: ControlPlaneClient
@@ -31,6 +34,7 @@ class NodeDeckApp : Application() {
         sshManager = SshManager(store)
         sunshineClient = SunshineClient(store, sshManager)
         clipboardSyncManager = ClipboardSyncManager(sshManager)
+        peerFileClient = PeerFileClient()
         hostProfileManager = LinuxHostProfileManager(sshManager)
         controlPlaneClient = ControlPlaneClient()
     }

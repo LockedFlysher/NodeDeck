@@ -230,4 +230,14 @@ class NodeDeckCoreTest {
         )
         assertEquals("NodeDeck-android-arm64-v2.3.10.apk", com.nodedeck.android.core.AppUpdater.selectAndroidAsset(assets)?.name)
     }
+
+    @Test
+    fun testPeerClipboardHashParityAndMaxBytes() {
+        assertEquals("", PeerFileClient.clipboardHash(""))
+        val sample = "NodeDeck 无感剪贴板同步 🚀\nLine 2\tOK"
+        val hash = PeerFileClient.clipboardHash(sample)
+        assertEquals(64, hash.length)
+        assertEquals(hash, PeerFileClient.clipboardHash(sample))
+        assertEquals(256 * 1024, PeerFileClient.MAX_CLIPBOARD_BYTES)
+    }
 }

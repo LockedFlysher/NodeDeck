@@ -15,6 +15,25 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ssh_ops::{self, SftpEntry, SshTarget};
 
 pub const PEER_FILE_AGENT_PORT: u16 = 48025;
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerClipboardSnapshot {
+    pub changed: bool,
+    pub text: Option<String>,
+    pub hash: String,
+    pub empty: bool,
+}
+
+/// Canonical SHA-256 hex digest of UTF-8 clipboard text (empty string -> "").
+pub fn clipboard_hash(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -373,10 +392,126 @@ async fn handle_peer_conn(
                     "protocol": 1,
                     "platform": platform,
                     "hostname": host_name,
-                    "home": home
+                    "home": home,
+                    "clipboard": true
                 }),
             )
             .await?;
+        }
+
+        ("GET", "/peer/v1/clipboard") => {
+            let since = query
+                .get("since")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let text = tokio::task::spawn_blocking(ssh_ops::get_windows_clipboard_text)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": true,
+                        "changed": false,
+                        "text": "",
+                        "hash": "",
+                        "empty": true
+                    }),
+                )
+                .await?;
+            } else {
+                let hash = clipboard_hash(&text);
+                if !since.is_empty() && since == hash {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "changed": false,
+                            "hash": hash,
+                            "empty": false
+                        }),
+                    )
+                    .await?;
+                } else {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "changed": true,
+                            "text": text,
+                            "hash": hash,
+                            "empty": false
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/clipboard") => {
+            let max_body = (MAX_CLIPBOARD_BYTES + 128 * 1024) as u64;
+            if content_len > max_body {
+                write_peer_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"ok": false, "error": "Clipboard payload exceeds 256 KB limit"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = read_exact_body(&mut stream, initial_body, content_len as usize).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let Some(text) = v["text"].as_str().map(|s| s.to_string()) else {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "error": "Missing text field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                write_peer_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"ok": false, "error": "Clipboard text exceeds 256 KB limit"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let hash = clipboard_hash(&text);
+            let bytes = text.len();
+            let wrote = tokio::task::spawn_blocking(move || ssh_ops::set_local_clipboard_text_checked(&text))
+                .await
+                .unwrap_or(false);
+            if wrote {
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({"ok": true, "hash": hash, "bytes": bytes}),
+                )
+                .await?;
+            } else {
+                write_peer_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    json!({"ok": false, "error": "Failed to write local OS clipboard"}),
+                )
+                .await?;
+            }
         }
 
         ("POST", "/peer/v1/list") => {
@@ -731,6 +866,63 @@ pub async fn peer_ping(host: &str, auth_token: &str) -> bool {
     peer_json_request(host, PEER_FILE_AGENT_PORT, auth_token, "GET", "/peer/v1/ping", None, 900)
         .await
         .is_ok()
+}
+
+pub async fn peer_get_clipboard_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    since_hash: Option<&str>,
+) -> Result<PeerClipboardSnapshot> {
+    let path = match since_hash.filter(|s| !s.is_empty()) {
+        Some(h) => format!("/peer/v1/clipboard?since={h}"),
+        None => "/peer/v1/clipboard".to_string(),
+    };
+    let v = peer_json_request(host, port, auth_token, "GET", &path, None, 1200).await?;
+    Ok(PeerClipboardSnapshot {
+        changed: v["changed"].as_bool().unwrap_or(false),
+        text: v["text"].as_str().map(|s| s.to_string()),
+        hash: v["hash"].as_str().unwrap_or("").to_string(),
+        empty: v["empty"].as_bool().unwrap_or(false),
+    })
+}
+
+pub async fn peer_get_clipboard(
+    host: &str,
+    auth_token: &str,
+    since_hash: Option<&str>,
+) -> Result<PeerClipboardSnapshot> {
+    peer_get_clipboard_on_port(host, PEER_FILE_AGENT_PORT, auth_token, since_hash).await
+}
+
+pub async fn peer_set_clipboard_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    text: &str,
+) -> Result<String> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        bail!("Clipboard text exceeds 256 KB limit");
+    }
+    let v = peer_json_request(
+        host,
+        port,
+        auth_token,
+        "POST",
+        "/peer/v1/clipboard",
+        Some(json!({"text": text})),
+        1800,
+    )
+    .await?;
+    Ok(v["hash"]
+        .as_str()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| clipboard_hash(text)))
+}
+
+pub async fn peer_set_clipboard(host: &str, auth_token: &str, text: &str) -> Result<String> {
+    peer_set_clipboard_on_port(host, PEER_FILE_AGENT_PORT, auth_token, text).await
 }
 
 pub async fn peer_list_dir(
@@ -1603,5 +1795,64 @@ mod tests {
         assert!(is_private_or_loopback_ip("100.64.1.2".parse().unwrap()));
         assert!(!is_private_or_loopback_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_private_or_loopback_ip("124.220.202.57".parse().unwrap()));
+    }
+
+    #[test]
+    fn clipboard_hash_parity_matches_swift_and_kotlin() {
+        assert_eq!(clipboard_hash(""), "");
+        let h = clipboard_hash("NodeDeck 无感剪贴板同步 🚀\nLine 2\tOK");
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, clipboard_hash("NodeDeck 无感剪贴板同步 🚀\nLine 2\tOK"));
+        assert_ne!(h, clipboard_hash("different"));
+    }
+
+    #[tokio::test]
+    async fn peer_clipboard_endpoint_auth_round_trip_and_since_hash() {
+        let tok = derive_auth_token("clip-rust-net", "clip-rust-sec");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tok_srv = Arc::new(Mutex::new(tok.clone()));
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&tok_srv);
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(stream, peer_addr, t).await;
+                });
+            }
+        });
+
+        let saved_clip = ssh_ops::get_windows_clipboard_text();
+        let sample = "Rust 无感剪贴板端到端测试 🎉\nSecond line";
+        let expected_hash = clipboard_hash(sample);
+
+        // 1. Unauthorized must fail
+        assert!(peer_get_clipboard_on_port("127.0.0.1", port, "wrong-token", None).await.is_err());
+
+        // 2. Oversized must fail
+        let huge = "A".repeat(MAX_CLIPBOARD_BYTES + 32);
+        assert!(peer_set_clipboard_on_port("127.0.0.1", port, &tok, &huge).await.is_err());
+
+        // 3. Round-trip POST -> GET -> GET?since=<hash>
+        let set_hash = peer_set_clipboard_on_port("127.0.0.1", port, &tok, sample).await.unwrap();
+        assert_eq!(set_hash, expected_hash);
+
+        let full = peer_get_clipboard_on_port("127.0.0.1", port, &tok, None).await.unwrap();
+        assert!(!full.empty);
+        assert!(full.changed);
+        assert_eq!(full.text.as_deref(), Some(sample));
+        assert_eq!(full.hash, expected_hash);
+
+        let unchanged = peer_get_clipboard_on_port("127.0.0.1", port, &tok, Some(&expected_hash)).await.unwrap();
+        assert!(!unchanged.empty);
+        assert!(!unchanged.changed);
+        assert!(unchanged.text.is_none());
+        assert_eq!(unchanged.hash, expected_hash);
+
+        // Restore prior clipboard
+        if let Some(prev) = saved_clip {
+            ssh_ops::set_windows_clipboard_text(&prev);
+        }
+        srv.abort();
     }
 }

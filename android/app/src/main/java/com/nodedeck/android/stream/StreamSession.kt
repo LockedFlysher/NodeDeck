@@ -4,7 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.Surface
+import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.ClipboardSyncManager
+import com.nodedeck.android.core.PeerClipboardSnapshot
+import com.nodedeck.android.core.PeerFileClient
 import com.nodedeck.android.core.SSHHost
 import com.nodedeck.android.core.SecureStore
 import com.nodedeck.android.core.SshManager
@@ -22,7 +25,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class StreamConnectionState {
     data object Idle : StreamConnectionState()
@@ -44,7 +50,8 @@ class StreamSession(
     private val store: SecureStore,
     private val sshManager: SshManager,
     private val sunshineClient: SunshineClient,
-    private val clipboardSyncManager: ClipboardSyncManager
+    private val clipboardSyncManager: ClipboardSyncManager,
+    private val peerFileClient: PeerFileClient = PeerFileClient()
 ) : MoonlightCallbackListener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -76,6 +83,9 @@ class StreamSession(
     private val _privacyScreenEnabled = MutableStateFlow(false)
     val privacyScreenEnabled: StateFlow<Boolean> = _privacyScreenEnabled.asStateFlow()
 
+    private val _clipboardAutoSync = MutableStateFlow(store.getClipboardAutoSync())
+    val clipboardAutoSync: StateFlow<Boolean> = _clipboardAutoSync.asStateFlow()
+
     private val _clipboardStatus = MutableStateFlow<String?>(null)
     val clipboardStatus: StateFlow<String?> = _clipboardStatus.asStateFlow()
 
@@ -97,13 +107,49 @@ class StreamSession(
     private val audioPlayer = OpusAudioPlayer()
 
     private var launchJob: Job? = null
+    private var clipboardSyncJob: Job? = null
     private var currentHost: SSHHost? = null
     private var allHosts: List<SSHHost> = emptyList()
     private var currentAddress = ""
     private var currentHttpPort = 47989
     private var activeLaunch: SunshineLaunchSession? = null
+    private val clipboardSyncInFlight = AtomicBoolean(false)
+    @Volatile private var lastSyncedClipHash: String = ""
+    @Volatile private var lastRemoteClipHash: String = ""
+    @Volatile private var hasInitializedRemoteClipBaseline: Boolean = false
+    @Volatile private var peerClipboardUnavailableUntilMs: Long = 0L
+    @Volatile private var clipListenerRegistered: Boolean = false
+
+    private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (_state.value == StreamConnectionState.Streaming && _clipboardAutoSync.value) {
+            scope.launch(Dispatchers.IO) {
+                syncLocalClipboardIfChanged()
+            }
+        }
+    }
+
+    private fun currentPeerAuthToken(): String {
+        val cfg = store.loadMeshConfig()
+        return PeerFileClient.deriveAuthToken(cfg.networkName, cfg.networkSecret)
+    }
 
     val hasSshHost: Boolean get() = currentHost != null
+    val canSyncClipboard: Boolean
+        get() = (currentAddress.isNotBlank() && currentPeerAuthToken().isNotBlank()) || currentHost != null
+
+    fun setClipboardAutoSync(enabled: Boolean) {
+        _clipboardAutoSync.value = enabled
+        store.setClipboardAutoSync(enabled)
+        updateClipboardAutoSyncLoop()
+    }
+
+    fun onAppWindowFocusGained() {
+        if (_state.value == StreamConnectionState.Streaming && _clipboardAutoSync.value && canSyncClipboard) {
+            scope.launch(Dispatchers.IO) {
+                syncLocalClipboardIfChanged()
+            }
+        }
+    }
 
     fun attachSurface(surface: Surface?) {
         videoDecoder.attachSurface(surface)
@@ -474,35 +520,200 @@ class StreamSession(
         }
     }
 
-    fun pushAndroidClipboardToRemote() {
-        val host = currentHost ?: return
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        if (text.isEmpty()) {
-            _clipboardStatus.value = "Phone clipboard is empty"
-            return
-        }
-        _clipboardStatus.value = "Pushing…"
-        scope.launch(Dispatchers.IO) {
-            runCatching { clipboardSyncManager.pushText(text, host, allHosts) }
-                .onSuccess { _clipboardStatus.value = "Pushed (${text.length} chars)" }
-                .onFailure { _clipboardStatus.value = it.message ?: "Push failed" }
+    private fun shouldTryPeerClipboard(): Boolean =
+        currentAddress.isNotBlank() &&
+            currentPeerAuthToken().isNotBlank() &&
+            System.currentTimeMillis() >= peerClipboardUnavailableUntilMs
+
+    private suspend fun readLocalClipboardText(): String = withContext(Dispatchers.Main) {
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+        }.getOrDefault("")
+    }
+
+    private suspend fun writeLocalClipboardText(text: String) = withContext(Dispatchers.Main) {
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("NodeDeck", text))
         }
     }
 
-    fun pullRemoteClipboardToAndroid() {
-        val host = currentHost ?: return
-        _clipboardStatus.value = "Pulling…"
-        scope.launch(Dispatchers.IO) {
-            runCatching { clipboardSyncManager.pullText(host, allHosts) }
-                .onSuccess { text ->
-                    scope.launch(Dispatchers.Main) {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("NodeDeck", text))
-                    }
-                    _clipboardStatus.value = "Pulled (${text.length} chars)"
+    private suspend fun pushClipboardText(text: String): String {
+        val token = currentPeerAuthToken()
+        if (shouldTryPeerClipboard() && token.isNotBlank()) {
+            val peerResult = runCatching {
+                peerFileClient.setClipboard(currentAddress, token, text)
+            }
+            if (peerResult.isSuccess) {
+                return peerResult.getOrThrow()
+            }
+            peerClipboardUnavailableUntilMs = System.currentTimeMillis() + 30_000L
+            if (currentHost == null) {
+                throw peerResult.exceptionOrNull() ?: IllegalStateException("Peer clipboard push failed")
+            }
+        }
+        val host = currentHost ?: throw IllegalStateException("No clipboard transport available")
+        clipboardSyncManager.pushText(text, host, allHosts)
+        return PeerFileClient.clipboardHash(text)
+    }
+
+    private suspend fun pullClipboardText(sinceHash: String?): PeerClipboardSnapshot {
+        val token = currentPeerAuthToken()
+        if (shouldTryPeerClipboard() && token.isNotBlank()) {
+            val peerResult = runCatching {
+                peerFileClient.getClipboard(currentAddress, token, sinceHash = sinceHash)
+            }
+            if (peerResult.isSuccess) {
+                return peerResult.getOrThrow()
+            }
+            peerClipboardUnavailableUntilMs = System.currentTimeMillis() + 30_000L
+            if (currentHost == null) {
+                throw peerResult.exceptionOrNull() ?: IllegalStateException("Peer clipboard pull failed")
+            }
+        }
+        val host = currentHost ?: throw IllegalStateException("No clipboard transport available")
+        val remoteText = clipboardSyncManager.pullText(host, allHosts)
+        if (remoteText.isEmpty()) {
+            return PeerClipboardSnapshot(changed = false, text = "", hash = "", empty = true)
+        }
+        val hash = PeerFileClient.clipboardHash(remoteText)
+        if (!sinceHash.isNullOrBlank() && sinceHash == hash) {
+            return PeerClipboardSnapshot(changed = false, text = null, hash = hash, empty = false)
+        }
+        return PeerClipboardSnapshot(changed = true, text = remoteText, hash = hash, empty = false)
+    }
+
+    private suspend fun syncLocalClipboardIfChanged() {
+        if (!_clipboardAutoSync.value || !canSyncClipboard) return
+        if (!clipboardSyncInFlight.compareAndSet(false, true)) return
+        try {
+            val text = readLocalClipboardText()
+            if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > PeerFileClient.MAX_CLIPBOARD_BYTES) {
+                return
+            }
+            val hash = PeerFileClient.clipboardHash(text)
+            if (hash == lastSyncedClipHash) return
+            val remoteHash = runCatching { pushClipboardText(text) }.getOrNull() ?: return
+            lastSyncedClipHash = hash
+            lastRemoteClipHash = remoteHash.ifBlank { hash }
+            hasInitializedRemoteClipBaseline = true
+            val lang = AppLocalization.language.value
+            _clipboardStatus.value = AppLocalization.t(
+                "已无感同步到远端 (${text.length} 字)",
+                "Synced to host (${text.length} chars)",
+                lang
+            )
+        } finally {
+            clipboardSyncInFlight.set(false)
+        }
+    }
+
+    private suspend fun syncRemoteClipboardIfChanged() {
+        if (!_clipboardAutoSync.value || !canSyncClipboard) return
+        if (!clipboardSyncInFlight.compareAndSet(false, true)) return
+        try {
+            val since = if (hasInitializedRemoteClipBaseline && lastRemoteClipHash.isNotBlank()) {
+                lastRemoteClipHash
+            } else {
+                null
+            }
+            val snap = runCatching { pullClipboardText(since) }.getOrNull() ?: return
+            if (snap.empty) {
+                hasInitializedRemoteClipBaseline = true
+                lastRemoteClipHash = ""
+                return
+            }
+            if (!hasInitializedRemoteClipBaseline) {
+                hasInitializedRemoteClipBaseline = true
+                lastRemoteClipHash = snap.hash
+                return
+            }
+            if (!snap.changed) {
+                if (snap.hash.isNotBlank()) lastRemoteClipHash = snap.hash
+                return
+            }
+            val remoteText = snap.text.orEmpty()
+            if (remoteText.isEmpty() || remoteText.toByteArray(Charsets.UTF_8).size > PeerFileClient.MAX_CLIPBOARD_BYTES) {
+                return
+            }
+            val hash = snap.hash.ifBlank { PeerFileClient.clipboardHash(remoteText) }
+            if (hash == lastRemoteClipHash || hash == lastSyncedClipHash) {
+                lastRemoteClipHash = hash
+                return
+            }
+            lastSyncedClipHash = hash
+            lastRemoteClipHash = hash
+            writeLocalClipboardText(remoteText)
+            val lang = AppLocalization.language.value
+            _clipboardStatus.value = AppLocalization.t(
+                "已无感同步到本机 (${remoteText.length} 字)",
+                "Synced to device (${remoteText.length} chars)",
+                lang
+            )
+        } finally {
+            clipboardSyncInFlight.set(false)
+        }
+    }
+
+    private fun registerClipListenerIfNeeded() {
+        if (clipListenerRegistered) return
+        scope.launch(Dispatchers.Main) {
+            if (!clipListenerRegistered) {
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.addPrimaryClipChangedListener(primaryClipListener)
+                    clipListenerRegistered = true
                 }
-                .onFailure { _clipboardStatus.value = it.message ?: "Pull failed" }
+            }
+        }
+    }
+
+    private fun unregisterClipListener() {
+        if (!clipListenerRegistered) return
+        clipListenerRegistered = false
+        scope.launch(Dispatchers.Main) {
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.removePrimaryClipChangedListener(primaryClipListener)
+            }
+        }
+    }
+
+    private fun updateClipboardAutoSyncLoop() {
+        clipboardSyncJob?.cancel()
+        clipboardSyncJob = null
+        hasInitializedRemoteClipBaseline = false
+        lastRemoteClipHash = ""
+        lastSyncedClipHash = ""
+        peerClipboardUnavailableUntilMs = 0L
+
+        if (!_clipboardAutoSync.value || !canSyncClipboard || _state.value != StreamConnectionState.Streaming) {
+            unregisterClipListener()
+            if (!_clipboardAutoSync.value) {
+                _clipboardStatus.value = null
+            }
+            return
+        }
+
+        val lang = AppLocalization.language.value
+        _clipboardStatus.value = AppLocalization.t("已开启 · 双向无感同步", "Active · Seamless bidirectional sync", lang)
+        registerClipListenerIfNeeded()
+
+        clipboardSyncJob = scope.launch(Dispatchers.IO) {
+            // Sync initial local clipboard if user copied something right before entering stream
+            syncLocalClipboardIfChanged()
+            var tick = 0
+            while (isActive && _state.value == StreamConnectionState.Streaming && _clipboardAutoSync.value) {
+                delay(550L)
+                if (!isActive || _state.value != StreamConnectionState.Streaming || !_clipboardAutoSync.value) break
+                syncLocalClipboardIfChanged()
+                tick += 1
+                if (shouldTryPeerClipboard() || tick % 4 == 0) {
+                    if (!isActive || _state.value != StreamConnectionState.Streaming || !_clipboardAutoSync.value) break
+                    syncRemoteClipboardIfChanged()
+                }
+            }
         }
     }
 
@@ -511,6 +722,9 @@ class StreamSession(
         MoonlightNative.interruptAndDisableInput()
         launchJob?.cancel()
         launchJob = null
+        clipboardSyncJob?.cancel()
+        clipboardSyncJob = null
+        unregisterClipListener()
         val launched = activeLaunch
         activeLaunch = null
         val hostToRestore = if (_privacyScreenEnabled.value) currentHost else null
@@ -565,6 +779,7 @@ class StreamSession(
 
     override fun onConnectionStarted() {
         _state.value = StreamConnectionState.Streaming
+        updateClipboardAutoSyncLoop()
     }
 
     override fun onConnectionTerminated(errorCode: Int) {

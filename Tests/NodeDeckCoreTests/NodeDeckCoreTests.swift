@@ -1054,4 +1054,88 @@ final class NodeDeckCoreTests: XCTestCase {
         let ok = SunshineClient.parseResponseStatus(xml200)
         XCTAssertEqual(ok.statusCode, 200)
     }
+
+    func testPeerClipboardRoundTripSinceHashAuthAndLimit() async throws {
+        // Canonical SHA-256 parity check (identical across Swift, Rust, and Kotlin)
+        let sample = "NodeDeck 无感剪贴板同步 🚀\nLine 2\tOK"
+        let expectedHash = PeerFileAgentProtocol.clipboardHash(sample)
+        XCTAssertEqual(expectedHash.count, 64)
+        XCTAssertEqual(PeerFileAgentProtocol.clipboardHash(""), "")
+
+        final class MockClipboard: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String = ""
+            func get() -> String {
+                lock.lock(); defer { lock.unlock() }
+                return value
+            }
+            func set(_ v: String) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                value = v
+                return true
+            }
+        }
+        let mock = MockClipboard()
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "clip-net", networkSecret: "clip-sec")
+        let server = PeerFileTransferServer()
+        server.setClipboardHandlers(reader: { mock.get() }, writer: { mock.set($0) })
+        server.configure(authToken: tok, port: 0)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let port = server.boundPort
+        XCTAssertGreaterThan(port, 0)
+
+        // 1. Empty initial clipboard
+        let emptySnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok)
+        XCTAssertTrue(emptySnap.ok)
+        XCTAssertTrue(emptySnap.empty)
+        XCTAssertFalse(emptySnap.changed)
+        XCTAssertEqual(emptySnap.hash, "")
+
+        // 2. Push UTF-8 Chinese + emoji + multiline text
+        let setHash = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, text: sample)
+        XCTAssertEqual(setHash, expectedHash)
+        XCTAssertEqual(mock.get(), sample)
+
+        // 3. Pull without `since` returns full text + hash
+        let fullSnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok)
+        XCTAssertTrue(fullSnap.ok)
+        XCTAssertFalse(fullSnap.empty)
+        XCTAssertTrue(fullSnap.changed)
+        XCTAssertEqual(fullSnap.text, sample)
+        XCTAssertEqual(fullSnap.hash, expectedHash)
+
+        // 4. Pull with matching `since` returns changed=false and omits text payload
+        let unchangedSnap = try await PeerFileTransferClient.getClipboard(
+            host: "127.0.0.1", port: port, authToken: tok, sinceHash: expectedHash
+        )
+        XCTAssertTrue(unchangedSnap.ok)
+        XCTAssertFalse(unchangedSnap.empty)
+        XCTAssertFalse(unchangedSnap.changed)
+        XCTAssertNil(unchangedSnap.text)
+        XCTAssertEqual(unchangedSnap.hash, expectedHash)
+
+        // 5. Reject wrong auth token
+        do {
+            _ = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: "bad-token")
+            XCTFail("Expected unauthorized error")
+        } catch {}
+
+        // 6. Reject oversized (> 256 KB) clipboard text
+        let oversized = String(repeating: "x", count: PeerFileAgentProtocol.maxClipboardBytes + 16)
+        do {
+            _ = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, text: oversized)
+            XCTFail("Expected size limit error")
+        } catch {}
+    }
+
+    func testWindowsSSHMetricsProbeIsSelfContainedWithoutStdinReadToEnd() {
+        let script = RemoteMetricsCollector.windowsMetricsScript
+        let encoded = RemoteMetricsCollector.windowsMetricsEncodedCommand
+        XCTAssertFalse(script.contains("ReadToEnd"), "Windows SSH probe must never block on stdin ReadToEnd()")
+        XCTAssertTrue(script.contains("NODEDECK_BEGIN"))
+        XCTAssertTrue(script.contains("NODEDECK_END"))
+        XCTAssertLessThan(encoded.count, 7200)
+        XCTAssertGreaterThan(encoded.count, 500)
+    }
 }

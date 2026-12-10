@@ -39,6 +39,13 @@ struct PeerUploadResult: Sendable {
     let skipped: Bool
 }
 
+struct PeerClipboardSnapshot: Sendable, Equatable {
+    let changed: Bool
+    let text: String?
+    let hash: String
+    let empty: Bool
+}
+
 enum PeerFileError: LocalizedError {
     case invalidEndpoint
     case unauthorized
@@ -64,6 +71,7 @@ enum PeerFileError: LocalizedError {
 final class PeerFileClient: @unchecked Sendable {
     static let shared = PeerFileClient()
     static let defaultPort = 48025
+    static let maxClipboardBytes = 256 * 1024
     static let authHeader = "X-NodeDeck-Mesh-Auth"
 
     private let quickSession: URLSession
@@ -82,6 +90,12 @@ final class PeerFileClient: @unchecked Sendable {
         guard !name.isEmpty, !secret.isEmpty else { return "" }
         let input = "nodedeck-peer-fs-v1:\(name):\(secret)"
         let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func clipboardHash(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -138,6 +152,60 @@ final class PeerFileClient: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    func getClipboard(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        sinceHash: String? = nil,
+        timeout: TimeInterval = 2.0
+    ) async throws -> PeerClipboardSnapshot {
+        var items: [URLQueryItem]? = nil
+        if let since = sinceHash, !since.isEmpty {
+            items = [URLQueryItem(name: "since", value: since)]
+        }
+        let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/clipboard", queryItems: items)
+        let req = try makeRequest(url: url, method: "GET", token: token, timeout: timeout)
+        let (data, resp) = try await quickSession.data(for: req)
+        try validateHTTP(resp, data: data)
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["ok"] as? Bool) == true
+        else {
+            throw PeerFileError.serverError(extractError(from: data) ?? "Failed to read remote clipboard")
+        }
+        return PeerClipboardSnapshot(
+            changed: (json["changed"] as? Bool) ?? false,
+            text: json["text"] as? String,
+            hash: (json["hash"] as? String) ?? "",
+            empty: (json["empty"] as? Bool) ?? false
+        )
+    }
+
+    @discardableResult
+    func setClipboard(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        text: String,
+        timeout: TimeInterval = 2.5
+    ) async throws -> String {
+        guard text.utf8.count <= Self.maxClipboardBytes else {
+            throw PeerFileError.serverError("Clipboard text exceeds 256 KB limit")
+        }
+        let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/clipboard")
+        let req = try makeRequest(url: url, method: "POST", token: token, timeout: timeout, jsonBody: ["text": text])
+        let (data, resp) = try await quickSession.data(for: req)
+        try validateHTTP(resp, data: data)
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["ok"] as? Bool) == true
+        else {
+            throw PeerFileError.serverError(extractError(from: data) ?? "Failed to write remote clipboard")
+        }
+        let hash = (json["hash"] as? String) ?? ""
+        return hash.isEmpty ? Self.clipboardHash(text) : hash
     }
 
     func list(host: String, port: Int, token: String, path: String) async throws -> PeerListResult {

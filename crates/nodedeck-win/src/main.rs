@@ -50,6 +50,15 @@ fn try_handoff_existing_instance(cli_silent: bool) -> bool {
 }
 
 fn main() {
+    // Suppress Windows 0xc0000142 / DLL-init modal error popups on shutdown/logoff (inherited by child processes).
+    #[cfg(target_os = "windows")]
+    unsafe {
+        extern "system" {
+            fn SetErrorMode(uMode: u32) -> u32;
+        }
+        SetErrorMode(0x0001 | 0x0002); // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+    }
+
     // Self-invoked OpenSSH SSH_ASKPASS responder: prints secret to stdout and exits immediately.
     if let Ok(secret) = std::env::var("NODEDECK_ASKPASS_SECRET") {
         let mut out = std::io::stdout().lock();
@@ -121,17 +130,24 @@ fn main() {
 
             let mut tick: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if bg.is_shutting_down() {
+                    break;
+                }
                 tick += 1;
-                bg.refresh_mesh_peers();
-                // Silent automatic background host probe every ~12s (zero manual refresh needed)
-                if tick % 4 == 0 {
+                let bg_mesh = Arc::clone(&bg);
+                let _ = tokio::task::spawn_blocking(move || bg_mesh.refresh_mesh_peers()).await;
+                if bg.is_shutting_down() {
+                    break;
+                }
+                // Silent automatic background host probe every ~15s (zero manual refresh needed)
+                if tick % 3 == 0 {
                     let probe_bg = Arc::clone(&bg);
                     tokio::spawn(async move {
                         probe_bg.probe_all_hosts().await;
                     });
                 }
-                if tick % 3 == 0 {
+                if tick % 2 == 0 {
                     let _ = bg.sync_account_now().await;
                 }
             }
@@ -310,6 +326,25 @@ mod win_tray {
             WM_CLOSE => {
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
+                0
+            }
+            // WM_QUERYENDSESSION (0x0011): Windows is shutting down or logging off — stop spawning child processes immediately.
+            0x0011 => {
+                if let Some(ctx) = TRAY_CTX.get() {
+                    ctx.state.mark_shutting_down();
+                }
+                1
+            }
+            // WM_ENDSESSION (0x0016): Windows confirmed shutdown — clean up mesh daemon & forwards synchronously.
+            0x0016 => {
+                if wparam != 0 {
+                    if let Some(ctx) = TRAY_CTX.get() {
+                        ctx.state.shutdown_all();
+                        let _ = ctx.proxy.send_event(UserEvent::QuitApp);
+                    }
+                    remove_tray_icon(hwnd);
+                    PostQuitMessage(0);
+                }
                 0
             }
             WM_DESTROY => {

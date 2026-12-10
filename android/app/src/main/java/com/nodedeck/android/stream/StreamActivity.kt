@@ -96,6 +96,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -295,7 +297,8 @@ class StreamActivity : ComponentActivity() {
             store = app.store,
             sshManager = app.sshManager,
             sunshineClient = app.sunshineClient,
-            clipboardSyncManager = app.clipboardSyncManager
+            clipboardSyncManager = app.clipboardSyncManager,
+            peerFileClient = app.peerFileClient
         )
 
         session.start(
@@ -350,6 +353,9 @@ class StreamActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             hideSystemBars()
+            if (::session.isInitialized) {
+                session.onAppWindowFocusGained()
+            }
         } else {
             MoonlightNative.releaseAllRemoteModifiers()
         }
@@ -806,6 +812,7 @@ private fun StreamScreen(
     }
     val touchpadMode by session.touchpadMode.collectAsState()
     val privacyEnabled by session.privacyScreenEnabled.collectAsState()
+    val clipboardAutoSync by session.clipboardAutoSync.collectAsState()
     val clipboardStatus by session.clipboardStatus.collectAsState()
     val audioMuted by session.audioMuted.collectAsState()
     val remoteDisplays by session.remoteDisplays.collectAsState()
@@ -1817,37 +1824,35 @@ private fun StreamScreen(
                                         )
                                     }
 
-                                    // Clipboard Sync
-                                    if (session.hasSshHost) {
-                                        Text(
-                                            text = AppLocalization.t("剪贴板同步", "Clipboard Sync", lang),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = Color(0xFF9EB3C2)
-                                        )
+                                    // Seamless Bidirectional Clipboard Sync
+                                    if (session.canSyncClipboard) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            ControlTileButton(
-                                                modifier = Modifier.weight(1f),
-                                                icon = Icons.Default.ContentPaste,
-                                                label = AppLocalization.t("手机 → 电脑", "Push Clip", lang),
-                                                active = false,
-                                                onClick = { session.pushAndroidClipboardToRemote() }
-                                            )
-                                            ControlTileButton(
-                                                modifier = Modifier.weight(1f),
-                                                icon = Icons.Default.ContentCopy,
-                                                label = AppLocalization.t("电脑 → 手机", "Pull Clip", lang),
-                                                active = false,
-                                                onClick = { session.pullRemoteClipboardToAndroid() }
-                                            )
-                                        }
-                                        clipboardStatus?.let { msg ->
-                                            Text(
-                                                text = msg,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = NodeDeckColors.AccentLight
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = AppLocalization.t("剪贴板无感同步", "Seamless Clipboard Sync", lang),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = Color(0xFFE6EDF3)
+                                                )
+                                                if (clipboardAutoSync && !clipboardStatus.isNullOrBlank()) {
+                                                    Text(
+                                                        text = clipboardStatus.orEmpty(),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = NodeDeckColors.AccentLight,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                            Switch(
+                                                checked = clipboardAutoSync,
+                                                onCheckedChange = { session.setClipboardAutoSync(it) },
+                                                colors = SwitchDefaults.colors(
+                                                    checkedThumbColor = Color.White,
+                                                    checkedTrackColor = NodeDeckColors.Accent
+                                                )
                                             )
                                         }
                                     }

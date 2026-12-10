@@ -37,6 +37,13 @@ data class PeerPingInfo(
     val home: String
 )
 
+data class PeerClipboardSnapshot(
+    val changed: Boolean,
+    val text: String?,
+    val hash: String,
+    val empty: Boolean
+)
+
 data class PeerTransferProgress(
     val transferredBytes: Long,
     val totalBytes: Long,
@@ -88,6 +95,23 @@ private data class PeerSimpleResp(
     val error: String = ""
 )
 
+@Serializable
+private data class PeerClipboardGetResp(
+    val ok: Boolean = false,
+    val changed: Boolean = false,
+    val text: String? = null,
+    val hash: String = "",
+    val empty: Boolean = false,
+    val error: String = ""
+)
+
+@Serializable
+private data class PeerClipboardSetResp(
+    val ok: Boolean = false,
+    val hash: String = "",
+    val error: String = ""
+)
+
 /**
  * Cross-platform Zero-SSH Peer File Transfer client (TCP 48025, `/peer/v1` endpoints).
  * Protocol-identical to macOS Swift (`PeerFileTransfer.swift`) and Windows/Linux Rust (`peer_fs.rs`).
@@ -95,6 +119,7 @@ private data class PeerSimpleResp(
 class PeerFileClient {
     companion object {
         const val PORT: Int = 48025
+        const val MAX_CLIPBOARD_BYTES: Int = 256 * 1024
         private const val AUTH_HEADER = "X-NodeDeck-Mesh-Auth"
         private const val CHUNK_BYTES = 64 * 1024
 
@@ -104,6 +129,12 @@ class PeerFileClient {
             if (name.isEmpty() || secret.isEmpty()) return ""
             val material = "nodedeck-peer-fs-v1:$name:$secret"
             val digest = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        fun clipboardHash(text: String): String {
+            if (text.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }
     }
@@ -125,6 +156,64 @@ class PeerFileClient {
                 }
             }.getOrNull()
         }
+
+    suspend fun getClipboard(
+        host: String,
+        authToken: String,
+        sinceHash: String? = null,
+        port: Int = PORT,
+        timeoutMs: Int = 1500
+    ): PeerClipboardSnapshot = withContext(Dispatchers.IO) {
+        val qs = if (!sinceHash.isNullOrBlank()) "?since=${URLEncoder.encode(sinceHash, "UTF-8")}" else ""
+        val conn = openConn("http://$host:$port/peer/v1/clipboard$qs", "GET", authToken, timeoutMs, timeoutMs)
+        try {
+            val code = conn.responseCode
+            val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code !in 200..299) {
+                throw IllegalStateException("Peer clipboard read failed (HTTP $code): ${extractError(raw)}")
+            }
+            val resp = json.decodeFromString<PeerClipboardGetResp>(raw)
+            if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Peer clipboard read failed" })
+            PeerClipboardSnapshot(
+                changed = resp.changed,
+                text = resp.text,
+                hash = resp.hash,
+                empty = resp.empty
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun setClipboard(
+        host: String,
+        authToken: String,
+        text: String,
+        port: Int = PORT,
+        timeoutMs: Int = 2000
+    ): String = withContext(Dispatchers.IO) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_CLIPBOARD_BYTES) {
+            throw IllegalArgumentException("Clipboard text exceeds 256 KB limit")
+        }
+        val payload = JSONObject().put("text", text).toString()
+        val conn = openConn("http://$host:$port/peer/v1/clipboard", "POST", authToken, timeoutMs, timeoutMs)
+        try {
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.doOutput = true
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code !in 200..299) {
+                throw IllegalStateException("Peer clipboard write failed (HTTP $code): ${extractError(raw)}")
+            }
+            val resp = json.decodeFromString<PeerClipboardSetResp>(raw)
+            if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Peer clipboard write failed" })
+            resp.hash.ifBlank { clipboardHash(text) }
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     suspend fun listDirectory(
         host: String,

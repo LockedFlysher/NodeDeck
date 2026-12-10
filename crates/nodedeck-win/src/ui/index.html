@@ -878,7 +878,7 @@ const I18N = {
     noMetrics: '后台将自动采集 SSH 实时监控数据；如持续无数据请检查 SSH 用户名/密钥。',
     readyConnect: '已就绪，点击即可直连', notPairedYet: '尚未配对', readyPill: '已就绪',
     resolution: '分辨率', refreshRate: '帧率', codec: '视频编码', hwaccel: '硬解',
-    bitrate: '码率', auto: '自动', clipboardSync: '自动剪贴板同步', privacyScreen: '隐私屏模式',
+    bitrate: '码率', auto: '自动', clipboardSync: '剪贴板无感同步', privacyScreen: '隐私屏模式',
     remoteApps: '远端应用', paired: '已配对', unpaired: '未配对',
     sunshineOffline: '被控端未响应', sshPairBtn: 'SSH 免 PIN / PIN 配对',
     vscodeTitle: 'VS Code Remote-SSH', openVscode: '打开 VS Code',
@@ -2796,7 +2796,7 @@ function openArchitectureModal() {
       <p><strong style="color:var(--text);">本地优先、零遥测架构</strong>：NodeDeck 将所有主机配置、RSA-2048 客户端证书、被控端配置保存在本机目录：</p>
       <div class="card card-pad mono" style="font-size:11px;margin:8px 0 12px;color:var(--text);">${esc(S.state_dir)}</div>
       <p><strong style="color:var(--text);">原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>${isLinuxHost() ? 'nodedeck-stream' : 'nodedeck-stream.exe'}</code> 承载（Moonlight 协议栈 + ${isLinuxHost() ? 'FFmpeg VAAPI/NVDEC 硬解 + SDL2 硬件渲染' : 'FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染'} + Opus 48kHz 音频），不经由网页渲染视频。</p>
-      <p><strong style="color:var(--text);">端到端加密</strong>：组网层通过 EasyTier 加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板同步仅经由你本机 SSH 通道直达目标主机。</p>
+      <p><strong style="color:var(--text);">端到端加密</strong>：组网层通过 EasyTier 加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板无感同步优先经由本机加密 Mesh 通道直达目标主机（自动回退 SSH）。</p>
       <p style="font-size:11.5px;">开源组件：NodeDeck（MIT）、moonlight-common-c（GPL-3.0）、Sunshine（GPL-3.0）、EasyTier（LGPL-3.0）、FFmpeg、SDL2、Opus、OpenSSL。</p>
     </div>
     <div class="modal-footer"><button class="btn prominent" onclick="closeModal()">${t('close')}</button></div>

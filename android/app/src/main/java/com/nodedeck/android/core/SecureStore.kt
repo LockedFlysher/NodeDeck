@@ -105,6 +105,12 @@ class SecureStore(context: Context) {
         prefs.edit().putBoolean("stream_touchpad_mode", enabled).apply()
     }
 
+    fun getClipboardAutoSync(): Boolean = prefs.getBoolean("stream_clipboard_auto_sync", true)
+
+    fun setClipboardAutoSync(enabled: Boolean) {
+        prefs.edit().putBoolean("stream_clipboard_auto_sync", enabled).apply()
+    }
+
     fun isMeshAlwaysOn(): Boolean = prefs.getBoolean("mesh_always_on", true)
 
     fun setMeshAlwaysOn(enabled: Boolean) {

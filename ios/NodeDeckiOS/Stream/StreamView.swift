@@ -301,7 +301,7 @@ struct StreamView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(showShortcutBar ? AppTheme.accent : Color.secondary.opacity(0.35))
 
-                    if session.canSyncClipboard {
+                    if session.canTogglePrivacyScreen {
                         Button {
                             session.togglePrivacyScreen()
                         } label: {
@@ -327,33 +327,18 @@ struct StreamView: View {
                 Toggle(L("Relative Mouse Lock", "相对鼠标锁定"), isOn: $session.relativeMouseEnabled)
                     .font(.caption)
 
-                // Bidirectional Clipboard Sync
+                // Seamless Bidirectional Clipboard Sync
                 if session.canSyncClipboard {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Label(L("Clipboard Sync", "剪贴板同步"), systemImage: "doc.on.clipboard")
+                            Label(L("Seamless Clipboard Sync", "剪贴板无感同步"), systemImage: "doc.on.clipboard")
                                 .font(.caption.weight(.semibold))
                             Spacer()
-                            Toggle(L("Auto", "自动"), isOn: $session.clipboardAutoSync)
+                            Toggle("", isOn: $session.clipboardAutoSync)
                                 .labelsHidden()
-                                .scaleEffect(0.8)
+                                .scaleEffect(0.82)
                         }
-                        HStack(spacing: 8) {
-                            Button(L("Push →", "发到远端 →")) {
-                                session.pushLocalClipboardToRemote()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .frame(maxWidth: .infinity)
-
-                            Button(L("← Pull", "← 拉到本机")) {
-                                session.pullRemoteClipboardToLocal()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .frame(maxWidth: .infinity)
-                        }
-                        if let msg = session.clipboardStatusMessage {
+                        if session.clipboardAutoSync, let msg = session.clipboardStatusMessage {
                             Text(msg)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)

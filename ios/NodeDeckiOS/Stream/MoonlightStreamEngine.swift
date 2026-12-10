@@ -951,8 +951,17 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var adaptiveQualityNotice: String?
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
-    @Published var clipboardAutoSync: Bool = true {
-        didSet { updateClipboardAutoSyncTask() }
+    private static let clipboardAutoSyncKey = "nodedeck.ios.clipboardAutoSync"
+    @Published var clipboardAutoSync: Bool = {
+        if UserDefaults.standard.object(forKey: "nodedeck.ios.clipboardAutoSync") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "nodedeck.ios.clipboardAutoSync")
+    }() {
+        didSet {
+            UserDefaults.standard.set(clipboardAutoSync, forKey: Self.clipboardAutoSyncKey)
+            updateClipboardAutoSyncTask()
+        }
     }
     @Published var clipboardStatusMessage: String?
 
@@ -973,11 +982,15 @@ final class MoonlightStreamSession: ObservableObject {
     private var sshPrivateKeyName: String?
     private var sshKeyPassphrase: String = ""
     private var preferredDisplay: String = ""
+    private var peerClipboardHost: String = ""
+    private var peerClipboardPort: Int = PeerFileClient.defaultPort
+    private var peerClipboardToken: String = ""
     @Published var routeLabel: String = "Direct"
     private var launchTask: Task<Void, Never>?
     private var healthWatchdogTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
     private var clipboardPollTask: Task<Void, Never>?
+    private var foregroundObserver: NSObjectProtocol?
     private var streamStartedAt: CFTimeInterval = 0
     private var lastAdaptiveStepAt: CFTimeInterval = 0
     private var lastIdrRecoveryAt: CFTimeInterval = 0
@@ -987,14 +1000,27 @@ final class MoonlightStreamSession: ObservableObject {
     private var consecutiveNoFrameSeconds: Int = 0
     private var isClipboardSyncInFlight = false
     private var lastSyncedChangeCount: Int = -1
-    private var lastSyncedText: String = ""
-    private var lastRemoteText: String = ""
+    private var lastSyncedHash: String = ""
+    private var lastRemoteHash: String = ""
     private var hasInitializedRemoteClipboardBaseline = false
+    private var peerClipboardUnavailableUntil: Date = .distantPast
     private var activeGeneration: UInt64 = 0
     private var isStopping = false
 
-    var canSyncClipboard: Bool {
+    private var hasPeerClipboardEndpoint: Bool {
+        !peerClipboardHost.isEmpty && peerClipboardPort > 0 && !peerClipboardToken.isEmpty
+    }
+
+    private var hasSSHClipboardFallback: Bool {
         !sshHost.isEmpty && !sshUser.isEmpty
+    }
+
+    var canSyncClipboard: Bool {
+        hasPeerClipboardEndpoint || hasSSHClipboardFallback
+    }
+
+    var canTogglePrivacyScreen: Bool {
+        hasSSHClipboardFallback
     }
 
     init() {
@@ -1046,8 +1072,14 @@ final class MoonlightStreamSession: ObservableObject {
         sshPrivateKeyName = target.privateKeyName
         sshKeyPassphrase = target.privateKeyPassphrase ?? ""
         preferredDisplay = target.preferredDisplay ?? ""
+        peerClipboardHost = target.peerClipboardHost ?? ""
+        peerClipboardPort = target.peerClipboardPort
+        peerClipboardToken = target.peerClipboardToken
         isPrivacyScreenEnabled = false
         hasInitializedRemoteClipboardBaseline = false
+        lastSyncedHash = ""
+        lastRemoteHash = ""
+        peerClipboardUnavailableUntil = .distantPast
         lastSyncedChangeCount = UIPasteboard.general.changeCount
 
         start(
@@ -1066,7 +1098,7 @@ final class MoonlightStreamSession: ObservableObject {
             showAdaptiveNotice(notice)
         }
 
-        if target.enablePrivacyScreen && canSyncClipboard {
+        if target.enablePrivacyScreen && hasSSHClipboardFallback {
             Task { await setPrivacyScreen(enabled: true) }
         }
         updateClipboardAutoSyncTask()
@@ -1331,8 +1363,12 @@ final class MoonlightStreamSession: ObservableObject {
         healthWatchdogTask = nil
         clipboardPollTask?.cancel()
         clipboardPollTask = nil
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+            foregroundObserver = nil
+        }
 
-        if isPrivacyScreenEnabled && canSyncClipboard {
+        if isPrivacyScreenEnabled && hasSSHClipboardFallback {
             let h = sshHost, p = sshPort, u = sshUser, pw = sshPassword, k = sshPrivateKeyName, kp = sshKeyPassphrase
             isPrivacyScreenEnabled = false
             Task.detached(priority: .utility) {
@@ -1437,7 +1473,7 @@ final class MoonlightStreamSession: ObservableObject {
     }
 
     func setPrivacyScreen(enabled: Bool) async {
-        guard canSyncClipboard, !isTogglingPrivacyScreen else { return }
+        guard hasSSHClipboardFallback, !isTogglingPrivacyScreen else { return }
         isTogglingPrivacyScreen = true
         defer { isTogglingPrivacyScreen = false }
         let ok = await SSHClient.shared.setPrivacyScreen(
@@ -1454,126 +1490,175 @@ final class MoonlightStreamSession: ObservableObject {
         }
     }
 
-    func pushLocalClipboardToRemote() {
-        guard canSyncClipboard else {
-            clipboardStatusMessage = L("SSH not configured", "未配置 SSH")
-            return
-        }
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            clipboardStatusMessage = L("Local clipboard is empty", "本机剪贴板无文本")
-            return
-        }
-        clipboardStatusMessage = L("Pushing…", "发送中…")
-        Task {
+    private func shouldTryPeerClipboard() -> Bool {
+        hasPeerClipboardEndpoint && Date() >= peerClipboardUnavailableUntil
+    }
+
+    private func pushClipboardText(_ text: String) async throws -> String {
+        if shouldTryPeerClipboard() {
             do {
-                try await SSHClient.shared.pushClipboard(
-                    text: text,
-                    host: sshHost,
-                    port: sshPort,
-                    username: sshUser,
-                    password: sshPassword,
-                    privateKeyName: sshPrivateKeyName,
-                    keyPassphrase: sshKeyPassphrase,
-                    preferredDisplay: preferredDisplay
+                return try await PeerFileClient.shared.setClipboard(
+                    host: peerClipboardHost,
+                    port: peerClipboardPort,
+                    token: peerClipboardToken,
+                    text: text
                 )
-                lastSyncedText = text
-                lastRemoteText = text
-                lastSyncedChangeCount = UIPasteboard.general.changeCount
-                clipboardStatusMessage = L("Pushed (\(text.count) chars)", "已发送 (\(text.count) 字)")
             } catch {
-                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                peerClipboardUnavailableUntil = Date().addingTimeInterval(30)
+                if !hasSSHClipboardFallback {
+                    throw error
+                }
             }
+        }
+        guard hasSSHClipboardFallback else {
+            throw PeerFileError.serverError("Peer clipboard unavailable")
+        }
+        try await SSHClient.shared.pushClipboard(
+            text: text,
+            host: sshHost,
+            port: sshPort,
+            username: sshUser,
+            password: sshPassword,
+            privateKeyName: sshPrivateKeyName,
+            keyPassphrase: sshKeyPassphrase,
+            preferredDisplay: preferredDisplay
+        )
+        return PeerFileClient.clipboardHash(text)
+    }
+
+    private func pullClipboardText(sinceHash: String?) async throws -> PeerClipboardSnapshot {
+        if shouldTryPeerClipboard() {
+            do {
+                return try await PeerFileClient.shared.getClipboard(
+                    host: peerClipboardHost,
+                    port: peerClipboardPort,
+                    token: peerClipboardToken,
+                    sinceHash: sinceHash
+                )
+            } catch {
+                peerClipboardUnavailableUntil = Date().addingTimeInterval(30)
+                if !hasSSHClipboardFallback {
+                    throw error
+                }
+            }
+        }
+        guard hasSSHClipboardFallback else {
+            throw PeerFileError.serverError("Peer clipboard unavailable")
+        }
+        let remoteText = try await SSHClient.shared.pullClipboard(
+            host: sshHost,
+            port: sshPort,
+            username: sshUser,
+            password: sshPassword,
+            privateKeyName: sshPrivateKeyName,
+            keyPassphrase: sshKeyPassphrase,
+            preferredDisplay: preferredDisplay
+        )
+        guard !remoteText.isEmpty else {
+            return PeerClipboardSnapshot(changed: false, text: "", hash: "", empty: true)
+        }
+        let hash = PeerFileClient.clipboardHash(remoteText)
+        if let since = sinceHash, !since.isEmpty, since == hash {
+            return PeerClipboardSnapshot(changed: false, text: nil, hash: hash, empty: false)
+        }
+        return PeerClipboardSnapshot(changed: true, text: remoteText, hash: hash, empty: false)
+    }
+
+    private func syncLocalClipboardIfChanged(forceIfUnsynced: Bool = false) async {
+        guard state == .streaming, clipboardAutoSync, !isClipboardSyncInFlight else { return }
+        let count = UIPasteboard.general.changeCount
+        guard forceIfUnsynced || count != lastSyncedChangeCount else { return }
+        lastSyncedChangeCount = count
+        guard let txt = UIPasteboard.general.string,
+              !txt.isEmpty,
+              txt.utf8.count <= PeerFileClient.maxClipboardBytes
+        else { return }
+        let hash = PeerFileClient.clipboardHash(txt)
+        guard hash != lastSyncedHash else { return }
+
+        isClipboardSyncInFlight = true
+        defer { isClipboardSyncInFlight = false }
+        if let remoteHash = try? await pushClipboardText(txt) {
+            lastSyncedHash = hash
+            lastRemoteHash = remoteHash.isEmpty ? hash : remoteHash
+            hasInitializedRemoteClipboardBaseline = true
+            clipboardStatusMessage = L("Synced to host (\(txt.count) chars)", "已无感同步到远端 (\(txt.count) 字)")
         }
     }
 
-    func pullRemoteClipboardToLocal() {
-        guard canSyncClipboard else {
-            clipboardStatusMessage = L("SSH not configured", "未配置 SSH")
+    private func syncRemoteClipboardIfChanged() async {
+        guard state == .streaming, clipboardAutoSync, !isClipboardSyncInFlight else { return }
+        isClipboardSyncInFlight = true
+        defer { isClipboardSyncInFlight = false }
+
+        let since = hasInitializedRemoteClipboardBaseline ? (lastRemoteHash.isEmpty ? nil : lastRemoteHash) : nil
+        guard let snap = try? await pullClipboardText(sinceHash: since) else { return }
+        if snap.empty {
+            hasInitializedRemoteClipboardBaseline = true
+            lastRemoteHash = ""
             return
         }
-        clipboardStatusMessage = L("Pulling…", "拉取中…")
-        Task {
-            do {
-                let text = try await SSHClient.shared.pullClipboard(
-                    host: sshHost,
-                    port: sshPort,
-                    username: sshUser,
-                    password: sshPassword,
-                    privateKeyName: sshPrivateKeyName,
-                    keyPassphrase: sshKeyPassphrase,
-                    preferredDisplay: preferredDisplay
-                )
-                guard !text.isEmpty else {
-                    clipboardStatusMessage = L("Remote clipboard empty", "远端剪贴板为空")
-                    return
-                }
-                UIPasteboard.general.string = text
-                lastSyncedChangeCount = UIPasteboard.general.changeCount
-                lastSyncedText = text
-                lastRemoteText = text
-                hasInitializedRemoteClipboardBaseline = true
-                clipboardStatusMessage = L("Pulled (\(text.count) chars)", "已拉取 (\(text.count) 字)")
-            } catch {
-                clipboardStatusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
+        if !hasInitializedRemoteClipboardBaseline {
+            hasInitializedRemoteClipboardBaseline = true
+            lastRemoteHash = snap.hash
+            return
         }
+        guard snap.changed, let remoteText = snap.text, !remoteText.isEmpty,
+              remoteText.utf8.count <= PeerFileClient.maxClipboardBytes
+        else {
+            if !snap.hash.isEmpty { lastRemoteHash = snap.hash }
+            return
+        }
+        let hash = snap.hash.isEmpty ? PeerFileClient.clipboardHash(remoteText) : snap.hash
+        guard hash != lastRemoteHash, hash != lastSyncedHash else {
+            lastRemoteHash = hash
+            return
+        }
+        UIPasteboard.general.string = remoteText
+        lastSyncedChangeCount = UIPasteboard.general.changeCount
+        lastSyncedHash = hash
+        lastRemoteHash = hash
+        clipboardStatusMessage = L("Synced to device (\(remoteText.count) chars)", "已无感同步到本机 (\(remoteText.count) 字)")
     }
 
     private func updateClipboardAutoSyncTask() {
         clipboardPollTask?.cancel()
         clipboardPollTask = nil
-        guard clipboardAutoSync, canSyncClipboard else { return }
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+            foregroundObserver = nil
+        }
+        guard clipboardAutoSync, canSyncClipboard else {
+            clipboardStatusMessage = nil
+            return
+        }
+        lastSyncedChangeCount = UIPasteboard.general.changeCount
+        clipboardStatusMessage = L("Active · Seamless bidirectional sync", "已开启 · 双向无感同步")
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.syncLocalClipboardIfChanged(forceIfUnsynced: true)
+            }
+        }
+
         clipboardPollTask = Task { [weak self] in
+            guard let self else { return }
+            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 550_000_000)
                 if Task.isCancelled { break }
-                guard let self, self.state == .streaming, !self.isClipboardSyncInFlight else { continue }
-                let count = UIPasteboard.general.changeCount
-                if count != self.lastSyncedChangeCount {
-                    self.lastSyncedChangeCount = count
-                    if let txt = UIPasteboard.general.string, !txt.isEmpty, txt != self.lastSyncedText, txt.utf8.count <= SSHClient.maxClipboardBytes {
-                        self.isClipboardSyncInFlight = true
-                        do {
-                            try await SSHClient.shared.pushClipboard(
-                                text: txt,
-                                host: self.sshHost,
-                                port: self.sshPort,
-                                username: self.sshUser,
-                                password: self.sshPassword,
-                                privateKeyName: self.sshPrivateKeyName,
-                                keyPassphrase: self.sshKeyPassphrase,
-                                preferredDisplay: self.preferredDisplay
-                            )
-                            self.lastSyncedText = txt
-                            self.lastRemoteText = txt
-                            self.clipboardStatusMessage = L("Synced to host", "已自动同步到远端")
-                        } catch {}
-                        self.isClipboardSyncInFlight = false
-                        continue
-                    }
+                guard self.state == .streaming, self.clipboardAutoSync else { continue }
+                await self.syncLocalClipboardIfChanged()
+                tick += 1
+                let useFastPeer = self.shouldTryPeerClipboard()
+                if useFastPeer || (tick % 4 == 0) {
+                    guard !Task.isCancelled, self.state == .streaming, self.clipboardAutoSync else { continue }
+                    await self.syncRemoteClipboardIfChanged()
                 }
-                self.isClipboardSyncInFlight = true
-                if let remoteText = try? await SSHClient.shared.pullClipboard(
-                    host: self.sshHost,
-                    port: self.sshPort,
-                    username: self.sshUser,
-                    password: self.sshPassword,
-                    privateKeyName: self.sshPrivateKeyName,
-                    keyPassphrase: self.sshKeyPassphrase,
-                    preferredDisplay: self.preferredDisplay
-                ), !remoteText.isEmpty, remoteText.utf8.count <= SSHClient.maxClipboardBytes {
-                    if !self.hasInitializedRemoteClipboardBaseline {
-                        self.hasInitializedRemoteClipboardBaseline = true
-                        self.lastRemoteText = remoteText
-                    } else if remoteText != self.lastRemoteText && remoteText != self.lastSyncedText {
-                        UIPasteboard.general.string = remoteText
-                        self.lastSyncedChangeCount = UIPasteboard.general.changeCount
-                        self.lastSyncedText = remoteText
-                        self.lastRemoteText = remoteText
-                        self.clipboardStatusMessage = L("Synced from host", "已从远端同步剪贴板")
-                    }
-                }
-                self.isClipboardSyncInFlight = false
             }
         }
     }

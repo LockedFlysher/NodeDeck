@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import NodeDeckCore
 
@@ -20,6 +21,26 @@ extension HostMonitor {
     }
 
     func configurePeerFileServerFromSession() {
+        PeerFileTransferServer.shared.setClipboardHandlers(
+            reader: {
+                if Thread.isMainThread {
+                    return NSPasteboard.general.string(forType: .string)
+                }
+                return DispatchQueue.main.sync {
+                    NSPasteboard.general.string(forType: .string)
+                }
+            },
+            writer: { text in
+                if Thread.isMainThread {
+                    NSPasteboard.general.clearContents()
+                    return NSPasteboard.general.setString(text, forType: .string)
+                }
+                return DispatchQueue.main.sync {
+                    NSPasteboard.general.clearContents()
+                    return NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+        )
         if let mesh = accountSession.mesh, !mesh.networkName.isEmpty, !mesh.networkSecret.isEmpty {
             PeerFileTransferServer.shared.configure(
                 networkName: mesh.networkName,

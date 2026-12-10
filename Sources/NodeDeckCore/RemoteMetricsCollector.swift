@@ -364,6 +364,7 @@ public enum RemoteMetricsCollector {
             let (connOpts, dest) = host.sshConnectionArguments(forSCP: false)
             var args = [
                 "-T",
+                "-n",
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ControlMaster=auto",
@@ -379,12 +380,13 @@ public enum RemoteMetricsCollector {
             args.append(contentsOf: connOpts)
             args.append(contentsOf: [
                 dest,
-                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsStdinRunnerEncodedCommand
+                "powershell", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
+                "-EncodedCommand", windowsMetricsEncodedCommand
             ])
             let result = ProcessRunner.run(
                 executable: "/usr/bin/ssh",
                 arguments: args,
-                input: windowsMetricsScript,
+                input: nil,
                 timeout: timeout
             )
             let totalElapsedMs = Date().timeIntervalSince(startedAt) * 1_000
@@ -416,83 +418,20 @@ public enum RemoteMetricsCollector {
         }.value
     }
 
-    /// Tiny UTF-16LE base64 wrapper that reads the entire UTF-8 script from stdin and executes it as a single block.
-    /// Avoids BOTH PowerShell 5.1 `-Command -` stdin REPL truncation at multiline `foreach`/`if` blocks
-    /// AND Windows `cmd.exe`'s 8,191-char command-line limit for long `-EncodedCommand` payloads.
-    static let windowsStdinRunnerEncodedCommand: String = {
-        let runner = "[Console]::InputEncoding=[Text.Encoding]::UTF8; Invoke-Expression ([Console]::In.ReadToEnd())"
+    /// Self-contained compact UTF-16LE base64 Windows metrics script (well under cmd.exe's 8,191-char limit).
+    /// NEVER uses `[Console]::In.ReadToEnd()` over Windows OpenSSH: when sshd/ConPTY drops EOF on timeout or
+    /// mux disconnect, stdin-reading PowerShell instances hang forever and leak ~55 MB RAM + conhost each.
+    static let windowsMetricsEncodedCommand: String = {
         var utf16le = Data()
-        utf16le.reserveCapacity(runner.utf16.count * 2)
-        for unit in runner.utf16 {
+        utf16le.reserveCapacity(windowsMetricsScript.utf16.count * 2)
+        for unit in windowsMetricsScript.utf16 {
             var le = unit.littleEndian
             withUnsafeBytes(of: &le) { utf16le.append(contentsOf: $0) }
         }
         return utf16le.base64EncodedString()
     }()
 
-    static let windowsMetricsScript = #"""
-$ErrorActionPreference = 'SilentlyContinue'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-Write-Output 'NODEDECK_BEGIN'
-$os = Get-CimInstance Win32_OperatingSystem
-$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
-Write-Output ("HOSTNAME=" + $env:COMPUTERNAME)
-Write-Output ("OS=" + ($os.Caption -replace 'Microsoft ', '').Trim())
-Write-Output ("KERNEL=Windows " + $os.Version)
-Write-Output ("ARCH=" + $env:PROCESSOR_ARCHITECTURE)
-Write-Output ("USER=" + $env:USERNAME)
-Write-Output ("HOME_DIR=" + $env:USERPROFILE)
-foreach ($cand in @('Documents','Desktop','Downloads','Projects','code')) {
-  $p = Join-Path $env:USERPROFILE $cand
-  if (Test-Path $p) { Write-Output ("CANDIDATE_DIR=" + $p) }
-}
-Write-Output ("CPU_MODEL=" + ($cpu.Name).Trim())
-Write-Output ("CPU_CORES=" + [Environment]::ProcessorCount)
-$loadPct = if ($null -ne $cpu.LoadPercentage) { [double]$cpu.LoadPercentage } else { 0.0 }
-Write-Output ("CPU_USAGE=" + [math]::Round($loadPct, 1))
-Write-Output ("LOAD1=" + [math]::Round(($loadPct / 100.0) * [Environment]::ProcessorCount, 2))
-Write-Output "LOAD5=0"
-Write-Output "LOAD15=0"
-$upSec = if ($os.LastBootUpTime) { [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds } else { 0 }
-Write-Output ("UPTIME_SECONDS=" + $upSec)
-$memTot = [uint64]$os.TotalVisibleMemorySize * 1024
-$memFree = [uint64]$os.FreePhysicalMemory * 1024
-Write-Output ("MEM_TOTAL=" + $memTot)
-Write-Output ("MEM_AVAILABLE=" + $memFree)
-Write-Output "SWAP_TOTAL=0"
-Write-Output "SWAP_FREE=0"
-if ($disk) {
-  $dt = [uint64]$disk.Size
-  $df = [uint64]$disk.FreeSpace
-  $du = if ($dt -ge $df) { $dt - $df } else { 0 }
-  Write-Output ("DISK_TOTAL=" + $dt)
-  Write-Output ("DISK_USED=" + $du)
-  Write-Output ("DISK_AVAILABLE=" + $df)
-}
-$nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if ($nv) {
-  & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | ForEach-Object {
-    if ($_.Trim() -ne '') { Write-Output ("GPU=" + $_.Trim() + ", active") }
-  }
-} else {
-  Get-CimInstance Win32_VideoController | ForEach-Object {
-    if ($_.Name) {
-      $vram = if ($_.AdapterRAM -gt 0) { [math]::Round($_.AdapterRAM / 1MB) } else { 'N/A' }
-      Write-Output ("GPU=" + $_.Name.Trim() + ", N/A, N/A, " + $vram + ", N/A, N/A, active")
-    }
-  }
-}
-$memTotalBytes = if ($memTot -gt 0) { [double]$memTot } else { 1.0 }
-Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
-  $mPct = [math]::Round(([double]$_.WorkingSet64 * 100.0) / $memTotalBytes, 1)
-  $cmd = ($_.ProcessName -replace '\|', ' ')
-  Write-Output ("PROC=" + $cmd + "|0.0|" + $mPct)
-}
-Write-Output 'NODEDECK_END'
-"""#
+    static let windowsMetricsScript = #"$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$os=Get-CimInstance Win32_OperatingSystem;$cpu=Get-CimInstance Win32_Processor|Select -First 1;$d=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'";'NODEDECK_BEGIN';"HOSTNAME=$env:COMPUTERNAME";"OS=$(($os.Caption -replace 'Microsoft ','').Trim())";"KERNEL=Windows $($os.Version)";"ARCH=$env:PROCESSOR_ARCHITECTURE";"USER=$env:USERNAME";"HOME_DIR=$env:USERPROFILE";foreach($c in 'Documents','Desktop','Downloads','Projects','code'){$p=Join-Path $env:USERPROFILE $c;if(Test-Path $p){"CANDIDATE_DIR=$p"}};"CPU_MODEL=$($cpu.Name.Trim())";"CPU_CORES=$([Environment]::ProcessorCount)";$lp=if($null -ne $cpu.LoadPercentage){[double]$cpu.LoadPercentage}else{0.0};"CPU_USAGE=$([math]::Round($lp,1))";"LOAD1=$([math]::Round($lp/100*[Environment]::ProcessorCount,2))";'LOAD5=0';'LOAD15=0';"UPTIME_SECONDS=$(if($os.LastBootUpTime){[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds}else{0})";$mt=[uint64]$os.TotalVisibleMemorySize*1024;$mf=[uint64]$os.FreePhysicalMemory*1024;"MEM_TOTAL=$mt";"MEM_AVAILABLE=$mf";'SWAP_TOTAL=0';'SWAP_FREE=0';if($d){$dt=[uint64]$d.Size;$df=[uint64]$d.FreeSpace;"DISK_TOTAL=$dt";"DISK_USED=$(if($dt -ge $df){$dt-$df}else{0})";"DISK_AVAILABLE=$df"};if(Get-Command nvidia-smi){& nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null|%{if($_.Trim()){"GPU=$($_.Trim()), active"}}}else{Get-CimInstance Win32_VideoController|%{if($_.Name){$v=if($_.AdapterRAM -gt 0){[math]::Round($_.AdapterRAM/1MB)}else{'N/A'};"GPU=$($_.Name.Trim()), N/A, N/A, $v, N/A, N/A, active"}}};$mb=if($mt -gt 0){[double]$mt}else{1.0};Get-Process|Sort WorkingSet64 -Desc|Select -First 5|%{"PROC=$($_.ProcessName -replace '\|',' ')|0.0|$([math]::Round([double]$_.WorkingSet64*100/$mb,1))"};'NODEDECK_END'"#
 
     private static func meaningfulError(from stderr: String) -> String? {
         let lines = stderr

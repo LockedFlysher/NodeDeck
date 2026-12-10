@@ -51,10 +51,6 @@ public enum ClipboardSyncManager {
         return utf16le.base64EncodedString()
     }
 
-    private static let windowsPushEncodedCommand: String = encodePowerShellUTF16LE(
-        "$ProgressPreference='SilentlyContinue'; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"
-    )
-
     private static let windowsPullEncodedCommand: String = encodePowerShellUTF16LE(
         "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t=Get-Clipboard -Raw; if ($null -ne $t) { [Console]::Out.Write([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$t))) }"
     )
@@ -187,12 +183,20 @@ public enum ClipboardSyncManager {
     }
 
     private static func pushTextWindows(_ text: String, to hostAlias: String) throws {
+        // Inline UTF-8 Base64 inside -EncodedCommand with `-InputFormat None` + `ssh -n` so PowerShell
+        // NEVER blocks on `[Console]::In.ReadToEnd()` (prevents zombie powershell.exe leaks on Windows OpenSSH).
+        let b64 = Data(text.utf8).base64EncodedString()
+        let ps = "$ProgressPreference='SilentlyContinue'; $t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(b64)')); Set-Clipboard -Value $t"
+        let enc = encodePowerShellUTF16LE(ps)
+        guard enc.count <= 7200 else {
+            throw ClipboardSyncError.payloadTooLarge(text.utf8.count)
+        }
         let res = ProcessRunner.run(
             executable: "/usr/bin/ssh",
-            arguments: baseSSHArgs(for: hostAlias) + [
-                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPushEncodedCommand
+            arguments: ["-n"] + baseSSHArgs(for: hostAlias) + [
+                "powershell", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-EncodedCommand", enc
             ],
-            input: text,
+            input: nil,
             timeout: 10
         )
         if res.timedOut {
@@ -207,9 +211,10 @@ public enum ClipboardSyncManager {
     private static func pullTextWindows(from hostAlias: String) throws -> String {
         let res = ProcessRunner.run(
             executable: "/usr/bin/ssh",
-            arguments: baseSSHArgs(for: hostAlias) + [
-                "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPullEncodedCommand
+            arguments: ["-n"] + baseSSHArgs(for: hostAlias) + [
+                "powershell", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-EncodedCommand", windowsPullEncodedCommand
             ],
+            input: nil,
             timeout: 10
         )
         if res.timedOut {
