@@ -344,7 +344,58 @@ def main():
         })
         assert st == 410, f"Ended collab invite should return 410, got {st}"
 
-        print("ALL MULTI-USER ISOLATION, GUEST CO-OP & EPHEMERAL COLLAB TESTS PASSED (22/22).")
+        # 23. Account Profile update (display_name + emoji & PNG data URL avatar) visible in /state & /rooms
+        st, prof = req(base, "POST", "/api/v1/account/profile", {
+            "display_name": "爱丽丝",
+            "avatar": "🦊",
+        }, tok_a1)
+        assert st == 200 and prof["user"]["display_name"] == "爱丽丝" and prof["user"]["avatar"] == "🦊", (st, prof)
+        st, state_a = req(base, "GET", "/api/v1/state", None, tok_a1)
+        assert st == 200 and state_a["user"]["display_name"] == "爱丽丝" and state_a["user"]["avatar"] == "🦊"
+        # Invalid avatar rejected (400)
+        st, _ = req(base, "POST", "/api/v1/account/profile", {"display_name": "A", "avatar": "data:image/svg+xml;base64,abc"}, tok_a1)
+        assert st == 400
+
+        # 24. Guest Profile update inside a Co-op room visible to Host!
+        st, pr_room = req(base, "POST", "/api/v1/rooms", {
+            "name": "Voice Room", "game_name": "Minecraft",
+            "exposed_ports": [{"port": 25565, "protocol": "tcp", "label": "MC"}], "activate": True
+        }, tok_a1)
+        assert st in (200, 201), (st, pr_room)
+        pr_code = pr_room["room"]["room_code"]
+        st, gj_p = req(base, "POST", "/api/v1/rooms/guest-join", {
+            "room_code": pr_code, "guest_name": "Guest1", "device_id": "g-prof-1",
+            "device_name": "GuestPC", "platform": "windows"
+        })
+        assert st == 200
+        gp_tok = gj_p["guest_token"]
+        r_gp = urllib.request.Request(
+            base + "/api/v1/guest/profile",
+            data=json.dumps({"display_name": "酷炫访客", "avatar": "🎮"}).encode(),
+            method="POST",
+            headers={"X-NodeDeck-Guest-Token": gp_tok, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(r_gp, timeout=5) as resp:
+            gp_res = json.loads(resp.read().decode())
+        assert gp_res["ok"] is True and gp_res["display_name"] == "酷炫访客" and gp_res["avatar"] == "🎮"
+        members_after = gp_res["room"]["members"]
+        assert any(m["display_name"] == "爱丽丝" and m["avatar"] == "🦊" for m in members_after)
+        assert any(m["display_name"] == "酷炫访客" and m["avatar"] == "🎮" and m["is_guest"] for m in members_after)
+
+        # 25. Cloud Device deletion via DELETE /api/v1/devices/<device_id> permanently removes device from cloud!
+        st, reg_a2 = req(base, "POST", "/api/v1/auth/login", {
+            "username": "alice", "password": "alice-password",
+            "device_id": "a-dev-del-me", "device_name": "OldLaptop", "platform": "windows", "role": "client"
+        })
+        assert st == 200
+        st, st_before = req(base, "GET", "/api/v1/state", None, tok_a1)
+        assert any(d["device_id"] == "a-dev-del-me" for d in st_before["devices"])
+        st, del_res = req(base, "DELETE", "/api/v1/devices/a-dev-del-me", None, tok_a1)
+        assert st == 200 and del_res["revoked_device_id"] == "a-dev-del-me", (st, del_res)
+        st, st_after = req(base, "GET", "/api/v1/state", None, tok_a1)
+        assert not any(d["device_id"] == "a-dev-del-me" for d in st_after["devices"])
+
+        print("ALL MULTI-USER ISOLATION, GUEST CO-OP, EPHEMERAL COLLAB, PROFILE & CLOUD DELETE TESTS PASSED (25/25).")
     finally:
         srv.shutdown()
         TMP_DIR.cleanup()

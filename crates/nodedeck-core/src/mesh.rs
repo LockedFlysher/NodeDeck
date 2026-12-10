@@ -294,6 +294,7 @@ pub fn build_easytier_runtime_toml_with_mode(
 }
 
 pub const ROOM_EASYTIER_RPC_PORTAL: &str = "127.0.0.1:15889";
+pub const ROOM_VOICE_UDP_PORT: u16 = 28445;
 const FORBIDDEN_ROOM_PORTS: &[u16] = &[22, 23, 135, 137, 138, 139, 445, 3389, 5900, 47984, 47989, 47990, 48010, 48025];
 
 /// Generates a zero-trust, port-whitelisted EasyTier runtime TOML for a cross-user Co-op Gaming Room.
@@ -374,6 +375,20 @@ pub fn build_room_easytier_runtime_toml(
          ports = []\n\
          stateful = true\n"
     ));
+
+    // Co-op Game Rooms allow encrypted peer-to-peer room voice chat on UDP 28445 inside 10.100.x.0/24!
+    if !room.room_type.eq_ignore_ascii_case("collab") {
+        out.push_str(&format!(
+            "\n[[acl.acl_v1.chains.rules]]\n\
+             name = \"allow_room_voice_udp\"\n\
+             priority = 990\n\
+             action = 1\n\
+             enabled = true\n\
+             protocol = 17\n\
+             ports = [\"{ROOM_VOICE_UDP_PORT}\"]\n\
+             stateful = true\n"
+        ));
+    }
 
     if is_host {
         let mut prio: u32 = 900;

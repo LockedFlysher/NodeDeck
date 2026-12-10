@@ -543,6 +543,59 @@ impl ControlPlaneClient {
         decode_response(resp).await
     }
 
+    pub async fn revoke_device(
+        &self,
+        server_url: &str,
+        token: &str,
+        device_id: &str,
+        virtual_ip: &str,
+        device_name: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let payload = json!({
+            "device_id": device_id,
+            "virtual_ip": virtual_ip,
+            "device_name": device_name,
+        });
+        self.post_json(server_url, "/api/v1/devices/revoke", &payload, Some(token))
+            .await
+    }
+
+    pub async fn update_account_profile(
+        &self,
+        server_url: &str,
+        token: &str,
+        display_name: &str,
+        avatar: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let payload = json!({
+            "display_name": display_name,
+            "avatar": avatar,
+        });
+        self.post_json(server_url, "/api/v1/account/profile", &payload, Some(token))
+            .await
+    }
+
+    pub async fn update_guest_profile(
+        &self,
+        server_url: &str,
+        guest_token: &str,
+        display_name: &str,
+        avatar: &str,
+    ) -> Result<Value, ControlPlaneError> {
+        let base = server_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .post(format!("{base}/api/v1/guest/profile"))
+            .header("X-NodeDeck-Guest-Token", guest_token)
+            .json(&json!({
+                "display_name": display_name,
+                "avatar": avatar,
+            }))
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
     async fn post_json<T: serde::de::DeserializeOwned>(
         &self,
         server_url: &str,

@@ -540,12 +540,41 @@ final class AppStore: ObservableObject {
     }
 
     func deleteHost(id: String) {
+        let target = hosts.first(where: { $0.id == id })
         hosts.removeAll(where: { $0.id == id })
         probes.removeValue(forKey: id)
         if selectedHostId == id {
             selectedHostId = sortedHosts.first?.id
         }
         saveHosts()
+
+        if let target, (target.source == .synced || !(target.deviceId ?? "").isEmpty), account.isLoggedIn {
+            let devId = target.deviceId ?? ""
+            let devIp = target.virtualIP
+            let devName = target.alias
+            let srv = account.serverUrl
+            let tok = account.token
+            accountDevices.removeAll { dev in
+                (!devId.isEmpty && dev.deviceId == devId) ||
+                (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
+                (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.controlPlane.revokeDevice(
+                        serverUrl: srv,
+                        token: tok,
+                        deviceId: devId,
+                        virtualIp: devIp,
+                        deviceName: devName
+                    )
+                    self.showFeedback(L("Deleted \"\(devName)\" & synced to Cloud", "已删除「\(devName)」并同步从云端移除"))
+                } catch {
+                    self.showFeedback(L("Local removed; cloud delete failed: \(error.localizedDescription)", "本地已移除，云端删除失败：\(error.localizedDescription)"), isError: true)
+                }
+            }
+        }
     }
 
     func togglePin(id: String) {
@@ -1626,6 +1655,8 @@ final class AppStore: ObservableObject {
         account = AccountSession(
             serverUrl: serverUrl,
             username: resp.user.username,
+            displayName: resp.user.displayName,
+            avatar: resp.user.avatar,
             token: token,
             deviceId: resp.device.deviceId,
             deviceName: resp.device.deviceName,

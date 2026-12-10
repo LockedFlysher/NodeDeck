@@ -127,8 +127,8 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/hosts/delete") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
-            state.delete_host_record(host_id);
-            Ok(json!({ "ok": true, "state": state.snapshot() }))
+            let cloud_deleted = state.delete_host_with_cloud_sync(host_id).await?;
+            Ok(json!({ "ok": true, "cloud_deleted": cloud_deleted, "state": state.snapshot() }))
         }
 
         ("POST", "/api/hosts/pin") => {
@@ -1000,8 +1000,105 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/local_host/activate_full") => {
-            let detail = state.activate_full_windows_capabilities().await?;
+            let include_openssh = body["include_openssh"].as_bool().unwrap_or(false);
+            let detail = state.activate_full_windows_capabilities(include_openssh).await?;
             Ok(json!({ "ok": true, "detail": detail, "state": state.snapshot() }))
+        }
+
+        // User / Guest Profile (Editable Nickname & Avatar)
+        ("POST", "/api/account/profile") => {
+            let (server_url, token) = {
+                let acct = state.account.lock().unwrap();
+                match acct.as_ref() {
+                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
+                    _ => anyhow::bail!("未登录账号"),
+                }
+            };
+            let display_name = body["display_name"].as_str().unwrap_or("").trim();
+            let avatar = body["avatar"].as_str().unwrap_or("").trim();
+            let res = state
+                .cp
+                .update_account_profile(&server_url, &token, display_name, avatar)
+                .await?;
+            {
+                let mut acct = state.account.lock().unwrap();
+                if let Some(ref mut a) = *acct {
+                    a.user.display_name = display_name.to_string();
+                    a.user.avatar = avatar.to_string();
+                    if let Ok(json_str) = serde_json::to_string_pretty(a) {
+                        let _ = std::fs::write(state.state_dir.join("account.json"), json_str);
+                    }
+                }
+            }
+            Ok(json!({ "ok": true, "profile": res, "state": state.snapshot() }))
+        }
+
+        ("POST", "/api/guest/profile") => {
+            let Some(mut guest) = state.load_guest_room() else {
+                anyhow::bail!("当前没有活跃的访客房间会话");
+            };
+            let display_name = body["display_name"].as_str().unwrap_or("").trim();
+            let avatar = body["avatar"].as_str().unwrap_or("").trim();
+            let res = state
+                .cp
+                .update_guest_profile(&guest.server_url, &guest.guest_token, display_name, avatar)
+                .await?;
+            if let Some(room_val) = res.get("room") {
+                if let Ok(room) = serde_json::from_value::<nodedeck_core::CoopRoom>(room_val.clone()) {
+                    guest.room = room;
+                    let _ = state.save_guest_room(&guest);
+                }
+            }
+            Ok(res)
+        }
+
+        // Co-op Room P2P UDP Voice Chat (16kHz mono μ-law over isolated 10.100.x.0/24 UDP 28445)
+        ("POST", "/api/rooms/voice/start") => {
+            state.room_voice.start()?;
+            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
+        }
+
+        ("POST", "/api/rooms/voice/stop") => {
+            state.room_voice.stop();
+            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
+        }
+
+        ("GET", "/api/rooms/voice/status") => {
+            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
+        }
+
+        ("POST", "/api/rooms/voice/tx") => {
+            let peer_ips: Vec<String> = body["peer_ips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let display_name = body["display_name"].as_str().unwrap_or("Player");
+            let speaking = body["speaking"].as_bool().unwrap_or(false);
+            let level = body["level"].as_u64().unwrap_or(0).min(255) as u8;
+            let frames_b64: Vec<String> = body["frames_b64"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (rx_frames, status) = state.room_voice.send_frames_and_poll(
+                &peer_ips,
+                display_name,
+                speaking,
+                level,
+                &frames_b64,
+            );
+            Ok(json!({
+                "ok": true,
+                "rx_frames": rx_frames,
+                "voice": status,
+            }))
         }
 
         ("POST", "/api/settings") => {

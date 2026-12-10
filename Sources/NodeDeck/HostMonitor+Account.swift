@@ -259,6 +259,8 @@ extension HostMonitor {
         let session = AccountSession(
             serverUrl: serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
             username: response.user.username,
+            displayName: response.user.displayName,
+            avatar: response.user.avatar,
             token: token,
             deviceId: response.device.deviceId,
             deviceName: response.device.deviceName,

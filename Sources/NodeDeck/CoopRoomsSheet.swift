@@ -1,11 +1,16 @@
 import AppKit
+import CoreAudio
 import NodeDeckCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct CoopRoomsSheet: View {
     @EnvironmentObject private var store: HostMonitor
     @ObservedObject private var l10n = AppLocalization.shared
+    @ObservedObject private var voice = RoomVoiceManager.shared
     @Environment(\.dismiss) private var dismiss
+
+    private static let emojiPresets = ["🎮", "🕹️", "🐱", "🦊", "🐼", "🚀", "⚡", "🔥", "🌟", "👾", "🤖", "🎧"]
 
     enum Tab: String, CaseIterable {
         case rooms, collab, create, join
@@ -18,6 +23,12 @@ struct CoopRoomsSheet: View {
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var infoMsg: String?
+
+    // Profile editor (nickname & avatar)
+    @State private var isEditingProfile = false
+    @State private var editDisplayName = ""
+    @State private var editAvatar = ""
+    @State private var isSavingProfile = false
 
     // Create form
     @State private var createName = ""
@@ -70,6 +81,10 @@ struct CoopRoomsSheet: View {
 
             VStack(spacing: 10) {
                 toolbarRow
+                profileCompactBar
+                if isEditingProfile {
+                    profileEditorCard
+                }
                 if !store.accountSession.isLoggedIn {
                     guestModeBanner
                 }
@@ -102,6 +117,8 @@ struct CoopRoomsSheet: View {
         }
         .frame(width: 740, height: 640)
         .onAppear {
+            voice.refreshMicrophones()
+            syncProfileFieldsFromCurrent()
             consumePendingDeepLinkIfNeeded()
             Task { await refreshRooms() }
             pollTask = Task {
@@ -154,6 +171,263 @@ struct CoopRoomsSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private var currentSelfDisplayName: String {
+        if store.accountSession.isLoggedIn {
+            return store.accountSession.effectiveDisplayName
+        }
+        if let selfM = guestRoom?.members.first(where: { $0.isSelf }) {
+            return selfM.effectiveDisplayName
+        }
+        return joinGuestName.isEmpty ? "访客" : joinGuestName
+    }
+
+    private var currentSelfAvatar: String {
+        if store.accountSession.isLoggedIn {
+            return store.accountSession.avatar
+        }
+        if let selfM = guestRoom?.members.first(where: { $0.isSelf }) {
+            return selfM.avatar
+        }
+        return ""
+    }
+
+    private var canEditCurrentProfile: Bool {
+        store.accountSession.isLoggedIn || CoopRoomClient.loadGuestRoomSession() != nil
+    }
+
+    private var profileCompactBar: some View {
+        HStack(spacing: 10) {
+            memberAvatarView(avatar: currentSelfAvatar, name: currentSelfDisplayName, size: 28, speaking: voice.isJoined && voice.localSpeaking)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(currentSelfDisplayName)
+                    .font(.callout.weight(.semibold))
+                Text(store.accountSession.isLoggedIn
+                    ? l10n.t("房间昵称与头像（全房间成员可见）", "Room Profile (visible to all room members)")
+                    : l10n.t("访客资料（加入房间后可修改昵称与头像）", "Guest Profile (editable once in a room)"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if canEditCurrentProfile {
+                Button(isEditingProfile ? l10n.t("收起编辑", "Done") : l10n.t("✏️ 修改昵称 / 头像", "✏️ Edit Profile")) {
+                    if !isEditingProfile {
+                        syncProfileFieldsFromCurrent()
+                    }
+                    isEditingProfile.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(AppTheme.subtleBorder, lineWidth: 1))
+    }
+
+    private var profileEditorCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                memberAvatarView(avatar: editAvatar, name: editDisplayName.isEmpty ? currentSelfDisplayName : editDisplayName, size: 42, speaking: false)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.t("昵称（房间内显示）", "Display Nickname")).font(.caption2).foregroundStyle(.secondary)
+                    TextField(l10n.t("输入你的联机昵称", "Enter nickname"), text: $editDisplayName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 240)
+                }
+                Spacer()
+                Button(l10n.t("🖼️ 上传图片头像", "🖼️ Upload Photo")) {
+                    pickAvatarImageFile()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                if !editAvatar.isEmpty {
+                    Button(l10n.t("清除", "Clear")) {
+                        editAvatar = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Button(isSavingProfile ? l10n.t("保存中…", "Saving…") : l10n.t("保存资料", "Save")) {
+                    Task { await saveCurrentProfile() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .controlSize(.small)
+                .disabled(isSavingProfile)
+            }
+            HStack(spacing: 6) {
+                Text(l10n.t("快捷头像：", "Presets:")).font(.caption2).foregroundStyle(.secondary)
+                ForEach(Self.emojiPresets, id: \.self) { emoji in
+                    Button {
+                        editAvatar = emoji
+                    } label: {
+                        Text(emoji)
+                            .font(.system(size: 16))
+                            .frame(width: 26, height: 26)
+                            .background(
+                                Circle().fill(editAvatar == emoji ? AppTheme.accent.opacity(0.22) : Color.secondary.opacity(0.1))
+                            )
+                            .overlay(
+                                Circle().stroke(editAvatar == emoji ? AppTheme.accent : Color.clear, lineWidth: 1.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.accent.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(AppTheme.accent.opacity(0.3), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func memberAvatarView(avatar: String, name: String, size: CGFloat, speaking: Bool) -> some View {
+        ZStack {
+            if avatar.hasPrefix("data:image/"), let img = decodeBase64Image(avatar) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else if !avatar.isEmpty {
+                Circle()
+                    .fill(AppTheme.accent.opacity(0.14))
+                    .frame(width: size, height: size)
+                    .overlay(Text(avatar).font(.system(size: size * 0.54)))
+            } else {
+                let initial = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+                Circle()
+                    .fill(AppTheme.accent.opacity(0.18))
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Text(initial.isEmpty ? "?" : initial)
+                            .font(.system(size: size * 0.44, weight: .bold))
+                            .foregroundStyle(AppTheme.accent)
+                    )
+            }
+        }
+        .overlay(
+            Circle()
+                .stroke(speaking ? Color.green : Color.clear, lineWidth: speaking ? 2.5 : 0)
+        )
+        .shadow(color: speaking ? Color.green.opacity(0.55) : .clear, radius: speaking ? 5 : 0)
+    }
+
+    private func decodeBase64Image(_ dataURL: String) -> NSImage? {
+        guard let comma = dataURL.firstIndex(of: ",") else { return nil }
+        let b64 = String(dataURL[dataURL.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return NSImage(data: data)
+    }
+
+    private func roomVoiceBar(_ rm: CoopRoom) -> some View {
+        let isThisRoomJoined = voice.isJoined && (voice.activeRoomId.isEmpty || voice.activeRoomId == rm.id)
+        let otherPeerIPs = rm.members
+            .filter { !$0.isSelf && !$0.virtualIp.isEmpty }
+            .map(\.virtualIp)
+        let speakingNames: [String] = rm.members.compactMap { m in
+            let sp = m.isSelf
+                ? (isThisRoomJoined && voice.localSpeaking)
+                : voice.speakingMemberIPs.contains(m.virtualIp)
+            return sp ? m.effectiveDisplayName : nil
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: isThisRoomJoined ? (voice.isMuted ? "mic.slash.fill" : "mic.fill") : "waveform")
+                    .foregroundStyle(isThisRoomJoined ? (voice.isMuted ? .orange : .green) : AppTheme.accent)
+                Text(l10n.t("🎙️ 房间加密 P2P 语音 (UDP 28445)", "🎙️ Encrypted Room P2P Voice (UDP 28445)"))
+                    .font(.caption.weight(.semibold))
+                if !speakingNames.isEmpty {
+                    Text(l10n.t("正在发言：\(speakingNames.joined(separator: "、"))", "Speaking: \(speakingNames.joined(separator: ", "))"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.green.opacity(0.15)))
+                }
+                Spacer()
+                if isThisRoomJoined {
+                    Button {
+                        voice.isMuted.toggle()
+                        voice.syncLiveSettings()
+                    } label: {
+                        Label(
+                            voice.isMuted ? l10n.t("取消静音", "Unmute") : l10n.t("静音", "Mute"),
+                            systemImage: voice.isMuted ? "mic.slash" : "mic"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(voice.isMuted ? .orange : .green)
+                    .controlSize(.small)
+
+                    Button(l10n.t("退出语音", "Leave Voice"), role: .destructive) {
+                        voice.leaveVoice()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button(l10n.t("🎙️ 加入房间语音", "🎙️ Join Voice")) {
+                        voice.joinVoice(roomId: rm.id, peerIPs: otherPeerIPs, selfName: currentSelfDisplayName)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(l10n.t("麦克风：", "Mic:")).font(.caption2).foregroundStyle(.secondary)
+                Picker("", selection: $voice.selectedMicID) {
+                    if voice.availableMics.isEmpty {
+                        Text(l10n.t("未检测到麦克风", "No microphone found")).tag(AudioDeviceID(0))
+                    } else {
+                        ForEach(voice.availableMics) { mic in
+                            Text(mic.name).tag(mic.id)
+                        }
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 230)
+
+                Button {
+                    voice.refreshMicrophones()
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help(l10n.t("刷新系统麦克风列表", "Refresh microphone devices"))
+
+                if isThisRoomJoined {
+                    // Live mic volume meter
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.secondary.opacity(0.18))
+                            Capsule()
+                                .fill(voice.localSpeaking ? Color.green : AppTheme.accent.opacity(0.75))
+                                .frame(width: max(4, geo.size.width * CGFloat(voice.localLevel)))
+                        }
+                    }
+                    .frame(width: 70, height: 6)
+
+                    Text(l10n.t("灵敏度", "VAD")).font(.caption2).foregroundStyle(.secondary)
+                    Slider(value: $voice.vadThreshold, in: 0.005...0.12)
+                        .frame(width: 80)
+                        .onChange(of: voice.vadThreshold) { _, _ in
+                            voice.syncLiveSettings()
+                        }
+                }
+            }
+
+            if let err = voice.lastError {
+                Text(err).font(.caption2).foregroundStyle(.red)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(isThisRoomJoined ? Color.green.opacity(0.07) : Color.secondary.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(isThisRoomJoined ? Color.green.opacity(0.4) : AppTheme.subtleBorder, lineWidth: 1))
     }
 
     private var guestModeBanner: some View {
@@ -356,7 +630,8 @@ struct CoopRoomsSheet: View {
                     Text(l10n.t("👑 当前房主 (Host)：", "👑 Current Host:"))
                         .font(.callout.weight(.semibold))
                     if let h = rm.host {
-                        Text("\(h.username) · \(h.deviceName)")
+                        memberAvatarView(avatar: h.avatar, name: h.effectiveDisplayName, size: 20, speaking: voice.speakingMemberIPs.contains(h.virtualIp))
+                        Text("\(h.effectiveDisplayName) · \(h.deviceName)")
                             .font(.callout)
                         Text(h.virtualIp)
                             .font(.callout.monospaced().weight(.bold))
@@ -411,6 +686,11 @@ struct CoopRoomsSheet: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.accent.opacity(0.06)))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(AppTheme.accent.opacity(0.22), lineWidth: 1))
 
+            // Room P2P Voice Chat Bar (UDP 28445 over isolated 10.100.x.0/24 room mesh)
+            if rm.isActiveOnThisDevice || rm.isGuestViewer {
+                roomVoiceBar(rm)
+            }
+
             // Members Roster
             roomMembersSection(rm, canManage: canManage)
         }
@@ -450,11 +730,22 @@ struct CoopRoomsSheet: View {
             (!$0.ipv4.isEmpty && $0.ipv4 == m.virtualIp)
             || $0.hostname.caseInsensitiveCompare(m.deviceName) == .orderedSame
         })
+        let isSpeaking = m.isSelf
+            ? (voice.isJoined && voice.localSpeaking)
+            : voice.speakingMemberIPs.contains(m.virtualIp)
         return HStack(spacing: 8) {
+            memberAvatarView(avatar: m.avatar, name: m.effectiveDisplayName, size: 28, speaking: isSpeaking)
             Circle()
                 .fill(m.online ? Color.green : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
-            Text(m.username).font(.callout.weight(.semibold))
+            Text(m.effectiveDisplayName).font(.callout.weight(.semibold))
+            if isSpeaking {
+                Text(l10n.t("🎙️ 发言中", "🎙️ Speaking"))
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Capsule().fill(Color.green.opacity(0.16)))
+            }
             if m.isGuest {
                 Text(l10n.t("访客", "Guest"))
                     .font(.caption2)
@@ -503,6 +794,7 @@ struct CoopRoomsSheet: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(isSpeaking ? Color.green.opacity(0.06) : Color.clear)
     }
 
     private var createFormView: some View {
@@ -861,6 +1153,95 @@ struct CoopRoomsSheet: View {
         let active = rooms.first(where: { $0.isActiveOnThisDevice }) ?? guestRoom
         store.activeCoopRoomName = active?.name
         store.reconcileEphemeralCollabCert(activeCollabRoom: activeCollabRoom)
+
+        if let activeGame = visibleGameRooms.first(where: { $0.isActiveOnThisDevice || $0.isGuestViewer }) {
+            let otherIPs = activeGame.members.filter { !$0.isSelf && !$0.virtualIp.isEmpty }.map(\.virtualIp)
+            voice.updateRoomTargets(roomId: activeGame.id, peerIPs: otherIPs, selfName: currentSelfDisplayName)
+        } else if voice.isJoined {
+            voice.leaveVoice()
+        }
+    }
+
+    private func syncProfileFieldsFromCurrent() {
+        editDisplayName = currentSelfDisplayName
+        editAvatar = currentSelfAvatar
+    }
+
+    private func pickAvatarImageFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .webP, .heic, .tiff]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url, let srcImg = NSImage(contentsOf: url) else { return }
+
+        // Resize to 96x96 center-cropped JPEG (<= 64 KB)
+        let side: CGFloat = 96
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(side),
+            pixelsHigh: Int(side),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )
+        guard let rep else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let srcSize = srcImg.size
+        let minDim = max(1, min(srcSize.width, srcSize.height))
+        let cropRect = NSRect(
+            x: (srcSize.width - minDim) / 2,
+            y: (srcSize.height - minDim) / 2,
+            width: minDim,
+            height: minDim
+        )
+        srcImg.draw(in: NSRect(x: 0, y: 0, width: side, height: side), from: cropRect, operation: .copy, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) {
+            editAvatar = "data:image/jpeg;base64," + jpeg.base64EncodedString()
+        }
+    }
+
+    private func saveCurrentProfile() async {
+        let name = editDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatar = editAvatar.trimmingCharacters(in: .whitespacesAndNewlines)
+        isSavingProfile = true
+        errorMsg = nil
+        defer { isSavingProfile = false }
+        do {
+            if let (url, tok) = creds() {
+                let res = try await CoopRoomClient.updateAccountProfile(
+                    serverURL: url,
+                    token: tok,
+                    displayName: name,
+                    avatar: avatar
+                )
+                store.accountSession.displayName = res.displayName ?? name
+                store.accountSession.avatar = res.avatar ?? avatar
+                EmbeddedEasyTierManager.saveSession(store.accountSession)
+            } else if let gs = CoopRoomClient.loadGuestRoomSession() {
+                _ = try await CoopRoomClient.updateGuestProfile(
+                    serverURL: gs.serverUrl,
+                    guestToken: gs.guestToken,
+                    displayName: name,
+                    avatar: avatar
+                )
+            } else {
+                errorMsg = l10n.t("请先登录账号或以访客身份加入一个房间后再修改资料", "Sign in or join a room as guest to update profile")
+                return
+            }
+            isEditingProfile = false
+            infoMsg = l10n.t("昵称与头像已同步，所有房间成员立即可见！", "Nickname & avatar synced to all room members!")
+            await refreshRooms(silent: true)
+        } catch {
+            errorMsg = error.localizedDescription
+        }
     }
 
     private func performCreate() async {

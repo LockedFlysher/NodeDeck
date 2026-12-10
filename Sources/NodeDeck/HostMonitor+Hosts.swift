@@ -45,22 +45,83 @@ extension HostMonitor {
         }
     }
 
+    func matchedAccountDevice(for host: SSHHost) -> ControlPlaneDevice? {
+        accountDevices.first { dev in
+            if !dev.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame {
+                return true
+            }
+            if !dev.deviceName.isEmpty && host.allAliases.contains(where: { $0.caseInsensitiveCompare(dev.deviceName) == .orderedSame }) {
+                return true
+            }
+            return false
+        }
+    }
+
+    func isCloudDevice(_ host: SSHHost) -> Bool {
+        if matchedAccountDevice(for: host) != nil {
+            return true
+        }
+        if accountSession.isLoggedIn && !accountSession.virtualIp.isEmpty &&
+            host.hostName.caseInsensitiveCompare(accountSession.virtualIp) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
     func requestDeleteHost(_ host: SSHHost) {
         hostPendingDeletion = host
     }
 
     func confirmDeleteHost(_ host: SSHHost, removeAssociatedData: Bool = true) {
         hostPendingDeletion = nil
+        let cloudDev = matchedAccountDevice(for: host)
+        let isCloud = cloudDev != nil || isCloudDevice(host)
+
+        var sshDeleted = false
         do {
             try SSHConfigEditor.deleteHost(
                 alias: host.alias,
                 alternateAliases: host.alternateAliases,
                 configURL: configURL
             )
+            sshDeleted = true
         } catch {
-            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            showFeedback(.error, msg)
-            return
+            // If this is a cloud-synced device that wasn't in ~/.ssh/config, still proceed to revoke it on the Cloud!
+            if !isCloud {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                showFeedback(.error, msg)
+                return
+            }
+        }
+
+        if isCloud && accountSession.isLoggedIn {
+            let serverUrl = accountSession.serverUrl
+            let token = accountSession.token
+            let devId = cloudDev?.deviceId ?? ""
+            let devIp = cloudDev?.virtualIp ?? host.hostName
+            let devName = cloudDev?.deviceName ?? host.alias
+            accountDevices.removeAll { dev in
+                (!devId.isEmpty && dev.deviceId == devId) ||
+                (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
+                (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.controlPlaneClient.revokeDevice(
+                        serverUrl: serverUrl,
+                        token: token,
+                        deviceId: devId,
+                        virtualIp: devIp,
+                        deviceName: devName
+                    )
+                } catch {
+                    self.showFeedback(.error, AppLocalization.shared.t(
+                        "本地已移除，但云端删除失败：\(error.localizedDescription)",
+                        "Removed locally, but cloud revoke failed: \(error.localizedDescription)"
+                    ))
+                }
+            }
         }
 
         let aliasesLower = Set(host.allAliases.map { $0.lowercased() })
@@ -119,7 +180,17 @@ extension HostMonitor {
         }
 
         reloadConfiguration()
-        showFeedback(.info, "Deleted device \"\(host.alias)\" from ~/.ssh/config.")
+        if isCloud {
+            showFeedback(.info, AppLocalization.shared.t(
+                "已删除设备 \"\(host.alias)\" 并同步从云端账号移除。",
+                "Deleted \"\(host.alias)\" locally and revoked from Cloud account."
+            ))
+        } else if sshDeleted {
+            showFeedback(.info, AppLocalization.shared.t(
+                "已从 ~/.ssh/config 删除本地设备 \"\(host.alias)\"。",
+                "Deleted local device \"\(host.alias)\" from ~/.ssh/config."
+            ))
+        }
     }
 
     func openSSHConfigInEditor() {

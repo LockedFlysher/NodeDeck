@@ -505,6 +505,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val session = AccountSession(
             serverUrl = serverUrl.trimEnd('/'),
             username = resp.user.username,
+            displayName = resp.user.displayName,
+            avatar = resp.user.avatar,
             token = token,
             deviceId = resp.device.deviceId,
             deviceName = resp.device.deviceName,
@@ -717,8 +719,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshHost(host.id)
     }
 
+    fun isCloudHost(host: SSHHost): Boolean {
+        val devs = _accountDevices.value
+        if (devs.any { d ->
+                (d.virtualIp.isNotBlank() && d.virtualIp.equals(host.hostName, ignoreCase = true)) ||
+                    (d.deviceName.isNotBlank() && d.deviceName.equals(host.alias, ignoreCase = true))
+            }
+        ) return true
+        val sess = _accountSession.value
+        return sess.isLoggedIn && sess.virtualIp.isNotBlank() && sess.virtualIp.equals(host.hostName, ignoreCase = true)
+    }
+
     fun deleteHost(hostId: String) {
         val target = _hosts.value.firstOrNull { it.id == hostId } ?: return
+        val matchedCloud = _accountDevices.value.firstOrNull { d ->
+            (d.virtualIp.isNotBlank() && d.virtualIp.equals(target.hostName, ignoreCase = true)) ||
+                (d.deviceName.isNotBlank() && d.deviceName.equals(target.alias, ignoreCase = true))
+        }
         val nextHosts = _hosts.value.filterNot { it.id == hostId }
         _hosts.value = nextHosts
         store.saveHosts(nextHosts)
@@ -732,6 +749,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _portForwards.value = remainingForwards
             store.savePortForwards(remainingForwards)
             syncForwardService()
+        }
+
+        val sess = _accountSession.value
+        if (matchedCloud != null && sess.isLoggedIn) {
+            _accountDevices.value = _accountDevices.value.filterNot { it.deviceId == matchedCloud.deviceId }
+            viewModelScope.launch {
+                runCatching {
+                    controlPlaneClient.revokeDevice(
+                        serverUrl = sess.serverUrl,
+                        token = sess.token,
+                        deviceId = matchedCloud.deviceId,
+                        virtualIp = matchedCloud.virtualIp,
+                        deviceName = matchedCloud.deviceName
+                    )
+                }.onSuccess {
+                    _feedbackMessage.value = AppLocalization.t(
+                        "已删除「${target.alias}」并同步从云端移除",
+                        "Deleted \"${target.alias}\" & synced to Cloud",
+                        AppLocalization.language.value
+                    )
+                }.onFailure { err ->
+                    _feedbackMessage.value = AppLocalization.t(
+                        "本地已移除，云端删除失败：${err.message}",
+                        "Local removed; cloud revoke failed: ${err.message}",
+                        AppLocalization.language.value
+                    )
+                }
+            }
         }
     }
 

@@ -84,16 +84,24 @@ struct ContentView: View {
         } message: { host in
             let mountCount = store.mountItems(for: host).filter { $0.config != nil }.count
             let forwardCount = store.portForwardItems(for: host).count
+            let isCloud = store.isCloudDevice(host)
             let extra = (mountCount > 0 || forwardCount > 0)
                 ? l10n.t(
                     " 同时会移除该设备关联的 \(mountCount) 个挂载与 \(forwardCount) 条端口转发配置。",
                     " This will also remove \(mountCount) saved mount(s) and \(forwardCount) port forward(s) for this device."
                 )
                 : ""
-            Text(l10n.t(
-                "此操作将从 ~/.ssh/config 中移除 \"Host \(host.allAliases.joined(separator: " "))\" 配置块。\(extra)",
-                "This removes the \"Host \(host.allAliases.joined(separator: " "))\" block from ~/.ssh/config.\(extra)"
-            ))
+            if isCloud {
+                Text(l10n.t(
+                    "☁️ 这是云端账号同步设备。确认后将同时从云端账号设备列表中永久删除（不会再自动同步回来），并移除本地 SSH 配置。\(extra)",
+                    "☁️ This is a Cloud-synced device. Deleting it will permanently revoke it from your Cloud account (so it won't re-sync) and remove its local entry.\(extra)"
+                ))
+            } else {
+                Text(l10n.t(
+                    "💻 此操作将从本地 ~/.ssh/config 中移除 \"Host \(host.allAliases.joined(separator: " "))\" 配置块。\(extra)",
+                    "💻 This removes the \"Host \(host.allAliases.joined(separator: " "))\" block from local ~/.ssh/config.\(extra)"
+                ))
+            }
         }
         .onAppear {
             store.start()

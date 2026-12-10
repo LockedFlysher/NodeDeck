@@ -245,19 +245,10 @@ pub struct PeerServerHooks {
 }
 
 pub fn default_sunshine_state_path(state_dir: &Path) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        state_dir.join("sunshine").join("host_state.json")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = state_dir;
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join(".config")
-            .join("nodedeck")
-            .join("host_state.json")
-    }
+    // CRITICAL: ALWAYS use the exact same `file_state` resolution as `nodedeck-core::write_host_conf`
+    // and `sunshine.exe` / `nodedeck-host` so password-authorized client certificates are written
+    // into the exact `host_state.json` file that Sunshine actually loads!
+    nodedeck_core::resolve_state_file_path(state_dir)
 }
 
 pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
@@ -271,7 +262,12 @@ pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
         if !nodedeck_core::platform::windows::has_active_stream_session(47989) {
-            let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, true);
+            if nodedeck_core::platform::windows::start_local_sunshine(state_dir, true) {
+                let _ = nodedeck_core::platform::windows::wait_until_listening(
+                    47989,
+                    std::time::Duration::from_secs(5),
+                );
+            }
         }
     }
     #[cfg(target_os = "macos")]

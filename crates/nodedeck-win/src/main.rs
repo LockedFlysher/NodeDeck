@@ -4,6 +4,7 @@ mod app_state;
 mod crypto;
 mod host_access;
 mod peer_fs;
+mod room_voice;
 mod server;
 mod ssh_ops;
 mod sunshine;
@@ -564,7 +565,7 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
         // Software-composited dashboard UI -> 0 MB Dedicated GPU VRAM even when open
         // (remote desktop streaming uses native D3D11/SDL2 in separate `nodedeck-stream.exe`).
         WebViewBuilder::with_web_context(ctx)
-            .with_additional_browser_args("--disable-gpu --disable-gpu-compositing")
+            .with_additional_browser_args("--disable-gpu --disable-gpu-compositing --autoplay-policy=no-user-gesture-required")
             .with_background_color(bg_rgba)
             .with_url(&url_for_closure)
             .build(win)

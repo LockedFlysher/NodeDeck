@@ -249,6 +249,8 @@ impl Default for AppSettings {
 pub struct MeshOverview {
     pub logged_in: bool,
     pub username: String,
+    pub display_name: String,
+    pub avatar: String,
     pub server_url: String,
     pub device_name: String,
     pub virtual_ip: String,
@@ -397,6 +399,7 @@ pub struct AppState {
     pub transfers: Arc<crate::peer_fs::TransferManager>,
     pub updater: Arc<crate::updater::UpdateManager>,
     pub pending_deeplink: Mutex<Option<nodedeck_core::ParsedInviteLink>>,
+    pub room_voice: crate::room_voice::RoomVoiceEngine,
 }
 
 impl AppState {
@@ -480,6 +483,7 @@ impl AppState {
             transfers: Arc::new(crate::peer_fs::TransferManager::default()),
             updater: crate::updater::UpdateManager::new(),
             pending_deeplink: Mutex::new(None),
+            room_voice: crate::room_voice::RoomVoiceEngine::default(),
         });
         state.save_hosts();
         Ok(state)
@@ -679,6 +683,8 @@ impl AppState {
             MeshOverview {
                 logged_in: !a.token.is_empty(),
                 username: a.user.username,
+                display_name: a.user.display_name,
+                avatar: a.user.avatar,
                 server_url: a.server_url,
                 device_name: a.device.device_name,
                 virtual_ip: a.device.virtual_ip,
@@ -692,6 +698,8 @@ impl AppState {
             MeshOverview {
                 logged_in: false,
                 username: String::new(),
+                display_name: String::new(),
+                avatar: String::new(),
                 server_url: DEFAULT_CONTROL_PLANE_URL.to_string(),
                 device_name: default_device_name(),
                 virtual_ip: String::new(),
@@ -1277,7 +1285,7 @@ impl AppState {
         let ssh_user = std::env::var("USERNAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_default();
-        let full_ready = running && ssh_running;
+        let full_ready = running;
 
         LocalHostStatus {
             available: bin.is_some(),
@@ -1296,14 +1304,16 @@ impl AppState {
         }
     }
 
-    /// 1-click Full Windows Capabilities Activation:
-    /// Elevates once via UAC to install/enable OpenSSH Server (TCP 22), sync all
-    /// same-account SSH public keys (including strict ACLs on administrators_authorized_keys),
-    /// open Windows Firewall rules for SSH + Sunshine + EasyTier, start built-in Sunshine host,
-    /// ensure EasyTier Mesh daemon is running, and sync updated status with Control Plane.
-    pub async fn activate_full_windows_capabilities(&self) -> Result<serde_json::Value> {
+    /// 1-click Fast Offline Remote Desktop & Firewall Activation (ZERO Windows Update downloads!):
+    /// - When `include_openssh == false` (default): Immediately removes Defender Block rules, opens
+    ///   Windows Firewall for PeerFS (48025), Sunshine (47984/47989/48010 + 47998-48000), and
+    ///   EasyTier Mesh/Voice (28443-28445, 11010), and starts built-in Sunshine host in < 2 seconds!
+    /// - When `include_openssh == true` (optional): Also attempts to install/start OpenSSH Server
+    ///   AFTER firewall rules are already applied, so a slow/blocked Windows Update network can
+    ///   NEVER block remote desktop or file transfer!
+    pub async fn activate_full_windows_capabilities(&self, include_openssh: bool) -> Result<serde_json::Value> {
         // 1. Ensure local Ed25519 SSH keypair & register with Control Plane if logged in
-        let local_pub = ensure_local_windows_ssh_key();
+        let local_pub = if include_openssh { ensure_local_windows_ssh_key() } else { None };
         let acct_snap = self.account.lock().unwrap().clone();
         if let Some(acct) = acct_snap {
             if !acct.token.is_empty() {
@@ -1322,62 +1332,54 @@ impl AppState {
             }
         }
 
-        // 2. Collect deduplicated authorized SSH public keys (account keys + local key)
         let mut key_lines: Vec<String> = Vec::new();
-        let mut push_key = |k: &str| {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() && !key_lines.iter().any(|x| x == trimmed) {
+        if let Some(ref pub_key) = local_pub {
+            let trimmed = pub_key.trim();
+            if !trimmed.is_empty() {
                 key_lines.push(trimmed.to_string());
             }
-        };
-        if let Some(ref pub_key) = local_pub {
-            push_key(pub_key);
         }
-        // Zero-Trust LAN Security: do NOT auto-inject other same-account peers' SSH public keys
-        // into authorized_keys! Only this machine's own key is added locally.
 
         #[cfg(not(target_os = "windows"))]
         {
             let mut steps: Vec<String> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
-            if let Some(home) = dirs::home_dir() {
-                let ssh_dir = home.join(".ssh");
-                let _ = fs::create_dir_all(&ssh_dir);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
-                }
-                let auth_file = ssh_dir.join("authorized_keys");
-                let mut existing: Vec<String> = fs::read_to_string(&auth_file)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                let mut added = 0usize;
-                for k in &key_lines {
-                    if !existing.iter().any(|x| x == k) {
-                        existing.push(k.clone());
-                        added += 1;
+            if include_openssh {
+                if let Some(home) = dirs::home_dir() {
+                    let ssh_dir = home.join(".ssh");
+                    let _ = fs::create_dir_all(&ssh_dir);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
                     }
-                }
-                if !existing.is_empty() {
-                    if let Err(e) = fs::write(&auth_file, existing.join("\n") + "\n") {
-                        errors.push(format!("authorized_keys write failed: {e}"));
-                    } else {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600));
+                    let auth_file = ssh_dir.join("authorized_keys");
+                    let mut existing: Vec<String> = fs::read_to_string(&auth_file)
+                        .unwrap_or_default()
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let mut added = 0usize;
+                    for k in &key_lines {
+                        if !existing.iter().any(|x| x == k) {
+                            existing.push(k.clone());
+                            added += 1;
                         }
-                        steps.push(format!("Synced {added} new SSH key(s) ({} total)", existing.len()));
+                    }
+                    if !existing.is_empty() {
+                        if let Err(e) = fs::write(&auth_file, existing.join("\n") + "\n") {
+                            errors.push(format!("authorized_keys write failed: {e}"));
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600));
+                            }
+                            steps.push(format!("Synced {added} new SSH key(s) ({} total)", existing.len()));
+                        }
                     }
                 }
-            }
-            if let Some(acct) = self.account.lock().unwrap().clone() {
-                self.sync_local_host_certs_from_account(&acct);
-                steps.push(format!("Synced {} Sunshine client cert(s)", acct.client_certs.len()));
             }
             let mut host_err: Option<String> = None;
             if !self.inspect_local_host().running {
@@ -1391,12 +1393,12 @@ impl AppState {
             self.ensure_mesh_daemon_running();
             let _ = self.sync_account_now().await;
             let lh = self.inspect_local_host();
-            if !lh.ssh_running {
+            if include_openssh && !lh.ssh_running {
                 errors.push("OpenSSH server (sshd) is not listening on TCP 22 — run: sudo apt install -y openssh-server && sudo systemctl enable --now ssh".into());
             }
             return Ok(serde_json::json!({
                 "local_host": lh,
-                "script": { "ok": lh.full_ready, "ssh_running": lh.ssh_running, "steps": steps, "errors": errors },
+                "script": { "ok": lh.running, "ssh_running": lh.ssh_running, "steps": steps, "errors": errors },
                 "host_error": host_err,
             }));
         }
@@ -1410,92 +1412,21 @@ impl AppState {
         fs::write(&keys_stage, key_lines.join("\n") + if key_lines.is_empty() { "" } else { "\n" })?;
 
         let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let do_ssh_ps = if include_openssh { "$true" } else { "$false" };
         let ps_script = format!(
             r#"$ErrorActionPreference = 'Continue'
 $keysStage = '{keys_stage}'
 $userProfile = '{user_profile}'
 $resPath = '{res_path}'
+$includeOpenSsh = {do_ssh_ps}
 $steps = @()
 $errors = @()
 
-# 1. Install & start Windows OpenSSH Server
-$sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
-if (-not $sshdSvc) {{
-    try {{
-        Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
-        $steps += 'Installed OpenSSH.Server capability'
-    }} catch {{
-        $errors += ("OpenSSH install: " + $_.Exception.Message)
-    }}
-    $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
-}}
-
-if ($sshdSvc) {{
-    try {{
-        Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
-        $cfgPath = 'C:\ProgramData\ssh\sshd_config'
-        if (Test-Path $cfgPath) {{
-            $cfg = Get-Content -Raw $cfgPath
-            $cfg = $cfg -replace '(?m)^#\s*PubkeyAuthentication\s+.*', 'PubkeyAuthentication yes'
-            if ($cfg -notmatch '(?m)^PubkeyAuthentication\s+yes') {{
-                $cfg += "`r`nPubkeyAuthentication yes`r`n"
-            }}
-            [System.IO.File]::WriteAllText($cfgPath, $cfg, (New-Object System.Text.UTF8Encoding($false)))
-        }}
-        if ($sshdSvc.Status -ne 'Running') {{
-            Start-Service -Name sshd -ErrorAction Stop
-        }} else {{
-            Restart-Service -Name sshd -ErrorAction SilentlyContinue
-        }}
-        $steps += 'Started OpenSSH Server (sshd) on TCP 22'
-    }} catch {{
-        $errors += ("sshd start: " + $_.Exception.Message)
-    }}
-}} else {{
-    $errors += 'OpenSSH Server service (sshd) not found after install attempt'
-}}
-
-# 2. Sync same-account SSH public keys to BOTH user authorized_keys AND administrators_authorized_keys (with strict ACL)
-if (Test-Path $keysStage) {{
-    $newKeys = @(Get-Content $keysStage | Where-Object {{ $_.Trim() -ne '' }})
-    if ($newKeys.Count -gt 0) {{
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $targets = @('C:\ProgramData\ssh\administrators_authorized_keys')
-        if ($userProfile -ne '') {{
-            $targets += (Join-Path $userProfile '.ssh\authorized_keys')
-        }}
-        foreach ($t in $targets) {{
-            try {{
-                $dir = Split-Path -Parent $t
-                if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
-                $merged = New-Object System.Collections.Generic.List[string]
-                if (Test-Path $t) {{
-                    foreach ($line in (Get-Content $t -ErrorAction SilentlyContinue)) {{
-                        $tr = $line.Trim()
-                        if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
-                    }}
-                }}
-                foreach ($k in $newKeys) {{
-                    $tr = $k.Trim()
-                    if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
-                }}
-                [System.IO.File]::WriteAllText($t, (($merged -join "`n") + "`n"), $utf8NoBom)
-                if ($t -like '*administrators_authorized_keys') {{
-                    icacls $t /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
-                }}
-            }} catch {{
-                $errors += ("SSH key sync (" + $t + "): " + $_.Exception.Message)
-            }}
-        }}
-        $steps += ("Synced " + $newKeys.Count + " SSH public key(s)")
-    }}
-}}
-
-# 3. Open Windows Firewall rules for OpenSSH, Sunshine Remote Desktop, and EasyTier Mesh
-# Remove any stale Windows Defender Block rules for sunshine.exe / nodedeck-host.exe (Block overrides Allow!)
+# 1. FIRST (100% OFFLINE, < 2s): Open Windows Firewall rules & remove stale Defender Block rules!
+# Never let a slow/blocked Windows Update OpenSSH download block Remote Desktop or File Transfer.
 try {{
     Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {{
-        $_.Program -like '*sunshine.exe' -or $_.Program -like '*nodedeck-host.exe'
+        $_.Program -like '*sunshine.exe' -or $_.Program -like '*nodedeck-host.exe' -or $_.Program -like '*NodeDeck.exe'
     }} | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Action -eq 'Block' }} | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }} catch {{}}
 $fwRules = @(
@@ -1503,7 +1434,7 @@ $fwRules = @(
     @{{ Name='NodeDeck-PeerFile-TCP'; Proto='TCP'; Ports=@('48025') }},
     @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports=@('47984','47989','48010') }},
     @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports=@('47998-48000','48010') }},
-    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010') }}
+    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010','28443-28445') }}
 )
 foreach ($r in $fwRules) {{
     try {{
@@ -1513,14 +1444,14 @@ foreach ($r in $fwRules) {{
         $errors += ("Firewall rule " + $r.Name + ": " + $_.Exception.Message)
     }}
 }}
-# Also add explicit Profile=Any Allow rules for the bundled sunshine.exe executable
 $sunshineCandidates = @(
     'C:\Program Files\NodeDeck\host\sunshine.exe',
+    'C:\Program Files\NodeDeck\NodeDeck.exe',
     (Join-Path $PSScriptRoot 'host\sunshine.exe')
 ) | Where-Object {{ Test-Path $_ }} | Select-Object -Unique
 foreach ($exe in $sunshineCandidates) {{
     foreach ($proto in @('TCP', 'UDP')) {{
-        $rname = "NodeDeck-Host-$proto"
+        $rname = "NodeDeck-App-" + ([System.IO.Path]::GetFileNameWithoutExtension($exe)) + "-$proto"
         try {{
             Get-NetFirewallRule -DisplayName $rname -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
             New-NetFirewallRule -DisplayName $rname -Direction Inbound -Action Allow -Program $exe -Protocol $proto -Profile Any -ErrorAction Stop | Out-Null
@@ -1529,11 +1460,83 @@ foreach ($exe in $sunshineCandidates) {{
         }}
     }}
 }}
-$steps += 'Configured Windows Firewall rules (SSH 22 + Remote Desktop 47984/47989/48010/47998-48000 + EasyTier)'
+$steps += 'Configured Windows Firewall rules (Remote Desktop 47984/47989/48010/47998-48000 + PeerFS 48025 + EasyTier/Voice 28443-28445)'
+
+# 2. OPTIONAL: Only install/start Windows OpenSSH Server if explicitly requested by user
+if ($includeOpenSsh) {{
+    $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if (-not $sshdSvc) {{
+        try {{
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
+            $steps += 'Installed OpenSSH.Server capability'
+        }} catch {{
+            $errors += ("OpenSSH install (needs Windows Update): " + $_.Exception.Message)
+        }}
+        $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    }}
+    if ($sshdSvc) {{
+        try {{
+            Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+            $cfgPath = 'C:\ProgramData\ssh\sshd_config'
+            if (Test-Path $cfgPath) {{
+                $cfg = Get-Content -Raw $cfgPath
+                $cfg = $cfg -replace '(?m)^#\s*PubkeyAuthentication\s+.*', 'PubkeyAuthentication yes'
+                if ($cfg -notmatch '(?m)^PubkeyAuthentication\s+yes') {{
+                    $cfg += "`r`nPubkeyAuthentication yes`r`n"
+                }}
+                [System.IO.File]::WriteAllText($cfgPath, $cfg, (New-Object System.Text.UTF8Encoding($false)))
+            }}
+            if ($sshdSvc.Status -ne 'Running') {{
+                Start-Service -Name sshd -ErrorAction Stop
+            }} else {{
+                Restart-Service -Name sshd -ErrorAction SilentlyContinue
+            }}
+            $steps += 'Started OpenSSH Server (sshd) on TCP 22'
+        }} catch {{
+            $errors += ("sshd start: " + $_.Exception.Message)
+        }}
+    }} else {{
+        $errors += 'OpenSSH Server not installed (optional; remote desktop & file transfer do not require OpenSSH)'
+    }}
+    if (Test-Path $keysStage) {{
+        $newKeys = @(Get-Content $keysStage | Where-Object {{ $_.Trim() -ne '' }})
+        if ($newKeys.Count -gt 0) {{
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $targets = @('C:\ProgramData\ssh\administrators_authorized_keys')
+            if ($userProfile -ne '') {{
+                $targets += (Join-Path $userProfile '.ssh\authorized_keys')
+            }}
+            foreach ($t in $targets) {{
+                try {{
+                    $dir = Split-Path -Parent $t
+                    if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
+                    $merged = New-Object System.Collections.Generic.List[string]
+                    if (Test-Path $t) {{
+                        foreach ($line in (Get-Content $t -ErrorAction SilentlyContinue)) {{
+                            $tr = $line.Trim()
+                            if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
+                        }}
+                    }}
+                    foreach ($k in $newKeys) {{
+                        $tr = $k.Trim()
+                        if ($tr -ne '' -and -not $merged.Contains($tr)) {{ $merged.Add($tr) }}
+                    }}
+                    [System.IO.File]::WriteAllText($t, (($merged -join "`n") + "`n"), $utf8NoBom)
+                    if ($t -like '*administrators_authorized_keys') {{
+                        icacls $t /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+                    }}
+                }} catch {{
+                    $errors += ("SSH key sync (" + $t + "): " + $_.Exception.Message)
+                }}
+            }}
+            $steps += ("Synced " + $newKeys.Count + " SSH public key(s)")
+        }}
+    }}
+}}
 
 $sshdNow = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status -eq 'Running'
 $out = @{{
-    ok = $sshdNow
+    ok = $true
     ssh_running = $sshdNow
     steps = $steps
     errors = $errors
@@ -1543,6 +1546,7 @@ $out = @{{
             keys_stage = keys_stage.to_string_lossy().replace('\'', "''"),
             user_profile = user_profile.replace('\'', "''"),
             res_path = res_path.to_string_lossy().replace('\'', "''"),
+            do_ssh_ps = do_ssh_ps,
         );
         fs::write(&ps1_path, ps_script)?;
 
@@ -2926,6 +2930,64 @@ $out = @{{
         self.hosts.lock().unwrap().retain(|h| h.id != host_id);
         self.probes.lock().unwrap().remove(host_id);
         self.save_hosts();
+    }
+
+    /// Deletes a host locally AND, if it is a Cloud-synced device (`source == "account"` or has `device_id`),
+    /// also revokes/deletes it from the NodeDeck Control Plane so it NEVER resurrects on next sync!
+    pub async fn delete_host_with_cloud_sync(&self, host_id: &str) -> Result<bool> {
+        let target = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned();
+        let mut cloud_deleted = false;
+        if let Some(ref h) = target {
+            if h.source == "account" || !h.device_id.trim().is_empty() {
+                let acct_opt = {
+                    let g = self.account.lock().unwrap();
+                    g.as_ref()
+                        .filter(|a| !a.token.is_empty())
+                        .map(|a| (a.server_url.clone(), a.token.clone()))
+                };
+                if let Some((server_url, token)) = acct_opt {
+                    match self
+                        .cp
+                        .revoke_device(&server_url, &token, &h.device_id, &h.virtual_ip, &h.alias)
+                        .await
+                    {
+                        Ok(_) => {
+                            cloud_deleted = true;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            // If already gone on cloud (404), still proceed to remove locally!
+                            if !msg.contains("404") {
+                                return Err(e.into());
+                            }
+                            cloud_deleted = true;
+                        }
+                    }
+                    // Also scrub from cached account.devices so immediate snapshots don't flash it back
+                    let mut g = self.account.lock().unwrap();
+                    if let Some(ref mut a) = *g {
+                        a.devices.retain(|d| {
+                            (!h.device_id.is_empty() && d.device_id == h.device_id)
+                                .then_some(false)
+                                .unwrap_or_else(|| {
+                                    h.virtual_ip.is_empty() || d.virtual_ip != h.virtual_ip
+                                })
+                        });
+                        if let Ok(json_str) = serde_json::to_string_pretty(a) {
+                            let _ = fs::write(self.state_dir.join("account.json"), json_str);
+                        }
+                    }
+                }
+            }
+        }
+        self.delete_host_record(host_id);
+        Ok(cloud_deleted)
     }
 
     pub async fn read_remote_encoder(&self, host_id: &str) -> Result<RemoteEncoderStatus> {

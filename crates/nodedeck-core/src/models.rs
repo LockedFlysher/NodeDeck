@@ -17,6 +17,10 @@ pub struct ControlPlaneUser {
     pub id: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub avatar: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +130,10 @@ pub struct RoomHostInfo {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub avatar: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub device_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub device_name: String,
@@ -169,6 +177,10 @@ pub struct RoomMemberInfo {
     pub is_guest: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub avatar: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub device_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -660,6 +672,8 @@ impl AccountSession {
             user: ControlPlaneUser {
                 id: 0,
                 username: mac.username,
+                display_name: String::new(),
+                avatar: String::new(),
             },
             device: ControlPlaneDevice {
                 device_id: mac.device_id,

@@ -5,9 +5,26 @@ import Foundation
 
 struct ControlPlaneUser: Codable, Equatable, Sendable {
     let username: String
+    let displayName: String
+    let avatar: String
 
-    init(username: String = "") {
+    enum CodingKeys: String, CodingKey {
+        case username
+        case displayName = "display_name"
+        case avatar
+    }
+
+    init(username: String = "", displayName: String = "", avatar: String = "") {
         self.username = username
+        self.displayName = displayName
+        self.avatar = avatar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        avatar = try c.decodeIfPresent(String.self, forKey: .avatar) ?? ""
     }
 }
 
@@ -235,6 +252,8 @@ struct ControlPlaneStateResponse: Codable, Sendable {
 struct AccountSession: Codable, Equatable, Sendable {
     var serverUrl: String
     var username: String
+    var displayName: String
+    var avatar: String
     var token: String
     var deviceId: String
     var deviceName: String
@@ -246,9 +265,15 @@ struct AccountSession: Codable, Equatable, Sendable {
         !token.isEmpty && !username.isEmpty
     }
 
+    var effectiveDisplayName: String {
+        displayName.isEmpty ? username : displayName
+    }
+
     init(
         serverUrl: String = ControlPlaneClient.defaultServerURL,
         username: String = "",
+        displayName: String = "",
+        avatar: String = "",
         token: String = "",
         deviceId: String = "",
         deviceName: String = "",
@@ -258,12 +283,32 @@ struct AccountSession: Codable, Equatable, Sendable {
     ) {
         self.serverUrl = serverUrl
         self.username = username
+        self.displayName = displayName
+        self.avatar = avatar
         self.token = token
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.virtualIp = virtualIp
         self.virtualCidr = virtualCidr
         self.mesh = mesh
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case serverUrl, username, displayName, avatar, token, deviceId, deviceName, virtualIp, virtualCidr, mesh
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverUrl = try c.decodeIfPresent(String.self, forKey: .serverUrl) ?? ControlPlaneClient.defaultServerURL
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        avatar = try c.decodeIfPresent(String.self, forKey: .avatar) ?? ""
+        token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        virtualIp = try c.decodeIfPresent(String.self, forKey: .virtualIp) ?? ""
+        virtualCidr = try c.decodeIfPresent(String.self, forKey: .virtualCidr) ?? ""
+        mesh = try c.decodeIfPresent(ControlPlaneMeshInfo.self, forKey: .mesh)
     }
 }
 
@@ -469,6 +514,37 @@ final class ControlPlaneClient: Sendable {
             throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
         }
         return try JSONDecoder().decode(ControlPlaneCommandStatus.self, from: data)
+    }
+
+    func revokeDevice(
+        serverUrl: String,
+        token: String,
+        deviceId: String = "",
+        virtualIp: String = "",
+        deviceName: String = ""
+    ) async throws {
+        let base = serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)/api/v1/devices/revoke") else {
+            throw ControlPlaneError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = [
+            "device_id": deviceId,
+            "virtual_ip": virtualIp,
+            "device_name": deviceName
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? String, !err.isEmpty {
+                throw ControlPlaneError.serverError(err)
+            }
+            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+        }
     }
 
     func logout(serverUrl: String, token: String) async {

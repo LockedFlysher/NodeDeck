@@ -13,16 +13,17 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.0.0-0ea5e9?style=flat-square" alt="v3.0.0" />
+  <img src="https://img.shields.io/badge/Version-v3.1.0-0ea5e9?style=flat-square" alt="v3.1.0" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
   <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20直连-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
 > [!IMPORTANT]
-> **强烈建议所有用户立即升级至 `v3.0.0`！**
-> - **🔒 同账号联机零越权安全升级**：彻底移除同账号自动信任配对与 SSH 公钥自动注入！每台被控主机生成**仅存于本地的独立访问密码**（如 `7K4M-9P2X`，永不上传服务器，支持自定义/重置/一键撤销全部已授权设备）。与好友共用同一账号联机 MC / 僵尸毁灭工程时，好友绝无法越权打开远程桌面、浏览文件或读取剪贴板；首次输入正确密码连通后弹出「是否记住密码」，记住后下次即可无感直连，选「仅本次」断开即刻收回权限。
-> - **🧹 内存泄露 & 零显存托盘修复**：彻底根治旧版 Windows 监控残留 `powershell.exe` 导致内存/显存提交耗尽及关机 `0xc0000142` 报错，Windows 托盘显存占用降至 **0.0 MB**（内存 ~6 MB），并支持全五端无感双向剪贴板与 Windows AMD/Intel/NVIDIA 64 位真实显存监控。**此前有缺陷的旧版本已全部下架撤销。**
+> **全新版本 `v3.1.0` 发布 — 强烈推荐所有用户升级！**
+> - **🔧 彻底修复 Windows 配对失败（`HTTPS PairStatus=0`）与卡 OpenSSH 下载**：修复 Windows 密码鉴权写入 Sunshine 证书路径偏差并等待 Sunshine 重载就绪；Windows「一键开启远程桌面与防火墙」改为**纯离线秒完成**（不再强制从 Windows Update 下载 OpenSSH，OpenSSH 改为独立可选按钮）。
+> - **🎙️ 联机房间加密 P2P 语音 & 自定义昵称/头像**：跨用户联机房间内置 `UDP 28445` 低延迟加密 P2P 语音（支持选择系统麦克风、静音、语音门限灵敏度与**实时绿色「发言中」提示**），并支持全端自定义昵称与头像（快捷表情或上传图片），房间成员实时可见。
+> - **☁️ 云端设备删除同步 & 双色来源区分**：删除云端同步设备时同步从云端账号吊销移除，不再复活；全五端列表以**天蓝色（☁️ 云端）**与**琥珀色（💻 本地 SSH）**直观区分设备来源。
 
 **NodeDeck** 是一款原生覆盖 **macOS / Windows / Linux / iOS & iPadOS / Android** 全五端的私有 P2P 组网、硬件加速远程桌面与跨端设备工作台。
 
@@ -66,15 +67,15 @@ NodeDeck 内置纯 Rust 驱动的 **EasyTier 全互联 P2P 虚拟局域网**：
 
 ## 安装与升级
 
-前往 [GitHub Releases 最新版（v3.0.0）](https://github.com/LockedFlysher/NodeDeck/releases/latest) 下载对应平台安装包（均附 `SHA256SUMS.txt` 校验）：
+前往 [GitHub Releases 最新版（v3.1.0）](https://github.com/LockedFlysher/NodeDeck/releases/latest) 下载对应平台安装包（均附 `SHA256SUMS.txt` 校验）：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.0.0.zip` | 解压拖入 `/Applications`，首次打开若拦截可执行 `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
-| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.0.0.msi` | 双击一键安装，含零显存托盘主程序 + 守护进程 + 被控端 |
-| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.0.0_amd64.deb` | `sudo apt install ./nodedeck_3.0.0_amd64.deb` |
-| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.0.0.ipa` | AltStore / SideStore / TrollStore 侧载安装 |
-| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.0.0.apk` | 直接安装即可 |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.1.0.zip` | 解压拖入 `/Applications`，首次打开若拦截可执行 `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.1.0.msi` | 双击一键安装，含零显存托盘主程序 + 守护进程 + 被控端 |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.1.0_amd64.deb` | `sudo apt install ./nodedeck_3.1.0_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.1.0.ipa` | AltStore / SideStore / TrollStore 侧载安装 |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.1.0.apk` | 直接安装即可 |
 
 ---
 

@@ -121,13 +121,16 @@ struct HostListView: View {
                                 } label: {
                                     Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
                                 }
-                                if host.source == .manual {
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        store.deleteHost(id: host.id)
-                                    } label: {
-                                        Label(L("Delete Host", "删除主机"), systemImage: "trash")
-                                    }
+                                Divider()
+                                Button(role: .destructive) {
+                                    store.deleteHost(id: host.id)
+                                } label: {
+                                    Label(
+                                        host.source == .synced
+                                            ? L("Delete (Sync to Cloud)", "删除设备（同步云端）")
+                                            : L("Delete Host", "删除本地主机"),
+                                        systemImage: "trash"
+                                    )
                                 }
                             }
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -142,18 +145,25 @@ struct HostListView: View {
                                 .tint(AppTheme.warning)
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if host.source == .manual {
-                                    Button(role: .destructive) {
-                                        store.deleteHost(id: host.id)
-                                    } label: {
-                                        Label(L("Delete", "删除"), systemImage: "trash")
-                                    }
+                                Button(role: .destructive) {
+                                    store.deleteHost(id: host.id)
+                                } label: {
+                                    Label(
+                                        host.source == .synced ? L("Delete Cloud", "删云端") : L("Delete", "删除"),
+                                        systemImage: "trash"
+                                    )
                                 }
                             }
                     }
                 } header: {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(L("Hosts (\(filteredHosts.count))", "主机列表 (\(filteredHosts.count))"))
+                        Text("☁️ 云端")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
+                        Text("💻 SSH")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
                         Spacer()
                         Text(L("\(store.onlineCount)/\(store.hosts.count) online", "\(store.onlineCount)/\(store.hosts.count) 在线"))
                             .font(.caption2)
@@ -328,6 +338,16 @@ private struct HostRowView: View {
     let host: HostRecord
     let probe: HostProbeSnapshot?
 
+    private var isCloud: Bool {
+        host.source == .synced
+    }
+
+    private var sourceAccent: Color {
+        isCloud
+            ? Color(red: 0.055, green: 0.647, blue: 0.914) // Sky Blue (#0ea5e9) for Cloud devices
+            : Color(red: 0.961, green: 0.620, blue: 0.043) // Warm Amber (#f59e0b) for Local SSH devices
+    }
+
     private var statusColor: Color {
         switch probe?.state {
         case .online: return AppTheme.online
@@ -339,13 +359,17 @@ private struct HostRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(sourceAccent)
+                .frame(width: 3, height: 34)
+
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(AppTheme.avatarColor(for: host.alias).opacity(0.16))
-                    .frame(width: 38, height: 38)
+                    .fill(sourceAccent.opacity(0.14))
+                    .frame(width: 36, height: 36)
                 Image(systemName: AppTheme.platformSymbol(host.platform))
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(AppTheme.avatarColor(for: host.alias))
+                    .foregroundStyle(sourceAccent)
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -368,7 +392,14 @@ private struct HostRowView: View {
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Text(isCloud ? L("☁️ Cloud", "☁️ 云端") : L("💻 SSH", "💻 SSH"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(sourceAccent.opacity(0.16), in: Capsule())
+                        .foregroundStyle(sourceAccent)
+
                     Text(probe?.isMeshTunnel == true ? (host.virtualIP.isEmpty ? host.primaryDisplayAddress : host.virtualIP) : (probe?.activeAddress ?? host.primaryDisplayAddress))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -395,13 +426,10 @@ private struct HostRowView: View {
                     Text("\(rtt)ms")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
-                } else if host.source == .synced {
-                    Image(systemName: "cloud")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
                 }
             }
         }
         .padding(.vertical, 3)
+        .listRowBackground(sourceAccent.opacity(0.055))
     }
 }

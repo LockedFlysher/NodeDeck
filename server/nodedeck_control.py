@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
@@ -248,6 +248,14 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE rooms ADD COLUMN collab_peer_json TEXT NOT NULL DEFAULT '{}'")
             if "host_sunshine_http_port" not in rcols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN host_sunshine_http_port INTEGER NOT NULL DEFAULT 47989")
+            ucols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "display_name" not in ucols:
+                conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            if "avatar" not in ucols:
+                conn.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+            gcols = {r["name"] for r in conn.execute("PRAGMA table_info(room_guests)").fetchall()}
+            if "avatar" not in gcols:
+                conn.execute("ALTER TABLE room_guests ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
             conn.commit()
         finally:
             conn.close()
@@ -471,6 +479,8 @@ def build_state_payload(
     payload: dict[str, Any] = {
         "user": {
             "username": user["username"],
+            "display_name": (user["display_name"] if "display_name" in user.keys() else "") or "",
+            "avatar": (user["avatar"] if "avatar" in user.keys() else "") or "",
         },
         "device": format_device(current_device, prefix_len, now),
         "mesh": {
@@ -628,7 +638,7 @@ def format_room_payload(
 
     mem_rows = conn.execute(
         """
-        SELECT rm.*, u.username, d.last_seen AS dev_last_seen
+        SELECT rm.*, u.username, u.display_name, u.avatar, d.last_seen AS dev_last_seen
         FROM room_members rm
         JOIN users u ON u.id = rm.user_id
         LEFT JOIN devices d ON d.user_id = rm.user_id AND d.device_id = rm.device_id
@@ -666,11 +676,15 @@ def format_room_payload(
         last_seen = max(int(r["last_seen"] or 0), int(r["dev_last_seen"] or 0))
         online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
         active = bool(r["active"])
+        disp_name = (r["display_name"] or "").strip() if "display_name" in r.keys() else ""
+        av = (r["avatar"] or "").strip() if "avatar" in r.keys() else ""
         entry = {
             "user_id": int(r["user_id"]),
             "guest_id": 0,
             "is_guest": False,
             "username": r["username"],
+            "display_name": disp_name or r["username"],
+            "avatar": av,
             "device_id": r["device_id"],
             "device_name": r["device_name"],
             "platform": r["platform"],
@@ -687,6 +701,8 @@ def format_room_payload(
             host_info = {
                 "user_id": int(r["user_id"]),
                 "username": r["username"],
+                "display_name": disp_name or r["username"],
+                "avatar": av,
                 "device_id": r["device_id"],
                 "device_name": r["device_name"],
                 "platform": r["platform"],
@@ -708,11 +724,14 @@ def format_room_payload(
         last_seen = int(g["last_seen"] or 0)
         online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
         active = bool(g["active"])
+        g_av = (g["avatar"] or "").strip() if "avatar" in g.keys() else ""
         members.append({
             "user_id": 0,
             "guest_id": int(g["id"]),
             "is_guest": True,
             "username": g["guest_name"],
+            "display_name": g["guest_name"],
+            "avatar": g_av,
             "device_id": g["device_id"],
             "device_name": g["device_name"],
             "platform": g["platform"],
@@ -1168,6 +1187,11 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[2] == "rooms":
                 self._handle_delete_room(parts[3])
                 return
+        if path.startswith("/api/v1/devices/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 4 and parts[2] == "devices":
+                self._handle_revoke_device({"device_id": urllib.parse.unquote(parts[3])})
+                return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
@@ -1190,6 +1214,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._handle_activate_device(body)
         elif path == "/api/v1/devices/revoke":
             self._handle_revoke_device(body)
+        elif path == "/api/v1/account/profile":
+            self._handle_update_account_profile(body)
+        elif path == "/api/v1/guest/profile":
+            self._handle_update_guest_profile(body)
         elif path == "/api/v1/certs/register":
             self._handle_cert_register(body)
         elif path == "/api/v1/ssh-keys/register":
@@ -1446,10 +1474,27 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
 
-    def _handle_revoke_device(self, body: dict[str, Any]) -> None:
-        target_id = str(body.get("device_id") or "").strip()
-        if not target_id:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id required"})
+    def _sanitize_avatar(self, raw: Any) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            return ""
+        if val.startswith("data:image/"):
+            # Safe inline avatar data URL (png/jpeg/webp, max 64 KB)
+            if not re.match(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$", val):
+                raise ValueError("Invalid avatar image format (use png, jpeg, or webp)")
+            if len(val) > 65536:
+                raise ValueError("Avatar image too large (max 64KB)")
+            return val
+        if len(val) > 24:
+            raise ValueError("Avatar emoji/preset too long")
+        return val
+
+    def _handle_update_account_profile(self, body: dict[str, Any]) -> None:
+        display_name = str(body.get("display_name") or "").strip()[:32]
+        try:
+            avatar = self._sanitize_avatar(body.get("avatar"))
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
             return
         with DB_LOCK:
             conn = get_db()
@@ -1459,21 +1504,104 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                     return
                 user, _, _ = auth
-                target = conn.execute(
-                    "SELECT id, device_id FROM devices WHERE user_id = ? AND device_id = ?",
-                    (user["id"], target_id),
-                ).fetchone()
+                conn.execute(
+                    "UPDATE users SET display_name = ?, avatar = ? WHERE id = ?",
+                    (display_name, avatar, user["id"]),
+                )
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "user": {
+                        "username": user["username"],
+                        "display_name": display_name,
+                        "avatar": avatar,
+                    },
+                })
+            finally:
+                conn.close()
+
+    def _handle_update_guest_profile(self, body: dict[str, Any]) -> None:
+        guest_token = (self.headers.get("X-NodeDeck-Guest-Token") or "").strip()
+        if not guest_token:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Guest token required"})
+            return
+        guest_name = str(body.get("display_name") or body.get("guest_name") or "").strip()[:32]
+        try:
+            avatar = self._sanitize_avatar(body.get("avatar"))
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            return
+        now = int(time.time())
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (guest_token,)).fetchone()
+                if g is None or (int(g["expires_at"] or 0) > 0 and now >= int(g["expires_at"])):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or expired guest session"})
+                    return
+                new_name = guest_name or g["guest_name"]
+                conn.execute(
+                    "UPDATE room_guests SET guest_name = ?, avatar = ?, last_seen = ? WHERE id = ?",
+                    (new_name, avatar, now, g["id"]),
+                )
+                conn.commit()
+                room = conn.execute("SELECT * FROM rooms WHERE id = ?", (g["room_id"],)).fetchone()
+                room_payload = (
+                    format_room_payload(conn, room, None, "", now=now, viewer_guest_token=guest_token)
+                    if room is not None else None
+                )
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "display_name": new_name,
+                    "avatar": avatar,
+                    "room": room_payload,
+                })
+            finally:
+                conn.close()
+
+    def _handle_revoke_device(self, body: dict[str, Any]) -> None:
+        target_id = str(body.get("device_id") or "").strip()
+        target_ip = str(body.get("virtual_ip") or "").strip()
+        target_name = str(body.get("device_name") or "").strip()
+        if not target_id and not target_ip and not target_name:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "device_id, virtual_ip, or device_name required"})
+            return
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                auth = self._authenticate(conn)
+                if auth is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                user, _, _ = auth
+                target = None
+                if target_id:
+                    target = conn.execute(
+                        "SELECT id, device_id FROM devices WHERE user_id = ? AND device_id = ?",
+                        (user["id"], target_id),
+                    ).fetchone()
+                if target is None and target_ip:
+                    target = conn.execute(
+                        "SELECT id, device_id FROM devices WHERE user_id = ? AND virtual_ip = ?",
+                        (user["id"], target_ip),
+                    ).fetchone()
+                if target is None and target_name:
+                    target = conn.execute(
+                        "SELECT id, device_id FROM devices WHERE user_id = ? AND lower(device_name) = lower(?)",
+                        (user["id"], target_name),
+                    ).fetchone()
                 if target is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found in this account"})
                     return
-                conn.execute("DELETE FROM sessions WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
-                conn.execute("DELETE FROM client_certs WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
-                conn.execute("DELETE FROM ssh_keys WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
-                conn.execute("DELETE FROM device_commands WHERE user_id = ? AND target_device_id = ?", (user["id"], target_id))
-                conn.execute("DELETE FROM room_members WHERE user_id = ? AND device_id = ?", (user["id"], target_id))
+                resolved_id = target["device_id"]
+                conn.execute("DELETE FROM sessions WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
+                conn.execute("DELETE FROM client_certs WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
+                conn.execute("DELETE FROM ssh_keys WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
+                conn.execute("DELETE FROM device_commands WHERE user_id = ? AND target_device_id = ?", (user["id"], resolved_id))
+                conn.execute("DELETE FROM room_members WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
                 conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (target["id"], user["id"]))
                 conn.commit()
-                self._send_json(HTTPStatus.OK, {"ok": True, "revoked_device_id": target_id})
+                self._send_json(HTTPStatus.OK, {"ok": True, "revoked_device_id": resolved_id})
             finally:
                 conn.close()
 

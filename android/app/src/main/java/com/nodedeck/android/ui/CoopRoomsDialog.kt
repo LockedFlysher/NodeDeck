@@ -63,18 +63,24 @@ data class CoopPortRule(
 data class CoopHostInfo(
     val userId: Long,
     val username: String,
+    val displayName: String = "",
+    val avatar: String = "",
     val deviceId: String,
     val deviceName: String,
     val platform: String,
     val virtualIp: String,
     val online: Boolean
-)
+) {
+    val effectiveDisplayName: String get() = displayName.ifBlank { username }
+}
 
 data class CoopMemberInfo(
     val userId: Long,
     val guestId: Long,
     val isGuest: Boolean,
     val username: String,
+    val displayName: String = "",
+    val avatar: String = "",
     val deviceId: String,
     val deviceName: String,
     val platform: String,
@@ -84,7 +90,9 @@ data class CoopMemberInfo(
     val isSelf: Boolean,
     val active: Boolean,
     val online: Boolean
-)
+) {
+    val effectiveDisplayName: String get() = displayName.ifBlank { username }
+}
 
 data class CoopRoomItem(
     val id: String,
@@ -227,6 +235,8 @@ private object CoopRoomApi {
             CoopHostInfo(
                 userId = it.optLong("user_id"),
                 username = it.optString("username"),
+                displayName = it.optString("display_name"),
+                avatar = it.optString("avatar"),
                 deviceId = it.optString("device_id"),
                 deviceName = it.optString("device_name"),
                 platform = it.optString("platform"),
@@ -252,6 +262,8 @@ private object CoopRoomApi {
                 guestId = m.optLong("guest_id"),
                 isGuest = m.optBoolean("is_guest"),
                 username = m.optString("username"),
+                displayName = m.optString("display_name"),
+                avatar = m.optString("avatar"),
                 deviceId = m.optString("device_id"),
                 deviceName = m.optString("device_name"),
                 platform = m.optString("platform"),
@@ -486,6 +498,93 @@ fun CoopRoomsDialog(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+
+                if (isLoggedIn || guestToken.isNotBlank()) {
+                    var editingProfile by remember { mutableStateOf(false) }
+                    var nickDraft by remember(accountSession?.displayName, accountSession?.username, guestRoom) {
+                        mutableStateOf(
+                            if (isLoggedIn) accountSession?.effectiveDisplayName.orEmpty()
+                            else guestRoom?.members?.firstOrNull { it.isSelf }?.effectiveDisplayName ?: joinGuestName
+                        )
+                    }
+                    var avatarDraft by remember(accountSession?.avatar, guestRoom) {
+                        mutableStateOf(
+                            if (isLoggedIn) accountSession?.avatar.orEmpty()
+                            else guestRoom?.members?.firstOrNull { it.isSelf }?.avatar.orEmpty()
+                        )
+                    }
+                    val emojiPresets = remember { listOf("🎮", "🕹️", "🐱", "🦊", "🐼", "🚀", "⚡", "🔥", "🌟", "👾", "🤖", "🎧") }
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    "${if (avatarDraft.isNotBlank() && !avatarDraft.startsWith("data:")) "$avatarDraft " else "👤 "}${nickDraft.ifBlank { "NodeDeck" }}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                TextButton(onClick = { editingProfile = !editingProfile }) {
+                                    Text(
+                                        if (editingProfile) AppLocalization.t("收起", "Done", lang)
+                                        else AppLocalization.t("✏️ 修改昵称 / 头像", "✏️ Edit Profile", lang)
+                                    )
+                                }
+                            }
+                            if (editingProfile) {
+                                OutlinedTextField(
+                                    value = nickDraft,
+                                    onValueChange = { nickDraft = it },
+                                    singleLine = true,
+                                    label = { Text(AppLocalization.t("房间显示昵称", "Room Nickname", lang)) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    emojiPresets.take(6).forEach { em ->
+                                        TextButton(onClick = { avatarDraft = em }) { Text(em) }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    emojiPresets.drop(6).forEach { em ->
+                                        TextButton(onClick = { avatarDraft = em }) { Text(em) }
+                                    }
+                                }
+                                Button(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errMsg = null
+                                            val payload = JSONObject()
+                                                .put("display_name", nickDraft.trim())
+                                                .put("avatar", avatarDraft.trim())
+                                            val res = runCatching {
+                                                if (isLoggedIn && accountSession != null) {
+                                                    CoopRoomApi.request(accountSession, "POST", "/api/v1/account/profile", payload)
+                                                } else {
+                                                    CoopRoomApi.requestRaw(guestServer, null, guestToken, "POST", "/api/v1/guest/profile", payload)
+                                                }
+                                            }
+                                            res.onSuccess {
+                                                editingProfile = false
+                                                infoMsg = AppLocalization.t("昵称与头像已同步！", "Profile synced!", lang)
+                                                reload()
+                                            }.onFailure { errMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(AppLocalization.t("保存昵称与头像", "Save Profile", lang))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Text(
@@ -766,8 +865,9 @@ fun CoopRoomsDialog(
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                         rm.host?.let { h ->
+                                            val hAv = if (h.avatar.isNotBlank() && !h.avatar.startsWith("data:")) "${h.avatar} " else ""
                                             Text(
-                                                "👑 Host: ${h.username} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
+                                                "👑 Host: $hAv${h.effectiveDisplayName} · ${h.deviceName} (${h.virtualIp}) ${if (h.online) "●在线" else "○离线"}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.primary
@@ -827,9 +927,10 @@ fun CoopRoomsDialog(
                                             style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold
                                         )
                                         rm.members.forEach { m ->
+                                            val mAv = if (m.avatar.isNotBlank() && !m.avatar.startsWith("data:")) "${m.avatar} " else ""
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                                 Text(
-                                                    "${if (m.online) "🟢" else "⚪"} ${m.username}${if (m.isGuest) " (访客)" else ""} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " 👑" else ""}",
+                                                    "${if (m.online) "🟢" else "⚪"} $mAv${m.effectiveDisplayName}${if (m.isGuest) " (访客)" else ""} · ${m.deviceName} (${m.virtualIp})${if (m.role == "host") " 👑" else ""}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     modifier = Modifier.weight(1f)
                                                 )

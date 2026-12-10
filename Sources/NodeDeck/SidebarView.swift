@@ -20,7 +20,25 @@ struct SidebarView: View {
 
             filterBar
                 .padding(.horizontal, 14)
-                .padding(.bottom, 10)
+                .padding(.bottom, 6)
+
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Circle().fill(Color(red: 0.055, green: 0.647, blue: 0.914)).frame(width: 6, height: 6)
+                    Text(l10n.t("☁️ 云端设备", "☁️ Cloud"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
+                }
+                HStack(spacing: 4) {
+                    Circle().fill(Color(red: 0.961, green: 0.620, blue: 0.043)).frame(width: 6, height: 6)
+                    Text(l10n.t("💻 本地 SSH", "💻 Local SSH"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 7)
 
             if let scanError = store.scanError {
                 Text(scanError)
@@ -190,6 +208,7 @@ struct SidebarView: View {
                                 snapshot: snapshot,
                                 isSelected: store.selectedAlias == host.alias,
                                 isPinned: store.isPinned(host.alias),
+                                isCloud: store.isCloudDevice(host),
                                 mountedCount: store.mountedItemsCount(for: host),
                                 openVSCodeCount: store.openVSCodeWorkspaceCount(for: host)
                             )
@@ -525,8 +544,15 @@ private struct HostRow: View {
     let snapshot: HostSnapshot
     let isSelected: Bool
     let isPinned: Bool
+    let isCloud: Bool
     let mountedCount: Int
     let openVSCodeCount: Int
+
+    private var sourceAccent: Color {
+        isCloud
+            ? Color(red: 0.055, green: 0.647, blue: 0.914) // Sky Blue (#0ea5e9) for Cloud-synced devices
+            : Color(red: 0.961, green: 0.620, blue: 0.043) // Warm Amber (#f59e0b) for Local SSH config devices
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -581,6 +607,15 @@ private struct HostRow: View {
                 }
 
                 HStack(spacing: 5) {
+                    Text(isCloud ? AppLocalization.shared.t("☁️ 云端", "☁️ Cloud") : AppLocalization.shared.t("💻 SSH", "💻 SSH"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(sourceAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(sourceAccent.opacity(0.15))
+                        )
                     RouteBadge(route: snapshot.host.routeKind, compact: true)
                     Text(snapshot.host.shortEndpoint)
                         .font(.system(size: 11, design: .monospaced))
@@ -636,15 +671,23 @@ private struct HostRow: View {
                 }
             }
         }
-        .padding(.horizontal, 9)
+        .padding(.leading, 12)
+        .padding(.trailing, 9)
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isSelected ? AppTheme.accent.opacity(0.14) : Color.clear)
+                .fill(isSelected ? sourceAccent.opacity(0.18) : sourceAccent.opacity(0.055))
         )
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(sourceAccent)
+                .frame(width: 3)
+                .padding(.vertical, 5)
+                .padding(.leading, 2)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(isSelected ? AppTheme.accent.opacity(0.22) : Color.clear, lineWidth: 1)
+                .stroke(isSelected ? sourceAccent.opacity(0.45) : sourceAccent.opacity(0.14), lineWidth: 1)
         )
         .contentShape(Rectangle())
     }

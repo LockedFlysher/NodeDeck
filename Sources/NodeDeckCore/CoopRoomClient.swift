@@ -33,6 +33,8 @@ public struct CoopRoomPortRule: Codable, Equatable, Identifiable, Sendable {
 public struct CoopRoomHostInfo: Codable, Equatable, Sendable {
     public let userId: Int
     public let username: String
+    public let displayName: String
+    public let avatar: String
     public let deviceId: String
     public let deviceName: String
     public let platform: String
@@ -40,15 +42,35 @@ public struct CoopRoomHostInfo: Codable, Equatable, Sendable {
     public let online: Bool
     public let active: Bool
 
+    public var effectiveDisplayName: String {
+        displayName.isEmpty ? username : displayName
+    }
+
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
         case username
+        case displayName = "display_name"
+        case avatar
         case deviceId = "device_id"
         case deviceName = "device_name"
         case platform
         case virtualIp = "virtual_ip"
         case online
         case active
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userId = (try? c.decode(Int.self, forKey: .userId)) ?? 0
+        username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        displayName = (try? c.decode(String.self, forKey: .displayName)) ?? ""
+        avatar = (try? c.decode(String.self, forKey: .avatar)) ?? ""
+        deviceId = (try? c.decode(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
+        platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
+        virtualIp = (try? c.decode(String.self, forKey: .virtualIp)) ?? ""
+        online = (try? c.decode(Bool.self, forKey: .online)) ?? false
+        active = (try? c.decode(Bool.self, forKey: .active)) ?? false
     }
 }
 
@@ -58,6 +80,8 @@ public struct CoopRoomMemberInfo: Codable, Equatable, Identifiable, Sendable {
     public let guestId: Int
     public let isGuest: Bool
     public let username: String
+    public let displayName: String
+    public let avatar: String
     public let deviceId: String
     public let deviceName: String
     public let platform: String
@@ -69,11 +93,17 @@ public struct CoopRoomMemberInfo: Codable, Equatable, Identifiable, Sendable {
     public let online: Bool
     public let lastSeen: Int
 
+    public var effectiveDisplayName: String {
+        displayName.isEmpty ? username : displayName
+    }
+
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
         case guestId = "guest_id"
         case isGuest = "is_guest"
         case username
+        case displayName = "display_name"
+        case avatar
         case deviceId = "device_id"
         case deviceName = "device_name"
         case platform
@@ -92,6 +122,8 @@ public struct CoopRoomMemberInfo: Codable, Equatable, Identifiable, Sendable {
         guestId = (try? c.decode(Int.self, forKey: .guestId)) ?? 0
         isGuest = (try? c.decode(Bool.self, forKey: .isGuest)) ?? false
         username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        displayName = (try? c.decode(String.self, forKey: .displayName)) ?? ""
+        avatar = (try? c.decode(String.self, forKey: .avatar)) ?? ""
         deviceId = (try? c.decode(String.self, forKey: .deviceId)) ?? ""
         deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
         platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
@@ -776,6 +808,49 @@ public enum CoopRoomClient {
     public static func deleteRoom(serverURL: String, token: String, roomId: String) async throws {
         let _: CoopRoomSingleEnvelope = try await request(
             serverURL: serverURL, token: token, method: "DELETE", path: "/api/v1/rooms/\(roomId)", body: nil
+        )
+    }
+
+    public struct ProfileUpdateResponse: Decodable, Sendable {
+        public let ok: Bool?
+        public let displayName: String?
+        public let avatar: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case displayName = "display_name"
+            case avatar
+        }
+    }
+
+    public static func updateAccountProfile(
+        serverURL: String,
+        token: String,
+        displayName: String,
+        avatar: String
+    ) async throws -> ProfileUpdateResponse {
+        try await request(
+            serverURL: serverURL,
+            token: token,
+            method: "POST",
+            path: "/api/v1/account/profile",
+            body: ["display_name": displayName, "avatar": avatar]
+        )
+    }
+
+    public static func updateGuestProfile(
+        serverURL: String,
+        guestToken: String,
+        displayName: String,
+        avatar: String
+    ) async throws -> ProfileUpdateResponse {
+        try await requestFlexible(
+            serverURL: serverURL,
+            bearerToken: nil,
+            guestToken: guestToken,
+            method: "POST",
+            path: "/api/v1/guest/profile",
+            body: ["display_name": displayName, "avatar": avatar]
         )
     }
 

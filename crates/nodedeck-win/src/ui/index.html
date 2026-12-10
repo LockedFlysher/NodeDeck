@@ -236,6 +236,19 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   transition: background .12s, border-color .12s;
 }
 .host-row:hover { background: var(--hover-subtle); }
+.host-row.src-cloud { border-left: 3px solid #0ea5e9; background: rgba(14,165,233,0.045); }
+.host-row.src-cloud.active { background: rgba(14,165,233,0.14); }
+.host-row.src-local { border-left: 3px solid #f59e0b; background: rgba(245,158,11,0.045); }
+.host-row.src-local.active { background: rgba(245,158,11,0.14); }
+.src-badge-cloud { font-size:9px; padding:1px 5px; border-radius:999px; background:rgba(14,165,233,0.16); color:#0284c7; border:1px solid rgba(14,165,233,0.35); font-weight:600; flex-shrink:0; }
+[data-theme="dark"] .src-badge-cloud { color:#38bdf8; }
+.src-badge-local { font-size:9px; padding:1px 5px; border-radius:999px; background:rgba(245,158,11,0.16); color:#b45309; border:1px solid rgba(245,158,11,0.35); font-weight:600; flex-shrink:0; }
+[data-theme="dark"] .src-badge-local { color:#fbbf24; }
+.voice-avatar { width:28px; height:28px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:15px; background:rgba(128,128,128,0.15); border:2px solid transparent; overflow:hidden; flex-shrink:0; transition:all .15s; }
+.voice-avatar img { width:100%; height:100%; object-fit:cover; }
+.voice-avatar.speaking { border-color:#10b981; box-shadow:0 0 0 3px rgba(16,185,129,0.35); }
+.speaking-pill { font-size:10px; padding:1px 6px; border-radius:999px; background:rgba(16,185,129,0.2); color:#059669; font-weight:700; border:1px solid rgba(16,185,129,0.45); }
+[data-theme="dark"] .speaking-pill { color:#34d399; }
 .host-row.active {
   background: rgba(20, 133, 117, 0.16);
   border-color: rgba(20, 133, 117, 0.28);
@@ -1109,16 +1122,16 @@ function renderSidebar() {
   document.getElementById('lhQuickDot').className = `dot lg ${lhFull ? 'on' : (lhRun ? 'warn' : 'idle')}`;
   document.getElementById('icoLocalHost').style.color = lhFull ? 'var(--online)' : 'var(--accent)';
   document.getElementById('lhQuickLabel').textContent = lhFull
-    ? (lang()==='zh' ? '全功能就绪 · SSH + 桌面' : 'Full Host · Ready')
+    ? (lang()==='zh' ? '远程桌面已就绪' : 'Remote Host · Ready')
     : (isLin
-        ? (lang()==='zh' ? '⚡ 同步 Linux 本机全功能' : '⚡ Setup Linux Full Host')
-        : (lang()==='zh' ? '⚡ 激活 Windows 全功能' : '⚡ Enable Full Features'));
+        ? (lang()==='zh' ? '⚡ 开启 Linux 远程桌面' : '⚡ Enable Linux Host')
+        : (lang()==='zh' ? '⚡ 开启远程桌面与防火墙' : '⚡ Enable Host & Firewall'));
 
   // Live background sync footer label
   const liveLbl = document.getElementById('liveSyncLabel');
   if (liveLbl) liveLbl.textContent = lang() === 'zh' ? '后台实时监测' : 'Live Sync';
 
-  // Host list (1:1 HostRow)
+  // Host list (1:1 HostRow — color-coded Cloud Blue vs Local SSH Amber!)
   const listEl = document.getElementById('hostList');
   const items = sortedFilteredHosts();
   if (!selectedHostId && items.length > 0) selectedHostId = items[0].id;
@@ -1126,6 +1139,7 @@ function renderSidebar() {
   listEl.innerHTML = items.map(h => {
     const p = S.probes[h.id];
     const caps = getHostCaps(h, p);
+    const isCloud = h.source === 'account' || !!(h.device_id && h.device_id.length > 0);
     const online = caps.isSelf || !!(p && p.online);
     const addr = p?.active_address || h.virtual_ip || h.hostname || h.lan_ip || '';
     const rb = caps.isSelf ? 'Local' : (p?.route_badge || (h.virtual_ip ? 'Mesh' : 'Direct'));
@@ -1147,12 +1161,16 @@ function renderSidebar() {
         utilHtml = `<div class="host-row-util">${esc(caps.platformLabel)}</div>`;
       }
     }
-    return `<div class="host-row ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
+    const srcBadge = isCloud
+      ? `<span class="src-badge-cloud">${lang()==='zh' ? '☁️ 云端' : '☁️ Cloud'}</span>`
+      : `<span class="src-badge-local">${lang()==='zh' ? '💻 SSH' : '💻 SSH'}</span>`;
+    return `<div class="host-row ${isCloud ? 'src-cloud' : 'src-local'} ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
       ${hostAvatarHtml(h, 'sm')}
       <div class="host-row-mid">
         <div class="host-row-top">
           ${h.pinned ? `<span style="color:var(--accent);display:inline-flex">${ICO.pin}</span>` : ''}
           <span class="host-row-alias">${esc(h.alias)}</span>
+          ${srcBadge}
           ${caps.isSelf ? `<span class="capsule compact online" style="font-size:9px;padding:0 5px;">${lang()==='zh'?'本设备':'This Device'}</span>` : ''}
           <span class="dot ${online ? 'on' : (p ? 'off' : 'idle')}"></span>
         </div>
@@ -1336,13 +1354,14 @@ function renderMain() {
         <div>
           <div style="font-size:15px;font-weight:600;margin-bottom:4px;">${lang()==='zh'?`当前设备（本机 ${osLbl}）`:`Current Device (This ${osLbl} Host)`}</div>
           <div class="muted" style="font-size:12.5px;line-height:1.5;">${lh.full_ready
-            ? (lang()==='zh'?'OpenSSH、免密公钥与远程桌面被控端均已就绪，其他端可完整使用终端、监控、文件与远程桌面。':'OpenSSH, SSH keys, and Remote Desktop host are all active — full capabilities enabled.')
+            ? (lang()==='zh'?'远程桌面被控端与防火墙已就绪（远控、文件互传、无感剪贴板均无需 OpenSSH）。':'Remote Desktop host & firewall ready (no OpenSSH required for streaming, files, or clipboard).')
             : (isLin
-                ? (lang()==='zh'?'一键同步账号免密公钥、配对证书并启动本机 nodedeck-host 远程桌面与 EasyTier 组网服务。':'One-click sync account SSH keys & certs, and start local nodedeck-host Remote Desktop + EasyTier Mesh.')
-                : (lang()==='zh'?'一键激活 OpenSSH Server、同步账号免密公钥、放行防火墙并启动远程桌面被控端，让其他端获得完整控制能力。':'One-click enable OpenSSH Server, sync account SSH keys, open Firewall, and start Remote Desktop host.'))}</div>
+                ? (lang()==='zh'?'一键启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。':'One-click start local nodedeck-host Remote Desktop & EasyTier Mesh.')
+                : (lang()==='zh'?'一键放行防火墙（48025 / 47989 / 47984 / 47998-48000）并启动本机远程桌面，纯离线 2 秒完成，无需下载 OpenSSH！':'One-click open Windows Firewall & start local Remote Desktop — 100% offline, <2s, no OpenSSH download!'))}</div>
         </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn prominent" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow()">${ICO.bolt} ${busyActions['activate_full'] ? (lang()==='zh'?'激活中…':'Activating…') : (lh.full_ready ? (lang()==='zh'?'重新同步全功能':'Re-sync Full Host') : (lang()==='zh'?'一键激活全功能':'Activate Full Features'))}</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn prominent" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow(false)">${ICO.bolt} ${busyActions['activate_full'] ? (lang()==='zh'?'配置中…':'Applying…') : (lh.full_ready ? (lang()==='zh'?'重新同步防火墙与桌面':'Re-sync Host & Firewall') : (lang()==='zh'?'一键开启远程桌面与防火墙':'Enable Host & Firewall'))}</button>
+          ${!isLin ? `<button class="btn" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow(true)" title="${lang()==='zh'?'仅远程 SSH 终端需要，需能连接 Windows Update':'Optional: only needed for SSH terminal'}">${lang()==='zh'?'可选：安装 OpenSSH':'Optional: Install OpenSSH'}</button>` : ''}
           <button class="btn" onclick="openLocalHostModal()">${lang()==='zh'?'详细设置':'Settings'}</button>
         </div>
       </div>
@@ -2555,6 +2574,328 @@ let _collabLastInvite = null; // { invite_code, share_url, share_text, room }
 let _collabInspectResult = null; // { parsed, server_url, info }
 let _collabPrefillInput = '';
 let _roomPrefillCode = '';
+
+// ---- v3.1.0 User Profile (Nickname & Avatar) + P2P Room Voice Chat (Mic Picker + Live Speaking Indicator) ----
+const PROFILE_AVATAR_PRESETS = ['🦊','🐱','🐼','🐧','🦁','🐸','👾','🎮','🚀','⚡','🔥','🌟'];
+let _profileEditorOpen = false;
+let _profileAvatarDraft = '';
+let _voiceState = {
+  joined: false,
+  muted: false,
+  micDeviceId: localStorage.getItem('nd_voice_mic_id') || '',
+  mics: [],
+  vadThreshold: Number(localStorage.getItem('nd_voice_vad') || '18'),
+  localLevel: 0,
+  localSpeaking: false,
+  speakingIps: new Set(),
+  peerLevels: {},
+  ctx: null,
+  stream: null,
+  proc: null,
+  txQueue: [],
+  txTimer: null,
+  nextPlayTime: {},
+  error: '',
+};
+
+function renderAvatarChipHtml(avatar, fallbackName, speaking = false) {
+  const cls = speaking ? 'voice-avatar speaking' : 'voice-avatar';
+  const av = String(avatar || '').trim();
+  if (av.startsWith('data:image/')) {
+    return `<span class="${cls}"><img src="${esc(av)}" alt="" /></span>`;
+  }
+  const ch = av || (String(fallbackName || '?').trim().slice(0, 1).toUpperCase() || '?');
+  return `<span class="${cls}">${esc(ch)}</span>`;
+}
+
+function getSelfProfileSummary() {
+  if (S?.mesh?.logged_in) {
+    return {
+      isGuest: false,
+      displayName: S.mesh.display_name || S.mesh.username || 'Player',
+      username: S.mesh.username || '',
+      avatar: S.mesh.avatar || '',
+    };
+  }
+  const gSelf = (_coopGuestRoomCache?.members || []).find(m => m.is_self);
+  return {
+    isGuest: true,
+    displayName: gSelf?.display_name || gSelf?.username || '访客',
+    username: gSelf?.username || '访客',
+    avatar: gSelf?.avatar || '',
+  };
+}
+
+function openProfileEditorInline() {
+  const p = getSelfProfileSummary();
+  _profileAvatarDraft = p.avatar || '';
+  _profileEditorOpen = !_profileEditorOpen;
+  renderCoopRoomsBody(_coopLoggedIn);
+}
+
+function selectProfileAvatarPreset(emoji) {
+  _profileAvatarDraft = emoji;
+  const pv = document.getElementById('profAvatarPreview');
+  if (pv) pv.innerHTML = renderAvatarChipHtml(_profileAvatarDraft, document.getElementById('profNickInput')?.value || 'P', false);
+}
+
+function handleProfileAvatarFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 96; canvas.height = 96;
+      const ctx = canvas.getContext('2d');
+      const side = Math.min(img.width, img.height);
+      const sx = (img.width - side) / 2;
+      const sy = (img.height - side) / 2;
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, 96, 96);
+      _profileAvatarDraft = canvas.toDataURL('image/jpeg', 0.82);
+      const pv = document.getElementById('profAvatarPreview');
+      if (pv) pv.innerHTML = renderAvatarChipHtml(_profileAvatarDraft, 'P', false);
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+async function saveProfileInline() {
+  const display_name = (document.getElementById('profNickInput')?.value || '').trim();
+  const avatar = _profileAvatarDraft || '';
+  try {
+    if (_coopLoggedIn) {
+      await api('/api/account/profile', { display_name, avatar });
+    } else if (_coopGuestRoomCache) {
+      await api('/api/guest/profile', { display_name, avatar });
+    } else {
+      showBanner(lang()==='zh' ? '请先登录或加入房间后再保存资料' : 'Sign in or join a room first', 'err');
+      return;
+    }
+    _profileEditorOpen = false;
+    await refreshCoopRoomsModal();
+  refreshVoiceMicList();
+    showBanner(lang()==='zh' ? '昵称与头像已保存并同步给房间成员！' : 'Profile saved & synced!', 'ok');
+  } catch (e) {
+    showBanner(e.message, 'err');
+  }
+}
+
+// G.711 μ-law encode/decode (16kHz mono wideband voice, matches macOS RoomVoiceManager 1:1!)
+function linearToUlaw(sample) {
+  let s = Math.max(-32768, Math.min(32767, sample | 0));
+  const sign = (s < 0) ? 0x80 : 0;
+  if (s < 0) s = -s;
+  if (s > 32635) s = 32635;
+  s += 0x84;
+  let exp = 7;
+  for (let mask = 0x4000; (s & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
+  const mant = (s >> (exp + 3)) & 0x0f;
+  return (~(sign | (exp << 4) | mant)) & 0xff;
+}
+function ulawToLinear(u) {
+  u = (~u) & 0xff;
+  const sign = u & 0x80;
+  const exp = (u >> 4) & 0x07;
+  const mant = u & 0x0f;
+  let t = ((mant << 3) + 0x84) << exp;
+  t -= 0x84;
+  return (sign ? -t : t) / 32768.0;
+}
+function bytesToBase64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s);
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function refreshVoiceMicList() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    _voiceState.mics = devs.filter(d => d.kind === 'audioinput');
+    const sel = document.getElementById('voiceMicSelect');
+    if (sel) {
+      const cur = _voiceState.micDeviceId;
+      sel.innerHTML = `<option value="">${lang()==='zh' ? '系统默认麦克风' : 'System Default Mic'}</option>` +
+        _voiceState.mics.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cur ? 'selected' : ''}>${esc(d.label || ((lang()==='zh'?'麦克风 ':'Microphone ') + (i+1)))}</option>`).join('');
+    }
+  } catch (_) {}
+}
+
+function getActiveRoomVoicePeerIps() {
+  const rm = getAllVisibleGameRooms().find(r => r.is_active_on_this_device || r.is_guest_viewer);
+  if (!rm) return [];
+  return (rm.members || [])
+    .filter(m => !m.is_self && m.virtual_ip)
+    .map(m => m.virtual_ip);
+}
+
+async function startRoomVoice() {
+  _voiceState.error = '';
+  if (!navigator.mediaDevices?.getUserMedia) {
+    _voiceState.error = lang()==='zh' ? '当前运行环境不支持麦克风捕获' : 'Microphone capture unavailable';
+    renderCoopRoomsBody(_coopLoggedIn);
+    return;
+  }
+  try {
+    await stopRoomVoice(true);
+    await api('/api/rooms/voice/start', {});
+    const constraints = {
+      audio: {
+        deviceId: _voiceState.micDeviceId ? { exact: _voiceState.micDeviceId } : undefined,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+      video: false,
+    };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    await refreshVoiceMicList();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(1024, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+    src.connect(proc);
+    proc.connect(silentGain);
+    silentGain.connect(ctx.destination);
+
+    let accum = [];
+    const ratio = ctx.sampleRate / 16000;
+    proc.onaudioprocess = (ev) => {
+      if (!_voiceState.joined) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
+      const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+      const lvl = Math.min(255, Math.round(rms * 900));
+      _voiceState.localLevel = _voiceState.muted ? 0 : lvl;
+      _voiceState.localSpeaking = !_voiceState.muted && lvl >= _voiceState.vadThreshold;
+      const meter = document.getElementById('voiceLocalMeter');
+      if (meter) {
+        meter.style.width = `${Math.min(100, Math.round((_voiceState.localLevel / 255) * 100))}%`;
+        meter.style.background = _voiceState.localSpeaking ? '#10b981' : '#64748b';
+      }
+      if (_voiceState.muted || !_voiceState.localSpeaking) return;
+      // Downsample to 16kHz & packetize 320-sample (20ms) μ-law frames
+      for (let pos = 0; pos < input.length; pos += ratio) {
+        const s = input[Math.min(input.length - 1, Math.floor(pos))];
+        accum.push(linearToUlaw(Math.round(s * 32767)));
+        if (accum.length >= 320) {
+          const frame = new Uint8Array(accum.splice(0, 320));
+          if (_voiceState.txQueue.length < 16) _voiceState.txQueue.push(bytesToBase64(frame));
+        }
+      }
+    };
+
+    _voiceState.stream = stream;
+    _voiceState.ctx = ctx;
+    _voiceState.proc = proc;
+    _voiceState.joined = true;
+    _voiceState.nextPlayTime = {};
+
+    _voiceState.txTimer = setInterval(async () => {
+      if (!_voiceState.joined) return;
+      const frames = _voiceState.txQueue.splice(0, 8);
+      const peer_ips = getActiveRoomVoicePeerIps();
+      const prof = getSelfProfileSummary();
+      try {
+        const res = await api('/api/rooms/voice/tx', {
+          peer_ips,
+          display_name: prof.displayName,
+          speaking: _voiceState.localSpeaking,
+          level: _voiceState.localLevel,
+          frames_b64: frames,
+        });
+        const spk = new Set(res?.voice?.speaking_ips || []);
+        _voiceState.speakingIps = spk;
+        _voiceState.peerLevels = res?.voice?.peer_levels || {};
+        updateSpeakingIndicatorsInDom();
+        // Play received remote μ-law frames
+        if (_voiceState.ctx && Array.isArray(res?.rx_frames)) {
+          for (const fr of res.rx_frames) {
+            if (!fr.b64) continue;
+            const u8 = base64ToBytes(fr.b64);
+            const buf = _voiceState.ctx.createBuffer(1, u8.length, 16000);
+            const ch = buf.getChannelData(0);
+            for (let i = 0; i < u8.length; i++) ch[i] = ulawToLinear(u8[i]);
+            const node = _voiceState.ctx.createBufferSource();
+            node.buffer = buf;
+            node.connect(_voiceState.ctx.destination);
+            const now = _voiceState.ctx.currentTime;
+            const startAt = Math.max(now + 0.015, _voiceState.nextPlayTime[fr.ip] || now + 0.015);
+            node.start(startAt);
+            _voiceState.nextPlayTime[fr.ip] = startAt + buf.duration;
+          }
+        }
+      } catch (_) {}
+    }, 60);
+
+    renderCoopRoomsBody(_coopLoggedIn);
+    showBanner(lang()==='zh' ? '🎙️ 已加入房间加密 P2P 语音频道！' : '🎙️ Joined encrypted P2P room voice!', 'ok');
+  } catch (e) {
+    _voiceState.error = (lang()==='zh' ? '无法启动麦克风：' : 'Mic error: ') + e.message;
+    await stopRoomVoice(true);
+    renderCoopRoomsBody(_coopLoggedIn);
+  }
+}
+
+async function stopRoomVoice(silent = false) {
+  _voiceState.joined = false;
+  _voiceState.localSpeaking = false;
+  _voiceState.localLevel = 0;
+  _voiceState.speakingIps = new Set();
+  if (_voiceState.txTimer) { clearInterval(_voiceState.txTimer); _voiceState.txTimer = null; }
+  if (_voiceState.proc) { try { _voiceState.proc.disconnect(); } catch (_) {} _voiceState.proc = null; }
+  if (_voiceState.stream) { _voiceState.stream.getTracks().forEach(t => t.stop()); _voiceState.stream = null; }
+  if (_voiceState.ctx) { try { _voiceState.ctx.close(); } catch (_) {} _voiceState.ctx = null; }
+  _voiceState.txQueue = [];
+  if (!silent) {
+    try { await api('/api/rooms/voice/stop', {}); } catch (_) {}
+    renderCoopRoomsBody(_coopLoggedIn);
+  }
+}
+
+function toggleVoiceMute() {
+  _voiceState.muted = !_voiceState.muted;
+  if (_voiceState.muted) { _voiceState.localSpeaking = false; _voiceState.localLevel = 0; }
+  renderCoopRoomsBody(_coopLoggedIn);
+}
+
+async function selectVoiceMic(deviceId) {
+  _voiceState.micDeviceId = deviceId || '';
+  localStorage.setItem('nd_voice_mic_id', _voiceState.micDeviceId);
+  if (_voiceState.joined) {
+    await startRoomVoice();
+  }
+}
+
+function setVoiceVadThreshold(val) {
+  _voiceState.vadThreshold = Number(val) || 18;
+  localStorage.setItem('nd_voice_vad', String(_voiceState.vadThreshold));
+}
+
+function updateSpeakingIndicatorsInDom() {
+  document.querySelectorAll('[data-voice-ip]').forEach(row => {
+    const ip = row.getAttribute('data-voice-ip');
+    const isSelf = row.getAttribute('data-voice-self') === '1';
+    const speaking = isSelf ? _voiceState.localSpeaking : _voiceState.speakingIps.has(ip);
+    const av = row.querySelector('.voice-avatar');
+    if (av) av.classList.toggle('speaking', speaking);
+    const badge = row.querySelector('.voice-speaking-badge');
+    if (badge) badge.style.display = speaking ? 'inline-flex' : 'none';
+  });
+}
 const COOP_GAME_PRESETS = {
   'Minecraft': [{ port: 25565, protocol: 'tcp', label: 'Minecraft' }],
   'Project Zomboid': [
@@ -2603,6 +2944,7 @@ async function openCoopRoomsModal(initialTab = 'rooms') {
     </div>
   `);
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
   if (_coopPollTimer) clearInterval(_coopPollTimer);
   _coopPollTimer = setInterval(() => {
     if (document.getElementById('coopModalBody') && (_coopTab === 'rooms' || _coopTab === 'collab')) {
@@ -2657,6 +2999,72 @@ function renderCoopRoomsBody(loggedIn) {
   const gameRooms = getAllVisibleGameRooms();
   const activeCollab = getActiveCollabRoom();
 
+  const selfProf = getSelfProfileSummary();
+  const hasActiveGameRoom = gameRooms.some(r => r.is_active_on_this_device || r.is_guest_viewer);
+  const profileBarHtml = `
+    <div class="card card-pad" style="margin-bottom:10px;padding:8px 12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${renderAvatarChipHtml(selfProf.avatar, selfProf.displayName, _voiceState.localSpeaking)}
+          <div>
+            <div style="font-size:13px;font-weight:600;">${esc(selfProf.displayName)} ${selfProf.username && selfProf.username !== selfProf.displayName ? `<span class="muted" style="font-weight:400;font-size:11.5px;">(@${esc(selfProf.username)})</span>` : ''}</div>
+            <div class="muted" style="font-size:11px;">${isZh ? '房间内显示的昵称与头像（实时同步给所有队友）' : 'Your display name & avatar visible to room members'}</div>
+          </div>
+        </div>
+        <button class="btn secondary" style="padding:4px 10px;font-size:11.5px;" onclick="openProfileEditorInline()">✏️ ${isZh ? (_profileEditorOpen ? '收起资料' : '修改昵称 / 头像') : (_profileEditorOpen ? 'Close' : 'Edit Profile')}</button>
+      </div>
+      ${_profileEditorOpen ? `
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+            <span id="profAvatarPreview">${renderAvatarChipHtml(_profileAvatarDraft || selfProf.avatar, selfProf.displayName, false)}</span>
+            <input id="profNickInput" value="${esc(selfProf.displayName)}" maxlength="32" placeholder="${isZh ? '输入自定义昵称' : 'Display name'}" style="flex:1;min-width:150px;padding:6px 10px;" />
+            <label class="btn secondary" style="padding:5px 10px;font-size:11.5px;cursor:pointer;">
+              🖼️ ${isZh ? '上传图片头像' : 'Upload Image'}
+              <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="handleProfileAvatarFile(this)" />
+            </label>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+            <span class="muted" style="font-size:11px;">${isZh ? '快捷头像：' : 'Presets:'}</span>
+            ${PROFILE_AVATAR_PRESETS.map(em => `<button class="btn secondary" style="padding:2px 7px;font-size:14px;" onclick="selectProfileAvatarPreset('${em}')">${em}</button>`).join('')}
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button class="btn secondary" style="padding:4px 10px;font-size:12px;" onclick="_profileEditorOpen=false;renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+            <button class="btn primary" style="padding:4px 12px;font-size:12px;" onclick="saveProfileInline()">${isZh ? '保存昵称与头像' : 'Save Profile'}</button>
+          </div>
+        </div>` : ''}
+    </div>
+  `;
+
+  const micOptionsHtml = `<option value="">${isZh ? '系统默认麦克风' : 'System Default Mic'}</option>` +
+    _voiceState.mics.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === _voiceState.micDeviceId ? 'selected' : ''}>${esc(d.label || ((isZh ? '麦克风 ' : 'Microphone ') + (i + 1)))}</option>`).join('');
+  const voiceBarHtml = hasActiveGameRoom ? `
+    <div class="card card-pad" style="margin-bottom:10px;border-color:${_voiceState.joined ? 'rgba(16,185,129,0.55)' : 'var(--border)'};padding:9px 12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">🎙️ ${isZh ? '房间加密 P2P 语音' : 'Room P2P Voice'}</strong>
+          <select id="voiceMicSelect" onchange="selectVoiceMic(this.value)" style="max-width:210px;padding:4px 8px;font-size:12px;">${micOptionsHtml}</select>
+          <button class="btn secondary" style="padding:4px 8px;font-size:11.5px;" onclick="refreshVoiceMicList()" title="${isZh ? '刷新麦克风列表' : 'Refresh Mics'}">🔄</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${_voiceState.joined
+            ? `<button class="btn ${_voiceState.muted ? 'primary' : 'secondary'}" style="${_voiceState.muted ? 'background:#d97706;border-color:#d97706;' : ''}" onclick="toggleVoiceMute()">${_voiceState.muted ? (isZh ? '🔇 已闭麦（点击开麦）' : '🔇 Muted') : (isZh ? '🎙️ 开麦中（点击闭麦）' : '🎙️ Live Mic')}</button>
+               <button class="btn secondary" style="color:var(--err);" onclick="stopRoomVoice()">${isZh ? '退出语音' : 'Leave Voice'}</button>`
+            : `<button class="btn primary" onclick="startRoomVoice()">🎙️ ${isZh ? '加入房间语音' : 'Join Voice'}</button>`}
+        </div>
+      </div>
+      ${_voiceState.joined ? `
+        <div style="display:flex;align-items:center;gap:10px;margin-top:8px;font-size:11.5px;">
+          <span class="muted">${isZh ? '麦克风电平' : 'Mic Level'}</span>
+          <div style="flex:1;height:6px;background:rgba(128,128,128,0.18);border-radius:999px;overflow:hidden;">
+            <div id="voiceLocalMeter" style="height:100%;width:${Math.min(100, Math.round((_voiceState.localLevel / 255) * 100))}%;background:${_voiceState.localSpeaking ? '#10b981' : '#64748b'};transition:width 60ms;"></div>
+          </div>
+          <span class="muted">${isZh ? '触发阈值' : 'Gate'}</span>
+          <input type="range" min="5" max="80" value="${_voiceState.vadThreshold}" onchange="setVoiceVadThreshold(this.value)" style="width:76px;" />
+        </div>` : ''}
+      ${_voiceState.error ? `<div style="color:var(--err);font-size:11.5px;margin-top:5px;">${esc(_voiceState.error)}</div>` : ''}
+    </div>
+  ` : '';
+
   const tabsHtml = `
     <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
       <button class="btn ${_coopTab === 'rooms' ? 'primary' : 'secondary'}" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">🎮 ${isZh ? `游戏房间 (${gameRooms.length})` : `Game Rooms (${gameRooms.length})`}</button>
@@ -2666,6 +3074,8 @@ function renderCoopRoomsBody(loggedIn) {
       <div style="flex:1"></div>
       <button class="btn secondary" onclick="refreshCoopRoomsModal()">${isZh ? '刷新' : 'Refresh'}</button>
     </div>
+    ${profileBarHtml}
+    ${voiceBarHtml}
     ${!loggedIn ? `
       <div class="card card-pad" style="margin-bottom:10px;border-color:rgba(245,158,11,0.4);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <span>👋 ${isZh ? '<strong>访客模式可用：</strong>无需登录账号即可凭房间码加入好友游戏房间，或粘贴协作邀请链接发起临时远控！创建房间 / 发起协作需先登录账号。' : '<strong>Guest Mode Ready:</strong> Join Co-op Rooms or accept Collab Invites without an account! Sign in to create rooms or host collab.'}</span>
@@ -2856,14 +3266,18 @@ function renderCoopRoomsBody(loggedIn) {
 
     const membersHtml = (rm.members || []).map(m => {
       const tp = coopFindPeerTransport(m.virtual_ip, m.device_name);
+      const shownName = m.display_name || m.username || 'Player';
+      const isSpk = m.is_self ? _voiceState.localSpeaking : _voiceState.speakingIps.has(m.virtual_ip);
       const tpBadge = m.is_self
         ? `<span class="capsule compact">${isZh ? '本机' : 'This Device'}</span>`
         : (tp ? `<span class="capsule compact ${tp.is_p2p ? 'online' : ''}">${esc(tp.is_p2p ? 'P2P UDP' : 'Relay')}${tp.latency_ms != null ? ' · ' + Math.round(tp.latency_ms) + 'ms' : ''}</span>` : '');
       return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
+        <div data-voice-ip="${esc(m.virtual_ip || '')}" data-voice-self="${m.is_self ? '1' : '0'}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${renderAvatarChipHtml(m.avatar, shownName, isSpk)}
             <span class="dot ${m.online ? 'on' : 'idle'}"></span>
-            <strong>${esc(m.username)}</strong>
+            <strong>${esc(shownName)}</strong>
+            <span class="speaking-pill voice-speaking-badge" style="display:${isSpk ? 'inline-flex' : 'none'};">🎙️ ${isZh ? '发言中' : 'Speaking'}</span>
             ${m.is_guest ? `<span class="capsule compact">${isZh ? '访客' : 'Guest'}</span>` : ''}
             <span class="muted">· ${esc(m.device_name)} (${esc(m.platform)})</span>
             <span class="mono muted">${esc(m.virtual_ip)}</span>
@@ -2874,7 +3288,7 @@ function renderCoopRoomsBody(loggedIn) {
           </div>
           <div style="display:flex;gap:6px;">
             ${canManage && m.role !== 'host' && !m.is_guest ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;" onclick="coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}')">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
-            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id || 0}, '${esc(m.device_id || '')}', ${m.guest_id || 0}, '${esc(m.username)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
+            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id || 0}, '${esc(m.device_id || '')}', ${m.guest_id || 0}, '${esc(shownName)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
           </div>
         </div>`;
     }).join('');
@@ -2972,6 +3386,7 @@ async function coopSubmitCreate() {
     await api('/api/rooms/create', { name, game_name, password, exposed_ports });
     _coopTab = 'rooms';
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '联机房间已创建，房间安全隧道将在数秒内自动接入！' : 'Room created! Secure room tunnel activating.');
   } catch (e) { if (errEl) errEl.textContent = e.message; }
 }
@@ -2990,6 +3405,7 @@ async function coopSubmitJoin() {
     _roomPrefillCode = '';
     _coopTab = 'rooms';
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '已加入房间，安全联机隧道正在接入！' : 'Joined room! Connecting secure room tunnel.');
   } catch (e) { if (errEl) errEl.textContent = e.message; }
 }
@@ -2997,6 +3413,7 @@ async function coopSubmitJoin() {
 async function coopGuestLeave() {
   await api('/api/guest/room/leave', {});
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
   showBanner('ok', lang() === 'zh' ? '已断开并退出联机房间' : 'Disconnected and left room.');
 }
 
@@ -3011,6 +3428,7 @@ async function collabSubmitCreate() {
       navigator.clipboard?.writeText(res.share_text).catch(() => {});
     }
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '协作邀请链接已生成并复制到剪贴板！好友打开即可临时协作。' : 'Collab invite copied to clipboard!');
   } catch (e) { if (errEl) errEl.textContent = e.message; }
 }
@@ -3048,6 +3466,7 @@ async function collabSubmitAcceptAndStream() {
     _collabInspectResult = null;
     _collabPrefillInput = '';
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '临时加密协作组网已建立，正在打开对方远程桌面…' : 'Temp collab mesh ready, launching remote desktop…');
     const st = await api('/api/collab/stream', {});
     showBanner('ok', st.message || 'Collab stream started');
@@ -3072,6 +3491,7 @@ async function collabEndNow(room_id) {
     await api('/api/collab/end', { room_id: room_id || '' });
     _collabLastInvite = null;
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '已断开临时协作，隧道与临时控制权已永久销毁！' : 'Collaboration ended and control revoked.');
   } catch (e) {
     showBanner('err', e.message);
@@ -3100,10 +3520,12 @@ setTimeout(pollIncomingDeepLink, 800);
 async function coopActivate(room_id) {
   await api('/api/rooms/activate', { room_id });
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
 }
 async function coopDeactivate(room_id) {
   await api('/api/rooms/deactivate', { room_id });
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
 }
 async function coopAddPort(room_id) {
   const rm = _coopRoomsCache.find(r => r.id === room_id);
@@ -3116,6 +3538,7 @@ async function coopAddPort(room_id) {
   try {
     await api('/api/rooms/ports', { room_id, exposed_ports: next });
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
   } catch (e) { showBanner('err', e.message); }
 }
 async function coopRemovePort(room_id, idx) {
@@ -3125,12 +3548,14 @@ async function coopRemovePort(room_id, idx) {
   try {
     await api('/api/rooms/ports', { room_id, exposed_ports: next });
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
   } catch (e) { showBanner('err', e.message); }
 }
 async function coopTransferHost(room_id, user_id, device_id) {
   try {
     await api('/api/rooms/transfer-host', { room_id, user_id, device_id });
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? '房主已移交，ACL 防火墙规则已自动切换！' : 'Host transferred; ACL rules updated.');
   } catch (e) { showBanner('err', e.message); }
 }
@@ -3139,17 +3564,20 @@ async function coopKickMember(room_id, user_id, device_id, guest_id, uname) {
   try {
     await api('/api/rooms/kick', { room_id, user_id, device_id, guest_id });
     await refreshCoopRoomsModal();
+  refreshVoiceMicList();
     showBanner('ok', lang() === 'zh' ? `已移出 ${uname} 并轮换房间加密密钥` : `Removed ${uname} and rotated room key.`);
   } catch (e) { showBanner('err', e.message); }
 }
 async function coopLeave(room_id) {
   await api('/api/rooms/leave', { room_id });
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
 }
 async function coopDelete(room_id) {
   if (!confirm(lang() === 'zh' ? '确定解散该联机房间？所有成员将立即断开。' : 'Dissolve this room? All members will disconnect.')) return;
   await api('/api/rooms/delete', { room_id });
   await refreshCoopRoomsModal();
+  refreshVoiceMicList();
 }
 
 function openUserAgreementModal(requireAcceptance = false) {
@@ -3408,14 +3836,17 @@ function openLocalHostModal() {
     <div class="card card-pad" style="margin-bottom:12px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
         <div>
-          <div style="font-weight:600;font-size:13.5px;">${lh.full_ready ? (isZh ? `✓ ${osLbl} 全功能已就绪` : `✓ Full ${osLbl} Capabilities Ready`) : (isZh ? `激活 ${osLbl} 全功能` : `Activate Full ${osLbl} Capabilities`)}</div>
+          <div style="font-weight:600;font-size:13.5px;">${lh.full_ready ? (isZh ? `✓ ${osLbl} 远程桌面与防火墙已就绪` : `✓ ${osLbl} Remote Host Ready`) : (isZh ? `开启 ${osLbl} 远程桌面与防火墙` : `Enable ${osLbl} Host & Firewall`)}</div>
           <div class="muted" style="font-size:11.5px;margin-top:2px;">${isLin
-            ? (isZh ? '自动同步账号免密公钥与配对证书，启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。' : 'Syncs account SSH keys & client certs, and starts local nodedeck-host Remote Desktop & EasyTier Mesh daemon.')
-            : (isZh ? '自动安装并启动 OpenSSH Server、同步账号免密公钥（含管理员 ACL）、配置防火墙并启动远程桌面服务。' : 'Installs & starts OpenSSH Server, syncs account SSH keys (with Admin ACL), opens Firewall, and starts Remote Desktop.')}</div>
+            ? (isZh ? '启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。' : 'Starts local nodedeck-host Remote Desktop & EasyTier Mesh daemon.')
+            : (isZh ? '纯离线 2 秒放行防火墙（48025 / 47989 / 47984 / 47998-48000）并启动远程桌面；不强制下载 OpenSSH，避免因网络卡住！' : '100% offline (<2s) Firewall setup + Remote Desktop host start without forcing OpenSSH Windows Update download.')}</div>
         </div>
-        <button class="btn prominent" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow()">
-          ${ICO.bolt} ${busyAct ? (isZh ? '正在激活…' : 'Activating…') : (lh.full_ready ? (isZh ? '重新同步' : 'Re-sync') : (isZh ? '一键激活全功能' : 'Activate Full'))}
-        </button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn prominent" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(false)">
+            ${ICO.bolt} ${busyAct ? (isZh ? '配置中…' : 'Applying…') : (lh.full_ready ? (isZh ? '重新放行与启动' : 'Re-sync') : (isZh ? '一键开启（离线秒完成）' : 'Enable Now (Offline)'))}
+          </button>
+          ${!isLin ? `<button class="btn" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(true)">${isZh ? '可选：安装 OpenSSH' : 'Optional: OpenSSH'}</button>` : ''}
+        </div>
       </div>
       <div style="border-top:1px solid var(--border);padding-top:8px;">
         <div class="form-row"><span>1. OpenSSH Server (TCP 22 · ${esc(lh.ssh_user || osLbl)})</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'已安装未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
@@ -3530,14 +3961,14 @@ async function revokeAllLocalClients() {
     if (fb) fb.textContent = e.message;
   }
 }
-async function activateFullWindowsNow() {
+async function activateFullWindowsNow(includeOpenssh = false) {
   if (busyActions['activate_full']) return;
   busyActions['activate_full'] = true;
   const modalOpen = !document.getElementById('modalBackdrop').classList.contains('hidden');
   if (modalOpen) openLocalHostModal();
   renderMain();
   try {
-    const res = await api('/api/local_host/activate_full', {});
+    const res = await api('/api/local_host/activate_full', { include_openssh: !!includeOpenssh });
     busyActions['activate_full'] = false;
     renderSidebar();
     renderMain();
@@ -3546,11 +3977,11 @@ async function activateFullWindowsNow() {
     const errs = res?.detail?.script?.errors || [];
     const osLbl = hostOsLabel();
     if (lh.full_ready) {
-      showBanner(lang()==='zh' ? `✓ ${osLbl} 全功能已激活（OpenSSH + 免密公钥 + 远程桌面全部就绪）！` : `✓ Full ${osLbl} capabilities activated (OpenSSH + SSH keys + Remote Desktop ready)!`, 'ok');
+      showBanner(lang()==='zh' ? `✓ ${osLbl} 远程桌面与防火墙已就绪（无需 OpenSSH 即可远控/传文件/同步剪贴板）！` : `✓ ${osLbl} Remote Desktop & Firewall ready!`, 'ok');
     } else if (errs.length > 0) {
       showBanner((lang()==='zh' ? '部分步骤需要处理：' : 'Partial activation: ') + errs.join('; '), 'err');
     } else {
-      showBanner(lang()==='zh' ? '已完成配置，请检查 OpenSSH 与桌面服务状态。' : 'Provisioning finished. Check service statuses.', 'info');
+      showBanner(lang()==='zh' ? '已完成配置，请检查服务状态。' : 'Provisioning finished. Check service statuses.', 'info');
     }
   } catch (e) {
     busyActions['activate_full'] = false;
@@ -3558,7 +3989,7 @@ async function activateFullWindowsNow() {
     renderMain();
     const errEl = document.getElementById('lhErr');
     if (errEl) errEl.textContent = e.message;
-    showBanner((lang()==='zh' ? '全功能激活失败：' : 'Activation failed: ') + e.message, 'err');
+    showBanner((lang()==='zh' ? '配置失败：' : 'Activation failed: ') + e.message, 'err');
   }
 }
 async function localHostAction(act) {
@@ -3638,8 +4069,21 @@ async function saveHostEditor(existingId) {
   closeModal(); renderSidebar(); renderMain(); probeSelected();
 }
 async function deleteHostNow(hostId) {
-  await api('/api/hosts/delete', { host_id: hostId });
-  selectedHostId = null; closeModal(); renderSidebar(); renderMain();
+  const h = S?.hosts?.find(x => x.id === hostId);
+  const isCloud = h && (h.source === 'account' || (h.device_id && h.device_id.length > 0));
+  const msg = isCloud
+    ? (lang()==='zh' ? `确定永久删除云端设备「${h.alias}」？这将同时从云端账号设备列表中移除它，不会再次同步回来。` : `Delete cloud device "${h.alias}" from your account?`)
+    : (lang()==='zh' ? `确定删除本地设备「${h?.alias || hostId}」？` : `Delete local host "${h?.alias || hostId}"?`);
+  if (!confirm(msg)) return;
+  try {
+    const res = await api('/api/hosts/delete', { host_id: hostId });
+    selectedHostId = null; closeModal(); renderSidebar(); renderMain();
+    showBanner(res.cloud_deleted
+      ? (lang()==='zh' ? '已删除设备并同步至云端账号' : 'Device deleted and synced to cloud')
+      : (lang()==='zh' ? '已删除本地设备' : 'Local host deleted'), 'ok');
+  } catch (e) {
+    showBanner((lang()==='zh' ? '删除失败：' : 'Delete failed: ') + e.message, 'err');
+  }
 }
 
 function openForwardModal(hostId) {

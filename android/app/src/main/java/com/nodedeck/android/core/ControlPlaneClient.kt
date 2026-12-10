@@ -14,6 +14,8 @@ import java.net.URL
 data class AccountSession(
     val serverUrl: String = ControlPlaneClient.DEFAULT_SERVER_URL,
     val username: String = "",
+    val displayName: String = "",
+    val avatar: String = "",
     val token: String = "",
     val deviceId: String = "",
     val deviceName: String = "",
@@ -21,10 +23,15 @@ data class AccountSession(
     val virtualCidr: String = ""
 ) {
     val isLoggedIn: Boolean get() = token.isNotBlank() && username.isNotBlank()
+    val effectiveDisplayName: String get() = displayName.ifBlank { username }
 }
 
 @Serializable
-data class ControlPlaneUser(val username: String = "")
+data class ControlPlaneUser(
+    val username: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    val avatar: String = ""
+)
 
 @Serializable
 data class ControlPlaneDevice(
@@ -302,6 +309,42 @@ class ControlPlaneClient {
         }
         try {
             parseTypedResponse(conn)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    @Serializable
+    private data class RevokeDeviceBody(
+        @SerialName("device_id") val deviceId: String = "",
+        @SerialName("virtual_ip") val virtualIp: String = "",
+        @SerialName("device_name") val deviceName: String = ""
+    )
+
+    suspend fun revokeDevice(
+        serverUrl: String,
+        token: String,
+        deviceId: String = "",
+        virtualIp: String = "",
+        deviceName: String = ""
+    ) = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(RevokeDeviceBody(deviceId, virtualIp, deviceName))
+        val base = serverUrl.trimEnd('/')
+        val conn = (URL("$base/api/v1/devices/revoke").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        try {
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                throw IllegalStateException("Revoke HTTP $code: $err")
+            }
         } finally {
             conn.disconnect()
         }

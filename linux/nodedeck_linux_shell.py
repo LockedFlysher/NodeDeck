@@ -304,7 +304,21 @@ def run_webkit_window(proc: subprocess.Popen, url: str, start_silent: bool = Fal
 
     ucm = WebKit2.UserContentManager()
     webview = WebKit2.WebView.new_with_user_content_manager(ucm)
+    try:
+        wk_settings.set_enable_media_stream(True)
+        wk_settings.set_enable_webaudio(True)
+    except Exception:
+        pass
     webview.set_settings(wk_settings)
+    def _on_permission_request(_wv, req):
+        try:
+            if isinstance(req, WebKit2.UserMediaPermissionRequest):
+                req.allow()
+                return True
+        except Exception:
+            pass
+        return False
+    webview.connect("permission-request", _on_permission_request)
     _apply_gtk_theme(initial_dark, webview)
 
     def _on_theme_msg(_mgr, js_res):

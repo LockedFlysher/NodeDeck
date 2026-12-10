@@ -307,6 +307,8 @@ struct IOSCoopPortRule: Codable, Equatable, Identifiable {
 struct IOSCoopHostInfo: Codable, Equatable {
     let userId: Int
     let username: String
+    let displayName: String
+    let avatar: String
     let deviceId: String
     let deviceName: String
     let platform: String
@@ -314,15 +316,33 @@ struct IOSCoopHostInfo: Codable, Equatable {
     let online: Bool
     let active: Bool
 
+    var effectiveDisplayName: String { displayName.isEmpty ? username : displayName }
+
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
         case username
+        case displayName = "display_name"
+        case avatar
         case deviceId = "device_id"
         case deviceName = "device_name"
         case platform
         case virtualIp = "virtual_ip"
         case online
         case active
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userId = (try? c.decode(Int.self, forKey: .userId)) ?? 0
+        username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        displayName = (try? c.decode(String.self, forKey: .displayName)) ?? ""
+        avatar = (try? c.decode(String.self, forKey: .avatar)) ?? ""
+        deviceId = (try? c.decode(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
+        platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
+        virtualIp = (try? c.decode(String.self, forKey: .virtualIp)) ?? ""
+        online = (try? c.decode(Bool.self, forKey: .online)) ?? false
+        active = (try? c.decode(Bool.self, forKey: .active)) ?? false
     }
 }
 
@@ -332,6 +352,8 @@ struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
     let guestId: Int
     let isGuest: Bool
     let username: String
+    let displayName: String
+    let avatar: String
     let deviceId: String
     let deviceName: String
     let platform: String
@@ -342,11 +364,15 @@ struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
     let active: Bool
     let online: Bool
 
+    var effectiveDisplayName: String { displayName.isEmpty ? username : displayName }
+
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
         case guestId = "guest_id"
         case isGuest = "is_guest"
         case username
+        case displayName = "display_name"
+        case avatar
         case deviceId = "device_id"
         case deviceName = "device_name"
         case platform
@@ -364,6 +390,8 @@ struct IOSCoopMemberInfo: Codable, Equatable, Identifiable {
         guestId = (try? c.decode(Int.self, forKey: .guestId)) ?? 0
         isGuest = (try? c.decode(Bool.self, forKey: .isGuest)) ?? false
         username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        displayName = (try? c.decode(String.self, forKey: .displayName)) ?? ""
+        avatar = (try? c.decode(String.self, forKey: .avatar)) ?? ""
         deviceId = (try? c.decode(String.self, forKey: .deviceId)) ?? ""
         deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
         platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
@@ -549,6 +577,11 @@ struct IOSCoopRoomsSheet: View {
     @State private var newPortProto = "tcp"
     @State private var newPortLabel = ""
 
+    @State private var editingProfile = false
+    @State private var profileDisplayName = ""
+    @State private var profileAvatar = ""
+    private let emojiPresets = ["🎮", "🕹️", "🐱", "🦊", "🐼", "🚀", "⚡", "🔥", "🌟", "👾", "🤖", "🎧"]
+
     private let presets: [(String, String)] = [
         ("Minecraft", "25565/tcp/Minecraft"),
         ("Project Zomboid", "16261/udp/Zomboid Main, 16262/udp/Zomboid Direct"),
@@ -591,6 +624,46 @@ struct IOSCoopRoomsSheet: View {
                     Text(L("🔒 Isolated 10.100.x.0/24 mesh + EasyTier ACL default-deny. Collaboration invites are single-use and control is permanently revoked on disconnect.", "🔒 安全隔离：独立 10.100.x.0/24 临时网段 + EasyTier ACL 默认拒绝入站；协作邀请单次生效，断开后自动销毁并失去控制权。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if store.account.isLoggedIn || !guestToken.isEmpty {
+                    Section {
+                        HStack(spacing: 10) {
+                            iosAvatarView(avatar: currentProfileAvatar, name: currentProfileName, size: 30)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(currentProfileName).font(.subheadline.weight(.semibold))
+                                Text(L("Room Nickname & Avatar", "联机房间昵称与头像"))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(editingProfile ? L("Done", "收起") : L("Edit", "修改")) {
+                                if !editingProfile {
+                                    profileDisplayName = currentProfileName
+                                    profileAvatar = currentProfileAvatar
+                                }
+                                editingProfile.toggle()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        if editingProfile {
+                            TextField(L("Nickname", "显示昵称"), text: $profileDisplayName)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(emojiPresets, id: \.self) { em in
+                                        Button(em) { profileAvatar = em }
+                                            .font(.title3)
+                                            .padding(5)
+                                            .background(profileAvatar == em ? AppTheme.accent.opacity(0.24) : Color.secondary.opacity(0.1), in: Circle())
+                                    }
+                                }
+                            }
+                            Button(L("Save Profile", "保存昵称与头像")) {
+                                Task { await saveProfile() }
+                            }
+                            .disabled(isLoading)
+                        }
+                    }
                 }
 
                 if let err = errorMsg {
@@ -757,13 +830,16 @@ struct IOSCoopRoomsSheet: View {
             }
 
             if let h = rm.host {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("👑 \(L("Host", "房主")): \(h.username) · \(h.deviceName) (\(h.virtualIp))")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AppTheme.accent)
-                    Text(h.online ? L("Host Online", "房主在线") : L("Host Offline", "房主离线"))
-                        .font(.caption2)
-                        .foregroundStyle(h.online ? .green : .secondary)
+                HStack(spacing: 8) {
+                    iosAvatarView(avatar: h.avatar, name: h.effectiveDisplayName, size: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("👑 \(L("Host", "房主")): \(h.effectiveDisplayName) · \(h.deviceName) (\(h.virtualIp))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppTheme.accent)
+                        Text(h.online ? L("Host Online", "房主在线") : L("Host Offline", "房主离线"))
+                            .font(.caption2)
+                            .foregroundStyle(h.online ? .green : .secondary)
+                    }
                 }
             }
 
@@ -810,11 +886,12 @@ struct IOSCoopRoomsSheet: View {
             }
 
             ForEach(rm.members) { m in
-                HStack {
+                HStack(spacing: 8) {
+                    iosAvatarView(avatar: m.avatar, name: m.effectiveDisplayName, size: 28)
                     Circle().fill(m.online ? Color.green : Color.secondary.opacity(0.4)).frame(width: 7, height: 7)
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 4) {
-                            Text(m.username).font(.subheadline.weight(.medium))
+                            Text(m.effectiveDisplayName).font(.subheadline.weight(.medium))
                             if m.isGuest { Text(L("(Guest)", "(访客)")).font(.caption2).foregroundStyle(.orange) }
                             if m.role == "host" { Text("👑").font(.caption) }
                             if m.isSelf { Text(L("(You)", "(本机)")).font(.caption2).foregroundStyle(.secondary) }
@@ -1097,6 +1174,66 @@ struct IOSCoopRoomsSheet: View {
             infoMsg = L("Removed \(m.username) & rotated key", "已踢出 \(m.username) 并轮换房间密钥")
             await refresh()
         } catch { errorMsg = error.localizedDescription }
+    }
+
+    private var currentProfileName: String {
+        if store.account.isLoggedIn {
+            return store.account.effectiveDisplayName
+        }
+        return guestRoom?.members.first(where: { $0.isSelf })?.effectiveDisplayName ?? joinGuestName
+    }
+
+    private var currentProfileAvatar: String {
+        if store.account.isLoggedIn {
+            return store.account.avatar
+        }
+        return guestRoom?.members.first(where: { $0.isSelf })?.avatar ?? ""
+    }
+
+    @ViewBuilder
+    private func iosAvatarView(avatar: String, name: String, size: CGFloat) -> some View {
+        if avatar.hasPrefix("data:image/"),
+           let comma = avatar.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(avatar[avatar.index(after: comma)...])),
+           let uiImg = UIImage(data: data) {
+            Image(uiImage: uiImg)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+        } else if !avatar.isEmpty {
+            Circle()
+                .fill(AppTheme.accent.opacity(0.16))
+                .frame(width: size, height: size)
+                .overlay(Text(avatar).font(.system(size: size * 0.54)))
+        } else {
+            let ch = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+            Circle()
+                .fill(AppTheme.accent.opacity(0.18))
+                .frame(width: size, height: size)
+                .overlay(Text(ch.isEmpty ? "?" : ch).font(.system(size: size * 0.44, weight: .bold)).foregroundStyle(AppTheme.accent))
+        }
+    }
+
+    private func saveProfile() async {
+        let name = profileDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatar = profileAvatar.trimmingCharacters(in: .whitespacesAndNewlines)
+        isLoading = true; errorMsg = nil
+        defer { isLoading = false }
+        do {
+            if store.account.isLoggedIn {
+                _ = try await apiReq("POST", "/api/v1/account/profile", body: ["display_name": name, "avatar": avatar])
+                store.account.displayName = name
+                store.account.avatar = avatar
+            } else if !guestToken.isEmpty {
+                _ = try await apiReq("POST", "/api/v1/guest/profile", body: ["display_name": name, "avatar": avatar], serverOverride: guestServerUrl, useBearer: false, guestTok: guestToken)
+            }
+            editingProfile = false
+            infoMsg = L("Profile synced to all room members!", "昵称与头像已同步！")
+            await refresh()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
     }
 
     private func callSimple(path: String, method: String) async {

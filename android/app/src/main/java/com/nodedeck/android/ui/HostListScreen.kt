@@ -452,6 +452,7 @@ fun HostListScreen(
                                 it.hostname.equals(host.alias, ignoreCase = true)
                         }
                         val isSelf = viewModel.isSelfHost(host)
+                        val isCloud = viewModel.isCloudHost(host)
                         val platform = viewModel.resolvedPlatform(host)
                         val isMobile = platform == "ios" || platform == "android"
                         val isWindows = platform.contains("win")
@@ -465,6 +466,7 @@ fun HostListScreen(
                             peerLink = peerLink,
                             platform = platform,
                             isSelf = isSelf,
+                            isCloud = isCloud,
                             supportsSsh = supportsSsh,
                             supportsFiles = supportsFiles,
                             isPinned = pinnedAliases.contains(host.alias),
@@ -787,6 +789,7 @@ private fun HostCard(
     peerLink: MeshPeerStatus?,
     platform: String,
     isSelf: Boolean,
+    isCloud: Boolean,
     supportsSsh: Boolean,
     supportsFiles: Boolean,
     isPinned: Boolean,
@@ -797,6 +800,7 @@ private fun HostCard(
     onFiles: () -> Unit,
     onStream: (() -> Unit)?
 ) {
+    val sourceAccent = if (isCloud) Color(0xFF0EA5E9) else Color(0xFFF59E0B)
     val isOnline = isSelf || snapshot.state == HostConnectionState.ONLINE
     val routeLabel: String
     val routeBg: Color
@@ -841,8 +845,8 @@ private fun HostCard(
             .clip(RoundedCornerShape(15.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(15.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        color = sourceAccent.copy(alpha = 0.055f),
+        border = BorderStroke(1.1.dp, sourceAccent.copy(alpha = 0.42f))
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
@@ -870,6 +874,11 @@ private fun HostCard(
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                        BadgeChip(
+                            if (isCloud) AppLocalization.t("☁️ 云端", "☁️ Cloud", lang) else AppLocalization.t("💻 SSH", "💻 SSH", lang),
+                            sourceAccent.copy(alpha = 0.16f),
+                            sourceAccent
                         )
                         BadgeChip(routeLabel, routeBg, routeFg)
                         if (isSelf) {
