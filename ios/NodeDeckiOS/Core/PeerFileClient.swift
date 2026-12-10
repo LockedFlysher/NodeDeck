@@ -14,6 +14,16 @@ struct PeerPingResult: Sendable, Equatable {
     let platform: String
     let homeDir: String
     let rttMs: Int
+    let authRequired: Bool
+    let authorized: Bool
+}
+
+struct PeerAuthorizeResult: Sendable, Equatable {
+    let ok: Bool
+    let clientToken: String?
+    let sunshinePaired: Bool
+    let code: String
+    let error: String?
 }
 
 struct PeerListResult: Sendable {
@@ -49,6 +59,7 @@ struct PeerClipboardSnapshot: Sendable, Equatable {
 enum PeerFileError: LocalizedError {
     case invalidEndpoint
     case unauthorized
+    case hostAuthRequired
     case serverError(String)
     case cancelled
 
@@ -58,6 +69,8 @@ enum PeerFileError: LocalizedError {
             return "Invalid Peer File Agent address"
         case .unauthorized:
             return "Mesh file auth token rejected (sign in with the same NodeDeck account)"
+        case .hostAuthRequired:
+            return "需要输入此主机的访问密码后才能远程控制或访问文件"
         case .serverError(let msg):
             return msg
         case .cancelled:
@@ -73,6 +86,7 @@ final class PeerFileClient: @unchecked Sendable {
     static let defaultPort = 48025
     static let maxClipboardBytes = 256 * 1024
     static let authHeader = "X-NodeDeck-Mesh-Auth"
+    static let clientTokenHeader = "X-NodeDeck-Client-Token"
 
     private let quickSession: URLSession
 
@@ -116,12 +130,16 @@ final class PeerFileClient: @unchecked Sendable {
         url: URL,
         method: String,
         token: String,
+        clientToken: String = "",
         timeout: TimeInterval = 12,
         jsonBody: [String: Any]? = nil
     ) throws -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue(token, forHTTPHeaderField: Self.authHeader)
+        if !clientToken.isEmpty {
+            req.setValue(clientToken, forHTTPHeaderField: Self.clientTokenHeader)
+        }
         if let jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
@@ -129,10 +147,10 @@ final class PeerFileClient: @unchecked Sendable {
         return req
     }
 
-    func ping(host: String, port: Int = defaultPort, token: String, timeout: TimeInterval = 1.6) async -> PeerPingResult? {
+    func ping(host: String, port: Int = defaultPort, token: String, clientToken: String = "", timeout: TimeInterval = 1.6) async -> PeerPingResult? {
         guard !host.isEmpty, !token.isEmpty else { return nil }
         guard let url = try? makeBaseURL(host: host, port: port, path: "/peer/v1/ping"),
-              let req = try? makeRequest(url: url, method: "GET", token: token, timeout: timeout)
+              let req = try? makeRequest(url: url, method: "GET", token: token, clientToken: clientToken, timeout: timeout)
         else { return nil }
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -147,17 +165,89 @@ final class PeerFileClient: @unchecked Sendable {
                 hostname: (json["hostname"] as? String) ?? "",
                 platform: (json["platform"] as? String) ?? "",
                 homeDir: (json["home"] as? String) ?? "",
-                rttMs: rtt
+                rttMs: rtt,
+                authRequired: (json["auth_required"] as? Bool) ?? false,
+                authorized: (json["authorized"] as? Bool) ?? false
             )
         } catch {
             return nil
         }
     }
 
+    func authorize(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        password: String,
+        clientId: String,
+        deviceName: String,
+        uniqueId: String,
+        certPem: String,
+        remember: Bool = false
+    ) async -> PeerAuthorizeResult {
+        guard !host.isEmpty, !token.isEmpty,
+              let url = try? makeBaseURL(host: host, port: port, path: "/peer/v1/authorize"),
+              let req = try? makeRequest(
+                url: url,
+                method: "POST",
+                token: token,
+                timeout: 6,
+                jsonBody: [
+                    "password": password,
+                    "client_id": clientId,
+                    "device_name": deviceName,
+                    "unique_id": uniqueId,
+                    "cert_pem": certPem,
+                    "remember": remember
+                ]
+              )
+        else {
+            return PeerAuthorizeResult(ok: false, clientToken: nil, sunshinePaired: false, code: "INVALID_ARGS", error: "无效主机地址")
+        }
+        do {
+            let (data, resp) = try await quickSession.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let ok = (200...299).contains(status) && (json["ok"] as? Bool) == true
+            return PeerAuthorizeResult(
+                ok: ok,
+                clientToken: json["client_token"] as? String,
+                sunshinePaired: (json["sunshine_paired"] as? Bool) ?? false,
+                code: (json["code"] as? String) ?? (ok ? "OK" : "HTTP_\(status)"),
+                error: json["error"] as? String ?? (ok ? nil : "访问密码错误")
+            )
+        } catch {
+            return PeerAuthorizeResult(ok: false, clientToken: nil, sunshinePaired: false, code: "NETWORK", error: error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func rememberSession(host: String, port: Int = defaultPort, token: String, clientToken: String) async -> Bool {
+        guard !host.isEmpty, !token.isEmpty, !clientToken.isEmpty,
+              let url = try? makeBaseURL(host: host, port: port, path: "/peer/v1/remember"),
+              let req = try? makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 4, jsonBody: [:])
+        else { return false }
+        guard let (_, resp) = try? await quickSession.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return (200...299).contains(http.statusCode)
+    }
+
+    @discardableResult
+    func revokeSelf(host: String, port: Int = defaultPort, token: String, clientToken: String) async -> Bool {
+        guard !host.isEmpty, !token.isEmpty, !clientToken.isEmpty,
+              let url = try? makeBaseURL(host: host, port: port, path: "/peer/v1/revoke_self"),
+              let req = try? makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 4, jsonBody: [:])
+        else { return false }
+        guard let (_, resp) = try? await quickSession.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return (200...299).contains(http.statusCode)
+    }
+
     func getClipboard(
         host: String,
         port: Int = defaultPort,
         token: String,
+        clientToken: String = "",
         sinceHash: String? = nil,
         timeout: TimeInterval = 2.0
     ) async throws -> PeerClipboardSnapshot {
@@ -166,7 +256,7 @@ final class PeerFileClient: @unchecked Sendable {
             items = [URLQueryItem(name: "since", value: since)]
         }
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/clipboard", queryItems: items)
-        let req = try makeRequest(url: url, method: "GET", token: token, timeout: timeout)
+        let req = try makeRequest(url: url, method: "GET", token: token, clientToken: clientToken, timeout: timeout)
         let (data, resp) = try await quickSession.data(for: req)
         try validateHTTP(resp, data: data)
 
@@ -188,6 +278,7 @@ final class PeerFileClient: @unchecked Sendable {
         host: String,
         port: Int = defaultPort,
         token: String,
+        clientToken: String = "",
         text: String,
         timeout: TimeInterval = 2.5
     ) async throws -> String {
@@ -195,7 +286,7 @@ final class PeerFileClient: @unchecked Sendable {
             throw PeerFileError.serverError("Clipboard text exceeds 256 KB limit")
         }
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/clipboard")
-        let req = try makeRequest(url: url, method: "POST", token: token, timeout: timeout, jsonBody: ["text": text])
+        let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: timeout, jsonBody: ["text": text])
         let (data, resp) = try await quickSession.data(for: req)
         try validateHTTP(resp, data: data)
 
@@ -208,9 +299,9 @@ final class PeerFileClient: @unchecked Sendable {
         return hash.isEmpty ? Self.clipboardHash(text) : hash
     }
 
-    func list(host: String, port: Int, token: String, path: String) async throws -> PeerListResult {
+    func list(host: String, port: Int, token: String, clientToken: String = "", path: String) async throws -> PeerListResult {
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/list")
-        let req = try makeRequest(url: url, method: "POST", token: token, timeout: 15, jsonBody: ["path": path])
+        let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 15, jsonBody: ["path": path])
         let (data, resp) = try await quickSession.data(for: req)
         try validateHTTP(resp, data: data)
 
@@ -239,9 +330,9 @@ final class PeerFileClient: @unchecked Sendable {
         return PeerListResult(resolvedPath: cwd, homeDir: home, entries: entries)
     }
 
-    func mkdir(host: String, port: Int, token: String, path: String) async throws {
+    func mkdir(host: String, port: Int, token: String, clientToken: String = "", path: String) async throws {
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/mkdir")
-        let req = try makeRequest(url: url, method: "POST", token: token, timeout: 12, jsonBody: ["path": path])
+        let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 12, jsonBody: ["path": path])
         let (data, resp) = try await quickSession.data(for: req)
         try validateHTTP(resp, data: data)
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -250,9 +341,9 @@ final class PeerFileClient: @unchecked Sendable {
         }
     }
 
-    func delete(host: String, port: Int, token: String, path: String) async throws {
+    func delete(host: String, port: Int, token: String, clientToken: String = "", path: String) async throws {
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/delete")
-        let req = try makeRequest(url: url, method: "POST", token: token, timeout: 20, jsonBody: ["path": path])
+        let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 20, jsonBody: ["path": path])
         let (data, resp) = try await quickSession.data(for: req)
         try validateHTTP(resp, data: data)
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -265,6 +356,7 @@ final class PeerFileClient: @unchecked Sendable {
         host: String,
         port: Int,
         token: String,
+        clientToken: String = "",
         remoteDir: String,
         localURL: URL,
         conflict: FileConflictPolicy,
@@ -282,7 +374,7 @@ final class PeerFileClient: @unchecked Sendable {
                 URLQueryItem(name: "conflict", value: conflict.rawValue)
             ]
         )
-        var req = try makeRequest(url: url, method: "POST", token: token, timeout: 600)
+        var req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 600)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         if fileSize > 0 {
             req.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
@@ -336,6 +428,7 @@ final class PeerFileClient: @unchecked Sendable {
         host: String,
         port: Int,
         token: String,
+        clientToken: String = "",
         remotePath: String,
         destinationURL: URL,
         expectedSize: UInt64,
@@ -347,7 +440,7 @@ final class PeerFileClient: @unchecked Sendable {
             path: "/peer/v1/download",
             queryItems: [URLQueryItem(name: "path", value: remotePath)]
         )
-        let req = try makeRequest(url: url, method: "GET", token: token, timeout: 600)
+        let req = try makeRequest(url: url, method: "GET", token: token, clientToken: clientToken, timeout: 600)
 
         let delegate = StreamingDownloadDelegate(
             destinationURL: destinationURL,
@@ -386,6 +479,11 @@ final class PeerFileClient: @unchecked Sendable {
 
     private func validateHTTP(_ response: URLResponse?, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
+        if http.statusCode == 403,
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (json["code"] as? String) == "HOST_AUTH_REQUIRED" {
+            throw PeerFileError.hostAuthRequired
+        }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw PeerFileError.unauthorized
         }

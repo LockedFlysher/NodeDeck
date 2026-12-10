@@ -218,15 +218,95 @@ extension HostMonitor {
             streamRefreshRate = rate
         }
 
+        let meshToken = currentPeerFileAuthToken
+        let keys = [hostAlias ?? "", address]
+        let savedToken = RememberedHostAuthStore.shared.token(forKeys: keys) ?? ""
+
+        // Zero-Trust Host Access Gate:
+        // Before starting a remote desktop stream to any mesh/peer host, verify whether this client
+        // is already authorized on the host (via remembered client token). If not, block launch
+        // and prompt for the host's local Access Password!
+        guard !meshToken.isEmpty, !address.isEmpty else {
+            openAuthorizedMoonlightStream(
+                hostAlias: hostAlias,
+                address: address,
+                httpPort: httpPort,
+                appTitle: appTitle,
+                width: resolvedWidth,
+                height: resolvedHeight,
+                fps: resolvedFPS,
+                enablePrivacyScreen: enablePrivacyScreen,
+                peerClientToken: savedToken,
+                isEphemeralAuth: false
+            )
+            return
+        }
+
+        Task {
+            if let ping = await PeerFileTransferClient.ping(
+                host: address,
+                authToken: meshToken,
+                clientToken: savedToken,
+                timeoutMs: 1200
+            ), ping.ok, ping.auth_required == true, ping.authorized != true {
+                if !savedToken.isEmpty {
+                    RememberedHostAuthStore.shared.remove(forKeys: keys)
+                }
+                self.pendingHostAccessRequest = HostAccessAuthRequest(
+                    displayName: hostAlias ?? address,
+                    address: address,
+                    action: .remoteDesktop(
+                        hostAlias: hostAlias,
+                        address: address,
+                        httpPort: httpPort,
+                        appTitle: appTitle,
+                        width: resolvedWidth,
+                        height: resolvedHeight,
+                        fps: resolvedFPS,
+                        enablePrivacyScreen: enablePrivacyScreen
+                    )
+                )
+                return
+            }
+
+            self.openAuthorizedMoonlightStream(
+                hostAlias: hostAlias,
+                address: address,
+                httpPort: httpPort,
+                appTitle: appTitle,
+                width: resolvedWidth,
+                height: resolvedHeight,
+                fps: resolvedFPS,
+                enablePrivacyScreen: enablePrivacyScreen,
+                peerClientToken: savedToken,
+                isEphemeralAuth: false
+            )
+        }
+    }
+
+    func openAuthorizedMoonlightStream(
+        hostAlias: String?,
+        address: String,
+        httpPort: Int,
+        appTitle: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        enablePrivacyScreen: Bool,
+        peerClientToken: String,
+        isEphemeralAuth: Bool
+    ) {
         MoonlightStreamWindowController.shared.openStream(
             hostAlias: hostAlias,
             address: address,
             httpPort: httpPort,
             appTitle: appTitle,
-            width: resolvedWidth,
-            height: resolvedHeight,
-            fps: resolvedFPS,
+            width: width,
+            height: height,
+            fps: fps,
             enablePrivacyScreen: enablePrivacyScreen,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth,
             onStreamConfigChanged: { [weak self] newWidth, newHeight, newFPS in
                 guard let self else { return }
                 if let preset = StreamResolutionPreset(width: newWidth, height: newHeight),
@@ -239,5 +319,56 @@ extension HostMonitor {
                 }
             }
         )
+    }
+
+    func verifyHostAccessPassword(_ password: String, for request: HostAccessAuthRequest) async -> String? {
+        let meshToken = currentPeerFileAuthToken
+        let clientId = accountSession.deviceId.isEmpty ? (Host.current().localizedName ?? "mac") : accountSession.deviceId
+        let deviceName = accountSession.deviceName.isEmpty ? (Host.current().localizedName ?? "Mac") : accountSession.deviceName
+        // Ensure local Moonlight client cert exists so host can pair ONLY this client upon password verification
+        let pub = EmbeddedEasyTierManager.readPublicMoonlightIdentity() ?? SunshineClient.shared.ensurePublicIdentity()
+
+        let resp = await PeerFileTransferClient.authorize(
+            host: request.address,
+            authToken: meshToken,
+            password: password,
+            clientId: clientId,
+            deviceName: deviceName,
+            uniqueId: pub?.uniqueId ?? "",
+            certPem: pub?.certPem ?? "",
+            remember: false
+        )
+        guard resp.ok, let token = resp.client_token, !token.isEmpty else {
+            return resp.error ?? AppLocalization.shared.t("访问密码错误", "Invalid access password")
+        }
+
+        pendingHostAccessRequest = nil
+        switch request.action {
+        case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen):
+            // Give remote Sunshine a brief moment if it just reloaded its paired certificate list
+            if resp.sunshine_paired == true {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            openAuthorizedMoonlightStream(
+                hostAlias: hostAlias,
+                address: address,
+                httpPort: httpPort,
+                appTitle: appTitle,
+                width: width,
+                height: height,
+                fps: fps,
+                enablePrivacyScreen: enablePrivacyScreen,
+                peerClientToken: token,
+                isEphemeralAuth: true
+            )
+        case .fileTransfer(let host, let remoteIP):
+            openAuthorizedFileTransfer(
+                for: host,
+                remoteIP: remoteIP,
+                peerClientToken: token,
+                isEphemeralAuth: true
+            )
+        }
+        return nil
     }
 }

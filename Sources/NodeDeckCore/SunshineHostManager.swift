@@ -427,6 +427,46 @@ public final class SunshineHostManager: @unchecked Sendable {
         return true
     }
 
+    /// Removes either a single client certificate PEM (when `certPem` is non-nil) or ALL paired
+    /// client certificates (when `certPem == nil`, e.g., when the host owner resets the access password).
+    @discardableResult
+    public func revokeClientCertificates(matchingCertPem certPem: String? = nil) -> Bool {
+        let stateURL = Self.hostConfigDirectoryURL.appendingPathComponent("host_state.json")
+        guard let data = try? Data(contentsOf: stateURL),
+              var state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var root = state["root"] as? [String: Any],
+              var devices = root["named_devices"] as? [[String: Any]] else {
+            return false
+        }
+        let beforeCount = devices.count
+        if let targetPem = certPem?.trimmingCharacters(in: .whitespacesAndNewlines), !targetPem.isEmpty {
+            devices.removeAll { entry in
+                let pem = (entry["cert"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return pem == targetPem
+            }
+        } else {
+            devices.removeAll()
+        }
+        guard devices.count != beforeCount else { return false }
+        root["named_devices"] = devices
+        state["root"] = root
+        if let outData = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys]) {
+            try? outData.write(to: stateURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
+        }
+        if currentState() == .running {
+            if hasActiveStreamSession() {
+                lock.withLock { pendingCertReloadAfterStream = true }
+            } else {
+                lock.withLock { pendingCertReloadAfterStream = false }
+                stopHost()
+                usleep(400_000)
+                _ = try? startHost()
+            }
+        }
+        return true
+    }
+
     public func stopHost() {
         Self.unloadLegacyLaunchAgentIfPresent()
         let proc = lock.withLock { () -> Process? in

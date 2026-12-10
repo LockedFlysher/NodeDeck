@@ -131,6 +131,11 @@ public final class SunshineClient: @unchecked Sendable {
 
     // MARK: - Client Identity (Cert + Key + PKCS12 + UniqueID)
 
+    public func ensurePublicIdentity() -> (uniqueId: String, certPem: String)? {
+        guard let id = try? ensureIdentity() else { return nil }
+        return (id.uniqueId, id.certPEM)
+    }
+
     private func ensureIdentity() throws -> (certPEM: String, uniqueId: String, session: URLSession) {
         lock.lock()
         if let cert = cachedCertPEM, let uid = cachedUniqueId, let sess = cachedSession {

@@ -165,8 +165,173 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/stream/start") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let app_title = body["app_title"].as_str();
-            let msg = state.start_stream(host_id, app_title).await?;
-            Ok(json!({ "ok": true, "message": msg }))
+            match state.start_stream(host_id, app_title).await {
+                Ok(msg) => {
+                    let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
+                    let keys = state.host_auth_keys(host_id, &peer_ip);
+                    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                    let prompt_remember = state.remembered_auth.is_ephemeral_only(&refs);
+                    Ok(json!({ "ok": true, "message": msg, "prompt_remember": prompt_remember }))
+                }
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("HOST_AUTH_REQUIRED") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+
+        ("GET", "/api/local-host/access-password") => {
+            let clients = state.host_access.authorized_clients();
+            let list: Vec<Value> = clients
+                .iter()
+                .map(|c| json!({ "client_id": c.client_id, "device_name": c.device_name, "authorized_at": c.authorized_at }))
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "password": state.host_access.current_password(),
+                "authorized_count": clients.len(),
+                "authorized_clients": list,
+            }))
+        }
+
+        ("POST", "/api/local-host/access-password") => {
+            let action = body["action"].as_str().unwrap_or("set");
+            match action {
+                "regenerate" => {
+                    let pwd = state.host_access.regenerate_password(true);
+                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
+                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
+                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
+                    }
+                    Ok(json!({ "ok": true, "password": pwd, "authorized_count": 0 }))
+                }
+                "revoke_all" => {
+                    state.host_access.revoke_all_clients();
+                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
+                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
+                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
+                    }
+                    Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
+                }
+                _ => {
+                    let new_pwd = body["password"].as_str().unwrap_or("");
+                    if !state.host_access.set_password(new_pwd, true) {
+                        anyhow::bail!("密码长度需为 4~64 位");
+                    }
+                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
+                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
+                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
+                    }
+                    Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
+                }
+            }
+        }
+
+        ("POST", "/api/hosts/access-check") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
+            let peer_tok = state.current_peer_auth_token();
+            let client_tok = state.client_token_for_host(host_id, &peer_ip);
+            let st = crate::peer_fs::peer_ping_status(&peer_ip, &peer_tok, &client_tok).await;
+            if st.reachable && st.auth_required && !st.authorized && !client_tok.is_empty() {
+                let keys = state.host_auth_keys(host_id, &peer_ip);
+                let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                state.remembered_auth.remove_all(&refs);
+            }
+            let keys = state.host_auth_keys(host_id, &peer_ip);
+            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            Ok(json!({
+                "ok": true,
+                "reachable": st.reachable,
+                "auth_required": st.auth_required,
+                "authorized": st.authorized,
+                "ephemeral": state.remembered_auth.is_ephemeral_only(&refs),
+            }))
+        }
+
+        ("POST", "/api/hosts/authorize") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let password = body["password"].as_str().unwrap_or("");
+            let peer_ip = state
+                .resolved_peer_address(host_id)
+                .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+            let peer_tok = state.current_peer_auth_token();
+            let (client_id, device_name) = {
+                let acct = state.account.lock().unwrap();
+                if let Some(ref a) = *acct {
+                    (a.device.device_id.clone(), a.device.device_name.clone())
+                } else {
+                    let hn = hostname::get()
+                        .ok()
+                        .and_then(|s| s.into_string().ok())
+                        .unwrap_or_else(|| "NodeDeck".into());
+                    (hn.clone(), hn)
+                }
+            };
+            let res = crate::peer_fs::peer_authorize(
+                &peer_ip,
+                &peer_tok,
+                password,
+                &client_id,
+                &device_name,
+                &state.identity.unique_id,
+                &state.identity.cert_pem,
+                false,
+            )
+            .await;
+            if res.ok && !res.client_token.is_empty() {
+                let keys = state.host_auth_keys(host_id, &peer_ip);
+                let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                state.remembered_auth.save_ephemeral(&res.client_token, &refs);
+                if res.sunshine_paired {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+            }
+            Ok(json!({
+                "ok": res.ok,
+                "sunshine_paired": res.sunshine_paired,
+                "code": res.code,
+                "error": res.error,
+            }))
+        }
+
+        ("POST", "/api/hosts/remember-auth") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
+            let peer_tok = state.current_peer_auth_token();
+            let client_tok = state.client_token_for_host(host_id, &peer_ip);
+            if client_tok.is_empty() {
+                anyhow::bail!("当前没有可记住的已验证会话");
+            }
+            let promoted = crate::peer_fs::peer_remember_session(&peer_ip, &peer_tok, &client_tok).await;
+            let keys = state.host_auth_keys(host_id, &peer_ip);
+            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            state.remembered_auth.save_remembered(&client_tok, &refs);
+            Ok(json!({ "ok": true, "promoted": promoted }))
+        }
+
+        ("POST", "/api/hosts/revoke-session") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
+            let peer_tok = state.current_peer_auth_token();
+            let keys = state.host_auth_keys(host_id, &peer_ip);
+            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            if state.remembered_auth.is_ephemeral_only(&refs) {
+                let client_tok = state.client_token_for_host(host_id, &peer_ip);
+                state.remembered_auth.remove_all(&refs);
+                if !peer_tok.is_empty() && !client_tok.is_empty() {
+                    let _ = crate::peer_fs::peer_revoke_self(&peer_ip, &peer_tok, &client_tok).await;
+                }
+            }
+            Ok(json!({ "ok": true }))
         }
 
         ("POST", "/api/pair/ssh") => {
@@ -476,6 +641,10 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             );
             let peer_host = state.resolved_peer_address(&host_id);
             let peer_tok = state.current_peer_auth_token();
+            let client_tok = peer_host
+                .as_deref()
+                .map(|ip| state.client_token_for_host(&host_id, ip))
+                .unwrap_or_default();
             let ssh_target = state.resolved_ssh_target(&host_id).ok();
             let task_id = state.transfers.start_task(
                 host_id,
@@ -488,6 +657,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 conflict,
                 peer_host,
                 peer_tok,
+                client_tok,
                 ssh_target,
             );
             Ok(json!({ "ok": true, "task_id": task_id, "tasks": state.transfers.list_tasks() }))
@@ -532,8 +702,30 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
                 if !peer_tok.is_empty() {
-                    if let Ok((cwd, entries)) = crate::peer_fs::peer_list_dir(&peer_ip, &peer_tok, remote_path).await {
-                        return Ok(json!({ "ok": true, "cwd": cwd, "entries": entries, "transport": "peer_agent" }));
+                    let client_tok = state.client_token_for_host(host_id, &peer_ip);
+                    let ping = crate::peer_fs::peer_ping_status(&peer_ip, &peer_tok, &client_tok).await;
+                    if ping.reachable && ping.auth_required && !ping.authorized {
+                        let keys = state.host_auth_keys(host_id, &peer_ip);
+                        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                        state.remembered_auth.remove_all(&refs);
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能访问文件"
+                        }));
+                    }
+                    if let Ok((cwd, entries)) =
+                        crate::peer_fs::peer_list_dir(&peer_ip, &peer_tok, &client_tok, remote_path).await
+                    {
+                        let keys = state.host_auth_keys(host_id, &peer_ip);
+                        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                        return Ok(json!({
+                            "ok": true,
+                            "cwd": cwd,
+                            "entries": entries,
+                            "transport": "peer_agent",
+                            "prompt_remember": state.remembered_auth.is_ephemeral_only(&refs)
+                        }));
                     }
                 }
             }
@@ -547,7 +739,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let remote_path = body["path"].as_str().unwrap_or("");
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
-                if !peer_tok.is_empty() && crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, remote_path).await.is_ok() {
+                let client_tok = state.client_token_for_host(host_id, &peer_ip);
+                if !peer_tok.is_empty()
+                    && crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, &client_tok, remote_path)
+                        .await
+                        .is_ok()
+                {
                     return Ok(json!({ "ok": true }));
                 }
             }
@@ -561,7 +758,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let remote_path = body["path"].as_str().unwrap_or("");
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
-                if !peer_tok.is_empty() && crate::peer_fs::peer_delete(&peer_ip, &peer_tok, remote_path).await.is_ok() {
+                let client_tok = state.client_token_for_host(host_id, &peer_ip);
+                if !peer_tok.is_empty()
+                    && crate::peer_fs::peer_delete(&peer_ip, &peer_tok, &client_tok, remote_path)
+                        .await
+                        .is_ok()
+                {
                     return Ok(json!({ "ok": true }));
                 }
             }

@@ -34,8 +34,21 @@ enum class TransferConflictPolicy(val wireValue: String) {
 data class PeerPingInfo(
     val platform: String,
     val hostname: String,
-    val home: String
+    val home: String,
+    val authRequired: Boolean = false,
+    val authorized: Boolean = false
 )
+
+data class PeerAuthorizeResult(
+    val ok: Boolean,
+    val clientToken: String? = null,
+    val sunshinePaired: Boolean = false,
+    val code: String = "",
+    val error: String = ""
+)
+
+class HostAuthRequiredException(message: String = "需要输入此主机的访问密码后才能远程控制或访问文件") :
+    IllegalStateException(message)
 
 data class PeerClipboardSnapshot(
     val changed: Boolean,
@@ -58,7 +71,9 @@ private data class PeerPingResp(
     val ok: Boolean = false,
     val platform: String = "",
     val hostname: String = "",
-    val home: String = ""
+    val home: String = "",
+    @SerialName("auth_required") val authRequired: Boolean = false,
+    val authorized: Boolean = false
 )
 
 @Serializable
@@ -121,6 +136,7 @@ class PeerFileClient {
         const val PORT: Int = 48025
         const val MAX_CLIPBOARD_BYTES: Int = 256 * 1024
         private const val AUTH_HEADER = "X-NodeDeck-Mesh-Auth"
+        private const val CLIENT_TOKEN_HEADER = "X-NodeDeck-Client-Token"
         private const val CHUNK_BYTES = 64 * 1024
 
         fun deriveAuthToken(networkName: String, networkSecret: String): String {
@@ -141,36 +157,135 @@ class PeerFileClient {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun ping(host: String, authToken: String, timeoutMs: Int = 1100): PeerPingInfo? =
+    suspend fun ping(
+        host: String,
+        authToken: String,
+        clientToken: String = "",
+        timeoutMs: Int = 1100
+    ): PeerPingInfo? =
         withContext(Dispatchers.IO) {
             if (host.isBlank() || authToken.isBlank()) return@withContext null
             runCatching {
-                val conn = openConn("http://$host:$PORT/peer/v1/ping", "GET", authToken, timeoutMs, timeoutMs)
+                val conn = openConn("http://$host:$PORT/peer/v1/ping", "GET", authToken, timeoutMs, timeoutMs, clientToken)
                 try {
                     if (conn.responseCode != 200) return@runCatching null
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     val resp = json.decodeFromString<PeerPingResp>(body)
-                    if (!resp.ok) null else PeerPingInfo(resp.platform, resp.hostname, resp.home)
+                    if (!resp.ok) null else PeerPingInfo(
+                        resp.platform,
+                        resp.hostname,
+                        resp.home,
+                        resp.authRequired,
+                        resp.authorized
+                    )
                 } finally {
                     conn.disconnect()
                 }
             }.getOrNull()
         }
 
+    suspend fun authorize(
+        host: String,
+        authToken: String,
+        password: String,
+        clientId: String,
+        deviceName: String,
+        uniqueId: String,
+        certPem: String,
+        remember: Boolean = false,
+        port: Int = PORT
+    ): PeerAuthorizeResult = withContext(Dispatchers.IO) {
+        if (host.isBlank() || authToken.isBlank()) {
+            return@withContext PeerAuthorizeResult(ok = false, code = "INVALID_ARGS", error = "无效主机地址")
+        }
+        runCatching {
+            val payload = JSONObject()
+                .put("password", password)
+                .put("client_id", clientId)
+                .put("device_name", deviceName)
+                .put("unique_id", uniqueId)
+                .put("cert_pem", certPem)
+                .put("remember", remember)
+                .toString()
+            val conn = openConn("http://$host:$port/peer/v1/authorize", "POST", authToken, 4000, 6000)
+            try {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.doOutput = true
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                val ok = code in 200..299 && (obj?.optBoolean("ok", false) == true)
+                PeerAuthorizeResult(
+                    ok = ok,
+                    clientToken = obj?.optString("client_token")?.ifBlank { null },
+                    sunshinePaired = obj?.optBoolean("sunshine_paired", false) ?: false,
+                    code = obj?.optString("code")?.ifBlank { if (ok) "OK" else "HTTP_$code" } ?: "HTTP_$code",
+                    error = obj?.optString("error")?.ifBlank { if (ok) "" else "访问密码错误" } ?: "访问密码错误"
+                )
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { e ->
+            PeerAuthorizeResult(ok = false, code = "NETWORK", error = e.message ?: "网络请求失败")
+        }
+    }
+
+    suspend fun rememberSession(
+        host: String,
+        authToken: String,
+        clientToken: String,
+        port: Int = PORT
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (host.isBlank() || authToken.isBlank() || clientToken.isBlank()) return@withContext false
+        runCatching {
+            val conn = openConn("http://$host:$port/peer/v1/remember", "POST", authToken, 3000, 4000, clientToken)
+            try {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.doOutput = true
+                conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
+
+    suspend fun revokeSelf(
+        host: String,
+        authToken: String,
+        clientToken: String,
+        port: Int = PORT
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (host.isBlank() || authToken.isBlank() || clientToken.isBlank()) return@withContext false
+        runCatching {
+            val conn = openConn("http://$host:$port/peer/v1/revoke_self", "POST", authToken, 3000, 4000, clientToken)
+            try {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.doOutput = true
+                conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
+
     suspend fun getClipboard(
         host: String,
         authToken: String,
         sinceHash: String? = null,
         port: Int = PORT,
-        timeoutMs: Int = 1500
+        timeoutMs: Int = 1500,
+        clientToken: String = ""
     ): PeerClipboardSnapshot = withContext(Dispatchers.IO) {
         val qs = if (!sinceHash.isNullOrBlank()) "?since=${URLEncoder.encode(sinceHash, "UTF-8")}" else ""
-        val conn = openConn("http://$host:$port/peer/v1/clipboard$qs", "GET", authToken, timeoutMs, timeoutMs)
+        val conn = openConn("http://$host:$port/peer/v1/clipboard$qs", "GET", authToken, timeoutMs, timeoutMs, clientToken)
         try {
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code !in 200..299) {
-                throw IllegalStateException("Peer clipboard read failed (HTTP $code): ${extractError(raw)}")
+                throwHttpFailure("Peer clipboard read failed", code, raw)
             }
             val resp = json.decodeFromString<PeerClipboardGetResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Peer clipboard read failed" })
@@ -190,14 +305,15 @@ class PeerFileClient {
         authToken: String,
         text: String,
         port: Int = PORT,
-        timeoutMs: Int = 2000
+        timeoutMs: Int = 2000,
+        clientToken: String = ""
     ): String = withContext(Dispatchers.IO) {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_CLIPBOARD_BYTES) {
             throw IllegalArgumentException("Clipboard text exceeds 256 KB limit")
         }
         val payload = JSONObject().put("text", text).toString()
-        val conn = openConn("http://$host:$port/peer/v1/clipboard", "POST", authToken, timeoutMs, timeoutMs)
+        val conn = openConn("http://$host:$port/peer/v1/clipboard", "POST", authToken, timeoutMs, timeoutMs, clientToken)
         try {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.doOutput = true
@@ -205,7 +321,7 @@ class PeerFileClient {
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code !in 200..299) {
-                throw IllegalStateException("Peer clipboard write failed (HTTP $code): ${extractError(raw)}")
+                throwHttpFailure("Peer clipboard write failed", code, raw)
             }
             val resp = json.decodeFromString<PeerClipboardSetResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Peer clipboard write failed" })
@@ -218,10 +334,11 @@ class PeerFileClient {
     suspend fun listDirectory(
         host: String,
         authToken: String,
-        path: String
+        path: String,
+        clientToken: String = ""
     ): Pair<String, List<RemoteFileEntry>> = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("path", path.ifBlank { "~" }).toString()
-        val conn = openConn("http://$host:$PORT/peer/v1/list", "POST", authToken, 3500, 10_000)
+        val conn = openConn("http://$host:$PORT/peer/v1/list", "POST", authToken, 3500, 10_000, clientToken)
         try {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.doOutput = true
@@ -229,7 +346,7 @@ class PeerFileClient {
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code !in 200..299) {
-                throw IllegalStateException("Peer list failed (HTTP $code): ${extractError(raw)}")
+                throwHttpFailure("Peer list failed", code, raw)
             }
             val resp = json.decodeFromString<PeerListResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Peer list failed" })
@@ -249,16 +366,16 @@ class PeerFileClient {
         }
     }
 
-    suspend fun mkdir(host: String, authToken: String, path: String) = withContext(Dispatchers.IO) {
+    suspend fun mkdir(host: String, authToken: String, path: String, clientToken: String = "") = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("path", path).toString()
-        val conn = openConn("http://$host:$PORT/peer/v1/mkdir", "POST", authToken, 3500, 10_000)
+        val conn = openConn("http://$host:$PORT/peer/v1/mkdir", "POST", authToken, 3500, 10_000, clientToken)
         try {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.doOutput = true
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code !in 200..299) throw IllegalStateException("Create folder failed (HTTP $code): ${extractError(raw)}")
+            if (code !in 200..299) throwHttpFailure("Create folder failed", code, raw)
             val resp = json.decodeFromString<PeerSimpleResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Create folder failed" })
         } finally {
@@ -266,16 +383,16 @@ class PeerFileClient {
         }
     }
 
-    suspend fun delete(host: String, authToken: String, path: String) = withContext(Dispatchers.IO) {
+    suspend fun delete(host: String, authToken: String, path: String, clientToken: String = "") = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("path", path).toString()
-        val conn = openConn("http://$host:$PORT/peer/v1/delete", "POST", authToken, 3500, 10_000)
+        val conn = openConn("http://$host:$PORT/peer/v1/delete", "POST", authToken, 3500, 10_000, clientToken)
         try {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.doOutput = true
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code !in 200..299) throw IllegalStateException("Delete failed (HTTP $code): ${extractError(raw)}")
+            if (code !in 200..299) throwHttpFailure("Delete failed", code, raw)
             val resp = json.decodeFromString<PeerSimpleResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Delete failed" })
         } finally {
@@ -287,10 +404,11 @@ class PeerFileClient {
         host: String,
         authToken: String,
         remotePath: String,
-        maxBytes: Int = 128 * 1024
+        maxBytes: Int = 128 * 1024,
+        clientToken: String = ""
     ): ByteArray = withContext(Dispatchers.IO) {
         val enc = URLEncoder.encode(remotePath, "UTF-8")
-        val conn = openConn("http://$host:$PORT/peer/v1/download?path=$enc", "GET", authToken, 3500, 15_000)
+        val conn = openConn("http://$host:$PORT/peer/v1/download?path=$enc", "GET", authToken, 3500, 15_000, clientToken)
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -322,12 +440,13 @@ class PeerFileClient {
         conflict: TransferConflictPolicy,
         inputStream: InputStream,
         cancelFlag: AtomicBoolean,
+        clientToken: String = "",
         onProgress: (PeerTransferProgress) -> Unit
     ): Pair<String, Boolean> = withContext(Dispatchers.IO) {
         val encDir = URLEncoder.encode(remoteDir, "UTF-8")
         val encName = URLEncoder.encode(fileName, "UTF-8")
         val url = "http://$host:$PORT/peer/v1/upload?dir=$encDir&name=$encName&conflict=${conflict.wireValue}"
-        val conn = openConn(url, "POST", authToken, 5000, 120_000)
+        val conn = openConn(url, "POST", authToken, 5000, 120_000, clientToken)
         try {
             conn.setRequestProperty("Content-Type", "application/octet-stream")
             conn.doOutput = true
@@ -384,10 +503,11 @@ class PeerFileClient {
         expectedBytes: Long,
         outputStream: OutputStream,
         cancelFlag: AtomicBoolean,
+        clientToken: String = "",
         onProgress: (PeerTransferProgress) -> Unit
     ): Long = withContext(Dispatchers.IO) {
         val encPath = URLEncoder.encode(remotePath, "UTF-8")
-        val conn = openConn("http://$host:$PORT/peer/v1/download?path=$encPath", "GET", authToken, 5000, 120_000)
+        val conn = openConn("http://$host:$PORT/peer/v1/download?path=$encPath", "GET", authToken, 5000, 120_000, clientToken)
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -432,7 +552,8 @@ class PeerFileClient {
         method: String,
         authToken: String,
         connectMs: Int,
-        readMs: Int
+        readMs: Int,
+        clientToken: String = ""
     ): HttpURLConnection {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.requestMethod = method
@@ -440,8 +561,18 @@ class PeerFileClient {
         conn.readTimeout = readMs
         conn.useCaches = false
         conn.setRequestProperty(AUTH_HEADER, authToken)
+        if (clientToken.isNotBlank()) {
+            conn.setRequestProperty(CLIENT_TOKEN_HEADER, clientToken)
+        }
         conn.setRequestProperty("Connection", "close")
         return conn
+    }
+
+    private fun throwHttpFailure(prefix: String, code: Int, raw: String): Nothing {
+        if (code == 403 && runCatching { JSONObject(raw).optString("code") == "HOST_AUTH_REQUIRED" }.getOrDefault(false)) {
+            throw HostAuthRequiredException(extractError(raw).ifBlank { "需要输入此主机的访问密码" })
+        }
+        throw IllegalStateException("$prefix (HTTP $code): ${extractError(raw)}")
     }
 
     private fun readStreamText(stream: InputStream?): String {

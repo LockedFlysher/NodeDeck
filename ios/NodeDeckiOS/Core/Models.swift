@@ -780,6 +780,8 @@ struct ActiveStreamTarget: Identifiable, Sendable {
     let peerClipboardHost: String?
     let peerClipboardPort: Int
     let peerClipboardToken: String
+    let peerClientToken: String
+    let isEphemeralAuth: Bool
 }
 
 // MARK: - Formatting Helpers

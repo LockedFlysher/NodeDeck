@@ -975,7 +975,11 @@ async function api(path, payload = null) {
     : { method: 'GET' };
   const r = await fetch(path, opts);
   const data = await r.json();
-  if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
+  if (!r.ok || data.ok === false) {
+    const err = new Error(data.error || `HTTP ${r.status}`);
+    if (data.code) err.code = data.code;
+    throw err;
+  }
   if (data.state) S = data.state;
   return data;
 }
@@ -1800,6 +1804,86 @@ async function togglePinHost(hostId) {
   await api('/api/hosts/pin', { host_id: hostId });
   renderSidebar(); renderMain();
 }
+let _pendingHostAuthCallback = null;
+let _hostAccessCache = { password: '', authorized_count: 0, revealed: false };
+
+function openHostAccessPromptModal(hostId, onAuthorized) {
+  const host = (S.hosts || []).find(x => x.id === hostId);
+  const name = host ? (host.alias || host.hostname || hostId) : hostId;
+  const isZh = lang() === 'zh';
+  _pendingHostAuthCallback = onAuthorized;
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? '输入被控端访问密码' : 'Enter Host Access Password'}</span><button onclick="closeModal()">×</button></div>
+    <div class="muted" style="font-size:12.5px;margin-bottom:12px;">
+      ${isZh
+        ? `为防止同账号局域网联机时被越权远控，访问 <b>${esc(name)}</b> 的远程桌面、文件或剪贴板前需验证该主机的本机访问密码（可在对方「本机被控端设置」中查看）。`
+        : `Verify the local access password of <b>${esc(name)}</b> before remote control, file transfer, or clipboard sync (visible in the host's Local Host Settings).`}
+    </div>
+    <div class="field">
+      <label>${isZh ? '访问密码' : 'Access Password'}</label>
+      <input class="input mono" id="hostAccessPwdInput" type="password" placeholder="${isZh ? '例如：7K4M-9P2X' : 'e.g. 7K4M-9P2X'}" onkeydown="if(event.key==='Enter')submitHostAccessPwd('${esc(hostId)}')" />
+    </div>
+    <div id="hostAccessErr" style="color:var(--critical);font-size:12px;min-height:16px;"></div>
+    <div class="muted" style="font-size:11.5px;margin-top:6px;">
+      ${isZh ? '连通后将提示是否记住密码；选「记住密码」后下次将无感直连。' : 'After connecting, you can choose to remember this password for seamless future connections.'}
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+      <button class="btn prominent" id="btnSubmitHostPwd" onclick="submitHostAccessPwd('${esc(hostId)}')">${isZh ? '验证并连接' : 'Verify & Connect'}</button>
+    </div>
+  `);
+  setTimeout(() => document.getElementById('hostAccessPwdInput')?.focus(), 40);
+}
+
+async function submitHostAccessPwd(hostId) {
+  const inp = document.getElementById('hostAccessPwdInput');
+  const errEl = document.getElementById('hostAccessErr');
+  const btn = document.getElementById('btnSubmitHostPwd');
+  const pwd = (inp?.value || '').trim();
+  if (!pwd) return;
+  if (btn) btn.disabled = true;
+  if (errEl) errEl.textContent = '';
+  try {
+    await api('/api/hosts/authorize', { host_id: hostId, password: pwd });
+    const cb = _pendingHostAuthCallback;
+    _pendingHostAuthCallback = null;
+    closeModal();
+    if (typeof cb === 'function') cb();
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message || (lang() === 'zh' ? '访问密码错误' : 'Invalid access password');
+    if (btn) btn.disabled = false;
+    inp?.select();
+  }
+}
+
+function openRememberPasswordModal(hostId) {
+  const host = (S.hosts || []).find(x => x.id === hostId);
+  const name = host ? (host.alias || host.hostname || hostId) : hostId;
+  const isZh = lang() === 'zh';
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? '是否记住此主机的访问密码？' : 'Remember Host Access Password?'}</span><button onclick="closeModal()">×</button></div>
+    <div style="font-size:13px;margin-bottom:14px;">
+      ${isZh
+        ? `已成功连通 <b>${esc(name)}</b>。记住后，本机下次远控、文件传输及剪贴板同步将无感直连；若选「仅本次」，断开连接后将自动收回权限。`
+        : `Connected to <b>${esc(name)}</b>. Choose Remember for seamless future connections, or One-Time to automatically revoke access on disconnect.`}
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '仅本次' : 'One-Time'}</button>
+      <button class="btn prominent" onclick="confirmRememberHostAuth('${esc(hostId)}')">${isZh ? '记住密码' : 'Remember Password'}</button>
+    </div>
+  `);
+}
+
+async function confirmRememberHostAuth(hostId) {
+  try {
+    await api('/api/hosts/remember-auth', { host_id: hostId });
+    closeModal();
+    showBanner(lang() === 'zh' ? '✓ 已记住此主机访问密码，下次将无感直连' : '✓ Host access remembered for seamless future connections', 'ok');
+  } catch (e) {
+    showBanner(e.message, 'err');
+  }
+}
+
 async function launchStreamNow(hostId, appTitle = null) {
   if (busyActions['stream']) return;
   setBtnBusy('stream', true);
@@ -1807,7 +1891,18 @@ async function launchStreamNow(hostId, appTitle = null) {
   try {
     const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle });
     showBanner(res.message || 'Started stream', 'ok');
-  } catch (e) { showBanner(e.message, 'err'); }
+    if (res.prompt_remember) {
+      openRememberPasswordModal(hostId);
+    }
+  } catch (e) {
+    if (e.code === 'HOST_AUTH_REQUIRED') {
+      setBtnBusy('stream', false);
+      renderMain();
+      openHostAccessPromptModal(hostId, () => launchStreamNow(hostId, appTitle));
+      return;
+    }
+    showBanner(e.message, 'err');
+  }
   finally { setBtnBusy('stream', false); renderMain(); }
 }
 async function wakeHostNow(hostId) {
@@ -1852,7 +1947,15 @@ async function loadSftp(hostId, path) {
     const res = await api('/api/sftp/list', { host_id: hostId, path });
     sftpState = { hostId, cwd: res.cwd, entries: res.entries, loading: false };
     renderMain();
-  } catch (e) { sftpState.loading = false; showBanner(e.message, 'err'); }
+    if (res.prompt_remember) openRememberPasswordModal(hostId);
+  } catch (e) {
+    sftpState.loading = false;
+    if (e.code === 'HOST_AUTH_REQUIRED') {
+      openHostAccessPromptModal(hostId, () => loadSftp(hostId, path));
+      return;
+    }
+    showBanner(e.message, 'err');
+  }
 }
 function sftpGoUp(hostId) {
   const cur = sftpState.cwd || '/';
@@ -1977,9 +2080,13 @@ function openFileTransferWindow(hostId) {
 }
 
 function closeFileTransferWindow() {
+  const closedHostId = FT.hostId;
   FT.open = false;
   if (FT.pollTimer) { clearTimeout(FT.pollTimer); FT.pollTimer = null; }
   document.getElementById('ftBackdrop').classList.remove('open');
+  if (closedHostId) {
+    api('/api/hosts/revoke-session', { host_id: closedHostId }).catch(() => {});
+  }
 }
 
 async function ftLoadLocal(path, pushHistory = true) {
@@ -2016,8 +2123,17 @@ async function ftLoadRemote(path, pushHistory = true) {
     FT.remoteEntries = res.entries || [];
     const valid = new Set(FT.remoteEntries.map(e => e.path));
     FT.remoteSelection = new Set([...FT.remoteSelection].filter(p => valid.has(p)));
+    if (res.prompt_remember) {
+      openRememberPasswordModal(FT.hostId);
+    }
   } catch (e) {
-    FT.remoteError = e.message;
+    if (e.code === 'HOST_AUTH_REQUIRED') {
+      FT.remoteError = e.message;
+      const targetHost = FT.hostId;
+      openHostAccessPromptModal(targetHost, () => ftLoadRemote(path || '~', pushHistory));
+    } else {
+      FT.remoteError = e.message;
+    }
   } finally {
     FT.remoteLoading = false;
     renderFileTransferWindow();
@@ -2610,10 +2726,29 @@ function openLocalHostModal() {
       </div>
       <div style="border-top:1px solid var(--border);padding-top:8px;">
         <div class="form-row"><span>1. OpenSSH Server (TCP 22 · ${esc(lh.ssh_user || osLbl)})</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'已安装未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
-        <div class="form-row"><span>2. ${isZh?'账号免密公钥同步 (authorized_keys)':'Account SSH Keys Synced'}</span><span class="capsule compact ${(lh.ssh_keys_synced||0)>0?'online':'relay'}">${lh.ssh_keys_synced || 0} ${isZh?'个公钥':'keys'}</span></div>
-        <div class="form-row"><span>3. ${isZh?'本机远程桌面主机 (Sunshine)':'Local Remote Desktop Host'}</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')} · ${lh.paired_clients_count || 0} ${isZh?'证书':'certs'}</span></div>
-        <div class="form-row"><span>4. ${isZh?'EasyTier 虚拟网卡组网':'EasyTier Virtual Mesh'}</span><span class="capsule compact ${lh.mesh_running?'online':'relay'}">${lh.mesh_running ? (isZh?'运行中':'Running') : (isZh?'未启动':'Stopped')}</span></div>
+        <div class="form-row"><span>2. ${isZh?'本机远程桌面主机 (Sunshine)':'Local Remote Desktop Host'}</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')} · ${lh.paired_clients_count || 0} ${isZh?'已授权':'trusted'}</span></div>
+        <div class="form-row"><span>3. ${isZh?'EasyTier 虚拟网卡组网':'EasyTier Virtual Mesh'}</span><span class="capsule compact ${lh.mesh_running?'online':'relay'}">${lh.mesh_running ? (isZh?'运行中':'Running') : (isZh?'未启动':'Stopped')}</span></div>
       </div>
+    </div>
+    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.35);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+        <div style="font-weight:600;font-size:13px;">🔒 ${isZh ? '本机访问密码（防同账号联机越权远控）' : 'Local Access Password (Zero Auto-Trust)'}</div>
+        <span class="muted" id="lhAuthCount" style="font-size:11.5px;">${isZh ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`}</span>
+      </div>
+      <div class="muted" style="font-size:11.5px;margin-bottom:10px;">
+        ${isZh
+          ? '密码仅保存在本机，永不上传服务器。同账号好友可正常局域网联机，但远控/传文件/剪贴板必须输入此密码。'
+          : 'Stored strictly locally and never uploaded. Same-account peers can play LAN games freely, while remote desktop, files & clipboard require this password.'}
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <code id="lhAccessPwdDisplay" class="mono" style="padding:5px 10px;border-radius:7px;background:var(--bg-elev);border:1px solid var(--border);font-size:14px;font-weight:700;letter-spacing:0.06em;">${_hostAccessCache.revealed ? esc(_hostAccessCache.password || '...') : '•••••••••'}</code>
+        <button class="btn" onclick="toggleRevealLocalAccessPwd()">${_hostAccessCache.revealed ? (isZh?'隐藏':'Hide') : (isZh?'显示':'Show')}</button>
+        <button class="btn" onclick="copyLocalAccessPwd()">${isZh?'复制':'Copy'}</button>
+        <button class="btn" onclick="editLocalAccessPwd()">${isZh?'修改':'Edit'}</button>
+        <button class="btn" onclick="resetLocalAccessPwd()">${isZh?'重置密码':'Reset'}</button>
+        <button class="btn danger" id="btnRevokeAllClients" style="${_hostAccessCache.authorized_count > 0 ? '' : 'display:none;'}" onclick="revokeAllLocalClients()">${isZh?'撤销全部已授权':'Revoke All'}</button>
+      </div>
+      <div id="lhAccessFb" style="font-size:11.5px;color:var(--accent);margin-top:6px;"></div>
     </div>
     <div class="field"><label>${isZh?'本机硬件编码器':'Hardware Encoder'}</label>
       <select id="lhEnc">
@@ -2630,6 +2765,77 @@ function openLocalHostModal() {
       <button class="btn" onclick="closeModal()">${t('close')}</button>
     </div>
   `);
+  refreshLocalAccessPasswordUI();
+}
+async function refreshLocalAccessPasswordUI() {
+  try {
+    const res = await api('/api/local-host/access-password');
+    _hostAccessCache.password = res.password || '';
+    _hostAccessCache.authorized_count = res.authorized_count || 0;
+    const disp = document.getElementById('lhAccessPwdDisplay');
+    if (disp) disp.textContent = _hostAccessCache.revealed ? _hostAccessCache.password : '•••••••••';
+    const cnt = document.getElementById('lhAuthCount');
+    if (cnt) cnt.textContent = lang() === 'zh' ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`;
+    const btnRev = document.getElementById('btnRevokeAllClients');
+    if (btnRev) btnRev.style.display = _hostAccessCache.authorized_count > 0 ? '' : 'none';
+  } catch (_) {}
+}
+function toggleRevealLocalAccessPwd() {
+  _hostAccessCache.revealed = !_hostAccessCache.revealed;
+  openLocalHostModal();
+}
+async function copyLocalAccessPwd() {
+  if (!_hostAccessCache.password) await refreshLocalAccessPasswordUI();
+  try {
+    await navigator.clipboard.writeText(_hostAccessCache.password);
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = lang() === 'zh' ? '✓ 已复制本机访问密码' : '✓ Access password copied';
+  } catch (_) {}
+}
+async function editLocalAccessPwd() {
+  const isZh = lang() === 'zh';
+  const next = prompt(isZh ? '请输入新的本机访问密码（4-64位，修改后旧设备需重新验证）：' : 'Enter new local access password (4-64 chars; existing trusted devices will be revoked):', _hostAccessCache.password);
+  if (!next) return;
+  try {
+    const res = await api('/api/local-host/access-password', { action: 'set', password: next.trim() });
+    _hostAccessCache.password = res.password;
+    _hostAccessCache.authorized_count = 0;
+    _hostAccessCache.revealed = true;
+    openLocalHostModal();
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = isZh ? '✓ 访问密码已更新，已撤销旧设备授权' : '✓ Password updated; previous devices revoked';
+  } catch (e) {
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = e.message;
+  }
+}
+async function resetLocalAccessPwd() {
+  const isZh = lang() === 'zh';
+  try {
+    const res = await api('/api/local-host/access-password', { action: 'regenerate' });
+    _hostAccessCache.password = res.password;
+    _hostAccessCache.authorized_count = 0;
+    _hostAccessCache.revealed = true;
+    openLocalHostModal();
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = isZh ? '✓ 已生成新密码并撤销全部已授权设备' : '✓ New password generated; all trusted devices revoked';
+  } catch (e) {
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = e.message;
+  }
+}
+async function revokeAllLocalClients() {
+  const isZh = lang() === 'zh';
+  try {
+    await api('/api/local-host/access-password', { action: 'revoke_all' });
+    _hostAccessCache.authorized_count = 0;
+    openLocalHostModal();
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = isZh ? '✓ 已撤销全部已授权设备' : '✓ All trusted devices revoked';
+  } catch (e) {
+    const fb = document.getElementById('lhAccessFb');
+    if (fb) fb.textContent = e.message;
+  }
 }
 async function activateFullWindowsNow() {
   if (busyActions['activate_full']) return;

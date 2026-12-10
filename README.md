@@ -13,15 +13,16 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.3.12-0ea5e9?style=flat-square" alt="v2.3.12" />
+  <img src="https://img.shields.io/badge/Version-v2.3.13-0ea5e9?style=flat-square" alt="v2.3.13" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
   <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20Direct-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
 > [!IMPORTANT]
-> **Critical Upgrade Notice — Please Upgrade Immediately to `v2.3.12`!**
-> Earlier releases (`v2.3.11` and below) had a critical Windows SSH monitoring bug that leaked blocked `powershell.exe` processes (causing system commit/VRAM exhaustion) and could trigger `0xc0000142` EasyTier dialogs during Windows shutdown. **All affected prior releases have been revoked.** `v2.3.12` eliminates the leak completely, drops Windows tray idling to **0.0 MB VRAM / ~6 MB RAM**, adds seamless 5-platform clipboard sync, and delivers universal 64-bit VRAM & live WDDM GPU telemetry on Windows.
+> **Critical Security & Stability Upgrade — Please Upgrade Immediately to `v2.3.13`!**
+> - **🔒 Zero Auto-Trust Per-Host Local Access Password**: Same-account peers sharing a mesh for LAN co-op gaming (Minecraft, Project Zomboid, etc.) can **never** remote-control, browse files, SSH into, or read clipboards of your machine without knowing its strictly local Access Password (stored locally only, never uploaded, with brute-force rate limiting). After the first verified connection, a **"Remember Password?"** prompt enables seamless future connects — or pick **"One-Time"** to auto-revoke access & Sunshine pairing on disconnect.
+> - **🧹 Windows Memory Leak & 0 MB VRAM Tray Fix**: Completely eliminates the legacy Windows SSH monitor `powershell.exe` leak and `0xc0000142` shutdown popups, drops Windows tray idling to **0.0 MB VRAM / ~6 MB RAM**, and delivers seamless 5-platform clipboard sync plus universal 64-bit Windows AMD/Intel/NVIDIA GPU telemetry. **All affected prior releases have been revoked.**
 
 **NodeDeck** is a native 5-platform (**macOS, Windows, Linux, iOS/iPadOS, Android**) private P2P mesh, hardware-accelerated remote desktop, and cross-device operations deck.
 
@@ -62,15 +63,15 @@ NodeDeck embeds a pure-Rust **EasyTier full-mesh P2P virtual LAN**:
 
 ## Install & Upgrade
 
-Download `v2.3.12` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
+Download `v2.3.13` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v2.3.12.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
-| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v2.3.12.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
-| **Linux** (Ubuntu / Debian x64) | `nodedeck_2.3.12_amd64.deb` | `sudo apt install ./nodedeck_2.3.12_amd64.deb` |
-| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v2.3.12.ipa` | Install via AltStore / SideStore / TrollStore |
-| **Android** (9+ arm64) | `NodeDeck-android-arm64-v2.3.12.apk` | Direct APK install |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v2.3.13.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v2.3.13.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_2.3.13_amd64.deb` | `sudo apt install ./nodedeck_2.3.13_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v2.3.13.ipa` | Install via AltStore / SideStore / TrollStore |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v2.3.13.apk` | Direct APK install |
 
 ---
 

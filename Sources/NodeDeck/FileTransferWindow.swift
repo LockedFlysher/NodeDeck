@@ -14,7 +14,9 @@ final class FileTransferWindowController {
         localDeviceName: String,
         localIP: String,
         remoteIP: String,
-        peerAuthToken: String = ""
+        peerAuthToken: String = "",
+        peerClientToken: String = "",
+        isEphemeralAuth: Bool = false
     ) {
         if let existing = windows[host.alias], existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
@@ -27,7 +29,9 @@ final class FileTransferWindowController {
             localDeviceName: localDeviceName,
             localIP: localIP,
             remoteIP: remoteIP,
-            peerAuthToken: peerAuthToken
+            peerAuthToken: peerAuthToken,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth
         )
         let rootView = FileTransferWindowView(vm: vm)
         let hosting = NSHostingController(rootView: rootView)
@@ -45,8 +49,9 @@ final class FileTransferWindowController {
             forName: NSWindow.willCloseNotification,
             object: window,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak vm] _ in
             Task { @MainActor in
+                vm?.cleanupOnClose()
                 self?.windows.removeValue(forKey: host.alias)
             }
         }
@@ -64,9 +69,13 @@ final class FileTransferViewModel: ObservableObject {
     let localIP: String
     let remoteIP: String
     let peerAuthToken: String
+    private(set) var peerClientToken: String
+    private var isEphemeralAuth: Bool
+    private var hasRememberedThisSession: Bool = false
 
     @Published var activeTransport: FileTransferTransport = .ssh
     @Published var conflictPolicy: FileConflictPolicy = .overwrite
+    @Published var showRememberPasswordPrompt: Bool = false
 
     @Published var localPath: String = FileTransferService.localHomeDirectory()
     @Published var localPathInput: String = FileTransferService.localHomeDirectory()
@@ -97,23 +106,62 @@ final class FileTransferViewModel: ObservableObject {
         localDeviceName: String,
         localIP: String,
         remoteIP: String,
-        peerAuthToken: String = ""
+        peerAuthToken: String = "",
+        peerClientToken: String = "",
+        isEphemeralAuth: Bool = false
     ) {
         self.host = host
         self.localDeviceName = localDeviceName
         self.localIP = localIP
         self.remoteIP = remoteIP
         self.peerAuthToken = peerAuthToken
+        self.peerClientToken = peerClientToken
+        self.isEphemeralAuth = isEphemeralAuth
+        self.hasRememberedThisSession = !isEphemeralAuth
+        self.showRememberPasswordPrompt = isEphemeralAuth && !peerClientToken.isEmpty
+    }
+
+    func rememberHostPassword() {
+        let addr = remoteIP
+        let alias = host.alias
+        let meshTok = peerAuthToken
+        let clientTok = peerClientToken
+        showRememberPasswordPrompt = false
+        guard !addr.isEmpty, !clientTok.isEmpty else { return }
+        hasRememberedThisSession = true
+        isEphemeralAuth = false
+        RememberedHostAuthStore.shared.save(token: clientTok, forKeys: [alias, addr])
+        Task.detached(priority: .userInitiated) {
+            _ = await PeerFileTransferClient.rememberSession(host: addr, authToken: meshTok, clientToken: clientTok)
+        }
+    }
+
+    func dismissRememberPasswordPrompt() {
+        showRememberPasswordPrompt = false
+    }
+
+    func cleanupOnClose() {
+        guard isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !remoteIP.isEmpty else { return }
+        let addr = remoteIP
+        let meshTok = peerAuthToken
+        let clientTok = peerClientToken
+        peerClientToken = ""
+        isEphemeralAuth = false
+        Task.detached(priority: .utility) {
+            _ = await PeerFileTransferClient.revokeSelf(host: addr, authToken: meshTok, clientToken: clientTok)
+        }
     }
 
     func initialLoad() {
         loadLocal(path: localPath, pushHistory: false)
         let rIP = remoteIP
         let tok = peerAuthToken
+        let cTok = peerClientToken
         Task {
             self.activeTransport = await FileTransferService.detectBestTransport(
                 peerAddress: rIP,
-                peerAuthToken: tok
+                peerAuthToken: tok,
+                peerClientToken: cTok
             )
             self.loadRemote(path: self.remotePath, pushHistory: false)
         }
@@ -187,13 +235,15 @@ final class FileTransferViewModel: ObservableObject {
         let targetHost = host
         let peerIP = remoteIP
         let authTok = peerAuthToken
+        let clientTok = peerClientToken
         Task {
             do {
                 let (cwd, entries) = try await FileTransferService.listRemoteDirectory(
                     host: targetHost,
                     path: path,
                     peerAddress: peerIP,
-                    peerAuthToken: authTok
+                    peerAuthToken: authTok,
+                    peerClientToken: clientTok
                 )
                 if pushHistory && cwd != prev && !prev.isEmpty {
                     self.remoteHistory.append(prev)
@@ -241,13 +291,15 @@ final class FileTransferViewModel: ObservableObject {
         let targetHost = host
         let peerIP = remoteIP
         let authTok = peerAuthToken
+        let clientTok = peerClientToken
         Task {
             do {
                 try await FileTransferService.deleteRemoteItem(
                     host: targetHost,
                     path: entry.path,
                     peerAddress: peerIP,
-                    peerAuthToken: authTok
+                    peerAuthToken: authTok,
+                    peerClientToken: clientTok
                 )
                 self.remoteSelection.remove(entry.path)
                 self.loadRemote(path: self.remotePath, pushHistory: false)
@@ -274,6 +326,7 @@ final class FileTransferViewModel: ObservableObject {
             let parent = remotePath
             let peerIP = remoteIP
             let authTok = peerAuthToken
+            let clientTok = peerClientToken
             Task {
                 do {
                     _ = try await FileTransferService.createRemoteDirectory(
@@ -281,7 +334,8 @@ final class FileTransferViewModel: ObservableObject {
                         parent: parent,
                         name: name,
                         peerAddress: peerIP,
-                        peerAuthToken: authTok
+                        peerAuthToken: authTok,
+                        peerClientToken: clientTok
                     )
                     self.loadRemote(path: parent, pushHistory: false)
                 } catch {
@@ -396,6 +450,7 @@ final class FileTransferViewModel: ObservableObject {
         let targetHost = host
         let peerIP = remoteIP
         let authTok = peerAuthToken
+        let clientTok = peerClientToken
 
         Task { [weak self] in
             guard let self else { return }
@@ -430,6 +485,7 @@ final class FileTransferViewModel: ObservableObject {
                             conflict: item.conflictPolicy,
                             peerAddress: peerIP,
                             peerAuthToken: authTok,
+                            peerClientToken: clientTok,
                             cancelToken: cancelToken,
                             onProgress: progressHandler
                         )
@@ -457,6 +513,7 @@ final class FileTransferViewModel: ObservableObject {
                             conflict: item.conflictPolicy,
                             peerAddress: peerIP,
                             peerAuthToken: authTok,
+                            peerClientToken: clientTok,
                             cancelToken: cancelToken,
                             onProgress: progressHandler
                         )
@@ -510,6 +567,27 @@ struct FileTransferWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             topDeviceHeaderBar
+            if vm.showRememberPasswordPrompt {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill")
+                        .foregroundStyle(AppTheme.accent)
+                    Text(l10n.t("已连通 \(vm.host.alias)，是否记住访问密码？记住后下次无感直连。", "Connected to \(vm.host.alias). Remember access password for seamless future access?"))
+                        .font(.caption)
+                    Spacer()
+                    Button(l10n.t("仅本次", "One-Time")) {
+                        vm.dismissRememberPasswordPrompt()
+                    }
+                    .controlSize(.small)
+                    Button(l10n.t("记住密码", "Remember")) {
+                        vm.rememberHostPassword()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(AppTheme.accent.opacity(0.12))
+            }
             Divider()
             dualToolbarRow
             Divider()

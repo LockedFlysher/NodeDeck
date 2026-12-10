@@ -211,6 +211,48 @@ pub fn sync_client_certs_to_state(
     Ok(changed)
 }
 
+/// Removes either a single client certificate (`Some(pem)`) or ALL paired client certificates (`None`)
+/// from Sunshine's `host_state.json`. Used when a host changes/resets its local access password,
+/// revokes trusted devices, or when an ephemeral one-time client disconnects.
+pub fn revoke_client_certs_from_state(
+    state_path: &Path,
+    matching_cert_pem: Option<&str>,
+) -> std::io::Result<bool> {
+    let Ok(raw) = fs::read_to_string(state_path) else {
+        return Ok(false);
+    };
+    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(devices) = doc
+        .get_mut("root")
+        .and_then(Value::as_object_mut)
+        .and_then(|r| r.get_mut("named_devices"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(false);
+    };
+    let before = devices.len();
+    match matching_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            devices.retain(|d| {
+                d.get("cert")
+                    .and_then(Value::as_str)
+                    .map(|x| x.trim() != target)
+                    .unwrap_or(true)
+            });
+        }
+        None => {
+            devices.clear();
+        }
+    }
+    let changed = devices.len() != before;
+    if changed {
+        fs::write(state_path, serde_json::to_string_pretty(&doc).unwrap())?;
+    }
+    Ok(changed)
+}
+
 /// Lightweight tag extractor for Sunshine `/serverinfo` XML responses (avoids heavy XML deps).
 pub fn parse_server_info_xml(xml: &str) -> SunshineServerInfo {
     SunshineServerInfo {

@@ -101,6 +101,10 @@ class StreamSession(
     private val _displayStatus = MutableStateFlow<String?>(null)
     val displayStatus: StateFlow<String?> = _displayStatus.asStateFlow()
 
+    private val _showRememberPasswordPrompt = MutableStateFlow(false)
+    val showRememberPasswordPrompt: StateFlow<Boolean> = _showRememberPasswordPrompt.asStateFlow()
+    private var hasHandledRememberPrompt = false
+
     private val videoDecoder = MediaCodecVideoDecoder { newStats ->
         _stats.value = newStats
     }
@@ -131,6 +135,34 @@ class StreamSession(
     private fun currentPeerAuthToken(): String {
         val cfg = store.loadMeshConfig()
         return PeerFileClient.deriveAuthToken(cfg.networkName, cfg.networkSecret)
+    }
+
+    private fun currentHostAuthKeys(): List<String> =
+        listOfNotNull(currentHost?.id, currentHost?.alias, currentHost?.hostName, currentAddress)
+            .filter { it.isNotBlank() }
+
+    private fun currentPeerClientToken(): String =
+        store.getHostClientToken(currentHostAuthKeys())
+
+    fun rememberCurrentHostPassword() {
+        _showRememberPasswordPrompt.value = false
+        hasHandledRememberPrompt = true
+        val keys = currentHostAuthKeys()
+        val clientTok = store.getHostClientToken(keys)
+        val meshTok = currentPeerAuthToken()
+        val addr = currentAddress
+        if (clientTok.isBlank()) return
+        store.saveRememberedHostToken(clientTok, keys)
+        if (addr.isNotBlank() && meshTok.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                peerFileClient.rememberSession(addr, meshTok, clientTok)
+            }
+        }
+    }
+
+    fun dismissRememberPasswordPrompt() {
+        _showRememberPasswordPrompt.value = false
+        hasHandledRememberPrompt = true
     }
 
     val hasSshHost: Boolean get() = currentHost != null
@@ -541,9 +573,10 @@ class StreamSession(
 
     private suspend fun pushClipboardText(text: String): String {
         val token = currentPeerAuthToken()
+        val clientTok = currentPeerClientToken()
         if (shouldTryPeerClipboard() && token.isNotBlank()) {
             val peerResult = runCatching {
-                peerFileClient.setClipboard(currentAddress, token, text)
+                peerFileClient.setClipboard(currentAddress, token, text, clientToken = clientTok)
             }
             if (peerResult.isSuccess) {
                 return peerResult.getOrThrow()
@@ -560,9 +593,10 @@ class StreamSession(
 
     private suspend fun pullClipboardText(sinceHash: String?): PeerClipboardSnapshot {
         val token = currentPeerAuthToken()
+        val clientTok = currentPeerClientToken()
         if (shouldTryPeerClipboard() && token.isNotBlank()) {
             val peerResult = runCatching {
-                peerFileClient.getClipboard(currentAddress, token, sinceHash = sinceHash)
+                peerFileClient.getClipboard(currentAddress, token, sinceHash = sinceHash, clientToken = clientTok)
             }
             if (peerResult.isSuccess) {
                 return peerResult.getOrThrow()
@@ -729,9 +763,22 @@ class StreamSession(
         activeLaunch = null
         val hostToRestore = if (_privacyScreenEnabled.value) currentHost else null
         _privacyScreenEnabled.value = false
+        _showRememberPasswordPrompt.value = false
+
+        val keys = currentHostAuthKeys()
+        val shouldRevoke = store.isEphemeralHostAuth(keys)
+        val revokeAddr = currentAddress
+        val revokeMeshTok = currentPeerAuthToken()
+        val revokeClientTok = if (shouldRevoke) store.getHostClientToken(keys) else ""
+        if (shouldRevoke) {
+            store.clearHostTokens(keys)
+        }
 
         scope.launch(Dispatchers.IO) {
             MoonlightNative.stopConnectionBlocking()
+            if (shouldRevoke && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank() && revokeClientTok.isNotBlank()) {
+                runCatching { peerFileClient.revokeSelf(revokeAddr, revokeMeshTok, revokeClientTok) }
+            }
             if (hostToRestore != null) {
                 runCatching {
                     sshManager.exec(hostToRestore, allHosts, "DISPLAY=:0 xset dpms force on 2>/dev/null || true", timeoutMs = 5_000)
@@ -780,6 +827,9 @@ class StreamSession(
     override fun onConnectionStarted() {
         _state.value = StreamConnectionState.Streaming
         updateClipboardAutoSyncLoop()
+        if (!hasHandledRememberPrompt && store.isEphemeralHostAuth(currentHostAuthKeys())) {
+            _showRememberPasswordPrompt.value = true
+        }
     }
 
     override fun onConnectionTerminated(errorCode: Int) {

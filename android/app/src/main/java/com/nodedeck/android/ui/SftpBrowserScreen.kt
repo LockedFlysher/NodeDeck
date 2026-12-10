@@ -125,17 +125,25 @@ fun SftpBrowserScreen(
     var pendingDeleteItem by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var activeTransfer by remember { mutableStateOf<ActiveTransferUi?>(null) }
     var transferJob by remember { mutableStateOf<Job?>(null) }
+    var showRememberBanner by remember(host.id) { mutableStateOf(viewModel.isEphemeralHostAuth(host)) }
+
+    androidx.compose.runtime.DisposableEffect(host.id) {
+        onDispose {
+            viewModel.revokeEphemeralHostAuth(host)
+        }
+    }
 
     fun loadDirectory(path: String, probePeerFirst: Boolean = false) {
         scope.launch {
             loading = true
             errorMsg = null
+            val clientTok = viewModel.getHostClientToken(host)
             if (probePeerFirst && authToken.isNotBlank()) {
-                val ping = viewModel.peerFileClient.ping(host.hostName, authToken, timeoutMs = 1100)
-                usePeerAgent = ping != null
+                val ping = viewModel.peerFileClient.ping(host.hostName, authToken, clientToken = clientTok, timeoutMs = 1100)
+                usePeerAgent = ping != null && (!ping.authRequired || ping.authorized)
             }
             val result = if (usePeerAgent && authToken.isNotBlank()) {
-                runCatching { viewModel.peerFileClient.listDirectory(host.hostName, authToken, path) }
+                runCatching { viewModel.peerFileClient.listDirectory(host.hostName, authToken, path, clientToken = clientTok) }
             } else {
                 runCatching { viewModel.sshManager.listDirectory(host, allHosts, path) }
             }
@@ -201,7 +209,8 @@ fun SftpBrowserScreen(
                                 totalBytes = fileSize,
                                 conflict = conflictPolicy,
                                 inputStream = stream,
-                                cancelFlag = cancelFlag
+                                cancelFlag = cancelFlag,
+                                clientToken = viewModel.getHostClientToken(host)
                             ) { prog ->
                                 activeTransfer = activeTransfer?.copy(progress = prog)
                             }
@@ -324,6 +333,33 @@ fun SftpBrowserScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            if (showRememberBanner) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = AppLocalization.t("已验证连接，是否记住访问密码？", "Remember this host's access password?", lang),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showRememberBanner = false }) {
+                            Text(AppLocalization.t("仅本次", "One-Time", lang))
+                        }
+                        TextButton(onClick = {
+                            showRememberBanner = false
+                            viewModel.rememberHostAuth(host)
+                        }) {
+                            Text(AppLocalization.t("记住密码", "Remember", lang), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
             // Compact toolbar: path & conflict policy selector
             Row(
                 modifier = Modifier
@@ -455,7 +491,7 @@ fun SftpBrowserScreen(
                                                 scope.launch {
                                                     runCatching {
                                                         if (usePeerAgent && authToken.isNotBlank()) {
-                                                            viewModel.peerFileClient.readPreviewBytes(host.hostName, authToken, item.fullPath)
+                                                            viewModel.peerFileClient.readPreviewBytes(host.hostName, authToken, item.fullPath, clientToken = viewModel.getHostClientToken(host))
                                                         } else {
                                                             viewModel.sshManager.readRemoteFileBytes(host, allHosts, item.fullPath, maxBytes = 128 * 1024)
                                                         }
@@ -533,7 +569,8 @@ fun SftpBrowserScreen(
                                                                             remotePath = item.fullPath,
                                                                             expectedBytes = item.sizeBytes,
                                                                             outputStream = out,
-                                                                            cancelFlag = cancelFlag
+                                                                            cancelFlag = cancelFlag,
+                                                                            clientToken = viewModel.getHostClientToken(host)
                                                                         ) { prog ->
                                                                             activeTransfer = activeTransfer?.copy(progress = prog)
                                                                         }
@@ -617,7 +654,7 @@ fun SftpBrowserScreen(
                             newFolderName = ""
                             scope.launch {
                                 runCatching {
-                                    viewModel.peerFileClient.mkdir(host.hostName, authToken, joinRemotePath(currentPath, name))
+                                    viewModel.peerFileClient.mkdir(host.hostName, authToken, joinRemotePath(currentPath, name), clientToken = viewModel.getHostClientToken(host))
                                 }.onSuccess {
                                     loadDirectory(currentPath)
                                 }.onFailure {
@@ -647,7 +684,7 @@ fun SftpBrowserScreen(
                     pendingDeleteItem = null
                     scope.launch {
                         runCatching {
-                            viewModel.peerFileClient.delete(host.hostName, authToken, item.fullPath)
+                            viewModel.peerFileClient.delete(host.hostName, authToken, item.fullPath, clientToken = viewModel.getHostClientToken(host))
                         }.onSuccess {
                             loadDirectory(currentPath)
                         }.onFailure {

@@ -6,7 +6,7 @@ export PATH="/opt/homebrew/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 STAGE_DIR="${1:-$ROOT/dist/NodeDeck-windows-x86_64}"
-VERSION="${2:-2.3.12}"
+VERSION="${2:-2.3.13}"
 OUT_MSI="${3:-$ROOT/artifacts/NodeDeck-windows-x86_64-v${VERSION}.msi}"
 ICON_PATH="$ROOT/windows/assets/nodedeck.ico"
 

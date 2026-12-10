@@ -40,6 +40,34 @@ struct SFTPBrowserView: View {
     var body: some View {
         NavigationStack {
             List {
+                if store.isEphemeralAuth(for: host), let peer = peerEndpoint {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "key.fill")
+                                .foregroundStyle(AppTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("Remember access password?", "是否记住此主机访问密码？"))
+                                    .font(.caption.weight(.semibold))
+                                Text(L("Skip password next time.", "记住后下次将无感直连。"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(L("Remember", "记住密码")) {
+                                store.rememberHostAuth(
+                                    for: host,
+                                    peerHost: peer.host,
+                                    peerPort: peer.port,
+                                    meshToken: peer.token,
+                                    clientToken: store.clientToken(for: host)
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
                 // Path + Transport Badge Header
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
@@ -270,6 +298,7 @@ struct SFTPBrowserView: View {
             }
             .onDisappear {
                 cancelActiveTransfer()
+                store.revokeEphemeralHostAuth(for: host)
             }
         }
     }
@@ -325,17 +354,32 @@ struct SFTPBrowserView: View {
 
         if let peer = peerEndpoint {
             activeTransportIsPeer = true
+            let clientTok = store.clientToken(for: host)
             Task {
                 do {
                     let res = try await PeerFileClient.shared.list(
                         host: peer.host,
                         port: peer.port,
                         token: peer.token,
+                        clientToken: clientTok,
                         path: path
                     )
                     currentPath = res.resolvedPath
                     entries = res.entries
                     isLoading = false
+                } catch PeerFileError.hostAuthRequired {
+                    isLoading = false
+                    store.clearHostTokens(for: host)
+                    errorMessage = L("Host access password required.", "需要输入此主机的访问密码后才能访问文件。")
+                    store.pendingHostAccessRequest = HostAccessPromptRequest(
+                        host: host,
+                        peerHost: peer.host,
+                        peerPort: peer.port,
+                        meshToken: peer.token,
+                        action: .fileBrowser(host: host) {
+                            loadDirectory(path)
+                        }
+                    )
                 } catch {
                     // Fallback to SSH if configured
                     let conn = store.resolvedSSHConnection(for: host)
@@ -401,6 +445,7 @@ struct SFTPBrowserView: View {
                         host: peer.host,
                         port: peer.port,
                         token: peer.token,
+                        clientToken: store.clientToken(for: host),
                         remotePath: entry.path,
                         destinationURL: dst,
                         expectedSize: entry.size
@@ -491,6 +536,7 @@ struct SFTPBrowserView: View {
                         host: peer.host,
                         port: peer.port,
                         token: peer.token,
+                        clientToken: store.clientToken(for: host),
                         remoteDir: targetDir,
                         localURL: stagedURL,
                         conflict: policy
@@ -558,7 +604,7 @@ struct SFTPBrowserView: View {
         if activeTransportIsPeer, let peer = peerEndpoint {
             Task {
                 do {
-                    try await PeerFileClient.shared.mkdir(host: peer.host, port: peer.port, token: peer.token, path: target)
+                    try await PeerFileClient.shared.mkdir(host: peer.host, port: peer.port, token: peer.token, clientToken: store.clientToken(for: host), path: target)
                     loadDirectory(currentPath)
                 } catch {
                     errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -590,7 +636,7 @@ struct SFTPBrowserView: View {
         if activeTransportIsPeer, let peer = peerEndpoint {
             Task {
                 do {
-                    try await PeerFileClient.shared.delete(host: peer.host, port: peer.port, token: peer.token, path: entry.path)
+                    try await PeerFileClient.shared.delete(host: peer.host, port: peer.port, token: peer.token, clientToken: store.clientToken(for: host), path: entry.path)
                     loadDirectory(currentPath)
                 } catch {
                     errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

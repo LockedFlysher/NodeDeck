@@ -340,10 +340,16 @@ public enum FileTransferService {
 
     public static func detectBestTransport(
         peerAddress: String?,
-        peerAuthToken: String
+        peerAuthToken: String,
+        peerClientToken: String = ""
     ) async -> FileTransferTransport {
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+            if let ping = await PeerFileTransferClient.ping(
+                host: addr,
+                authToken: peerAuthToken,
+                clientToken: peerClientToken,
+                timeoutMs: 900
+            ), ping.ok, (ping.auth_required != true || ping.authorized == true) {
                 return .peerAgent
             }
         }
@@ -354,10 +360,16 @@ public enum FileTransferService {
         host: SSHHost,
         path: String,
         peerAddress: String? = nil,
-        peerAuthToken: String = ""
+        peerAuthToken: String = "",
+        peerClientToken: String = ""
     ) async throws -> (cwd: String, entries: [FileTransferEntry]) {
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if let peerRes = try? await PeerFileTransferClient.listDirectory(host: addr, authToken: peerAuthToken, path: path) {
+            if let peerRes = try? await PeerFileTransferClient.listDirectory(
+                host: addr,
+                authToken: peerAuthToken,
+                clientToken: peerClientToken,
+                path: path
+            ) {
                 return peerRes
             }
         }
@@ -439,7 +451,8 @@ public enum FileTransferService {
         parent: String,
         name: String,
         peerAddress: String? = nil,
-        peerAuthToken: String = ""
+        peerAuthToken: String = "",
+        peerClientToken: String = ""
     ) async throws -> String {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, !cleanName.contains("/"), !cleanName.contains("\\") else {
@@ -447,7 +460,9 @@ public enum FileTransferService {
         }
         let target = joinPath(parent, cleanName)
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if (try? await PeerFileTransferClient.createDirectory(host: addr, authToken: peerAuthToken, path: target)) != nil {
+            if (try? await PeerFileTransferClient.createDirectory(
+                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: target
+            )) != nil {
                 return target
             }
         }
@@ -475,10 +490,13 @@ public enum FileTransferService {
         host: SSHHost,
         path: String,
         peerAddress: String? = nil,
-        peerAuthToken: String = ""
+        peerAuthToken: String = "",
+        peerClientToken: String = ""
     ) async throws {
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if (try? await PeerFileTransferClient.deleteItem(host: addr, authToken: peerAuthToken, path: path)) != nil {
+            if (try? await PeerFileTransferClient.deleteItem(
+                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: path
+            )) != nil {
                 return
             }
         }
@@ -531,18 +549,22 @@ public enum FileTransferService {
         conflict: FileConflictPolicy = .overwrite,
         peerAddress: String? = nil,
         peerAuthToken: String = "",
+        peerClientToken: String = "",
         cancelToken: FileTransferCancellationToken? = nil,
         onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
     ) async throws -> FileTransferOutcome {
         if cancelToken?.isCancelled == true {
             throw FileTransferError.cancelled
         }
-        // 1. Prefer Zero-SSH Peer File Agent when available
+        // 1. Prefer Zero-SSH Peer File Agent when available and authorized
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+            if let ping = await PeerFileTransferClient.ping(
+                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, timeoutMs: 900
+            ), ping.ok, (ping.auth_required != true || ping.authorized == true) {
                 return try await PeerFileTransferClient.uploadItem(
                     host: addr,
                     authToken: peerAuthToken,
+                    clientToken: peerClientToken,
                     localPath: localPath,
                     remoteDir: remoteDir,
                     conflict: conflict,
@@ -645,18 +667,22 @@ public enum FileTransferService {
         conflict: FileConflictPolicy = .overwrite,
         peerAddress: String? = nil,
         peerAuthToken: String = "",
+        peerClientToken: String = "",
         cancelToken: FileTransferCancellationToken? = nil,
         onProgress: (@Sendable (FileTransferProgress) -> Void)? = nil
     ) async throws -> FileTransferOutcome {
         if cancelToken?.isCancelled == true {
             throw FileTransferError.cancelled
         }
-        // 1. Prefer Zero-SSH Peer File Agent when available
+        // 1. Prefer Zero-SSH Peer File Agent when available and authorized
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if let ping = await PeerFileTransferClient.ping(host: addr, authToken: peerAuthToken, timeoutMs: 900), ping.ok {
+            if let ping = await PeerFileTransferClient.ping(
+                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, timeoutMs: 900
+            ), ping.ok, (ping.auth_required != true || ping.authorized == true) {
                 return try await PeerFileTransferClient.downloadItem(
                     host: addr,
                     authToken: peerAuthToken,
+                    clientToken: peerClientToken,
                     remotePath: remotePath,
                     localDir: localDir,
                     conflict: conflict,

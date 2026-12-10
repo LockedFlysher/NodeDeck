@@ -8,6 +8,12 @@ struct LocalHostSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var isRestarting = false
+    @State private var hostAccessPassword: String = HostAccessManager.shared.currentPassword
+    @State private var authorizedCount: Int = HostAccessManager.shared.authorizedClients.count
+    @State private var revealPassword = false
+    @State private var isEditingPassword = false
+    @State private var draftPassword = ""
+    @State private var passwordFeedback: String? = nil
 
     private var isRunning: Bool {
         store.localSunshineHostState == .running
@@ -34,8 +40,8 @@ struct LocalHostSheet: View {
                     Text(l10n.t("本机 Mac 被控端设置", "Local Mac Remote Host"))
                         .font(.headline)
                     Text(l10n.t(
-                        "开启后，同账号下的手机 / Linux / 其他电脑可直接免配对远控这台 Mac。",
-                        "Allow authorized devices in your account to remotely control this Mac."
+                        "开启后，同账号联机好友仅能进行局域网游戏；远控/文件/剪贴板必须输入下方本机访问密码。",
+                        "Same-account peers can play LAN games freely; remote desktop, files & clipboard require this local access password."
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -102,6 +108,131 @@ struct LocalHostSheet: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(AppTheme.subtleBorder, lineWidth: 1)
+            )
+
+            // Local Access Password Security Card (strictly local, never uploaded to server)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(AppTheme.accent)
+                    Text(l10n.t("本机访问密码（防同账号越权远控）", "Local Access Password (Zero Auto-Trust)"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Text(l10n.t("已记住设备: \(authorizedCount)", "Trusted: \(authorizedCount)"))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(l10n.t(
+                    "密码仅保存在本机，永不上传服务器。其他设备（含同账号好友）首次远控、传文件或同步剪贴板前必须验证此密码。",
+                    "Stored strictly on this Mac and never uploaded. Any peer must enter this password before remote control, file transfer, or clipboard sync."
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if isEditingPassword {
+                    HStack(spacing: 8) {
+                        TextField(l10n.t("输入新密码（4-64位）", "New password (4-64 chars)"), text: $draftPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 13, design: .monospaced))
+                        Button(l10n.t("保存", "Save")) {
+                            if HostAccessManager.shared.setPassword(draftPassword, revokeExisting: true) {
+                                _ = SunshineHostManager.shared.revokeClientCertificates()
+                                hostAccessPassword = HostAccessManager.shared.currentPassword
+                                authorizedCount = HostAccessManager.shared.authorizedClients.count
+                                isEditingPassword = false
+                                revealPassword = true
+                                passwordFeedback = l10n.t("密码已更新，旧设备需重新验证", "Password updated; previous devices revoked")
+                            } else {
+                                passwordFeedback = l10n.t("密码长度需为 4~64 位", "Password must be 4-64 characters")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button(l10n.t("取消", "Cancel")) {
+                            isEditingPassword = false
+                            draftPassword = ""
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(revealPassword ? hostAccessPassword : String(repeating: "•", count: max(8, hostAccessPassword.count)))
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor)))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(AppTheme.subtleBorder, lineWidth: 1))
+
+                        Button {
+                            revealPassword.toggle()
+                        } label: {
+                            Image(systemName: revealPassword ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(l10n.t("显示/隐藏密码", "Show / Hide Password"))
+
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(hostAccessPassword, forType: .string)
+                            passwordFeedback = l10n.t("已复制访问密码", "Password copied")
+                        } label: {
+                            Label(l10n.t("复制", "Copy"), systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(l10n.t("修改", "Edit")) {
+                            draftPassword = hostAccessPassword
+                            isEditingPassword = true
+                            passwordFeedback = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(l10n.t("重置", "Reset")) {
+                            hostAccessPassword = HostAccessManager.shared.regeneratePassword(revokeExisting: true)
+                            _ = SunshineHostManager.shared.revokeClientCertificates()
+                            authorizedCount = HostAccessManager.shared.authorizedClients.count
+                            revealPassword = true
+                            passwordFeedback = l10n.t("已生成新密码并撤销全部已授权设备", "New password generated; all devices revoked")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if let fb = passwordFeedback {
+                        Text(fb)
+                            .font(.caption2)
+                            .foregroundStyle(AppTheme.accent)
+                    }
+                    Spacer()
+                    if authorizedCount > 0 {
+                        Button(role: .destructive) {
+                            HostAccessManager.shared.revokeAllClients()
+                            _ = SunshineHostManager.shared.revokeClientCertificates()
+                            authorizedCount = HostAccessManager.shared.authorizedClients.count
+                            passwordFeedback = l10n.t("已撤销全部已授权设备", "All trusted devices revoked")
+                        } label: {
+                            Label(l10n.t("撤销全部已授权设备", "Revoke All Trusted Devices"), systemImage: "person.crop.circle.badge.xmark")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(AppTheme.accent.opacity(0.28), lineWidth: 1)
             )
 
             // Warning banner if running but Screen Recording TCC denied
@@ -210,6 +341,8 @@ struct LocalHostSheet: View {
         .frame(width: 520)
         .onAppear {
             store.refreshLocalSunshineHostState()
+            hostAccessPassword = HostAccessManager.shared.currentPassword
+            authorizedCount = HostAccessManager.shared.authorizedClients.count
         }
     }
 

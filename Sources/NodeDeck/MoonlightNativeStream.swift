@@ -719,6 +719,7 @@ final class MoonlightStreamSession: ObservableObject {
         }
     }
     @Published var clipboardStatusMessage: String?
+    @Published var showRememberPasswordPrompt: Bool = false
 
     var onStreamConfigChanged: ((Int, Int, Int) -> Void)?
     var onWindowTitleUpdate: ((String) -> Void)?
@@ -731,6 +732,9 @@ final class MoonlightStreamSession: ObservableObject {
     private var currentAddress: String = ""
     private var currentHTTPPort: Int = 47989
     private var currentAppTitle: String = "Desktop"
+    private var peerClientToken: String = ""
+    private var isEphemeralAuth: Bool = false
+    private var hasRememberedThisSession: Bool = false
     private var isStopping = false
     private var launchTask: Task<Void, Never>?
     private var activeGeneration: UInt64 = 0
@@ -864,9 +868,21 @@ final class MoonlightStreamSession: ObservableObject {
         height: Int = 1080,
         fps: Int = 60,
         bitrateKbps: Int? = nil,
-        enablePrivacyScreen: Bool = false
+        enablePrivacyScreen: Bool = false,
+        peerClientToken: String? = nil,
+        isEphemeralAuth: Bool? = nil
     ) {
-        stop(quitRemoteApp: false, restorePrivacyScreen: !enablePrivacyScreen)
+        stop(quitRemoteApp: false, restorePrivacyScreen: !enablePrivacyScreen, revokeEphemeralAuth: false)
+        if let peerClientToken {
+            self.peerClientToken = peerClientToken
+        }
+        if let isEphemeralAuth {
+            self.isEphemeralAuth = isEphemeralAuth
+            if !isEphemeralAuth {
+                self.hasRememberedThisSession = true
+                self.showRememberPasswordPrompt = false
+            }
+        }
         let myGen = LimelightLifecycle.shared.nextGeneration()
         activeGeneration = myGen
         isStopping = false
@@ -949,6 +965,9 @@ final class MoonlightStreamSession: ObservableObject {
                 guard started, !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
 
                 self.updateClipboardAutoSyncTask()
+                if self.isEphemeralAuth && !self.hasRememberedThisSession && !self.peerClientToken.isEmpty {
+                    self.showRememberPasswordPrompt = true
+                }
 
                 if enablePrivacyScreen {
                     await setPrivacyScreen(enabled: true)
@@ -1044,12 +1063,36 @@ final class MoonlightStreamSession: ObservableObject {
         hasPeerClipboardEndpoint && Date() >= peerClipboardUnavailableUntil
     }
 
+    func rememberCurrentHostPassword() {
+        let addr = currentAddress
+        let alias = sshHostAlias ?? ""
+        let meshTok = peerAuthToken
+        let clientTok = peerClientToken
+        showRememberPasswordPrompt = false
+        guard !addr.isEmpty, !clientTok.isEmpty else { return }
+        hasRememberedThisSession = true
+        isEphemeralAuth = false
+        RememberedHostAuthStore.shared.save(token: clientTok, forKeys: [alias, addr])
+        Task.detached(priority: .userInitiated) {
+            _ = await PeerFileTransferClient.rememberSession(
+                host: addr,
+                authToken: meshTok,
+                clientToken: clientTok
+            )
+        }
+    }
+
+    func dismissRememberPasswordPrompt() {
+        showRememberPasswordPrompt = false
+    }
+
     private func pushClipboardText(_ text: String) async throws -> String {
         if shouldTryPeerClipboard() {
             do {
                 return try await PeerFileTransferClient.setClipboard(
                     host: currentAddress,
                     authToken: peerAuthToken,
+                    clientToken: peerClientToken,
                     text: text
                 )
             } catch {
@@ -1073,6 +1116,7 @@ final class MoonlightStreamSession: ObservableObject {
                 return try await PeerFileTransferClient.getClipboard(
                     host: currentAddress,
                     authToken: peerAuthToken,
+                    clientToken: peerClientToken,
                     sinceHash: sinceHash
                 )
             } catch {
@@ -1204,7 +1248,7 @@ final class MoonlightStreamSession: ObservableObject {
         }
     }
 
-    func stop(quitRemoteApp: Bool, restorePrivacyScreen: Bool = true) {
+    func stop(quitRemoteApp: Bool, restorePrivacyScreen: Bool = true, revokeEphemeralAuth: Bool = true) {
         guard !isStopping else { return }
         isStopping = true
         _ = LimelightLifecycle.shared.nextGeneration()
@@ -1217,11 +1261,21 @@ final class MoonlightStreamSession: ObservableObject {
         meshRoutePollTask = nil
         liveMeshTransport = nil
         relativeMouseEnabled = false
+        showRememberPasswordPrompt = false
 
         let launched = activeLaunchSession
         let restoreAlias = (restorePrivacyScreen && isPrivacyScreenEnabled) ? sshHostAlias : nil
         activeLaunchSession = nil
         isPrivacyScreenEnabled = false
+
+        let shouldRevoke = revokeEphemeralAuth && isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !currentAddress.isEmpty
+        let revokeHost = currentAddress
+        let revokeMeshTok = peerAuthToken
+        let revokeClientTok = peerClientToken
+        if shouldRevoke {
+            peerClientToken = ""
+            isEphemeralAuth = false
+        }
 
         ActiveMoonlightBridge.shared.lock.withLock {
             if ActiveMoonlightBridge.shared.session === self {
@@ -1232,6 +1286,13 @@ final class MoonlightStreamSession: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             await LimelightLifecycle.shared.stopConnection()
+            if shouldRevoke {
+                _ = await PeerFileTransferClient.revokeSelf(
+                    host: revokeHost,
+                    authToken: revokeMeshTok,
+                    clientToken: revokeClientTok
+                )
+            }
             if let alias = restoreAlias {
                 let probe = ProcessRunner.run(
                     executable: "/usr/bin/ssh",
@@ -2166,6 +2227,52 @@ private struct MoonlightStreamContentView: View {
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
+                // Post-connect "Remember Password" prompt (only shown after first password-verified connect)
+                if session.showRememberPasswordPrompt && session.state == .streaming {
+                    VStack {
+                        HStack(spacing: 12) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(AppTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(l10n.t("已连通 \(session.streamTitle)，是否记住访问密码？", "Connected to \(session.streamTitle). Remember access password?"))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text(l10n.t("记住后，下次远控、传文件与剪贴板同步将无感直连；选「仅本次」断开后将自动收回权限。", "Future connections will be seamless; choose One-Time to revoke access on disconnect."))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            Spacer(minLength: 8)
+                            Button(l10n.t("仅本次", "One-Time")) {
+                                session.dismissRememberPasswordPrompt()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button(l10n.t("记住密码", "Remember")) {
+                                session.rememberCurrentHostPassword()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.accent)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 4)
+                        .frame(maxWidth: 640)
+                        .padding(.top, 18)
+                        .preferredColorScheme(.dark)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .animation(.easeOut(duration: 0.2), value: session.showRememberPasswordPrompt)
+                }
+
                 // Always-present edge-docked floating orb (half-hidden at side when idle)
                 floatingEdgeOrb(in: geo.size)
             }
@@ -2498,6 +2605,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         height: Int = 1080,
         fps: Int = 60,
         enablePrivacyScreen: Bool = false,
+        peerClientToken: String = "",
+        isEphemeralAuth: Bool = false,
         onStreamConfigChanged: ((Int, Int, Int) -> Void)? = nil
     ) {
         closeCurrentWindow()
@@ -2543,7 +2652,9 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
             width: width,
             height: height,
             fps: fps,
-            enablePrivacyScreen: enablePrivacyScreen
+            enablePrivacyScreen: enablePrivacyScreen,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth
         )
     }
 

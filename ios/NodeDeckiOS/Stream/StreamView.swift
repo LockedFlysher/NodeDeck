@@ -11,6 +11,8 @@ struct StreamView: View {
     @State private var showShortcutBar = false
     @State private var showSoftwareKeyboard = false
     @State private var showDisconnectConfirm = false
+    @State private var showRememberPasswordBanner = false
+    @State private var hasHandledRememberPrompt = false
 
     // Edge-docked draggable floating orb state (aligned with macOS)
     @State private var dockedRight = true
@@ -61,6 +63,49 @@ struct StreamView: View {
                             .padding(.horizontal, 14)
                         }
 
+                        if showRememberPasswordBanner {
+                            HStack(spacing: 10) {
+                                Image(systemName: "key.fill")
+                                    .foregroundStyle(AppTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("Connected! Remember access password?", "已连通，是否记住此主机访问密码？"))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(L("Future connections will be seamless.", "记住后下次将无感直连；选「仅本次」断开后收回权限。"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                }
+                                Spacer(minLength: 6)
+                                Button(L("One-Time", "仅本次")) {
+                                    showRememberPasswordBanner = false
+                                    hasHandledRememberPrompt = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button(L("Remember", "记住密码")) {
+                                    showRememberPasswordBanner = false
+                                    hasHandledRememberPrompt = true
+                                    store.rememberHostAuth(
+                                        for: target.host,
+                                        peerHost: target.peerClipboardHost,
+                                        peerPort: target.peerClipboardPort,
+                                        meshToken: target.peerClipboardToken,
+                                        clientToken: target.peerClientToken
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(AppTheme.accent)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.22), lineWidth: 0.8))
+                            .padding(.top, 10)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
                         if let notice = session.adaptiveQualityNotice {
                             HStack(spacing: 6) {
                                 Image(systemName: "bolt.horizontal.circle.fill")
@@ -109,6 +154,11 @@ struct StreamView: View {
         }
         .onChange(of: session.swapCmdToCtrl) { _, newVal in
             store.swapCmdToCtrl = newVal
+        }
+        .onChange(of: session.state) { _, newState in
+            if newState == .streaming && target.isEphemeralAuth && !hasHandledRememberPrompt && !target.peerClientToken.isEmpty {
+                showRememberPasswordBanner = true
+            }
         }
         .confirmationDialog(
             L("End Stream Session", "结束串流"),

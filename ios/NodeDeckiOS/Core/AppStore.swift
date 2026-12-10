@@ -3,6 +3,20 @@ import Foundation
 import SwiftUI
 import UIKit
 
+struct HostAccessPromptRequest: Identifiable {
+    enum Action {
+        case stream(host: HostRecord, appTitle: String?, enablePrivacyScreen: Bool)
+        case fileBrowser(host: HostRecord, onAuthorized: @MainActor () -> Void)
+    }
+
+    let id = UUID()
+    let host: HostRecord
+    let peerHost: String
+    let peerPort: Int
+    let meshToken: String
+    let action: Action
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var hosts: [HostRecord] = []
@@ -20,6 +34,7 @@ final class AppStore: ObservableObject {
     @Published var accountStatusMessage: String?
     @Published var accountErrorMessage: String?
     @Published var activeStream: ActiveStreamTarget?
+    @Published var pendingHostAccessRequest: HostAccessPromptRequest?
     @Published var isPreparingStream = false
     @Published var streamPrepStatus: String?
     @Published var updateState: AppUpdateState = .idle
@@ -81,6 +96,119 @@ final class AppStore: ObservableObject {
 
     private static var deviceIdFileURL: URL {
         SunshineClient.appSupportDirectoryURL.appendingPathComponent("device-id.txt")
+    }
+
+    private static var rememberedTokensFileURL: URL {
+        SunshineClient.appSupportDirectoryURL.appendingPathComponent("remembered_host_tokens.json")
+    }
+
+    private var rememberedHostTokens: [String: String] = {
+        guard let data = try? Data(contentsOf: SunshineClient.appSupportDirectoryURL.appendingPathComponent("remembered_host_tokens.json")),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return map
+    }()
+    private var ephemeralHostTokens: [String: String] = [:]
+
+    private func hostAuthKeys(for host: HostRecord) -> [String] {
+        [host.id, host.alias, host.virtualIP, host.address]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    func clientToken(for host: HostRecord) -> String {
+        for k in hostAuthKeys(for: host) {
+            if let t = ephemeralHostTokens[k], !t.isEmpty { return t }
+        }
+        for k in hostAuthKeys(for: host) {
+            if let t = rememberedHostTokens[k], !t.isEmpty { return t }
+        }
+        return ""
+    }
+
+    func isEphemeralAuth(for host: HostRecord) -> Bool {
+        let keys = hostAuthKeys(for: host)
+        let hasEphem = keys.contains { !(ephemeralHostTokens[$0] ?? "").isEmpty }
+        let hasSaved = keys.contains { !(rememberedHostTokens[$0] ?? "").isEmpty }
+        return hasEphem && !hasSaved
+    }
+
+    func saveEphemeralToken(_ token: String, for host: HostRecord) {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        for k in hostAuthKeys(for: host) {
+            ephemeralHostTokens[k] = t
+        }
+    }
+
+    func rememberHostAuth(for host: HostRecord, peerHost: String?, peerPort: Int, meshToken: String, clientToken: String) {
+        let t = clientToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        for k in hostAuthKeys(for: host) {
+            ephemeralHostTokens.removeValue(forKey: k)
+            rememberedHostTokens[k] = t
+        }
+        if let data = try? JSONEncoder().encode(rememberedHostTokens) {
+            try? data.write(to: Self.rememberedTokensFileURL, options: .atomic)
+        }
+        if let pHost = peerHost, !pHost.isEmpty, !meshToken.isEmpty {
+            Task.detached(priority: .userInitiated) {
+                _ = await PeerFileClient.shared.rememberSession(host: pHost, port: peerPort, token: meshToken, clientToken: t)
+            }
+        }
+    }
+
+    func clearHostTokens(for host: HostRecord) {
+        for k in hostAuthKeys(for: host) {
+            ephemeralHostTokens.removeValue(forKey: k)
+            rememberedHostTokens.removeValue(forKey: k)
+        }
+        if let data = try? JSONEncoder().encode(rememberedHostTokens) {
+            try? data.write(to: Self.rememberedTokensFileURL, options: .atomic)
+        }
+    }
+
+    func revokeEphemeralHostAuth(for host: HostRecord) {
+        guard isEphemeralAuth(for: host) else { return }
+        let cTok = clientToken(for: host)
+        for k in hostAuthKeys(for: host) {
+            ephemeralHostTokens.removeValue(forKey: k)
+        }
+        guard !cTok.isEmpty, let ep = resolvedPeerFileEndpoint(for: host) else { return }
+        Task.detached(priority: .utility) {
+            _ = await PeerFileClient.shared.revokeSelf(host: ep.host, port: ep.port, token: ep.token, clientToken: cTok)
+        }
+    }
+
+    func verifyHostAccessPassword(_ password: String, for request: HostAccessPromptRequest) async -> String? {
+        let identity = try? SunshineClient.shared.getClientIdentitySummary()
+        let clientId = account.deviceId.isEmpty ? UIDevice.current.name : account.deviceId
+        let deviceName = account.deviceName.isEmpty ? UIDevice.current.name : account.deviceName
+        let resp = await PeerFileClient.shared.authorize(
+            host: request.peerHost,
+            port: request.peerPort,
+            token: request.meshToken,
+            password: password,
+            clientId: clientId,
+            deviceName: deviceName,
+            uniqueId: identity?.uniqueId ?? "",
+            certPem: identity?.certPEM ?? "",
+            remember: false
+        )
+        guard resp.ok, let token = resp.clientToken, !token.isEmpty else {
+            return resp.error ?? L("Invalid access password", "访问密码错误")
+        }
+        saveEphemeralToken(token, for: request.host)
+        pendingHostAccessRequest = nil
+        if resp.sunshinePaired {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+        }
+        switch request.action {
+        case .stream(let host, let appTitle, let enablePrivacyScreen):
+            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+        case .fileBrowser(_, let onAuthorized):
+            onAuthorized()
+        }
+        return nil
     }
 
     init() {
@@ -1163,6 +1291,33 @@ final class AppStore: ObservableObject {
         let profile = hostProfile(for: host)
         let prefDisplay = (profile.mode == .isolatedVirtualDesktop) ? profile.display : nil
         let peerEp = resolvedPeerFileEndpoint(for: host)
+        let clientTok = clientToken(for: host)
+        let isEphem = isEphemeralAuth(for: host)
+
+        // Zero-Trust Host Access Gate:
+        // If remote host enforces per-host local access password and this iPad/iPhone is not yet
+        // authorized, block launch and pop up the password verification sheet!
+        if let peerEp {
+            if let ping = await PeerFileClient.shared.ping(
+                host: peerEp.host,
+                port: peerEp.port,
+                token: peerEp.token,
+                clientToken: clientTok,
+                timeout: 1.8
+            ), ping.authRequired, !ping.authorized {
+                if !clientTok.isEmpty {
+                    clearHostTokens(for: host)
+                }
+                pendingHostAccessRequest = HostAccessPromptRequest(
+                    host: host,
+                    peerHost: peerEp.host,
+                    peerPort: peerEp.port,
+                    meshToken: peerEp.token,
+                    action: .stream(host: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+                )
+                return
+            }
+        }
 
         activeStream = ActiveStreamTarget(
             host: host,
@@ -1190,7 +1345,9 @@ final class AppStore: ObservableObject {
             preferredDisplay: prefDisplay,
             peerClipboardHost: peerEp?.host,
             peerClipboardPort: peerEp?.port ?? PeerFileClient.defaultPort,
-            peerClipboardToken: peerEp?.token ?? ""
+            peerClipboardToken: peerEp?.token ?? "",
+            peerClientToken: clientTok,
+            isEphemeralAuth: isEphem
         )
     }
 

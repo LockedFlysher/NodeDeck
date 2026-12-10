@@ -985,6 +985,7 @@ final class MoonlightStreamSession: ObservableObject {
     private var peerClipboardHost: String = ""
     private var peerClipboardPort: Int = PeerFileClient.defaultPort
     private var peerClipboardToken: String = ""
+    private var peerClientToken: String = ""
     @Published var routeLabel: String = "Direct"
     private var launchTask: Task<Void, Never>?
     private var healthWatchdogTask: Task<Void, Never>?
@@ -1075,6 +1076,7 @@ final class MoonlightStreamSession: ObservableObject {
         peerClipboardHost = target.peerClipboardHost ?? ""
         peerClipboardPort = target.peerClipboardPort
         peerClipboardToken = target.peerClipboardToken
+        peerClientToken = target.peerClientToken
         isPrivacyScreenEnabled = false
         hasInitializedRemoteClipboardBaseline = false
         lastSyncedHash = ""
@@ -1501,6 +1503,7 @@ final class MoonlightStreamSession: ObservableObject {
                     host: peerClipboardHost,
                     port: peerClipboardPort,
                     token: peerClipboardToken,
+                    clientToken: peerClientToken,
                     text: text
                 )
             } catch {
@@ -1533,6 +1536,7 @@ final class MoonlightStreamSession: ObservableObject {
                     host: peerClipboardHost,
                     port: peerClipboardPort,
                     token: peerClipboardToken,
+                    clientToken: peerClientToken,
                     sinceHash: sinceHash
                 )
             } catch {

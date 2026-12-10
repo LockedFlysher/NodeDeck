@@ -648,41 +648,13 @@ async fn handle_certs_keys_and_commands(
     sess: &AccountSession,
     pending: &[nodedeck_core::ControlPlanePendingCommand],
 ) {
-    if !sess.token.is_empty() {
-        if let Some(pub_key) = ensure_local_ssh_pubkey() {
-            let _ = cp
-                .register_ssh_public_key(
-                    &sess.server_url,
-                    &sess.token,
-                    &sess.device.device_name,
-                    &pub_key,
-                )
-                .await;
-        }
-    }
-    if !sess.ssh_public_keys.is_empty() {
-        sync_ssh_authorized_keys(&sess.ssh_public_keys);
-    }
-    if !sess.client_certs.is_empty() {
-        let state_file = resolve_state_file_path(state_dir);
-        if let Ok(true) = sync_client_certs_to_state(&state_file, &sess.client_certs) {
-            let (sun_on, sun_http, _) = detect_local_sunshine(state_dir);
-            #[cfg(target_os = "linux")]
-            {
-                if sun_on && !nodedeck_core::platform::linux::has_active_stream_session(sun_http) {
-                    let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                if sun_on && !nodedeck_core::platform::windows::has_active_stream_session(sun_http) {
-                    let _ = nodedeck_core::platform::windows::start_local_sunshine(state_dir, true);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            let _ = (sun_on, sun_http);
-        }
-    }
+    // Zero-Trust LAN Security:
+    // Do NOT auto-inject same-account SSH public keys into authorized_keys and do NOT auto-merge
+    // same-account Moonlight client certificates into Sunshine host_state.json!
+    // Friends sharing the same account get full P2P LAN gaming (10.99.0.x), while Remote Desktop /
+    // File Transfer / Clipboard strictly require entering this host's local Access Password via
+    // POST /peer/v1/authorize (TCP 48025).
+    let _ = (cp, state_dir, sess);
     #[cfg(target_os = "macos")]
     let _ = pending;
     // On macOS, NodeDeck.app runs inside the user's Aqua GUI session (with Screen Recording TCC)

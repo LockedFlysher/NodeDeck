@@ -44,6 +44,12 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+data class HostAccessPromptState(
+    val host: SSHHost,
+    val peerAddress: String,
+    val onAuthorized: () -> Unit
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NodeDeckApp
     val store = app.store
@@ -57,9 +63,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val consecutiveFileAgentMisses = mutableMapOf<String, Int>()
     private val pendingConfirmReprobes = mutableSetOf<String>()
 
+    private val _pendingHostAccess = MutableStateFlow<HostAccessPromptState?>(null)
+    val pendingHostAccess: StateFlow<HostAccessPromptState?> = _pendingHostAccess.asStateFlow()
+
     fun currentPeerAuthToken(): String {
         val cfg = store.loadMeshConfig()
         return PeerFileClient.deriveAuthToken(cfg.networkName, cfg.networkSecret)
+    }
+
+    fun hostAuthKeys(host: SSHHost, extraAddress: String = ""): List<String> =
+        listOf(host.id, host.alias, host.hostName, extraAddress).filter { it.isNotBlank() }
+
+    fun getHostClientToken(host: SSHHost, extraAddress: String = ""): String =
+        store.getHostClientToken(hostAuthKeys(host, extraAddress))
+
+    fun isEphemeralHostAuth(host: SSHHost, extraAddress: String = ""): Boolean =
+        store.isEphemeralHostAuth(hostAuthKeys(host, extraAddress))
+
+    fun rememberHostAuth(host: SSHHost, peerAddress: String = host.hostName) {
+        val keys = hostAuthKeys(host, peerAddress)
+        val clientTok = store.getHostClientToken(keys)
+        val meshTok = currentPeerAuthToken()
+        if (clientTok.isBlank()) return
+        store.saveRememberedHostToken(clientTok, keys)
+        if (peerAddress.isNotBlank() && meshTok.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                peerFileClient.rememberSession(peerAddress, meshTok, clientTok)
+            }
+        }
+    }
+
+    fun revokeEphemeralHostAuth(host: SSHHost, peerAddress: String = host.hostName) {
+        val keys = hostAuthKeys(host, peerAddress)
+        if (!store.isEphemeralHostAuth(keys)) return
+        val clientTok = store.getHostClientToken(keys)
+        val meshTok = currentPeerAuthToken()
+        store.clearHostTokens(keys)
+        if (peerAddress.isNotBlank() && meshTok.isNotBlank() && clientTok.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                peerFileClient.revokeSelf(peerAddress, meshTok, clientTok)
+            }
+        }
+    }
+
+    fun dismissHostAccessPrompt() {
+        _pendingHostAccess.value = null
+    }
+
+    fun checkHostAccessOrPrompt(host: SSHHost, peerAddress: String = host.hostName, onAuthorized: () -> Unit) {
+        val meshTok = currentPeerAuthToken()
+        val targetAddr = peerAddress.ifBlank { host.hostName }
+        if (meshTok.isBlank() || targetAddr.isBlank()) {
+            onAuthorized()
+            return
+        }
+        val keys = hostAuthKeys(host, targetAddr)
+        val savedTok = store.getHostClientToken(keys)
+        viewModelScope.launch {
+            val ping = peerFileClient.ping(targetAddr, meshTok, clientToken = savedTok, timeoutMs = 1500)
+            if (ping != null && ping.authRequired && !ping.authorized) {
+                if (savedTok.isNotBlank()) {
+                    store.clearHostTokens(keys)
+                }
+                _pendingHostAccess.value = HostAccessPromptState(
+                    host = host,
+                    peerAddress = targetAddr,
+                    onAuthorized = onAuthorized
+                )
+            } else {
+                onAuthorized()
+            }
+        }
+    }
+
+    suspend fun verifyHostAccessPassword(password: String, req: HostAccessPromptState): String? {
+        val meshTok = currentPeerAuthToken()
+        val acct = store.loadAccountSession()
+        val clientId = acct?.deviceId?.ifBlank { android.os.Build.MODEL } ?: android.os.Build.MODEL
+        val deviceName = acct?.deviceName?.ifBlank { android.os.Build.MODEL } ?: android.os.Build.MODEL
+        val (uid, certPem) = runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+        val resp = peerFileClient.authorize(
+            host = req.peerAddress,
+            authToken = meshTok,
+            password = password,
+            clientId = clientId,
+            deviceName = deviceName,
+            uniqueId = uid,
+            certPem = certPem,
+            remember = false
+        )
+        val tok = resp.clientToken
+        if (!resp.ok || tok.isNullOrBlank()) {
+            return resp.error.ifBlank { "访问密码错误" }
+        }
+        store.saveEphemeralHostToken(tok, hostAuthKeys(req.host, req.peerAddress))
+        _pendingHostAccess.value = null
+        if (resp.sunshinePaired) {
+            delay(350L)
+        }
+        req.onAuthorized()
+        return null
     }
 
     private val _hosts = MutableStateFlow<List<SSHHost>>(emptyList())

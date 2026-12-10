@@ -11,13 +11,28 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.SSHHost
+import kotlinx.coroutines.launch
 import com.nodedeck.android.mesh.MeshConnectionState
 import com.nodedeck.android.mesh.MeshRuntimeController
 import com.nodedeck.android.stream.StreamActivity
@@ -101,6 +116,9 @@ class MainActivity : ComponentActivity() {
                 val hosts by viewModel.hosts.collectAsState()
                 val resolution by viewModel.streamResolution.collectAsState()
                 val refreshRate by viewModel.streamRefreshRate.collectAsState()
+                val pendingHostAccess by viewModel.pendingHostAccess.collectAsState()
+                val lang by AppLocalization.language.collectAsState()
+                val uiScope = rememberCoroutineScope()
 
                 var screen by remember { mutableStateOf<AppScreen>(AppScreen.HostList) }
                 var editingHost by remember { mutableStateOf<SSHHost?>(null) }
@@ -124,19 +142,25 @@ class MainActivity : ComponentActivity() {
                             viewModel = viewModel,
                             onSelectHost = { host -> screen = AppScreen.HostDetail(host.id) },
                             onQuickTerminal = { host -> screen = AppScreen.Terminal(host.id, returnToDetail = false) },
-                            onQuickFiles = { host -> screen = AppScreen.Sftp(host.id, "~", returnToDetail = false) },
+                            onQuickFiles = { host ->
+                                viewModel.checkHostAccessOrPrompt(host, host.hostName) {
+                                    screen = AppScreen.Sftp(host.id, "~", returnToDetail = false)
+                                }
+                            },
                             onQuickStream = { host, sunshine ->
-                                startActivity(
-                                    StreamActivity.createIntent(
-                                        context = this,
-                                        hostId = host.id,
-                                        address = sunshine.address,
-                                        httpPort = sunshine.httpPort,
-                                        width = resolution.width,
-                                        height = resolution.height,
-                                        fps = refreshRate.fps
+                                viewModel.checkHostAccessOrPrompt(host, sunshine.address) {
+                                    startActivity(
+                                        StreamActivity.createIntent(
+                                            context = this,
+                                            hostId = host.id,
+                                            address = sunshine.address,
+                                            httpPort = sunshine.httpPort,
+                                            width = resolution.width,
+                                            height = resolution.height,
+                                            fps = refreshRate.fps
+                                        )
                                     )
-                                )
+                                }
                             },
                             onAddHost = {
                                 editingHost = null
@@ -167,19 +191,25 @@ class MainActivity : ComponentActivity() {
                             viewModel = viewModel,
                             onBack = { screen = AppScreen.HostList },
                             onOpenTerminal = { host -> screen = AppScreen.Terminal(host.id, returnToDetail = true) },
-                            onOpenSftp = { host, path -> screen = AppScreen.Sftp(host.id, path, returnToDetail = true) },
+                            onOpenSftp = { host, path ->
+                                viewModel.checkHostAccessOrPrompt(host, host.hostName) {
+                                    screen = AppScreen.Sftp(host.id, path, returnToDetail = true)
+                                }
+                            },
                             onLaunchStream = { host, sunshine, res, rate ->
-                                startActivity(
-                                    StreamActivity.createIntent(
-                                        context = this,
-                                        hostId = host.id,
-                                        address = sunshine.address,
-                                        httpPort = sunshine.httpPort,
-                                        width = res.width,
-                                        height = res.height,
-                                        fps = rate.fps
+                                viewModel.checkHostAccessOrPrompt(host, sunshine.address) {
+                                    startActivity(
+                                        StreamActivity.createIntent(
+                                            context = this,
+                                            hostId = host.id,
+                                            address = sunshine.address,
+                                            httpPort = sunshine.httpPort,
+                                            width = res.width,
+                                            height = res.height,
+                                            fps = rate.fps
+                                        )
                                     )
-                                )
+                                }
                             },
                             onEditHost = { host ->
                                 editingHost = host
@@ -220,6 +250,82 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                pendingHostAccess?.let { req ->
+                    var pwd by remember(req) { mutableStateOf("") }
+                    var verifying by remember(req) { mutableStateOf(false) }
+                    var errText by remember(req) { mutableStateOf<String?>(null) }
+                    AlertDialog(
+                        onDismissRequest = { if (!verifying) viewModel.dismissHostAccessPrompt() },
+                        title = { Text(AppLocalization.t("输入被控端访问密码", "Host Access Password", lang)) },
+                        text = {
+                            Column {
+                                Text(
+                                    text = AppLocalization.t(
+                                        "需要验证 ${req.host.alias} (${req.peerAddress}) 的本机访问密码后才能远控或访问文件（在对方「本机被控端设置」中查看）。",
+                                        "Verify the local access password of ${req.host.alias} (${req.peerAddress}) before connecting.",
+                                        lang
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedTextField(
+                                    value = pwd,
+                                    onValueChange = { pwd = it; errText = null },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    placeholder = { Text("7K4M-9P2X") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (!errText.isNullOrBlank()) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = errText!!,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = AppLocalization.t(
+                                        "连通后会提示是否记住密码；记住后下次无感直连。",
+                                        "After connecting, you can remember this password for seamless access.",
+                                        lang
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                enabled = !verifying && pwd.isNotBlank(),
+                                onClick = {
+                                    verifying = true
+                                    errText = null
+                                    uiScope.launch {
+                                        val err = viewModel.verifyHostAccessPassword(pwd.trim(), req)
+                                        verifying = false
+                                        if (err != null) errText = err
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    if (verifying) AppLocalization.t("验证中…", "Verifying…", lang)
+                                    else AppLocalization.t("验证并连接", "Verify & Connect", lang)
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                enabled = !verifying,
+                                onClick = { viewModel.dismissHostAccessPrompt() }
+                            ) {
+                                Text(AppLocalization.t("取消", "Cancel", lang))
+                            }
+                        }
+                    )
                 }
 
                 if (showAddEditor) {

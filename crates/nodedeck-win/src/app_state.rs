@@ -378,6 +378,8 @@ pub struct AppState {
     pub on_window_show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub on_app_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub peer_server: Mutex<Option<crate::peer_fs::PeerFileServerHandle>>,
+    pub host_access: Arc<crate::host_access::HostAccessStore>,
+    pub remembered_auth: Arc<crate::host_access::RememberedHostAuthStore>,
     pub transfers: Arc<crate::peer_fs::TransferManager>,
     pub updater: Arc<crate::updater::UpdateManager>,
 }
@@ -427,6 +429,13 @@ impl AppState {
             merge_account_devices(&mut hosts, acct);
         }
 
+        let host_access = Arc::new(crate::host_access::HostAccessStore::load_or_create(
+            state_dir.join("host_access.json"),
+        ));
+        let remembered_auth = Arc::new(crate::host_access::RememberedHostAuthStore::load(
+            state_dir.join("remembered_host_tokens.json"),
+        ));
+
         let state = Arc::new(Self {
             state_dir,
             identity,
@@ -451,6 +460,8 @@ impl AppState {
             on_window_show: Mutex::new(None),
             on_app_quit: Mutex::new(None),
             peer_server: Mutex::new(None),
+            host_access,
+            remembered_auth,
             transfers: Arc::new(crate::peer_fs::TransferManager::default()),
             updater: crate::updater::UpdateManager::new(),
         });
@@ -474,8 +485,42 @@ impl AppState {
         if let Some(ref handle) = *g {
             handle.set_auth_token(tok);
         } else {
-            *g = Some(crate::peer_fs::PeerFileServerHandle::start(tok));
+            *g = Some(crate::peer_fs::PeerFileServerHandle::start(
+                tok,
+                Arc::clone(&self.host_access),
+                self.state_dir.clone(),
+            ));
         }
+    }
+
+    pub fn host_auth_keys(&self, host_id: &str, addr: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !host_id.trim().is_empty() {
+            out.push(host_id.trim().to_string());
+        }
+        if !addr.trim().is_empty() {
+            out.push(addr.trim().to_string());
+        }
+        if let Ok(hs) = self.hosts.lock() {
+            if let Some(h) = hs.iter().find(|x| x.id == host_id) {
+                if !h.alias.trim().is_empty() {
+                    out.push(h.alias.trim().to_string());
+                }
+                if !h.virtual_ip.trim().is_empty() {
+                    out.push(h.virtual_ip.trim().to_string());
+                }
+                if !h.hostname.trim().is_empty() {
+                    out.push(h.hostname.trim().to_string());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn client_token_for_host(&self, host_id: &str, addr: &str) -> String {
+        let keys = self.host_auth_keys(host_id, addr);
+        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+        self.remembered_auth.token_for_keys(&refs).unwrap_or_default()
     }
 
     pub fn refresh_peer_file_server_auth(&self) {
@@ -1272,11 +1317,8 @@ impl AppState {
         if let Some(ref pub_key) = local_pub {
             push_key(pub_key);
         }
-        if let Some(acct) = self.account.lock().unwrap().clone() {
-            for k in &acct.ssh_public_keys {
-                push_key(&k.public_key);
-            }
-        }
+        // Zero-Trust LAN Security: do NOT auto-inject other same-account peers' SSH public keys
+        // into authorized_keys! Only this machine's own key is added locally.
 
         #[cfg(not(target_os = "windows"))]
         {
@@ -1713,12 +1755,11 @@ $out = @{{
         self.inspect_local_host()
     }
 
-    fn sync_local_host_certs_from_account(&self, acct: &AccountSession) {
-        if acct.client_certs.is_empty() {
-            return;
-        }
-        let state_file = resolve_state_file_path(&self.state_dir);
-        let _ = sync_client_certs_to_state(&state_file, &acct.client_certs);
+    fn sync_local_host_certs_from_account(&self, _acct: &AccountSession) {
+        // Zero-Trust LAN Security:
+        // Never blindly auto-merge all same-account client_certs into local Sunshine host_state.json.
+        // Remote clients are paired individually ONLY after verifying this host's local Access Password
+        // via POST /peer/v1/authorize (TCP 48025).
     }
 
     // ---- Self-Device Detection & Capability-Aware Host Probe ----
@@ -1992,7 +2033,9 @@ $out = @{{
 
         let peer_auth_tok = self.current_peer_auth_token();
         let file_agent_reachable = if !active_addr.is_empty() && !peer_auth_tok.is_empty() {
-            crate::peer_fs::peer_ping(&active_addr, &peer_auth_tok).await
+            crate::peer_fs::peer_ping_status(&active_addr, &peer_auth_tok, "")
+                .await
+                .reachable
         } else {
             false
         };
@@ -2106,6 +2149,21 @@ $out = @{{
         let _ = fs::write(&route_file, &route_badge);
         let exit_file = self.state_dir.join("stream_exit.json");
         let stream_log_path = self.state_dir.join("stream-last.log");
+
+        // Zero-Trust Host Access Gate:
+        // If target runs Peer Agent (48025) with `auth_required: true`, client MUST hold a valid
+        // password-authorized `client_token` before streaming!
+        let gate_peer_tok = self.current_peer_auth_token();
+        let gate_client_tok = self.client_token_for_host(&host.id, &addr);
+        if !gate_peer_tok.is_empty() && !addr.is_empty() {
+            let st = crate::peer_fs::peer_ping_status(&addr, &gate_peer_tok, &gate_client_tok).await;
+            if st.reachable && st.auth_required && !st.authorized {
+                let keys = self.host_auth_keys(&host.id, &addr);
+                let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                self.remembered_auth.remove_all(&refs);
+                bail!("HOST_AUTH_REQUIRED");
+            }
+        }
 
         // Optional privacy screen before launch
         let ssh_target = host.ssh_target(Some(&addr));
@@ -2313,6 +2371,7 @@ $out = @{{
 
             // If user already had text on local clipboard when starting stream, push it once on start
             let initial_peer_tok = state_arc.current_peer_auth_token();
+            let initial_client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
             let has_ssh = !ssh_target.user.is_empty();
             if host_clone.clipboard_sync
                 && !initial_local.is_empty()
@@ -2322,7 +2381,7 @@ $out = @{{
                 let h = crate::peer_fs::clipboard_hash(&initial_local);
                 let mut pushed = false;
                 if !initial_peer_tok.is_empty() {
-                    if let Ok(rh) = crate::peer_fs::peer_set_clipboard(&addr_clone, &initial_peer_tok, &initial_local).await {
+                    if let Ok(rh) = crate::peer_fs::peer_set_clipboard(&addr_clone, &initial_peer_tok, &initial_client_tok, &initial_local).await {
                         last_synced_hash = h.clone();
                         last_remote_hash = if rh.is_empty() { h.clone() } else { rh };
                         initialized_remote = true;
@@ -2377,6 +2436,7 @@ $out = @{{
                     .map(|h| h.clipboard_sync)
                     .unwrap_or(host_clone.clipboard_sync);
                 let peer_tok = state_arc.current_peer_auth_token();
+                let client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
                 let try_peer = !peer_tok.is_empty() && std::time::Instant::now() >= peer_unavailable_until;
 
                 if sync_enabled && (try_peer || has_ssh) {
@@ -2395,7 +2455,7 @@ $out = @{{
                                 if h != last_synced_hash {
                                     let mut ok = false;
                                     if try_peer {
-                                        match crate::peer_fs::peer_set_clipboard(&addr_clone, &peer_tok, &cur_local).await {
+                                        match crate::peer_fs::peer_set_clipboard(&addr_clone, &peer_tok, &client_tok, &cur_local).await {
                                             Ok(rh) => {
                                                 last_synced_hash = h.clone();
                                                 last_remote_hash = if rh.is_empty() { h.clone() } else { rh };
@@ -2430,7 +2490,7 @@ $out = @{{
                             } else {
                                 None
                             };
-                            match crate::peer_fs::peer_get_clipboard(&addr_clone, &peer_tok, since).await {
+                            match crate::peer_fs::peer_get_clipboard(&addr_clone, &peer_tok, &client_tok, since).await {
                                 Ok(snap) => {
                                     if snap.empty {
                                         initialized_remote = true;
@@ -2500,6 +2560,18 @@ $out = @{{
 
             if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
                 *state_arc.active_stream_pid.lock().unwrap() = None;
+            }
+            // If this session used a one-time ("仅本次") password auth and was NOT remembered,
+            // immediately revoke the ephemeral token & its Sunshine certificate on the remote host!
+            let keys = state_arc.host_auth_keys(&host_clone.id, &addr_clone);
+            let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            if state_arc.remembered_auth.is_ephemeral_only(&key_refs) {
+                let peer_tok = state_arc.current_peer_auth_token();
+                let client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+                state_arc.remembered_auth.remove_all(&key_refs);
+                if !peer_tok.is_empty() && !client_tok.is_empty() {
+                    let _ = crate::peer_fs::peer_revoke_self(&addr_clone, &peer_tok, &client_tok).await;
+                }
             }
             // Check whether the stream was terminated by remote/network rather than user close
             if let Ok(raw) = fs::read_to_string(&exit_file_clone) {

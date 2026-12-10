@@ -86,6 +86,7 @@ final class HostMonitor: ObservableObject {
     @Published var accountDevices: [ControlPlaneDevice] = []
     @Published var meshPeerTransports: [MeshPeerTransport] = []
     @Published var isShowingAccountSheet = false
+    @Published var pendingHostAccessRequest: HostAccessAuthRequest? = nil
     let controlPlaneClient = ControlPlaneClient()
 
     // One-click GitHub Release Auto-Updater state
@@ -366,18 +367,55 @@ final class HostMonitor: ObservableObject {
     }
 
     func openFileTransfer(for host: SSHHost) {
+        let acctDev = accountDevice(for: host)
+        let remoteIP = (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
+        let meshToken = currentPeerFileAuthToken
+        let savedToken = RememberedHostAuthStore.shared.token(forKeys: [host.alias, remoteIP]) ?? ""
+
+        guard !meshToken.isEmpty, !remoteIP.isEmpty else {
+            openAuthorizedFileTransfer(for: host, remoteIP: remoteIP, peerClientToken: savedToken, isEphemeralAuth: false)
+            return
+        }
+
+        Task {
+            if let ping = await PeerFileTransferClient.ping(
+                host: remoteIP,
+                authToken: meshToken,
+                clientToken: savedToken,
+                timeoutMs: 1200
+            ), ping.ok, ping.auth_required == true, ping.authorized != true {
+                if !savedToken.isEmpty {
+                    RememberedHostAuthStore.shared.remove(forKeys: [host.alias, remoteIP])
+                }
+                self.pendingHostAccessRequest = HostAccessAuthRequest(
+                    displayName: host.alias,
+                    address: remoteIP,
+                    action: .fileTransfer(host: host, remoteIP: remoteIP)
+                )
+                return
+            }
+            self.openAuthorizedFileTransfer(for: host, remoteIP: remoteIP, peerClientToken: savedToken, isEphemeralAuth: false)
+        }
+    }
+
+    func openAuthorizedFileTransfer(
+        for host: SSHHost,
+        remoteIP: String,
+        peerClientToken: String,
+        isEphemeralAuth: Bool
+    ) {
         let localName = accountSession.deviceName.isEmpty
             ? (Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
             : accountSession.deviceName
         let localIP = accountSession.virtualIp
-        let acctDev = accountDevice(for: host)
-        let remoteIP = (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
         FileTransferWindowController.shared.openWindow(
             for: host,
             localDeviceName: localName,
             localIP: localIP,
             remoteIP: remoteIP,
-            peerAuthToken: currentPeerFileAuthToken
+            peerAuthToken: currentPeerFileAuthToken,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth
         )
     }
 

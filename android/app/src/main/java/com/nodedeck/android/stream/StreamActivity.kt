@@ -85,6 +85,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -786,6 +787,7 @@ private fun StreamScreen(
     val targetFps by session.targetFps.collectAsState()
     val title by session.streamTitle.collectAsState()
     val showHud by session.showHud.collectAsState()
+    val showRememberPasswordPrompt by session.showRememberPasswordPrompt.collectAsState()
     val meshSnapshot by MeshRuntimeController.snapshot.collectAsState()
     val peerLink = remember(meshSnapshot.peers, targetAddress, targetAlias) {
         meshSnapshot.peers.firstOrNull {
@@ -1013,6 +1015,52 @@ private fun StreamScreen(
                     }
                 }
             )
+        }
+
+        // 2b. Post-connect "Remember Password?" floating card (only shown after first password-verified connection)
+        AnimatedVisibility(
+            visible = state is StreamConnectionState.Streaming && showRememberPasswordPrompt,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .displayCutoutPadding()
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xEB101820),
+                modifier = Modifier.border(1.dp, NodeDeckColors.AccentLight.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Text(
+                            text = AppLocalization.t("已成功连通，是否记住此主机访问密码？", "Connected! Remember access password?", lang),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = AppLocalization.t("记住后下次无感直连；选「仅本次」断开后收回权限。", "Future connects will be seamless; One-Time revokes on disconnect.", lang),
+                            color = Color(0xFFAEC4D6),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    TextButton(onClick = { session.dismissRememberPasswordPrompt() }) {
+                        Text(AppLocalization.t("仅本次", "One-Time", lang), color = Color(0xFFAEC4D6))
+                    }
+                    Button(
+                        onClick = { session.rememberCurrentHostPassword() },
+                        colors = ButtonDefaults.buttonColors(containerColor = NodeDeckColors.Accent)
+                    ) {
+                        Text(AppLocalization.t("记住密码", "Remember", lang), color = Color.White)
+                    }
+                }
+            }
         }
 
         // 3. Floating Zoom Indicator & 1-Tap Reset Pill (forehead stays 100% clean during normal streaming)

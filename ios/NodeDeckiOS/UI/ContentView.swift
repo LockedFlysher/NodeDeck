@@ -27,9 +27,14 @@ struct ContentView: View {
         .sheet(isPresented: $showingAccountSheet) {
             AccountSheet()
         }
+        .sheet(item: $store.pendingHostAccessRequest) { req in
+            IOSHostAccessPromptSheet(request: req)
+                .environmentObject(store)
+        }
         .fullScreenCover(item: $store.activeStream) { target in
             StreamView(target: target) {
                 store.activeStream = nil
+                store.revokeEphemeralHostAuth(for: target.host)
             }
             .environmentObject(store)
         }
@@ -70,5 +75,95 @@ struct ContentView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppTheme.groupedBackground)
+    }
+}
+
+struct IOSHostAccessPromptSheet: View {
+    @EnvironmentObject var store: AppStore
+    let request: HostAccessPromptRequest
+
+    @State private var password: String = ""
+    @State private var isVerifying: Bool = false
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.title2)
+                            .foregroundStyle(AppTheme.accent)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L("Host Access Password Required", "需要输入被控端访问密码"))
+                                .font(.headline)
+                            Text(L("Enter the local access password of \(request.host.alias) (visible in the host's Local Host Settings).", "请输入 \(request.host.alias) 的本机访问密码（可在对方「本机被控端设置」查看）。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    SecureField(L("e.g. 7K4M-9P2X", "例如：7K4M-9P2X"), text: $password)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit { submit() }
+                }
+
+                if let err = errorMessage, !err.isEmpty {
+                    Section {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
+
+                Section {
+                    Button {
+                        submit()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isVerifying {
+                                ProgressView()
+                            } else {
+                                Text(L("Verify & Connect", "验证并连接"))
+                                    .fontWeight(.semibold)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isVerifying || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } footer: {
+                    Text(L("After connecting, you can choose to remember this password for seamless future connections.", "连接成功后会提示是否记住密码；记住后下次将无感直连。"))
+                }
+            }
+            .navigationTitle(L("Verify Host", "主机密码验证"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("Cancel", "取消")) {
+                        store.pendingHostAccessRequest = nil
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func submit() {
+        let pwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pwd.isEmpty, !isVerifying else { return }
+        isVerifying = true
+        errorMessage = nil
+        Task {
+            let err = await store.verifyHostAccessPassword(pwd, for: request)
+            isVerifying = false
+            if let err {
+                errorMessage = err
+            }
+        }
     }
 }

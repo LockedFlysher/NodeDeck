@@ -117,6 +117,79 @@ class SecureStore(context: Context) {
         prefs.edit().putBoolean("mesh_always_on", enabled).apply()
     }
 
+    // ---- Per-Host Local Access Password Client Tokens (Remembered + Ephemeral) ----
+
+    private val rememberedTokensFile = File(rootDir, "remembered_host_tokens.json")
+    private val ephemeralTokensLock = Any()
+    private val ephemeralHostTokens = mutableMapOf<String, String>()
+
+    private fun normalizeKeys(keys: List<String>): List<String> =
+        keys.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+
+    private fun loadRememberedMap(): MutableMap<String, String> =
+        readJsonFile<Map<String, String>>(rememberedTokensFile)?.toMutableMap() ?: mutableMapOf()
+
+    fun getHostClientToken(keys: List<String>): String {
+        val norm = normalizeKeys(keys)
+        synchronized(ephemeralTokensLock) {
+            for (k in norm) {
+                val t = ephemeralHostTokens[k]
+                if (!t.isNullOrBlank()) return t
+            }
+        }
+        val saved = loadRememberedMap()
+        for (k in norm) {
+            val t = saved[k]
+            if (!t.isNullOrBlank()) return t
+        }
+        return ""
+    }
+
+    fun isEphemeralHostAuth(keys: List<String>): Boolean {
+        val norm = normalizeKeys(keys)
+        val hasEphem = synchronized(ephemeralTokensLock) {
+            norm.any { !ephemeralHostTokens[it].isNullOrBlank() }
+        }
+        val saved = loadRememberedMap()
+        val hasSaved = norm.any { !saved[it].isNullOrBlank() }
+        return hasEphem && !hasSaved
+    }
+
+    fun saveEphemeralHostToken(token: String, keys: List<String>) {
+        val t = token.trim()
+        val norm = normalizeKeys(keys)
+        if (t.isEmpty() || norm.isEmpty()) return
+        synchronized(ephemeralTokensLock) {
+            for (k in norm) ephemeralHostTokens[k] = t
+        }
+    }
+
+    fun saveRememberedHostToken(token: String, keys: List<String>) {
+        val t = token.trim()
+        val norm = normalizeKeys(keys)
+        if (t.isEmpty() || norm.isEmpty()) return
+        synchronized(ephemeralTokensLock) {
+            for (k in norm) ephemeralHostTokens.remove(k)
+        }
+        val saved = loadRememberedMap()
+        for (k in norm) saved[k] = t
+        writeJsonFile(rememberedTokensFile, saved)
+    }
+
+    fun clearHostTokens(keys: List<String>) {
+        val norm = normalizeKeys(keys)
+        if (norm.isEmpty()) return
+        synchronized(ephemeralTokensLock) {
+            for (k in norm) ephemeralHostTokens.remove(k)
+        }
+        val saved = loadRememberedMap()
+        var changed = false
+        for (k in norm) {
+            if (saved.remove(k) != null) changed = true
+        }
+        if (changed) writeJsonFile(rememberedTokensFile, saved)
+    }
+
     private inline fun <reified T> readJsonFile(file: File): T? {
         if (!file.exists()) return null
         return runCatching { json.decodeFromString<T>(file.readText()) }.getOrNull()

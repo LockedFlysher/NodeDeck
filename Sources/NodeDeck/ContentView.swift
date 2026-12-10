@@ -55,6 +55,10 @@ struct ContentView: View {
             UpdateSheet()
                 .environmentObject(store)
         }
+        .sheet(item: $store.pendingHostAccessRequest) { req in
+            HostAccessPromptSheet(request: req)
+                .environmentObject(store)
+        }
         .alert(
             l10n.t("删除设备 \"\(store.hostPendingDeletion?.alias ?? "")\"？", "Delete Device \"\(store.hostPendingDeletion?.alias ?? "")\"?"),
             isPresented: Binding(

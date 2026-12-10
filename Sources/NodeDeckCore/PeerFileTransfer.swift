@@ -186,6 +186,16 @@ public struct PeerFileAgentPing: Decodable, Sendable {
     public let platform: String?
     public let hostname: String?
     public let home: String?
+    public let auth_required: Bool?
+    public let authorized: Bool?
+}
+
+public struct PeerAuthorizeResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let client_token: String?
+    public let sunshine_paired: Bool?
+    public let error: String?
+    public let code: String?
 }
 
 public struct PeerClipboardResponse: Decodable, Equatable, Sendable {
@@ -204,7 +214,7 @@ public struct PeerClipboardResponse: Decodable, Equatable, Sendable {
     }
 }
 
-/// Authenticated Zero-SSH Peer File & Clipboard Server (TCP 48025) running inside NodeDeck on macOS.
+/// Authenticated Zero-SSH Peer File, Clipboard & Host Access Server (TCP 48025) running inside NodeDeck on macOS.
 public final class PeerFileTransferServer: @unchecked Sendable {
     public static let shared = PeerFileTransferServer()
 
@@ -215,6 +225,17 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         var running: Bool = false
         var clipboardReader: (@Sendable () -> String?)? = nil
         var clipboardWriter: (@Sendable (String) -> Bool)? = nil
+        var accessManager: HostAccessManager = .shared
+        /// Called when a client successfully authenticates with the host access password and supplies a Moonlight cert.
+        var certAuthorizer: (@Sendable (_ uniqueId: String, _ deviceName: String, _ certPem: String) -> Bool)? = { uniqueId, deviceName, certPem in
+            SunshineHostManager.shared.syncAccountClientCertificates([
+                ControlPlaneClientCert(deviceId: uniqueId, deviceName: deviceName, uniqueId: uniqueId, certPem: certPem)
+            ])
+        }
+        /// Called when an ephemeral or revoked client disconnects so its Moonlight cert is removed from Sunshine.
+        var certRevoker: (@Sendable (_ certPem: String) -> Void)? = { certPem in
+            _ = SunshineHostManager.shared.revokeClientCertificates(matchingCertPem: certPem)
+        }
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -238,6 +259,19 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         lock.withLock { st in
             st.clipboardReader = reader
             st.clipboardWriter = writer
+        }
+    }
+
+    /// Override HostAccessManager and Sunshine certificate pair/revoke hooks (primarily for unit tests).
+    public func setHostAccessHandlers(
+        manager: HostAccessManager,
+        certAuthorizer: (@Sendable (_ uniqueId: String, _ deviceName: String, _ certPem: String) -> Bool)? = nil,
+        certRevoker: (@Sendable (_ certPem: String) -> Void)? = nil
+    ) {
+        lock.withLock { st in
+            st.accessManager = manager
+            if let certAuthorizer { st.certAuthorizer = certAuthorizer }
+            if let certRevoker { st.certRevoker = certRevoker }
         }
     }
 
@@ -455,15 +489,102 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             query[item.name] = item.value ?? ""
         }
 
-        switch (method, path) {
-        case ("GET", "/peer/v1/ping"):
+        let (accessManager, certAuthorizer, certRevoker) = lock.withLock {
+            ($0.accessManager, $0.certAuthorizer, $0.certRevoker)
+        }
+        let clientToken = headers["x-nodedeck-client-token"] ?? ""
+
+        // Public (mesh-authenticated) routes that do not require an already-authorized client token:
+        if method == "GET" && path == "/peer/v1/ping" {
+            let isAuth = accessManager.isAuthorized(clientToken: clientToken)
             Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
                 "ok": true,
-                "protocol": 1,
+                "protocol": 2,
                 "platform": "macos",
                 "hostname": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
                 "home": FileTransferService.localHomeDirectory(),
-                "clipboard": true
+                "clipboard": true,
+                "auth_required": true,
+                "authorized": isAuth
+            ])
+            return
+        }
+
+        if method == "POST" && path == "/peer/v1/authorize" {
+            guard contentLength <= 128 * 1024,
+                  let body = Self.readExactBody(fd: fd, initial: initialBody, length: contentLength),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: [
+                    "ok": false, "code": "INVALID_BODY", "error": "Invalid JSON body"
+                ])
+                return
+            }
+            let password = (obj["password"] as? String) ?? ""
+            let clientId = (obj["client_id"] as? String) ?? ""
+            let deviceName = (obj["device_name"] as? String) ?? "NodeDeck Client"
+            let uniqueId = (obj["unique_id"] as? String) ?? ""
+            let certPem = (obj["cert_pem"] as? String) ?? ""
+            let remember = (obj["remember"] as? Bool) ?? false
+
+            switch accessManager.verifyPassword(password, peerIP: peerIP) {
+            case .rateLimited:
+                Self.sendJSON(fd: fd, status: 429, reason: "Too Many Requests", payload: [
+                    "ok": false,
+                    "code": "RATE_LIMITED",
+                    "error": "密码错误次数过多，请 1 分钟后再试"
+                ])
+                return
+            case .wrongPassword:
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "WRONG_PASSWORD",
+                    "error": "访问密码错误"
+                ])
+                return
+            case .ok:
+                var sunshinePaired = false
+                if !certPem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let authorizer = certAuthorizer {
+                    sunshinePaired = authorizer(uniqueId, deviceName, certPem)
+                }
+                let issued = accessManager.issueClientToken(
+                    clientId: clientId,
+                    deviceName: deviceName,
+                    certPem: certPem,
+                    remember: remember
+                )
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true,
+                    "client_token": issued,
+                    "sunshine_paired": sunshinePaired
+                ])
+                return
+            }
+        }
+
+        // ALL other /peer/v1/* endpoints (clipboard, file transfer, remember, revoke_self)
+        // REQUIRE an authorized per-host client token!
+        guard accessManager.isAuthorized(clientToken: clientToken) else {
+            Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                "ok": false,
+                "code": "HOST_AUTH_REQUIRED",
+                "error": "需要输入此主机的访问密码后才能远程控制或访问文件/剪贴板"
+            ])
+            return
+        }
+
+        switch (method, path) {
+        case ("POST", "/peer/v1/remember"):
+            let promoted = accessManager.promoteToRemembered(clientToken: clientToken)
+            Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                "ok": promoted
+            ])
+
+        case ("POST", "/peer/v1/revoke_self"):
+            if let certPem = accessManager.revokeClientToken(clientToken), !certPem.isEmpty {
+                certRevoker?(certPem)
+            }
+            Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                "ok": true
             ])
 
         case ("GET", "/peer/v1/clipboard"):
@@ -863,6 +984,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         method: String,
         path: String,
         body: [String: Any]? = nil,
@@ -879,6 +1001,9 @@ public enum PeerFileTransferClient {
 
         let bodyData = try body.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
         var req = "\(method) \(path) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nConnection: close\r\n"
+        if !clientToken.isEmpty {
+            req += "X-NodeDeck-Client-Token: \(clientToken)\r\n"
+        }
         if body != nil {
             req += "Content-Type: application/json\r\nContent-Length: \(bodyData.count)\r\n"
         }
@@ -912,15 +1037,104 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         timeoutMs: Int32 = 900
     ) async -> PeerFileAgentPing? {
         guard !host.isEmpty, !authToken.isEmpty else { return nil }
         return await Task.detached(priority: .utility) {
             guard let data = try? jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "GET", path: "/peer/v1/ping", timeoutMs: timeoutMs
             ) else { return nil }
             return try? JSONDecoder().decode(PeerFileAgentPing.self, from: data)
+        }.value
+    }
+
+    /// Authenticates this client against a remote host using that host's local Access Password,
+    /// pairing ONLY this client's Sunshine certificate and returning a `client_token`.
+    public static func authorize(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        password: String,
+        clientId: String,
+        deviceName: String,
+        uniqueId: String,
+        certPem: String,
+        remember: Bool,
+        timeoutMs: Int32 = 5000
+    ) async -> PeerAuthorizeResponse {
+        guard !host.isEmpty, !authToken.isEmpty else {
+            return PeerAuthorizeResponse(ok: false, client_token: nil, sunshine_paired: nil, error: "未登录或主机地址无效", code: "INVALID_ARGS")
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let fd = connectTCP(host: host, port: port, timeoutMs: timeoutMs)
+            guard fd >= 0 else {
+                return PeerAuthorizeResponse(ok: false, client_token: nil, sunshine_paired: nil, error: "无法连接远端主机的访问验证服务 (\(host):\(port))", code: "UNREACHABLE")
+            }
+            defer { Darwin.close(fd) }
+            let payload: [String: Any] = [
+                "password": password,
+                "client_id": clientId,
+                "device_name": deviceName,
+                "unique_id": uniqueId,
+                "cert_pem": certPem,
+                "remember": remember
+            ]
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+                return PeerAuthorizeResponse(ok: false, client_token: nil, sunshine_paired: nil, error: "编码请求失败", code: "ENCODE_ERR")
+            }
+            let req = "POST /peer/v1/authorize HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+            guard writeAll(fd: fd, data: Data(req.utf8)), writeAll(fd: fd, data: bodyData),
+                  let (status, cl, initial) = readHTTPResponseHeaders(fd: fd) else {
+                return PeerAuthorizeResponse(ok: false, client_token: nil, sunshine_paired: nil, error: "验证请求通信失败", code: "IO_ERR")
+            }
+            var out = initial
+            var tmp = [UInt8](repeating: 0, count: 4096)
+            while true {
+                if let cl, UInt64(out.count) >= cl { break }
+                let n = Darwin.read(fd, &tmp, tmp.count)
+                if n <= 0 { break }
+                out.append(tmp, count: n)
+            }
+            if let decoded = try? JSONDecoder().decode(PeerAuthorizeResponse.self, from: out) {
+                return decoded
+            }
+            return PeerAuthorizeResponse(ok: status >= 200 && status < 300, client_token: nil, sunshine_paired: nil, error: "验证响应无效 (HTTP \(status))", code: "HTTP_\(status)")
+        }.value
+    }
+
+    @discardableResult
+    public static func rememberSession(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String,
+        timeoutMs: Int32 = 2500
+    ) async -> Bool {
+        guard !host.isEmpty, !authToken.isEmpty, !clientToken.isEmpty else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            (try? jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "POST", path: "/peer/v1/remember", body: [:], timeoutMs: timeoutMs
+            )) != nil
+        }.value
+    }
+
+    @discardableResult
+    public static func revokeSelf(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String,
+        timeoutMs: Int32 = 2500
+    ) async -> Bool {
+        guard !host.isEmpty, !authToken.isEmpty, !clientToken.isEmpty else { return false }
+        return await Task.detached(priority: .utility) {
+            (try? jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "POST", path: "/peer/v1/revoke_self", body: [:], timeoutMs: timeoutMs
+            )) != nil
         }.value
     }
 
@@ -934,11 +1148,12 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         path: String
     ) async throws -> (cwd: String, entries: [FileTransferEntry]) {
         try await Task.detached(priority: .userInitiated) {
             let data = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/list", body: ["path": path], timeoutMs: 3000
             )
             let parsed = try JSONDecoder().decode(PeerListResponse.self, from: data)
@@ -950,11 +1165,12 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         path: String
     ) async throws {
         try await Task.detached(priority: .userInitiated) {
             _ = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/mkdir", body: ["path": path], timeoutMs: 3000
             )
         }.value
@@ -964,11 +1180,12 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         path: String
     ) async throws {
         try await Task.detached(priority: .userInitiated) {
             _ = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/delete", body: ["path": path], timeoutMs: 5000
             )
         }.value
@@ -985,6 +1202,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         sinceHash: String? = nil,
         timeoutMs: Int32 = 1200
     ) async throws -> PeerClipboardResponse {
@@ -996,7 +1214,7 @@ public enum PeerFileTransferClient {
                 path = "/peer/v1/clipboard"
             }
             let data = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "GET", path: path, timeoutMs: timeoutMs
             )
             return try JSONDecoder().decode(PeerClipboardResponse.self, from: data)
@@ -1009,6 +1227,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         text: String,
         timeoutMs: Int32 = 1800
     ) async throws -> String {
@@ -1017,7 +1236,7 @@ public enum PeerFileTransferClient {
         }
         return try await Task.detached(priority: .userInitiated) {
             let data = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/clipboard",
                 body: ["text": text],
                 timeoutMs: timeoutMs
@@ -1044,6 +1263,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int,
         authToken: String,
+        clientToken: String = "",
         localFilePath: String,
         remoteDir: String,
         remoteName: String,
@@ -1062,7 +1282,7 @@ public enum PeerFileTransferClient {
         if conflict == .skip {
             let destPath = FileTransferService.joinPath(remoteDir, remoteName)
             if let statData = try? jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/stat", body: ["path": destPath], timeoutMs: 3000
             ),
                let st = try? JSONDecoder().decode(PeerStatResponse.self, from: statData),
@@ -1086,7 +1306,11 @@ public enum PeerFileTransferClient {
         }
 
         let target = "/peer/v1/upload?dir=\(urlQueryEncode(remoteDir))&name=\(urlQueryEncode(remoteName))&conflict=\(conflict.rawValue)"
-        let reqHeader = "POST \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(fileSize)\r\nConnection: close\r\n\r\n"
+        var reqHeader = "POST \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\n"
+        if !clientToken.isEmpty {
+            reqHeader += "X-NodeDeck-Client-Token: \(clientToken)\r\n"
+        }
+        reqHeader += "Content-Type: application/octet-stream\r\nContent-Length: \(fileSize)\r\nConnection: close\r\n\r\n"
         guard writeAll(fd: fd, data: Data(reqHeader.utf8)) else {
             throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("上传请求发送失败")
         }
@@ -1162,6 +1386,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         localPath: String,
         remoteDir: String,
         conflict: FileConflictPolicy = .overwrite,
@@ -1179,7 +1404,7 @@ public enum PeerFileTransferClient {
                 let attrs = try? FileManager.default.attributesOfItem(atPath: localPath)
                 let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
                 return try uploadSingleFile(
-                    host: host, port: port, authToken: authToken,
+                    host: host, port: port, authToken: authToken, clientToken: clientToken,
                     localFilePath: localPath, remoteDir: remoteDir, remoteName: itemName,
                     conflict: conflict, baseOffset: 0, aggregateTotal: size,
                     startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
@@ -1188,7 +1413,7 @@ public enum PeerFileTransferClient {
 
             // Recursive folder upload over Peer File Agent
             let remoteListData = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/list", body: ["path": remoteDir], timeoutMs: 3000
             )
             let remoteEntries = (try? JSONDecoder().decode(PeerListResponse.self, from: remoteListData))?.entries ?? []
@@ -1205,7 +1430,7 @@ public enum PeerFileTransferClient {
                 }
             }
             let rootRemoteDir = FileTransferService.joinPath(remoteDir, targetFolderName)
-            _ = try jsonRequest(host: host, port: port, authToken: authToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": rootRemoteDir], timeoutMs: 3000)
+            _ = try jsonRequest(host: host, port: port, authToken: authToken, clientToken: clientToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": rootRemoteDir], timeoutMs: 3000)
 
             let (subdirs, files) = collectLocalDirectoryTree(at: localPath)
             for sd in subdirs {
@@ -1214,7 +1439,7 @@ public enum PeerFileTransferClient {
                 for part in sd.split(separator: "/") {
                     cur = FileTransferService.joinPath(cur, String(part))
                 }
-                _ = try jsonRequest(host: host, port: port, authToken: authToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": cur], timeoutMs: 3000)
+                _ = try jsonRequest(host: host, port: port, authToken: authToken, clientToken: clientToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": cur], timeoutMs: 3000)
             }
 
             let totalBytes = files.reduce(UInt64(0)) { $0 + $1.size }
@@ -1228,7 +1453,7 @@ public enum PeerFileTransferClient {
                     }
                 }
                 _ = try uploadSingleFile(
-                    host: host, port: port, authToken: authToken,
+                    host: host, port: port, authToken: authToken, clientToken: clientToken,
                     localFilePath: f.local, remoteDir: destDir, remoteName: f.name,
                     conflict: .overwrite, baseOffset: offset, aggregateTotal: totalBytes,
                     startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
@@ -1243,6 +1468,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int,
         authToken: String,
+        clientToken: String = "",
         remotePath: String,
         localDir: String,
         localName: String,
@@ -1281,7 +1507,11 @@ public enum PeerFileTransferClient {
         }
 
         let target = "/peer/v1/download?path=\(urlQueryEncode(remotePath))"
-        let req = "GET \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\nConnection: close\r\n\r\n"
+        var req = "GET \(target) HTTP/1.1\r\nHost: \(host):\(port)\r\nX-NodeDeck-Mesh-Auth: \(authToken)\r\n"
+        if !clientToken.isEmpty {
+            req += "X-NodeDeck-Client-Token: \(clientToken)\r\n"
+        }
+        req += "Connection: close\r\n\r\n"
         guard writeAll(fd: fd, data: Data(req.utf8)) else {
             throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("下载请求发送失败")
         }
@@ -1368,6 +1598,7 @@ public enum PeerFileTransferClient {
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
         authToken: String,
+        clientToken: String = "",
         remotePath: String,
         localDir: String,
         conflict: FileConflictPolicy = .overwrite,
@@ -1377,7 +1608,7 @@ public enum PeerFileTransferClient {
         try await Task.detached(priority: .userInitiated) {
             let startedAt = Date()
             let statData = try jsonRequest(
-                host: host, port: port, authToken: authToken,
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
                 method: "POST", path: "/peer/v1/stat", body: ["path": remotePath], timeoutMs: 3000
             )
             let st = try JSONDecoder().decode(PeerStatResponse.self, from: statData)
@@ -1387,7 +1618,7 @@ public enum PeerFileTransferClient {
             let itemName = FileTransferService.baseName(of: remotePath)
             if !st.is_dir {
                 return try downloadSingleFile(
-                    host: host, port: port, authToken: authToken,
+                    host: host, port: port, authToken: authToken, clientToken: clientToken,
                     remotePath: remotePath, localDir: localDir, localName: itemName,
                     conflict: conflict, baseOffset: 0, aggregateTotal: st.size,
                     startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress
@@ -1417,7 +1648,7 @@ public enum PeerFileTransferClient {
                 queue.removeFirst()
                 if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
                 let listData = try jsonRequest(
-                    host: host, port: port, authToken: authToken,
+                    host: host, port: port, authToken: authToken, clientToken: clientToken,
                     method: "POST", path: "/peer/v1/list", body: ["path": cur.remote], timeoutMs: 3000
                 )
                 let entries = (try? JSONDecoder().decode(PeerListResponse.self, from: listData))?.entries ?? []
@@ -1436,7 +1667,7 @@ public enum PeerFileTransferClient {
             for f in files {
                 if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
                 let out = try downloadSingleFile(
-                    host: host, port: port, authToken: authToken,
+                    host: host, port: port, authToken: authToken, clientToken: clientToken,
                     remotePath: f.remote, localDir: f.localDir, localName: f.name,
                     conflict: .overwrite, baseOffset: offset, aggregateTotal: totalBytes,
                     startedAt: startedAt, cancelToken: cancelToken, onProgress: onProgress

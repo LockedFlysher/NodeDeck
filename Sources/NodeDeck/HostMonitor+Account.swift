@@ -273,35 +273,12 @@ extension HostMonitor {
         EmbeddedEasyTierManager.saveSession(session)
         _ = try? EmbeddedEasyTierManager.writeRuntimeToml(for: session)
 
-        // Publish Mac's public Moonlight client cert to control plane so Linux hosts auto-authorize it
-        if !token.isEmpty, let pub = EmbeddedEasyTierManager.readPublicMoonlightIdentity() {
-            try? await controlPlaneClient.registerClientCert(
-                serverUrl: session.serverUrl,
-                token: token,
-                deviceName: session.deviceName,
-                uniqueId: pub.uniqueId,
-                certPem: pub.certPem
-            )
-        }
-
-        // Publish Mac's local Ed25519 SSH public key & sync same-account SSH public keys into ~/.ssh/authorized_keys
-        if !token.isEmpty, let pubKey = EmbeddedEasyTierManager.ensureLocalSshPublicKey() {
-            try? await controlPlaneClient.registerSshPublicKey(
-                serverUrl: session.serverUrl,
-                token: token,
-                deviceName: session.deviceName,
-                publicKey: pubKey
-            )
-        }
-        if !response.sshPublicKeys.isEmpty {
-            _ = EmbeddedEasyTierManager.syncAccountSshPublicKeys(response.sshPublicKeys)
-        }
-
-        // Auto-authorize same-account clients' Moonlight public certs into local macOS NodeDeckHost
-        // (syncAccountClientCertificates already handles safe reload when certs change, and defers reload if streaming).
-        if !response.clientCerts.isEmpty {
-            _ = SunshineHostManager.shared.syncAccountClientCertificates(response.clientCerts)
-        }
+        // Zero-Trust LAN Security:
+        // Do NOT auto-inject same-account SSH keys into ~/.ssh/authorized_keys and do NOT auto-pair
+        // same-account Moonlight client certificates into local Sunshine host_state.json.
+        // Friends sharing the same account get full P2P LAN mesh (10.99.0.x) for co-op gaming,
+        // while Remote Desktop / File Transfer / Clipboard strictly require this host's local
+        // Access Password via POST /peer/v1/authorize (TCP 48025).
         SunshineHostManager.shared.flushPendingReloadIfIdle()
         // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture.
         if SunshineHostManager.shared.currentState() == .running && SunshineHostManager.shared.hasActiveStreamSession() {

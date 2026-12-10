@@ -86,6 +86,13 @@ public struct ControlPlaneClientCert: Codable, Equatable, Sendable {
     public let uniqueId: String
     public let certPem: String
 
+    public init(deviceId: String, deviceName: String, uniqueId: String, certPem: String) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.uniqueId = uniqueId
+        self.certPem = certPem
+    }
+
     enum CodingKeys: String, CodingKey {
         case deviceId = "device_id"
         case deviceName = "device_name"

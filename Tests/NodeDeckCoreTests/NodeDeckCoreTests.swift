@@ -874,11 +874,21 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("192.168.1.3"))
         XCTAssertFalse(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("8.8.8.8"))
 
-        // 2. Real loopback PeerFileTransferServer round-trip (auth reject, upload+progress, skip, rename, download, delete)
+        // 2. Real loopback PeerFileTransferServer round-trip (auth reject, password gate, upload+progress, skip, rename, download, delete)
         let testPort = 48125
-        PeerFileTransferServer.shared.stop()
-        PeerFileTransferServer.shared.configure(networkName: "nodedeck-demo", networkSecret: "s3cr3t-mesh-key", port: testPort)
-        defer { PeerFileTransferServer.shared.stop() }
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-peerfs-\(UUID().uuidString)")
+        let srcDir = tmpDir.appendingPathComponent("src")
+        let remoteDir = tmpDir.appendingPathComponent("remote")
+        let dlDir = tmpDir.appendingPathComponent("dl")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
+        server.configure(networkName: "nodedeck-demo", networkSecret: "s3cr3t-mesh-key", port: testPort)
+        defer { server.stop() }
         try await Task.sleep(nanoseconds: 150_000_000)
 
         let badPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: testPort, authToken: "wrong-token")
@@ -887,14 +897,23 @@ final class NodeDeckCoreTests: XCTestCase {
         let goodPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: testPort, authToken: tok)
         XCTAssertEqual(goodPing?.ok, true)
         XCTAssertEqual(goodPing?.platform, "macos")
+        XCTAssertEqual(goodPing?.auth_required, true)
+        XCTAssertEqual(goodPing?.authorized, false)
 
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-peerfs-\(UUID().uuidString)")
-        let srcDir = tmpDir.appendingPathComponent("src")
-        let remoteDir = tmpDir.appendingPathComponent("remote")
-        let dlDir = tmpDir.appendingPathComponent("dl")
-        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        // Authorize via local host access password first
+        let authResp = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: tok,
+            password: accessMgr.currentPassword,
+            clientId: "test-client",
+            deviceName: "TestMac",
+            uniqueId: "uid-1",
+            certPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+            remember: true
+        )
+        XCTAssertTrue(authResp.ok)
+        let clientTok = try XCTUnwrap(authResp.client_token)
 
         let payload = Data((0..<(256 * 1024)).map { UInt8(($0 * 17 + 5) & 0xFF) })
         let sampleFile = srcDir.appendingPathComponent("sample.bin")
@@ -909,6 +928,7 @@ final class NodeDeckCoreTests: XCTestCase {
             host: "127.0.0.1",
             port: testPort,
             authToken: tok,
+            clientToken: clientTok,
             localPath: sampleFile.path,
             remoteDir: remoteDir.path,
             conflict: .overwrite,
@@ -924,14 +944,14 @@ final class NodeDeckCoreTests: XCTestCase {
 
         // Conflict: skip
         let upSkip = try await PeerFileTransferClient.uploadItem(
-            host: "127.0.0.1", port: testPort, authToken: tok,
+            host: "127.0.0.1", port: testPort, authToken: tok, clientToken: clientTok,
             localPath: sampleFile.path, remoteDir: remoteDir.path, conflict: .skip
         )
         XCTAssertTrue(upSkip.skipped)
 
         // Conflict: rename -> sample (1).bin
         let upRename = try await PeerFileTransferClient.uploadItem(
-            host: "127.0.0.1", port: testPort, authToken: tok,
+            host: "127.0.0.1", port: testPort, authToken: tok, clientToken: clientTok,
             localPath: sampleFile.path, remoteDir: remoteDir.path, conflict: .rename
         )
         XCTAssertFalse(upRename.skipped)
@@ -939,7 +959,7 @@ final class NodeDeckCoreTests: XCTestCase {
 
         // Download & verify byte-for-byte equality
         let dl1 = try await PeerFileTransferClient.downloadItem(
-            host: "127.0.0.1", port: testPort, authToken: tok,
+            host: "127.0.0.1", port: testPort, authToken: tok, clientToken: clientTok,
             remotePath: upRename.finalPath, localDir: dlDir.path, conflict: .overwrite
         )
         let dlBytes = try Data(contentsOf: URL(fileURLWithPath: dl1.finalPath))
@@ -1077,7 +1097,12 @@ final class NodeDeckCoreTests: XCTestCase {
         }
         let mock = MockClipboard()
         let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "clip-net", networkSecret: "clip-sec")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-clip-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
         let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
         server.setClipboardHandlers(reader: { mock.get() }, writer: { mock.set($0) })
         server.configure(authToken: tok, port: 0)
         defer { server.stop() }
@@ -1085,20 +1110,40 @@ final class NodeDeckCoreTests: XCTestCase {
         let port = server.boundPort
         XCTAssertGreaterThan(port, 0)
 
+        // 0. Same-account peer WITHOUT host access password MUST be rejected (HTTP 403)
+        do {
+            _ = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok)
+            XCTFail("Expected HOST_AUTH_REQUIRED rejection without clientToken")
+        } catch {}
+
+        let auth = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1",
+            port: port,
+            authToken: tok,
+            password: accessMgr.currentPassword,
+            clientId: "clip-client",
+            deviceName: "ClipMac",
+            uniqueId: "clip-uid",
+            certPem: "",
+            remember: true
+        )
+        XCTAssertTrue(auth.ok)
+        let clientTok = try XCTUnwrap(auth.client_token)
+
         // 1. Empty initial clipboard
-        let emptySnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok)
+        let emptySnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok)
         XCTAssertTrue(emptySnap.ok)
         XCTAssertTrue(emptySnap.empty)
         XCTAssertFalse(emptySnap.changed)
         XCTAssertEqual(emptySnap.hash, "")
 
         // 2. Push UTF-8 Chinese + emoji + multiline text
-        let setHash = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, text: sample)
+        let setHash = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok, text: sample)
         XCTAssertEqual(setHash, expectedHash)
         XCTAssertEqual(mock.get(), sample)
 
         // 3. Pull without `since` returns full text + hash
-        let fullSnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok)
+        let fullSnap = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok)
         XCTAssertTrue(fullSnap.ok)
         XCTAssertFalse(fullSnap.empty)
         XCTAssertTrue(fullSnap.changed)
@@ -1107,7 +1152,7 @@ final class NodeDeckCoreTests: XCTestCase {
 
         // 4. Pull with matching `since` returns changed=false and omits text payload
         let unchangedSnap = try await PeerFileTransferClient.getClipboard(
-            host: "127.0.0.1", port: port, authToken: tok, sinceHash: expectedHash
+            host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok, sinceHash: expectedHash
         )
         XCTAssertTrue(unchangedSnap.ok)
         XCTAssertFalse(unchangedSnap.empty)
@@ -1117,16 +1162,117 @@ final class NodeDeckCoreTests: XCTestCase {
 
         // 5. Reject wrong auth token
         do {
-            _ = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: "bad-token")
+            _ = try await PeerFileTransferClient.getClipboard(host: "127.0.0.1", port: port, authToken: "bad-token", clientToken: clientTok)
             XCTFail("Expected unauthorized error")
         } catch {}
 
         // 6. Reject oversized (> 256 KB) clipboard text
         let oversized = String(repeating: "x", count: PeerFileAgentProtocol.maxClipboardBytes + 16)
         do {
-            _ = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, text: oversized)
+            _ = try await PeerFileTransferClient.setClipboard(host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok, text: oversized)
             XCTFail("Expected size limit error")
         } catch {}
+    }
+
+    func testHostAccessPasswordZeroAutoTrustLifecycle() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-hostauth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        final class CertTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var paired: [String] = []
+            var revoked: [String] = []
+            func addPaired(_ pem: String) { lock.lock(); paired.append(pem); lock.unlock() }
+            func addRevoked(_ pem: String) { lock.lock(); revoked.append(pem); lock.unlock() }
+        }
+        let tracker = CertTracker()
+        let accessURL = tmpDir.appendingPathComponent("host_access.json")
+        let accessMgr = HostAccessManager(fileURL: accessURL)
+        XCTAssertTrue(accessMgr.setPassword("MC-2026!", revokeExisting: true))
+
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "mc-friends", networkSecret: "lan-party")
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(
+            manager: accessMgr,
+            certAuthorizer: { _, _, pem in
+                tracker.addPaired(pem)
+                return true
+            },
+            certRevoker: { pem in
+                tracker.addRevoked(pem)
+            }
+        )
+        server.configure(authToken: tok, port: 0)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let port = server.boundPort
+
+        // 1. Same-account friend on LAN cannot read files or clipboard without password
+        let unauthPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: port, authToken: tok)
+        XCTAssertEqual(unauthPing?.auth_required, true)
+        XCTAssertEqual(unauthPing?.authorized, false)
+        do {
+            _ = try await PeerFileTransferClient.listDirectory(host: "127.0.0.1", port: port, authToken: tok, path: tmpDir.path)
+            XCTFail("Unauthorized same-account peer must not browse files")
+        } catch {}
+
+        // 2. Wrong password returns WRONG_PASSWORD; 5 fails trigger RATE_LIMITED on 6th attempt
+        for _ in 0..<5 {
+            let bad = await PeerFileTransferClient.authorize(
+                host: "127.0.0.1", port: port, authToken: tok, password: "wrong",
+                clientId: "friend-pc", deviceName: "FriendPC", uniqueId: "u1", certPem: "PEM1", remember: false
+            )
+            XCTAssertFalse(bad.ok)
+            XCTAssertEqual(bad.code, "WRONG_PASSWORD")
+        }
+        let limited = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1", port: port, authToken: tok, password: "MC-2026!",
+            clientId: "friend-pc", deviceName: "FriendPC", uniqueId: "u1", certPem: "PEM1", remember: false
+        )
+        XCTAssertFalse(limited.ok)
+        XCTAssertEqual(limited.code, "RATE_LIMITED")
+
+        // 3. Fresh manager: correct password with remember=false issues ephemeral token & pairs ONLY this cert
+        let accessMgr2 = HostAccessManager(fileURL: accessURL)
+        server.setHostAccessHandlers(
+            manager: accessMgr2,
+            certAuthorizer: { _, _, pem in tracker.addPaired(pem); return true },
+            certRevoker: { pem in tracker.addRevoked(pem) }
+        )
+        let oneTime = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1", port: port, authToken: tok, password: "MC-2026!",
+            clientId: "my-mac", deviceName: "MyMac", uniqueId: "u2", certPem: "CERT_ONE_TIME", remember: false
+        )
+        XCTAssertTrue(oneTime.ok)
+        XCTAssertEqual(oneTime.sunshine_paired, true)
+        let ephemTok = try XCTUnwrap(oneTime.client_token)
+        XCTAssertEqual(tracker.paired, ["CERT_ONE_TIME"])
+
+        // Ephemeral token works while connected, then revokeSelf removes token AND Sunshine cert!
+        let authPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: port, authToken: tok, clientToken: ephemTok)
+        XCTAssertEqual(authPing?.authorized, true)
+        let revoked = await PeerFileTransferClient.revokeSelf(host: "127.0.0.1", port: port, authToken: tok, clientToken: ephemTok)
+        XCTAssertTrue(revoked)
+        XCTAssertEqual(tracker.revoked, ["CERT_ONE_TIME"])
+        let afterRevokePing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: port, authToken: tok, clientToken: ephemTok)
+        XCTAssertEqual(afterRevokePing?.authorized, false)
+
+        // 4. Connect once -> click "记住密码" (rememberSession) -> survives reload -> password reset revokes it!
+        let second = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1", port: port, authToken: tok, password: "MC-2026!",
+            clientId: "my-mac", deviceName: "MyMac", uniqueId: "u2", certPem: "CERT_REMEMBERED", remember: false
+        )
+        let remTok = try XCTUnwrap(second.client_token)
+        let promoted = await PeerFileTransferClient.rememberSession(host: "127.0.0.1", port: port, authToken: tok, clientToken: remTok)
+        XCTAssertTrue(promoted)
+
+        // Reload from disk: remembered client remains authorized!
+        let reloaded = HostAccessManager(fileURL: accessURL)
+        XCTAssertTrue(reloaded.isAuthorized(clientToken: remTok))
+        // Password regeneration immediately revokes all remembered clients!
+        _ = reloaded.regeneratePassword(revokeExisting: true)
+        XCTAssertFalse(reloaded.isAuthorized(clientToken: remTok))
     }
 
     func testWindowsSSHMetricsProbeIsSelfContainedWithoutStdinReadToEnd() {
