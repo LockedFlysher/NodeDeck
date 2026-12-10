@@ -92,6 +92,14 @@ final class HostMonitor: ObservableObject {
     // One-click GitHub Release Auto-Updater state
     @Published var updateState: AppUpdateState = .idle
     @Published var isShowingUpdateSheet = false
+    @Published var hasAcceptedUserAgreement: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) == UserAgreementPolicy.currentVersion)
+    @Published var isShowingUserAgreementSheet: Bool = (UserDefaults.standard.string(forKey: UserAgreementPolicy.storageKey) != UserAgreementPolicy.currentVersion)
+
+    func acceptUserAgreement() {
+        UserDefaults.standard.set(UserAgreementPolicy.currentVersion, forKey: UserAgreementPolicy.storageKey)
+        hasAcceptedUserAgreement = true
+        isShowingUserAgreementSheet = false
+    }
     private var updateCheckLoopTask: Task<Void, Never>?
     private var updateInstallTask: Task<Void, Never>?
 

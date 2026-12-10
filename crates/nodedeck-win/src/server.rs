@@ -494,6 +494,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 if let Some(v) = body["language"].as_str() { s.language = v.into(); }
                 if let Some(v) = body["refresh_interval_secs"].as_u64() { s.refresh_interval_secs = v; }
                 if let Some(v) = body["mesh_routing_mode"].as_str() { s.mesh_routing_mode = v.into(); }
+                if let Some(v) = body["accepted_terms_version"].as_str() { s.accepted_terms_version = v.into(); }
                 if let Some(v) = body["theme"].as_str() {
                     if matches!(v, "system" | "light" | "dark") {
                         s.theme = v.into();

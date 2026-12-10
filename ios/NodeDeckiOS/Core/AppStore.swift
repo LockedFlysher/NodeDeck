@@ -33,6 +33,18 @@ final class AppStore: ObservableObject {
     @Published var isSyncingAccount = false
     @Published var accountStatusMessage: String?
     @Published var accountErrorMessage: String?
+    static let currentTermsVersion = "2026-12-v1"
+    private static let acceptedTermsKey = "nodedeck.ios.acceptedTermsVersion"
+
+    @Published var hasAcceptedUserAgreement: Bool = (UserDefaults.standard.string(forKey: "nodedeck.ios.acceptedTermsVersion") == "2026-12-v1")
+    @Published var isShowingUserAgreement: Bool = (UserDefaults.standard.string(forKey: "nodedeck.ios.acceptedTermsVersion") != "2026-12-v1")
+
+    func acceptUserAgreement() {
+        UserDefaults.standard.set(Self.currentTermsVersion, forKey: Self.acceptedTermsKey)
+        hasAcceptedUserAgreement = true
+        isShowingUserAgreement = false
+    }
+
     @Published var activeStream: ActiveStreamTarget?
     @Published var pendingHostAccessRequest: HostAccessPromptRequest?
     @Published var isPreparingStream = false

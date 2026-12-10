@@ -210,6 +210,8 @@ pub struct AppSettings {
     pub silent_start: bool,
     #[serde(default)]
     pub auto_start_host: bool,
+    #[serde(default)]
+    pub accepted_terms_version: String,
 }
 
 fn default_lang() -> String { "zh".into() }
@@ -227,6 +229,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             silent_start: false,
             auto_start_host: false,
+            accepted_terms_version: String::new(),
         }
     }
 }
@@ -3367,5 +3370,31 @@ mod tests {
         let (r1, confirm1) = apply_probe_hysteresis(None, mk_snap(false, false, false, false, 100), &mut c);
         assert!(!r1.online);
         assert!(!confirm1);
+    }
+
+    #[test]
+    fn app_settings_terms_version_defaults_empty_and_roundtrips() {
+        // Legacy settings.json without accepted_terms_version must deserialize cleanly as ""
+        let legacy: AppSettings = serde_json::from_str(r#"{"launch_at_login":true}"#).expect("legacy json");
+        assert!(legacy.accepted_terms_version.is_empty());
+
+        let mut updated = AppSettings::default();
+        assert!(updated.accepted_terms_version.is_empty());
+        updated.accepted_terms_version = "2026-12-v1".to_string();
+        let raw = serde_json::to_string(&updated).expect("serialize");
+        let parsed: AppSettings = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed.accepted_terms_version, "2026-12-v1");
+    }
+
+    #[test]
+    fn embedded_ui_includes_first_launch_terms_and_oss_credits() {
+        let html = include_str!("ui/index.html");
+        assert!(html.contains("openUserAgreementModal"), "must include user agreement modal");
+        assert!(html.contains("2026-12-v1"), "must include current terms version");
+        assert!(html.contains("Sunshine"), "must credit Sunshine");
+        assert!(html.contains("Moonlight"), "must credit Moonlight");
+        assert!(html.contains("EasyTier"), "must credit EasyTier");
+        assert!(html.contains("GPL-3.0"), "must include GPL-3.0 license attribution");
+        assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
     }
 }

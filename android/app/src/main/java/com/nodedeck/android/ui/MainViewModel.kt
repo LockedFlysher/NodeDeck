@@ -63,6 +63,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val consecutiveFileAgentMisses = mutableMapOf<String, Int>()
     private val pendingConfirmReprobes = mutableSetOf<String>()
 
+    companion object {
+        const val CURRENT_TERMS_VERSION = "2026-12-v1"
+    }
+
+    private val _hasAcceptedUserAgreement = MutableStateFlow(store.getAcceptedTermsVersion() == CURRENT_TERMS_VERSION)
+    val hasAcceptedUserAgreement: StateFlow<Boolean> = _hasAcceptedUserAgreement.asStateFlow()
+
+    private val _showUserAgreement = MutableStateFlow(store.getAcceptedTermsVersion() != CURRENT_TERMS_VERSION)
+    val showUserAgreement: StateFlow<Boolean> = _showUserAgreement.asStateFlow()
+
+    fun acceptUserAgreement() {
+        store.setAcceptedTermsVersion(CURRENT_TERMS_VERSION)
+        _hasAcceptedUserAgreement.value = true
+        _showUserAgreement.value = false
+    }
+
+    fun openUserAgreement() {
+        _showUserAgreement.value = true
+    }
+
+    fun closeUserAgreement() {
+        if (_hasAcceptedUserAgreement.value) {
+            _showUserAgreement.value = false
+        }
+    }
+
     private val _pendingHostAccess = MutableStateFlow<HostAccessPromptState?>(null)
     val pendingHostAccess: StateFlow<HostAccessPromptState?> = _pendingHostAccess.asStateFlow()
 

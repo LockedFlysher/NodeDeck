@@ -15,11 +15,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -117,6 +123,8 @@ class MainActivity : ComponentActivity() {
                 val resolution by viewModel.streamResolution.collectAsState()
                 val refreshRate by viewModel.streamRefreshRate.collectAsState()
                 val pendingHostAccess by viewModel.pendingHostAccess.collectAsState()
+                val hasAcceptedAgreement by viewModel.hasAcceptedUserAgreement.collectAsState()
+                val showUserAgreement by viewModel.showUserAgreement.collectAsState()
                 val lang by AppLocalization.language.collectAsState()
                 val uiScope = rememberCoroutineScope()
 
@@ -250,6 +258,116 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                if (showUserAgreement) {
+                    val required = !hasAcceptedAgreement
+                    AlertDialog(
+                        onDismissRequest = { if (!required) viewModel.closeUserAgreement() },
+                        properties = DialogProperties(
+                            dismissOnBackPress = !required,
+                            dismissOnClickOutside = !required
+                        ),
+                        title = {
+                            Text(
+                                AppLocalization.t(
+                                    "用户须知、用户协议与开源致谢",
+                                    "User Notice, Terms & Open-Source Credits",
+                                    lang
+                                ),
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = 420.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    AppLocalization.t("一、开源软件借用与合规致谢", "1. Open-Source Acknowledgments", lang),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    AppLocalization.t(
+                                        "NodeDeck 怀着诚挚的敬意借用并集成了以下优秀开源项目（完整源码与许可声明见仓库 LICENSE 与 THIRD_PARTY_LICENSES.md）：\n" +
+                                            "• Sunshine（日 · 远程桌面被控端，GPL-3.0）：LizardByte/Sunshine\n" +
+                                            "• Moonlight / moonlight-common-c（月 · 串流客户端协议，GPL-3.0）：moonlight-stream\n" +
+                                            "• EasyTier（去中心化 P2P 虚拟局域网组网，LGPL-3.0）：EasyTier/EasyTier\n" +
+                                            "• FFmpeg / SDL2 / libopus / OpenSSL：硬件解码、音频编解码与 TLS 安全通信。",
+                                        "NodeDeck respectfully builds upon and integrates:\n" +
+                                            "• Sunshine (GPL-3.0) — headless remote host engine (LizardByte/Sunshine)\n" +
+                                            "• Moonlight / moonlight-common-c (GPL-3.0) — low-latency streaming client\n" +
+                                            "• EasyTier (LGPL-3.0) — pure-Rust P2P virtual LAN mesh networking\n" +
+                                            "• FFmpeg / SDL2 / libopus / OpenSSL — media & TLS libraries.",
+                                        lang
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                HorizontalDivider()
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    AppLocalization.t("二、安全与隐私须知（同账号联机零越权）", "2. Security & Privacy Notice", lang),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    AppLocalization.t(
+                                        "• 仅限合法授权设备：仅可在本人拥有或已获明确许可的设备上使用远程桌面、文件、剪贴板与 SSH，严禁未授权远程访问。\n" +
+                                            "• 同账号联机安全隔离：与好友共用账号联机 MC / 僵尸毁灭工程等局域网游戏时仅共享局域网通道；每台被控主机均有仅存本地的独立访问密码（永不上传服务器），首次输密连通后可选记住密码，也可随时重置密码或一键撤销授权。\n" +
+                                            "• 本地隐私归属：密码、令牌与 SSH 密钥仅存于本机，不收集画面、文件或剪贴板数据。",
+                                        "• Authorized Devices Only: Use remote control, files, clipboard, and SSH strictly on devices you own or are explicitly authorized to access.\n" +
+                                            "• LAN Co-op Isolation: Same-account peers for LAN gaming cannot remote-control your PC without your host's strictly local Access Password.\n" +
+                                            "• Local-First Privacy: Passwords, tokens, and SSH keys remain strictly on your device.",
+                                        lang
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                HorizontalDivider()
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    AppLocalization.t("三、用户协议与免责条款", "3. Terms & Disclaimer", lang),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    AppLocalization.t(
+                                        "本软件按「现状（AS IS）」免费提供，不对网络波动、驱动/系统差异或误操作造成的损失承担责任。点击同意即表示你已阅读并接受上述用户须知、用户协议及对应开源许可证条款。",
+                                        "Provided 'AS IS' without warranty. Clicking Agree confirms acceptance of these terms and upstream open-source licenses.",
+                                        lang
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                if (required) viewModel.acceptUserAgreement() else viewModel.closeUserAgreement()
+                            }) {
+                                Text(
+                                    if (required) AppLocalization.t("我已阅读并同意", "I Agree & Continue", lang)
+                                    else AppLocalization.t("关闭", "Close", lang),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        },
+                        dismissButton = if (required) {
+                            {
+                                TextButton(onClick = { finishAffinity() }) {
+                                    Text(
+                                        AppLocalization.t("不同意并退出", "Decline & Exit", lang),
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        } else null
+                    )
                 }
 
                 pendingHostAccess?.let { req ->

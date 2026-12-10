@@ -55,6 +55,10 @@ struct ContentView: View {
             UpdateSheet()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $store.isShowingUserAgreementSheet) {
+            UserAgreementSheet(requireAcceptance: !store.hasAcceptedUserAgreement)
+                .environmentObject(store)
+        }
         .sheet(item: $store.pendingHostAccessRequest) { req in
             HostAccessPromptSheet(request: req)
                 .environmentObject(store)

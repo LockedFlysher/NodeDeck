@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FolderOpen
@@ -281,6 +282,14 @@ fun HostListScreen(
                                 )
                             }
                         }
+                    }
+                    IconButton(onClick = { viewModel.openUserAgreement() }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Default.Description,
+                            contentDescription = "Terms & Open-Source Credits",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     IconButton(onClick = onOpenGuide, modifier = Modifier.size(34.dp)) {
                         Icon(

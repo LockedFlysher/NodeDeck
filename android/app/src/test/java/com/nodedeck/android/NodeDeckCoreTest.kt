@@ -240,4 +240,9 @@ class NodeDeckCoreTest {
         assertEquals(hash, PeerFileClient.clipboardHash(sample))
         assertEquals(256 * 1024, PeerFileClient.MAX_CLIPBOARD_BYTES)
     }
+
+    @Test
+    fun testUserAgreementPolicyVersionParity() {
+        assertEquals("2026-12-v1", com.nodedeck.android.ui.MainViewModel.CURRENT_TERMS_VERSION)
+    }
 }

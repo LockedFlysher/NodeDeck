@@ -2515,12 +2515,82 @@ document.addEventListener('keydown', e => {
 });
 
 // ---- Modals ----
-function openModal(html) {
+const TERMS_VERSION = '2026-12-v1';
+let _modalLocked = false;
+function openModal(html, locked = false) {
+  _modalLocked = !!locked;
   document.getElementById('modalBox').innerHTML = html;
   document.getElementById('modalBackdrop').classList.add('open');
 }
-function closeModal() { document.getElementById('modalBackdrop').classList.remove('open'); }
-document.getElementById('modalBackdrop').onclick = e => { if (e.target.id === 'modalBackdrop') closeModal(); };
+function closeModal(force = false) {
+  if (_modalLocked && !force) return;
+  _modalLocked = false;
+  document.getElementById('modalBackdrop').classList.remove('open');
+}
+document.getElementById('modalBackdrop').onclick = e => { if (e.target.id === 'modalBackdrop') closeModal(false); };
+
+function openUserAgreementModal(requireAcceptance = false) {
+  const isZh = lang() === 'zh';
+  openModal(`
+    <div class="modal-hdr">
+      <span>${isZh ? 'NodeDeck 用户须知、用户协议与开源致谢' : 'NodeDeck User Notice, Terms & Open-Source Credits'}</span>
+      ${requireAcceptance ? '' : '<button onclick="closeModal(true)">×</button>'}
+    </div>
+    <div style="max-height:420px;overflow:auto;padding-right:4px;font-size:12.5px;line-height:1.6;">
+      <div class="card card-pad" style="margin-bottom:10px;border-color:rgba(16,185,129,0.35);">
+        <div style="font-weight:700;margin-bottom:6px;">💚 ${isZh ? '一、开源软件借用与合规致谢' : '1. Open-Source Acknowledgments & License Compliance'}</div>
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">
+          ${isZh
+            ? 'NodeDeck 怀着诚挚的敬意借用并集成了以下优秀开源项目（完整源码与许可声明详见 GitHub 仓库 LICENSE 与 THIRD_PARTY_LICENSES.md）：'
+            : 'NodeDeck respectfully builds upon and integrates the following open-source projects (see LICENSE and THIRD_PARTY_LICENSES.md):'}
+        </div>
+        <div style="display:grid;gap:6px;font-size:12px;">
+          <div><strong>• Sunshine（日 · 远程桌面被控端引擎）</strong> <span class="capsule compact online">GPL-3.0</span><br/><span class="muted">${isZh ? '内置无头被控端 nodedeck-host 基于开源 LizardByte/Sunshine 编译与适配。' : 'Embedded headless remote desktop host engine built from LizardByte/Sunshine.'}</span></div>
+          <div><strong>• Moonlight / moonlight-common-c（月 · 串流客户端协议）</strong> <span class="capsule compact online">GPL-3.0</span><br/><span class="muted">${isZh ? '五端低延迟硬件加速串流客户端借用并集成开源 moonlight-stream 协议库。' : 'Low-latency streaming client protocol powered by moonlight-stream/moonlight-common-c.'}</span></div>
+          <div><strong>• EasyTier（去中心化 P2P 虚拟局域网组网）</strong> <span class="capsule compact online">LGPL-3.0</span><br/><span class="muted">${isZh ? '跨网 UDP 打洞与朋友开黑虚拟局域网组网能力由纯 Rust 开源项目 EasyTier 驱动。' : 'Pure-Rust P2P virtual LAN mesh networking powered by EasyTier.'}</span></div>
+          <div><strong>• FFmpeg / SDL2 / libopus / OpenSSL</strong> <span class="capsule compact">GPL/LGPL · zlib · BSD · Apache-2.0</span><br/><span class="muted">${isZh ? '用于硬件视频解码渲染、低延迟 Opus 音频编解码与 TLS 加密。' : 'Hardware video decoding/rendering, Opus audio, and TLS encryption.'}</span></div>
+        </div>
+      </div>
+
+      <div class="card card-pad" style="margin-bottom:10px;">
+        <div style="font-weight:700;margin-bottom:6px;">🔒 ${isZh ? '二、安全与隐私须知（同账号联机零越权）' : '2. Security & Privacy Notice (Zero Auto-Trust)'}</div>
+        <ul style="margin:0;padding-left:18px;color:var(--secondary);font-size:12px;display:grid;gap:5px;">
+          <li>${isZh ? '<strong>合法授权使用</strong>：仅限在本人拥有或已获设备所有者明确许可的设备上使用远程控制、文件传输、剪贴板同步与 SSH 功能，严禁任何未授权远程访问或违规用途。' : '<strong>Authorized Use Only</strong>: Use remote desktop, file transfer, clipboard sync, and SSH strictly on devices you own or are explicitly authorized to access.'}</li>
+          <li>${isZh ? '<strong>同账号联机安全隔离</strong>：与好友共用账号玩 MC / 僵尸毁灭工程等局域网游戏时，仅共享 P2P 虚拟局域网通道。每台主机均有仅存本地的独立访问密码（永不上传服务器），请妥善保管，可随时在「本机被控端设置」中重置密码或撤销全部已授权设备。' : '<strong>LAN Co-op Isolation</strong>: Sharing a mesh account for LAN games does NOT grant remote control. Each host enforces a strictly local Access Password (never uploaded).'}</li>
+          <li>${isZh ? '<strong>本地隐私归属</strong>：访问密码、已记住令牌与 SSH 私钥仅存于你本地设备，NodeDeck 不收集画面、文件或剪贴板数据。' : '<strong>Local-First Privacy</strong>: Access passwords, remembered tokens, and SSH keys remain strictly on your device.'}</li>
+        </ul>
+      </div>
+
+      <div class="card card-pad">
+        <div style="font-weight:700;margin-bottom:6px;">⚖️ ${isZh ? '三、用户协议与免责条款' : '3. Terms of Use & Disclaimer'}</div>
+        <div class="muted" style="font-size:12px;">
+          ${isZh
+            ? '本软件按「现状（AS IS）」免费提供，不对因网络波动、系统/驱动差异或误操作造成的损失承担责任。点击同意即表示你已阅读并接受本用户须知、用户协议及上述开源软件许可证条款。'
+            : 'Provided "AS IS" without warranty of any kind. Clicking Agree confirms you accept these terms and acknowledge all upstream open-source licenses.'}
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer" style="margin-top:12px;justify-content:space-between;">
+      <button class="btn" onclick="openUrl('https://github.com/LockedFlysher/NodeDeck/blob/main/THIRD_PARTY_LICENSES.md')">${isZh ? '查看开源许可' : 'View Licenses'}</button>
+      <div style="display:flex;gap:8px;">
+        ${requireAcceptance
+          ? `<button class="btn danger" onclick="quitAppNow()">${isZh ? '不同意并退出' : 'Decline & Quit'}</button>
+             <button class="btn prominent" onclick="acceptUserAgreementNow()">${isZh ? '我已阅读并同意' : 'I Agree & Continue'}</button>`
+          : `<button class="btn prominent" onclick="closeModal(true)">${t('close')}</button>`}
+      </div>
+    </div>
+  `, requireAcceptance);
+}
+
+async function acceptUserAgreementNow() {
+  try {
+    await api('/api/settings', { accepted_terms_version: TERMS_VERSION });
+    closeModal(true);
+    showBanner(lang() === 'zh' ? '✓ 已确认用户须知与开源合规声明，欢迎使用 NodeDeck' : '✓ Terms accepted. Welcome to NodeDeck!', 'ok');
+  } catch (e) {
+    showBanner(e.message, 'err');
+  }
+}
 
 function openAccountModal() {
   const m = S.mesh;
@@ -3068,11 +3138,18 @@ function openSettingsModal() {
       <div class="form-row">
         <div class="switch-row-meta">
           <div class="switch-row-title">${isZh ? '软件版本与自动更新' : 'Software Update'}</div>
-          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '2.3.9')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
+          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '2.3.14')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
         </div>
         <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
           ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}
         </button>
+      </div>
+      <div class="form-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+        <div class="switch-row-meta">
+          <div class="switch-row-title">${isZh ? '用户须知与开源致谢' : 'Terms & Open-Source Credits'}</div>
+          <div class="switch-row-sub">${isZh ? 'Sunshine (GPL-3.0) · Moonlight (GPL-3.0) · EasyTier (LGPL-3.0)' : 'Sunshine (GPL-3.0) · Moonlight (GPL-3.0) · EasyTier (LGPL-3.0)'}</div>
+        </div>
+        <button class="btn" onclick="openUserAgreementModal(false)">${isZh ? '查看协议' : 'View Terms'}</button>
       </div>
     </div>
 
@@ -3358,6 +3435,9 @@ async function boot() {
     renderSidebar();
     lastMainFingerprint = computeMainFingerprint();
     renderMain();
+    if ((S?.settings?.accepted_terms_version || '') !== TERMS_VERSION) {
+      openUserAgreementModal(true);
+    }
     setInterval(async () => {
       try {
         S = await api('/api/state');

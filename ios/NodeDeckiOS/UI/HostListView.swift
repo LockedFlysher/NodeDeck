@@ -207,6 +207,12 @@ struct HostListView: View {
                     } label: {
                         Label(L("About NodeDeck", "关于 NodeDeck"), systemImage: "info.circle")
                     }
+
+                    Button {
+                        store.isShowingUserAgreement = true
+                    } label: {
+                        Label(L("Terms & Open-Source Credits", "用户须知与开源致谢"), systemImage: "doc.text.magnifyingglass")
+                    }
                 } label: {
                     Image(systemName: "gearshape")
                 }

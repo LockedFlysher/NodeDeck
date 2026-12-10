@@ -117,6 +117,12 @@ class SecureStore(context: Context) {
         prefs.edit().putBoolean("mesh_always_on", enabled).apply()
     }
 
+    fun getAcceptedTermsVersion(): String = prefs.getString("accepted_terms_version", "") ?: ""
+
+    fun setAcceptedTermsVersion(version: String) {
+        prefs.edit().putString("accepted_terms_version", version).apply()
+    }
+
     // ---- Per-Host Local Access Password Client Tokens (Remembered + Ephemeral) ----
 
     private val rememberedTokensFile = File(rootDir, "remembered_host_tokens.json")

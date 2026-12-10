@@ -451,6 +451,9 @@ struct SidebarView: View {
                 Button(l10n.t("技术原理与安全说明…", "How It Works & Security…")) {
                     store.isShowingArchitectureGuide = true
                 }
+                Button(l10n.t("用户须知与开源致谢…", "Terms & Open-Source Credits…")) {
+                    store.isShowingUserAgreementSheet = true
+                }
                 Divider()
                 Button(l10n.t("重载 SSH 配置与挂载", "Reload SSH Config & Mounts")) {
                     store.reloadConfiguration()
