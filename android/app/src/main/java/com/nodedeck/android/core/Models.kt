@@ -272,16 +272,12 @@ enum class StreamRefreshRate(val fps: Int) {
 }
 
 object StreamQualityMath {
-    fun recommendedBitrateKbps(width: Int, height: Int, fps: Int): Int {
-        val w = width.coerceAtLeast(640)
-        val h = height.coerceAtLeast(360)
-        val f = fps.coerceAtLeast(30)
-        val pixelRatio = (w.toDouble() * h.toDouble()) / (1920.0 * 1080.0)
-        val fpsRatio = f.toDouble() / 60.0
-        val raw = 20_000.0 * pixelRatio.pow(0.72) * fpsRatio.pow(0.75)
-        val rounded = (raw / 2_000.0).roundToInt() * 2_000
-        return rounded.coerceIn(4_000, 120_000)
-    }
+    fun recommendedBitrateKbps(width: Int, height: Int, fps: Int): Int =
+        uniffi.nodedeck_ffi.ffiRecommendedStreamBitrateKbps(
+            width.coerceAtLeast(0).toUInt(),
+            height.coerceAtLeast(0).toUInt(),
+            fps.coerceAtLeast(0).toUInt()
+        ).toInt()
 }
 
 enum class HostFilter {

@@ -113,20 +113,15 @@ public enum PeerFileAgentProtocol {
     public static let maxClipboardBytes: Int = 256 * 1024
 
     /// Deterministic auth token shared across all same-account desktop devices on the EasyTier Mesh.
+    /// Delegated to shared Rust `nodedeck-core` via UniFFI.
     public static func deriveAuthToken(networkName: String, networkSecret: String) -> String {
-        let name = networkName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secret = networkSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !secret.isEmpty else { return "" }
-        let material = "nodedeck-peer-fs-v1:\(name):\(secret)"
-        let digest = SHA256.hash(data: Data(material.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        ffiDerivePeerAuthToken(networkName: networkName, networkSecret: networkSecret)
     }
 
     /// Canonical SHA-256 hex digest of UTF-8 clipboard text (empty string -> "").
+    /// Delegated to shared Rust `nodedeck-core` via UniFFI.
     public static func clipboardHash(_ text: String) -> String {
-        guard !text.isEmpty else { return "" }
-        let digest = SHA256.hash(data: Data(text.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        ffiClipboardContentHash(text: text)
     }
 
     public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -142,93 +137,31 @@ public enum PeerFileAgentProtocol {
 
     /// Tailscale PeerAPI boundary: TCP 48025 MUST ONLY accept connections over the encrypted
     /// private personal EasyTier mesh (`10.99.0.0/16`) or local loopback (`127.0.0.0/8`).
-    /// Plaintext LAN subnets (`192.168.x.x`, `172.16-31.x.x`), cross-user co-op/collab
-    /// tunnels (`10.100.x.x`), CGNAT, and public IPs are unconditionally rejected.
+    /// Delegated to shared Rust `nodedeck-core` via UniFFI.
     public static func isAllowedMeshOrLoopbackIPv4(_ ip: String) -> Bool {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
-        guard parts.count == 4 else { return false }
-        let a = parts[0], b = parts[1]
-        return a == 127 || (a == 10 && b == 99)
+        ffiIsAllowedMeshOrLoopbackIp(ipStr: ip)
     }
 
     /// Blocks remote file-agent read/write/delete operations against sensitive NodeDeck
     /// credentials/keys and SSH private keys / `authorized_keys`.
+    /// Expands `~` and symlinks locally, then delegates path policy to shared Rust `nodedeck-core`.
     public static func isProtectedSecurityPath(_ rawPath: String) -> Bool {
         let expanded = (rawPath as NSString).expandingTildeInPath
         let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
-        let norm = standardized.replacingOccurrences(of: "\\", with: "/").lowercased()
-        let trimmed = norm.hasSuffix("/") ? String(norm.dropLast()) : norm
-        let fileName = trimmed.split(separator: "/").last.map(String.init) ?? ""
-
-        if trimmed.hasSuffix("/.ssh") || trimmed.contains("/.ssh/") {
-            if trimmed.hasSuffix("/.ssh")
-                || fileName == "authorized_keys"
-                || fileName == "config"
-                || (fileName.hasPrefix("id_") && !fileName.hasSuffix(".pub"))
-                || fileName.hasSuffix(".pem")
-                || fileName.hasSuffix(".key") {
-                return true
-            }
-        }
-
-        let inNodeDeckStore = trimmed.contains("/.config/nodedeck")
-            || trimmed.contains("/appdata/roaming/nodedeck")
-            || trimmed.contains("/library/application support/nodedeck")
-        if inNodeDeckStore {
-            if trimmed.hasSuffix("/nodedeck") {
-                return true
-            }
-            let protectedFiles: Set<String> = [
-                "host_access.json",
-                "sunshine_api_auth.json",
-                "account.json",
-                "remembered_host_tokens.json",
-                "ui-token.txt",
-                "credentials.json",
-                "host.key",
-                "client.key",
-                "client.p12",
-                "host_state.json",
-                "easytier.toml",
-                "easytier-runtime.toml",
-                "room_easytier.toml",
-                "easytier-room.toml",
-                "guest_session.json",
-                "guest_room.json",
-            ]
-            if protectedFiles.contains(fileName) || fileName.hasSuffix(".key") || fileName.hasSuffix(".p12") {
-                return true
-            }
-        }
-        return false
+        return ffiIsProtectedSecurityPath(pathStr: standardized)
     }
 
-    /// Canonical cross-platform conflict rename helper (identical to Rust `peer_fs::make_non_colliding_name`).
+    /// Canonical cross-platform conflict rename helper (delegated to Rust `nodedeck-core` via UniFFI).
     public static func makeNonCollidingName(
         originalName: String,
         isDirectory: Bool,
         existingNames: Set<String>
     ) -> String {
-        let lowerExisting = Set(existingNames.map { $0.lowercased() })
-        if !lowerExisting.contains(originalName.lowercased()) {
-            return originalName
-        }
-        let stem: String
-        let ext: String
-        if !isDirectory, let dot = originalName.lastIndex(of: "."), dot > originalName.startIndex {
-            stem = String(originalName[..<dot])
-            ext = String(originalName[dot...])
-        } else {
-            stem = originalName
-            ext = ""
-        }
-        for n in 1...9999 {
-            let candidate = "\(stem) (\(n))\(ext)"
-            if !lowerExisting.contains(candidate.lowercased()) {
-                return candidate
-            }
-        }
-        return "\(stem) (\(UUID().uuidString.prefix(6)))\(ext)"
+        ffiMakeNonCollidingFilename(
+            originalName: originalName,
+            isDir: isDirectory,
+            existingNames: Array(existingNames)
+        )
     }
 }
 

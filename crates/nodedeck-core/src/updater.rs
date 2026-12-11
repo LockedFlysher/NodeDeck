@@ -392,7 +392,8 @@ impl UpdateManager {
             let mut s = self.snapshot.lock().unwrap();
             s.state = "verifying".to_string();
         }
-        let actual_sha = hex::encode(hasher.finalize());
+        let digest = hasher.finalize();
+        let actual_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         if !info.expected_sha256.is_empty()
             && !actual_sha.eq_ignore_ascii_case(&info.expected_sha256)
         {

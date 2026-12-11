@@ -533,103 +533,16 @@ public enum CoopRoomClient {
     /// Parses `nodedeck://collab?...`, `nodedeck://room?...`,
     /// `[nodedeck][用户名][邀请你来协作][C-XXXX] https://.../collab/C-XXXX`,
     /// `https://.../collab/C-XXXX`, or a raw code (`C-XXXX` / `K7M9P2`).
+    /// Delegated directly to Rust `nodedeck_core::peer_protocol::parse_invite_link` via UniFFI.
     public static func parseInviteLink(_ raw: String) -> ParsedNodeDeckInvite? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        // 1. Custom URL scheme: nodedeck://collab?... or nodedeck://room?...
-        if trimmed.lowercased().hasPrefix("nodedeck://"), let comps = URLComponents(string: trimmed) {
-            let host = (comps.host ?? "").lowercased()
-            let kind = (host == "collab") ? "collab" : "room"
-            var code = ""
-            var inviter = ""
-            var server = ""
-            for item in comps.queryItems ?? [] {
-                switch item.name {
-                case "code": code = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                case "inviter": inviter = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                case "server": server = (item.value ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                default: break
-                }
-            }
-            if !code.isEmpty {
-                return ParsedNodeDeckInvite(
-                    kind: kind,
-                    code: code,
-                    inviter: inviter,
-                    serverUrl: server.isEmpty ? defaultControlPlaneURL : server
-                )
-            }
-        }
-
-        // 2. Bracket share format: [nodedeck][用户名][邀请你来协作][CODE] optional_url
-        var bracketInviter = ""
-        var bracketCode = ""
-        var bracketKind = "room"
-        if let regex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]") {
-            let ns = trimmed as NSString
-            let matches = regex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
-            let parts = matches.map { ns.substring(with: $0.range(at: 1)) }
-            if parts.count >= 4, parts[0].caseInsensitiveCompare("nodedeck") == .orderedSame {
-                bracketInviter = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                let action = parts[2]
-                bracketCode = parts[3].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                if action.contains("协作") || action.lowercased().contains("collab") || bracketCode.hasPrefix("C-") {
-                    bracketKind = "collab"
-                }
-            }
-        }
-
-        // 3. Embedded HTTP/HTTPS URL: https://host/prefix/(collab|room)/CODE
-        var urlServer = ""
-        var urlCode = ""
-        var urlKind = ""
-        for tok in trimmed.components(separatedBy: .whitespacesAndNewlines) {
-            let clean = tok.trimmingCharacters(in: CharacterSet(charactersIn: "()[]<>\"'"))
-            guard clean.hasPrefix("http://") || clean.hasPrefix("https://") else { continue }
-            if let r = clean.range(of: "/collab/") {
-                urlServer = String(clean[..<r.lowerBound])
-                urlCode = String(clean[r.upperBound...]).components(separatedBy: CharacterSet(charactersIn: "?#/")).first?.uppercased() ?? ""
-                urlKind = "collab"
-                break
-            } else if let r = clean.range(of: "/room/") {
-                urlServer = String(clean[..<r.lowerBound])
-                urlCode = String(clean[r.upperBound...]).components(separatedBy: CharacterSet(charactersIn: "?#/")).first?.uppercased() ?? ""
-                urlKind = "room"
-                break
-            }
-        }
-
-        // 3b. Extract from natural-language labels ("协作口令：C-XXXX" / "房间码：K7M9P2")
-        var labeledCode = ""
-        if bracketCode.isEmpty && urlCode.isEmpty {
-            for marker in ["协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:"] {
-                if let r = trimmed.range(of: marker) {
-                    let after = trimmed[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let allowedChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
-                    var chars = ""
-                    for sc in after.unicodeScalars {
-                        if allowedChars.contains(sc) { chars.unicodeScalars.append(sc) } else { break }
-                    }
-                    if chars.count >= 4 && chars.count <= 24 {
-                        labeledCode = chars.uppercased()
-                        break
-                    }
-                }
-            }
-        }
-
-        let finalCode = !bracketCode.isEmpty ? bracketCode : (!urlCode.isEmpty ? urlCode : (!labeledCode.isEmpty ? labeledCode : trimmed.uppercased()))
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
-        guard finalCode.count >= 4, finalCode.count <= 24, finalCode.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+        guard let parsed = ffiParseNodedeckInviteLink(raw: raw, defaultServerUrl: defaultControlPlaneURL) else {
             return nil
         }
-        let finalKind = !urlKind.isEmpty ? urlKind : (!bracketCode.isEmpty ? bracketKind : (finalCode.hasPrefix("C-") ? "collab" : "room"))
         return ParsedNodeDeckInvite(
-            kind: finalKind,
-            code: finalCode,
-            inviter: bracketInviter,
-            serverUrl: urlServer.isEmpty ? defaultControlPlaneURL : urlServer
+            kind: parsed.kind,
+            code: parsed.code,
+            inviter: parsed.inviter,
+            serverUrl: parsed.serverUrl
         )
     }
 

@@ -1,5 +1,4 @@
-use crate::peer_fs::constant_time_eq;
-use rand::Rng;
+use crate::peer_protocol::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -80,20 +79,20 @@ impl HostAccessStore {
 
     pub fn generate_access_code() -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        let mut rng = rand::thread_rng();
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::getrandom(&mut bytes);
         let mut out = String::with_capacity(9);
-        for i in 0..8 {
+        for (i, &b) in bytes.iter().enumerate() {
             if i == 4 {
                 out.push('-');
             }
-            let idx = rng.gen_range(0..ALPHABET.len());
-            out.push(ALPHABET[idx] as char);
+            out.push(ALPHABET[(b & 31) as usize] as char);
         }
         out
     }
 
     fn generate_client_token() -> String {
-        nodedeck_core::platform::generate_secure_hex_token(32)
+        crate::platform::generate_secure_hex_token(32)
     }
 
     fn now_secs() -> f64 {
@@ -105,7 +104,7 @@ impl HostAccessStore {
 
     fn persist(path: &Path, payload: &DiskPayload) {
         if let Ok(json) = serde_json::to_string_pretty(payload) {
-            let _ = nodedeck_core::platform::secure_write_file(path, json.as_bytes());
+            let _ = crate::platform::secure_write_file(path, json.as_bytes());
         }
     }
 
@@ -476,7 +475,7 @@ impl RememberedHostAuthStore {
 
     fn persist(&self, map: &HashMap<String, String>) {
         if let Ok(json) = serde_json::to_string_pretty(map) {
-            let _ = nodedeck_core::platform::secure_write_file(&self.file_path, json.as_bytes());
+            let _ = crate::platform::secure_write_file(&self.file_path, json.as_bytes());
         }
     }
 }

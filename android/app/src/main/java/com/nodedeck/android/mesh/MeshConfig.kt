@@ -112,26 +112,8 @@ object MeshConfigCodec {
         return ips.sorted()
     }
 
-    fun expandSeedUris(raw: String): List<String> {
-        val tokens = raw.split(Regex("[\\s,]+")).map { it.trim() }.filter { it.isNotEmpty() }
-        if (tokens.size > 1) {
-            val udps = tokens.filter { it.startsWith("udp://") }
-            val others = tokens.filter { !it.startsWith("udp://") }
-            return (udps + others).distinct()
-        }
-        val ordered = mutableListOf<String>()
-        for (uri in tokens) {
-            when {
-                uri.startsWith("tcp://") -> {
-                    val udpUri = "udp://" + uri.removePrefix("tcp://")
-                    if (udpUri !in ordered) ordered.add(udpUri)
-                    if (uri !in ordered) ordered.add(uri)
-                }
-                else -> if (uri !in ordered) ordered.add(uri)
-            }
-        }
-        return ordered
-    }
+    fun expandSeedUris(raw: String): List<String> =
+        uniffi.nodedeck_ffi.ffiExpandSeedUris(raw)
 
     fun buildRuntimeToml(config: MeshConfig, @Suppress("UNUSED_PARAMETER") lanIps: List<String>): String {
         val port = config.port.coerceIn(1024, 65535)

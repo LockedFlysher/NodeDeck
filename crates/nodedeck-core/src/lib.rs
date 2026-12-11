@@ -5,12 +5,16 @@
 //! system OpenSSL/Python/GTK ABI dependencies.
 
 pub mod control_plane;
+pub mod host_access;
 pub mod mesh;
 pub mod models;
+pub mod peer_protocol;
 pub mod platform;
+pub mod room_voice;
 pub mod ssh;
 pub mod stream_math;
 pub mod sunshine;
+pub mod updater;
 pub mod wol;
 
 pub use control_plane::{ControlPlaneClient, ControlPlaneError};

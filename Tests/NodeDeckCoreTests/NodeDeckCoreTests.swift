@@ -1323,4 +1323,55 @@ final class NodeDeckCoreTests: XCTestCase {
 
         XCTAssertNil(CoopRoomClient.parseInviteLink("   "))
     }
+
+    func testUniFFIRustCoreBridgeParity() throws {
+        // Live Swift -> UniFFI -> Rust nodedeck-core bridge verification
+        XCTAssertFalse(nodedeckCoreVersion().isEmpty)
+
+        // EasyTier TOML generation + Zero-Trust room ACL directly from Rust core
+        let roomToml = ffiBuildRoomEasytierToml(
+            deviceName: "mac-client",
+            roomType: "game",
+            roomVirtualCidr: "10.100.1.2/24",
+            roomListenPort: 11020,
+            roomNetworkName: "nd-room-test",
+            roomNetworkSecret: "supersecretroomkey",
+            seedUri: "tcp://example.com:11010",
+            devName: "",
+            isHost: true,
+            openPorts: [FfiRoomPortRule(port: 25565, protocol: "tcp", label: "Minecraft")],
+            routingMode: "auto"
+        )
+        XCTAssertTrue(roomToml.contains("default_action = 2"))
+        XCTAssertTrue(roomToml.contains("ports = [\"25565\"]"))
+        XCTAssertTrue(roomToml.contains("udp://example.com:11010"))
+
+        // Voice packet wire format round-trip across Swift -> Rust -> Swift
+        let pcm = Data([0x10, 0x20, 0x30, 0x40])
+        let encoded = ffiEncodeRoomVoicePacket(
+            seq: 42,
+            speaking: true,
+            level: 77,
+            senderName: "Alice",
+            pcmUlaw: pcm
+        )
+        let decoded = try XCTUnwrap(ffiDecodeRoomVoicePacket(bytes: encoded))
+        XCTAssertTrue(decoded.speaking)
+        XCTAssertEqual(decoded.level, 77)
+        XCTAssertEqual(decoded.senderName, "Alice")
+        XCTAssertEqual(Data(base64Encoded: decoded.payloadB64), pcm)
+
+        // Room subnet check & collab PIN parity
+        XCTAssertTrue(ffiIsRoomMeshIp(ipStr: "10.100.1.5"))
+        XCTAssertFalse(ffiIsRoomMeshIp(ipStr: "10.99.0.1"))
+        let pin = SunshineClient.deriveCollabPin(roomId: "r-1", networkSecret: "sec-1", peerVirtualIp: "10.100.1.2/24")
+        XCTAssertEqual(pin.count, 4)
+        XCTAssertEqual(pin, SunshineClient.deriveCollabPin(roomId: "r-1", networkSecret: "sec-1", peerVirtualIp: "10.100.1.2"))
+
+        // Semver & SHA-256 sums via Rust core
+        XCTAssertTrue(AppUpdaterCore.isNewerVersion("v3.3.0", than: "3.2.5"))
+        XCTAssertFalse(AppUpdaterCore.isNewerVersion("3.3.0", than: "3.3.0"))
+        let sums = AppUpdaterCore.parseSHA256Sums("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  NodeDeck.zip\n")
+        XCTAssertEqual(sums["NodeDeck.zip"], String(repeating: "a", count: 64))
+    }
 }

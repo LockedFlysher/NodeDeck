@@ -495,18 +495,9 @@ public final class SunshineClient: @unchecked Sendable {
 
     /// Derives the exact 4-digit ephemeral Sunshine pairing PIN shared solely between the Host
     /// and Collaborator from the room's 192-bit secret, room ID, and collaborator virtual IP.
-    /// Byte-for-byte identical to Rust `nodedeck_core::derive_collab_pin`.
+    /// Delegated directly to Rust `nodedeck_core::derive_collab_pin` via UniFFI.
     public static func deriveCollabPin(roomId: String, networkSecret: String, peerVirtualIp: String) -> String {
-        let cleanIp = peerVirtualIp
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "/")
-            .first
-            .map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let seed = "nd-collab-pin:\(roomId.trimmingCharacters(in: .whitespacesAndNewlines)):\(networkSecret.trimmingCharacters(in: .whitespacesAndNewlines)):\(cleanIp)"
-        let digest = Array(SHA256.hash(data: Data(seed.utf8)))
-        let val = (UInt32(digest[0]) << 24) | (UInt32(digest[1]) << 16) | (UInt32(digest[2]) << 8) | UInt32(digest[3])
-        return String(format: "%04u", val % 10_000)
+        ffiDeriveCollabPin(roomId: roomId, networkSecret: networkSecret, peerVirtualIp: peerVirtualIp)
     }
 
     /// Standard Moonlight 5-step cryptographic PIN pairing (works with Sunshine's live `POST /api/pin`

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Shared cross-platform domain logic core for NodeDeck (Control Plane, EasyTier Mesh, Sunshine/Moonlight protocol, SSH orchestration, Stream telemetry)"
 
 [dependencies]
+anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -14,3 +15,4 @@ reqwest.workspace = true
 dirs.workspace = true
 sha2 = "0.10"
 getrandom = "0.2"
+base64 = "0.22"

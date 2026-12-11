@@ -13,6 +13,12 @@ cd "$ROOT"
 mkdir -p "$ROOT/.build" "$ROOT/dist"
 touch "$ROOT/.build/.metadata_never_index" "$ROOT/dist/.metadata_never_index"
 
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+if [[ -f "$ROOT/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    echo "==> Building UniFFI Rust Core static library (nodedeck-ffi)..."
+    (cd "$ROOT" && cargo build --release -p nodedeck-ffi)
+fi
+
 if [[ "$UNIVERSAL" == "1" ]]; then
     ARM_TRIPLE="arm64-apple-macosx14.0"
     INTEL_TRIPLE="x86_64-apple-macosx14.0"

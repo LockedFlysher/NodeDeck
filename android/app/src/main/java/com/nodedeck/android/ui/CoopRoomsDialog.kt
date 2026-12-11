@@ -133,71 +133,9 @@ data class CollabInspectInfo(
 )
 
 internal fun parseNodeDeckInvite(raw: String): ParsedInviteLink? {
-    val s = raw.trim()
-    if (s.isEmpty()) return null
-    if (s.startsWith("nodedeck://", ignoreCase = true)) {
-        val uri = runCatching { Uri.parse(s) }.getOrNull()
-        val host = uri?.host?.lowercase().orEmpty()
-        val kind = if (host == "collab") "collab" else "room"
-        val code = uri?.getQueryParameter("code")?.trim()?.uppercase().orEmpty()
-        val inviter = uri?.getQueryParameter("inviter")?.trim().orEmpty()
-        val server = uri?.getQueryParameter("server")?.trim()?.trimEnd('/').orEmpty()
-        if (code.isNotEmpty()) {
-            return ParsedInviteLink(kind, code, inviter, server.ifBlank { DEFAULT_CONTROL_PLANE_URL })
-        }
-    }
-    var inviter = ""
-    var code = ""
-    var kind = "room"
-    var server = DEFAULT_CONTROL_PLANE_URL
-    val brackets = Regex("\\[([^\\]]+)\\]").findAll(s).map { it.groupValues[1] }.toList()
-    if (brackets.size >= 4 && brackets[0].equals("nodedeck", ignoreCase = true)) {
-        inviter = brackets[1].trim()
-        code = brackets[3].trim().uppercase()
-        if (brackets[2].contains("协作") || brackets[2].contains("collab", ignoreCase = true) || code.startsWith("C-")) {
-            kind = "collab"
-        }
-    }
-    for (tok in s.split(Regex("\\s+"))) {
-        val clean = tok.trim('(', ')', '[', ']', '<', '>', '"', '\'')
-        val collabIdx = clean.indexOf("/collab/")
-        val roomIdx = clean.indexOf("/room/")
-        if (collabIdx > 0) {
-            server = clean.substring(0, collabIdx).trimEnd('/')
-            if (code.isEmpty()) {
-                code = clean.substring(collabIdx + 8).split('?', '#', '/').first().uppercase()
-            }
-            kind = "collab"
-            break
-        } else if (roomIdx > 0) {
-            server = clean.substring(0, roomIdx).trimEnd('/')
-            if (code.isEmpty()) {
-                code = clean.substring(roomIdx + 6).split('?', '#', '/').first().uppercase()
-            }
-            kind = "room"
-            break
-        }
-    }
-    if (code.isEmpty()) {
-        for (marker in listOf("协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:")) {
-            val idx = s.indexOf(marker)
-            if (idx >= 0) {
-                val after = s.substring(idx + marker.length).trim()
-                val cand = after.takeWhile { it.isLetterOrDigit() || it == '-' }.uppercase()
-                if (cand.length in 4..24) {
-                    code = cand
-                    if (code.startsWith("C-")) kind = "collab"
-                    break
-                }
-            }
-        }
-    }
-    if (code.isEmpty()) {
-        code = s.uppercase()
-        if (code.startsWith("C-")) kind = "collab"
-    }
-    if (code.length < 4 || code.length > 24 || !code.all { it.isLetterOrDigit() || it == '-' }) return null
-    return ParsedInviteLink(kind, code, inviter, server)
+    val parsed = uniffi.nodedeck_ffi.ffiParseNodedeckInviteLink(raw, DEFAULT_CONTROL_PLANE_URL)
+        ?: return null
+    return ParsedInviteLink(parsed.kind, parsed.code, parsed.inviter, parsed.serverUrl)
 }
 
 private object CoopRoomApi {

@@ -129,8 +129,6 @@ bundle_so "libva.so.2" "$STAGE/opt/nodedeck/lib"
 bundle_so "libva-drm.so.2" "$STAGE/opt/nodedeck/lib"
 
 install -m 0755 "$ROOT/linux/nodedeck_linux_shell.py" "$STAGE/opt/nodedeck/nodedeck_linux_shell.py"
-install -m 0755 "$ROOT/linux/nodedeck_linux.py" "$STAGE/opt/nodedeck/nodedeck_linux.py"
-install -m 0755 "$ROOT/linux/nodedeck_mesh_agent.py" "$STAGE/opt/nodedeck/nodedeck_mesh_agent.py"
 
 # Build & bundle unified Rust desktop engine (1:1 macOS/Windows UI + async telemetry/SFTP/forwards)
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -162,11 +160,11 @@ if [[ -f "$ROOT/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
   cp "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" "$OUT_DIR/nodedeck-mesh-daemon-linux-${ARCH}"
 fi
 
-if [[ -x "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" ]]; then
-  MESH_EXEC="/opt/nodedeck/nodedeck-mesh-daemon"
-else
-  MESH_EXEC="/usr/bin/python3 /opt/nodedeck/nodedeck_mesh_agent.py"
+if [[ ! -x "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" ]]; then
+  echo "ERROR: nodedeck-mesh-daemon binary missing; cannot package mesh service" >&2
+  exit 1
 fi
+MESH_EXEC="/opt/nodedeck/nodedeck-mesh-daemon"
 
 cat > "$STAGE/usr/lib/systemd/user/nodedeck-mesh.service" <<EOF
 [Unit]

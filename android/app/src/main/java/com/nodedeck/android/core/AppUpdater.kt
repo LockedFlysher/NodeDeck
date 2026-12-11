@@ -87,34 +87,11 @@ object AppUpdater {
         return core.split('.').filter { it.isNotEmpty() }.map { it.toLongOrNull() ?: 0L }
     }
 
-    fun isNewerVersion(candidate: String, current: String): Boolean {
-        val a = parseVersionComponents(candidate)
-        val b = parseVersionComponents(current)
-        if (a.isEmpty() || b.isEmpty()) return false
-        val n = maxOf(a.size, b.size)
-        for (i in 0 until n) {
-            val av = a.getOrElse(i) { 0L }
-            val bv = b.getOrElse(i) { 0L }
-            if (av != bv) return av > bv
-        }
-        return false
-    }
+    fun isNewerVersion(candidate: String, current: String): Boolean =
+        uniffi.nodedeck_ffi.ffiIsNewerVersion(candidate, current)
 
-    fun parseSha256Sums(text: String): Map<String, String> {
-        val result = mutableMapOf<String, String>()
-        text.lineSequence().forEach { line ->
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
-            val idx = trimmed.indexOfFirst { it.isWhitespace() }
-            if (idx <= 0) return@forEach
-            val hash = trimmed.substring(0, idx).trim().lowercase()
-            val name = trimmed.substring(idx).trim().removePrefix("*")
-            if (hash.length == 64 && name.isNotEmpty()) {
-                result[name] = hash
-            }
-        }
-        return result
-    }
+    fun parseSha256Sums(text: String): Map<String, String> =
+        uniffi.nodedeck_ffi.ffiParseSha256sums(text).associate { it.filename to it.sha256 }
 
     fun selectAndroidAsset(assets: List<ReleaseAssetInfo>): ReleaseAssetInfo? {
         return assets.firstOrNull {

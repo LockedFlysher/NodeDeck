@@ -2,13 +2,12 @@
 
 mod app_state;
 mod crypto;
-mod host_access;
 mod peer_fs;
-mod room_voice;
 mod server;
 mod ssh_ops;
 mod sunshine;
-mod updater;
+
+pub use nodedeck_core::{host_access, room_voice, updater};
 
 use app_state::AppState;
 use std::io::Write;

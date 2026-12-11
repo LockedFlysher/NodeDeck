@@ -3936,7 +3936,7 @@ mod tests {
 
     #[test]
     fn embedded_ui_includes_first_launch_terms_and_oss_credits() {
-        let html = include_str!("ui/index.html");
+        let html = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
         assert!(html.contains("openUserAgreementModal"), "must include user agreement modal");
         assert!(html.contains("2026-12-v1"), "must include current terms version");
         assert!(html.contains("Sunshine"), "must credit Sunshine");

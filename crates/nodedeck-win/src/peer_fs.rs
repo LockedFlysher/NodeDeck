@@ -1,10 +1,9 @@
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +16,11 @@ use crate::ssh_ops::{self, SftpEntry, SshTarget};
 use nodedeck_core::sunshine::{revoke_client_certs_from_state, sync_client_certs_to_state};
 use nodedeck_core::ControlPlaneClientCert;
 
-pub const PEER_FILE_AGENT_PORT: u16 = 48025;
-pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+pub use nodedeck_core::peer_protocol::{
+    clipboard_hash, constant_time_eq, derive_auth_token, is_allowed_mesh_or_loopback_ip,
+    is_protected_security_path, make_non_colliding_name, FileConflictPolicy, MAX_CLIPBOARD_BYTES,
+    PEER_FILE_AGENT_PORT,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerClipboardSnapshot {
@@ -26,183 +28,6 @@ pub struct PeerClipboardSnapshot {
     pub text: Option<String>,
     pub hash: String,
     pub empty: bool,
-}
-
-/// Canonical SHA-256 hex digest of UTF-8 clipboard text (empty string -> "").
-pub fn clipboard_hash(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileConflictPolicy {
-    Overwrite,
-    Skip,
-    Rename,
-}
-
-impl FileConflictPolicy {
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "skip" => Self::Skip,
-            "rename" => Self::Rename,
-            _ => Self::Overwrite,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Overwrite => "overwrite",
-            Self::Skip => "skip",
-            Self::Rename => "rename",
-        }
-    }
-}
-
-/// Deterministic auth token shared across all same-account desktop devices (identical to Swift `PeerFileAgentProtocol.deriveAuthToken`).
-pub fn derive_auth_token(network_name: &str, network_secret: &str) -> String {
-    let name = network_name.trim();
-    let secret = network_secret.trim();
-    if name.is_empty() || secret.is_empty() {
-        return String::new();
-    }
-    let material = format!("nodedeck-peer-fs-v1:{name}:{secret}");
-    let mut hasher = Sha256::new();
-    hasher.update(material.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    !a.is_empty() && nodedeck_core::platform::constant_time_eq(a.as_bytes(), b.as_bytes())
-}
-
-/// Tailscale PeerAPI boundary: TCP 48025 MUST ONLY accept connections over the encrypted
-/// private personal EasyTier mesh (`10.99.0.0/16`) or local loopback (`127.0.0.0/8`, `::1`).
-/// Plaintext Wi-Fi/LAN subnets (`192.168.x.x`, `172.16-31.x.x`), cross-user co-op/collab
-/// tunnels (`10.100.x.x`), CGNAT, and public IPs are unconditionally rejected.
-pub fn is_allowed_mesh_or_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 127 || (a == 10 && b == 99)
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let [a, b, _, _] = v4.octets();
-                return a == 127 || (a == 10 && b == 99);
-            }
-            false
-        }
-    }
-}
-
-/// Blocks remote file-agent read/write/delete operations against sensitive NodeDeck
-/// credentials/keys and SSH private keys / `authorized_keys`.
-pub fn is_protected_security_path(path: &Path) -> bool {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    });
-    let norm = resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let trimmed = norm.trim_end_matches('/');
-    let file_name = trimmed.rsplit('/').next().unwrap_or("");
-
-    // Block SSH directory mutations & private keys / authorized_keys
-    if trimmed.ends_with("/.ssh") || trimmed.contains("/.ssh/") {
-        if trimmed.ends_with("/.ssh")
-            || file_name == "authorized_keys"
-            || file_name == "config"
-            || (file_name.starts_with("id_") && !file_name.ends_with(".pub"))
-            || file_name.ends_with(".pem")
-            || file_name.ends_with(".key")
-        {
-            return true;
-        }
-    }
-
-    // Block NodeDeck credential/token/key store paths on macOS, Linux, and Windows
-    let in_nodedeck_store = trimmed.contains("/.config/nodedeck")
-        || trimmed.contains("/appdata/roaming/nodedeck")
-        || trimmed.contains("/library/application support/nodedeck");
-    if in_nodedeck_store {
-        if trimmed.ends_with("/nodedeck") {
-            return true;
-        }
-        const PROTECTED_FILES: &[&str] = &[
-            "host_access.json",
-            "sunshine_api_auth.json",
-            "account.json",
-            "remembered_host_tokens.json",
-            "ui-token.txt",
-            "credentials.json",
-            "host.key",
-            "client.key",
-            "client.p12",
-            "host_state.json",
-            "easytier.toml",
-            "easytier-runtime.toml",
-            "room_easytier.toml",
-            "easytier-room.toml",
-            "guest_session.json",
-            "guest_room.json",
-        ];
-        if PROTECTED_FILES.contains(&file_name) || file_name.ends_with(".key") || file_name.ends_with(".p12") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Canonical cross-platform conflict rename helper (identical to Swift `PeerFileAgentProtocol.makeNonCollidingName`).
-pub fn make_non_colliding_name(
-    original_name: &str,
-    is_dir: bool,
-    existing_names: &HashSet<String>,
-) -> String {
-    let lower: HashSet<String> = existing_names.iter().map(|s| s.to_lowercase()).collect();
-    if !lower.contains(&original_name.to_lowercase()) {
-        return original_name.to_string();
-    }
-    let (stem, ext) = if !is_dir {
-        if let Some(dot) = original_name.rfind('.') {
-            if dot > 0 {
-                (&original_name[..dot], &original_name[dot..])
-            } else {
-                (original_name, "")
-            }
-        } else {
-            (original_name, "")
-        }
-    } else {
-        (original_name, "")
-    };
-    for n in 1..=9999 {
-        let cand = format!("{stem} ({n}){ext}");
-        if !lower.contains(&cand.to_lowercase()) {
-            return cand;
-        }
-    }
-    format!("{stem} ({}){ext}", rand::random::<u32>())
 }
 
 fn percent_encode_query(s: &str) -> String {

@@ -6,5 +6,6 @@
 #include "SunshinePairingCrypto.h"
 #include "EasyTierBridge.h"
 #include "SSHBridge.h"
+#include "nodedeck_ffiFFI.h"
 
 #endif /* NODEDECK_IOS_BRIDGING_HEADER_H */

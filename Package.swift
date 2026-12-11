@@ -22,6 +22,9 @@ func resolveBrewPrefix(envKey: String, formula: String) -> String {
 
 let opensslPrefix = resolveBrewPrefix(envKey: "NODEDECK_OPENSSL_PREFIX", formula: "openssl@3")
 let opusPrefix = resolveBrewPrefix(envKey: "NODEDECK_OPUS_PREFIX", formula: "opus")
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let nodedeckFfiStaticLib = ProcessInfo.processInfo.environment["NODEDECK_FFI_LIB"]
+    ?? "\(packageRoot)/target/release/libnodedeck_ffi.a"
 
 let package = Package(
     name: "NodeDeck",
@@ -32,6 +35,11 @@ let package = Package(
         .executable(name: "NodeDeck", targets: ["NodeDeck"])
     ],
     targets: [
+        .target(
+            name: "nodedeck_ffiFFI",
+            path: "Sources/CNodeDeckFFI",
+            publicHeadersPath: "include"
+        ),
         .target(
             name: "CMoonlightCommon",
             path: "Sources/CMoonlightCommon",
@@ -70,9 +78,12 @@ let package = Package(
         ),
         .target(
             name: "NodeDeckCore",
-            dependencies: ["CMoonlightCommon"],
+            dependencies: ["CMoonlightCommon", "nodedeck_ffiFFI"],
             linkerSettings: [
-                .linkedFramework("Security")
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedLibrary("iconv"),
+                .unsafeFlags([nodedeckFfiStaticLib])
             ]
         ),
         .executableTarget(

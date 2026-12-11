@@ -27,6 +27,7 @@ targets:
     sources:
       - path: NodeDeckiOS
       - path: NativeBridge
+      - path: ../Sources/NodeDeckCore/Generated/nodedeck_ffi.swift
       - path: ../Sources/CMoonlightCommon
         excludes:
           - src/SunshinePairingCrypto.c
@@ -57,6 +58,7 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/NativeBridge"
+          - "$(PROJECT_DIR)/../Sources/CNodeDeckFFI/include"
           - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/include"
           - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/src"
           - "$(PROJECT_DIR)/../Sources/CMoonlightCommon/enet/include"
@@ -74,6 +76,8 @@ targets:
           - "-lssh2"
           - "-lz"
           - "-lnodedeck_easytier_ios"
+          - "-lnodedeck_ffi_ios"
+          - "-liconv"
           - "-lresolv"
           - "-lc++"
         LD_RUNPATH_SEARCH_PATHS:

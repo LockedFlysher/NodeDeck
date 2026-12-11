@@ -1,0 +1,131 @@
+/* 1:1 macOS Flagship Theme Tokens (mirrors Sources/NodeDeck/Theme.swift) */
+:root {
+  --win-bg: #1e1e1e;
+  --sidebar-bg: #252527;
+  --card-bg: #29292c;
+  --card-hover: #303034;
+  --input-bg: rgba(20, 20, 22, 0.72);
+  --seg-bg: rgba(20, 20, 22, 0.55);
+  --divider: rgba(255, 255, 255, 0.085);
+  --border: rgba(255, 255, 255, 0.11);
+  --text: #f2f2f4;
+  --secondary: rgba(235, 235, 245, 0.62);
+  --tertiary: rgba(235, 235, 245, 0.36);
+
+  /* AppTheme exact RGBs */
+  --accent: #148575;
+  --accent-hover: #179886;
+  --accent-soft: rgba(20, 133, 117, 0.16);
+  --accent-border: rgba(20, 133, 117, 0.30);
+
+  --cpu: #1a8a7a;
+  --memory: #c77326;
+  --disk: #2e6bb3;
+  --load: #ab4a4f;
+  --amd-gpu: #c7473d;
+
+  --online: #299e5e;
+  --offline: #c74045;
+  --checking: #d18a21;
+  --warning: #d6851f;
+  --critical: #c73b40;
+  --err: var(--critical);
+  --red: var(--critical);
+  --bg: var(--win-bg);
+  --bg-elev: var(--card-bg);
+
+  --route-tunnel: #1f8c7d;
+  --route-lan: #2e7abf;
+  --route-remote: #856bad;
+
+  --radius-card: 8px;
+  --radius-ctl: 7px;
+  --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Ubuntu", "Cantarell", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: "Cascadia Code", "SF Mono", "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", Consolas, monospace;
+
+  /* Theme-aware surface overlays (Dark default) */
+  --hover-subtle: rgba(255, 255, 255, 0.05);
+  --hover-btn: rgba(255, 255, 255, 0.14);
+  --btn-bg: rgba(255, 255, 255, 0.08);
+  --btn-border: rgba(255, 255, 255, 0.11);
+  --capsule-bg: rgba(255, 255, 255, 0.07);
+  --row-sep: rgba(255, 255, 255, 0.045);
+  --tab-bar-bg: rgba(41, 41, 44, 0.78);
+  --modal-bg: #27272a;
+  --modal-border: rgba(255, 255, 255, 0.14);
+  --select-opt-bg: #252527;
+  --scroll-thumb: rgba(255, 255, 255, 0.14);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
+  --mesh-strip-bg: rgba(255, 255, 255, 0.035);
+  --mesh-strip-hover: rgba(255, 255, 255, 0.06);
+  color-scheme: dark;
+}
+
+/* 1:1 macOS Light Mode Theme Tokens */
+:root[data-theme="light"] {
+  --win-bg: #f5f5f7;
+  --sidebar-bg: #ebebef;
+  --card-bg: #ffffff;
+  --card-hover: #f2f2f6;
+  --input-bg: rgba(255, 255, 255, 0.94);
+  --seg-bg: rgba(0, 0, 0, 0.055);
+  --divider: rgba(0, 0, 0, 0.085);
+  --border: rgba(0, 0, 0, 0.12);
+  --text: #1c1c1e;
+  --secondary: rgba(28, 28, 30, 0.62);
+  --tertiary: rgba(28, 28, 30, 0.42);
+  --accent-hover: #107062;
+  --accent-soft: rgba(20, 133, 117, 0.13);
+  --accent-border: rgba(20, 133, 117, 0.34);
+
+  --hover-subtle: rgba(0, 0, 0, 0.045);
+  --hover-btn: rgba(0, 0, 0, 0.085);
+  --btn-bg: rgba(255, 255, 255, 0.88);
+  --btn-border: rgba(0, 0, 0, 0.12);
+  --capsule-bg: rgba(0, 0, 0, 0.06);
+  --row-sep: rgba(0, 0, 0, 0.06);
+  --tab-bar-bg: rgba(0, 0, 0, 0.055);
+  --modal-bg: #ffffff;
+  --modal-border: rgba(0, 0, 0, 0.12);
+  --select-opt-bg: #ffffff;
+  --scroll-thumb: rgba(0, 0, 0, 0.18);
+  --scroll-thumb-hover: rgba(0, 0, 0, 0.30);
+  --mesh-strip-bg: rgba(255, 255, 255, 0.68);
+  --mesh-strip-hover: rgba(255, 255, 255, 0.92);
+  color-scheme: light;
+}
+:root[data-theme="light"] .capsule.online,
+:root[data-theme="light"] .capsule.p2p { color: #197a47; }
+:root[data-theme="light"] .capsule.offline,
+:root[data-theme="light"] .capsule.tcp-relay { color: #b52b30; }
+:root[data-theme="light"] .capsule.relay { color: #a8620c; }
+:root[data-theme="light"] .capsule.lan { color: #1f5f9e; }
+:root[data-theme="light"] .capsule.accent { color: #0e7062; }
+:root[data-theme="light"] .tab-pill.active { background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+:root[data-theme="light"] .tab-pill.active .tab-badge { color: #0e7062; }
+:root[data-theme="light"] .seg-picker button.active { background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
+:root[data-theme="light"] .btn.danger { color: #b52b30; }
+:root[data-theme="light"] .banner { color: #156e3f; }
+:root[data-theme="light"] .banner.err { color: #b52b30; }
+:root[data-theme="light"] .banner.info { color: #1f5f9e; }
+:root[data-theme="light"] .modal-backdrop { background: rgba(0, 0, 0, 0.30); }
+:root[data-theme="light"] .modal { box-shadow: 0 20px 56px rgba(0,0,0,0.22); }
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--win-bg); color: var(--text);
+  font-family: var(--sans); font-size: 13px; line-height: 1.4;
+  -webkit-font-smoothing: antialiased; user-select: none;
+}
+button, input, select { font-family: inherit; color: inherit; }
+button { cursor: pointer; border: none; background: transparent; padding: 0; }
+svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
+
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+
+.app { display: flex; height: 100vh; width: 100vw; background: var(--win-bg); }
+

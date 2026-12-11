@@ -72,6 +72,6 @@ jobs:
               echo "ERROR: unexpected dynamic multimedia dependency!" >&2
               exit 1
             fi
-            python3 -m py_compile /opt/nodedeck/nodedeck_linux.py /opt/nodedeck/nodedeck_mesh_agent.py
+            python3 -m py_compile /opt/nodedeck/nodedeck_linux_shell.py
             echo "OK: clean install & runtime audit passed on ${{ matrix.image }}"
           '

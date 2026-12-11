@@ -139,20 +139,11 @@ class PeerFileClient {
         private const val CLIENT_TOKEN_HEADER = "X-NodeDeck-Client-Token"
         private const val CHUNK_BYTES = 64 * 1024
 
-        fun deriveAuthToken(networkName: String, networkSecret: String): String {
-            val name = networkName.trim()
-            val secret = networkSecret.trim()
-            if (name.isEmpty() || secret.isEmpty()) return ""
-            val material = "nodedeck-peer-fs-v1:$name:$secret"
-            val digest = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
-        }
+        fun deriveAuthToken(networkName: String, networkSecret: String): String =
+            uniffi.nodedeck_ffi.ffiDerivePeerAuthToken(networkName, networkSecret)
 
-        fun clipboardHash(text: String): String {
-            if (text.isEmpty()) return ""
-            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
-        }
+        fun clipboardHash(text: String): String =
+            uniffi.nodedeck_ffi.ffiClipboardContentHash(text)
     }
 
     private val json = Json { ignoreUnknownKeys = true }

@@ -1,0 +1,18 @@
+[package]
+name = "nodedeck-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UniFFI cross-language bridge exposing nodedeck-core to Swift (macOS/iOS) and Kotlin (Android)"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "lib"]
+name = "nodedeck_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+nodedeck-core = { path = "../nodedeck-core" }
+uniffi = { version = "0.28", features = ["cli"] }

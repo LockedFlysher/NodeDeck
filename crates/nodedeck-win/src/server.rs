@@ -10,7 +10,7 @@ use crate::app_state::{AppState, HostRecord};
 use crate::ssh_ops::{self, PortForwardRule, RemoteEncoderProfile};
 use crate::sunshine;
 
-const INDEX_HTML: &str = include_str!("ui/index.html");
+const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
 
 pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;

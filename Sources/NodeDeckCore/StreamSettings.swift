@@ -55,14 +55,12 @@ public enum StreamRefreshRate: Int, CaseIterable, Identifiable, Codable, Sendabl
 public enum StreamQualityMath {
     /// Computes a recommended Moonlight/Sunshine video bitrate (in kbps) scaled smoothly
     /// by resolution pixel count and refresh rate, rounded to 2 Mbps increments (4..120 Mbps).
+    /// Delegated directly to Rust `nodedeck_core::recommended_stream_bitrate_kbps` via UniFFI.
     public static func recommendedBitrateKbps(width: Int, height: Int, fps: Int) -> Int {
-        let clampedW = max(640, width)
-        let clampedH = max(360, height)
-        let clampedFPS = max(30, fps)
-        let pixelRatio = Double(clampedW * clampedH) / Double(1920 * 1080)
-        let fpsRatio = Double(clampedFPS) / 60.0
-        let raw = 20_000.0 * pow(pixelRatio, 0.72) * pow(fpsRatio, 0.75)
-        let rounded = Int((raw / 2_000.0).rounded()) * 2_000
-        return min(max(rounded, 4_000), 120_000)
+        Int(ffiRecommendedStreamBitrateKbps(
+            width: UInt32(max(0, width)),
+            height: UInt32(max(0, height)),
+            fps: UInt32(max(0, fps))
+        ))
     }
 }

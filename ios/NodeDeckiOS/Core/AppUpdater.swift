@@ -115,29 +115,13 @@ enum AppUpdaterCore {
     }
 
     static func isNewerVersion(_ candidate: String, than current: String) -> Bool {
-        let a = parseVersionComponents(candidate)
-        let b = parseVersionComponents(current)
-        guard !a.isEmpty, !b.isEmpty else { return false }
-        let n = max(a.count, b.count)
-        for i in 0..<n {
-            let av = i < a.count ? a[i] : 0
-            let bv = i < b.count ? b[i] : 0
-            if av != bv { return av > bv }
-        }
-        return false
+        ffiIsNewerVersion(candidate: candidate, current: current)
     }
 
     static func parseSHA256Sums(_ text: String) -> [String: String] {
         var map: [String: String] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
-            let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
-            guard parts.count == 2 else { continue }
-            let hash = String(parts[0]).lowercased()
-            var filename = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if filename.hasPrefix("*") { filename.removeFirst() }
-            if hash.count == 64 { map[filename] = hash }
+        for entry in ffiParseSha256sums(raw: text) {
+            map[entry.filename] = entry.sha256
         }
         return map
     }

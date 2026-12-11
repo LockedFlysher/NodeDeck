@@ -99,18 +99,11 @@ final class PeerFileClient: @unchecked Sendable {
     }
 
     static func deriveMeshToken(networkName: String, networkSecret: String) -> String {
-        let name = networkName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secret = networkSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !secret.isEmpty else { return "" }
-        let input = "nodedeck-peer-fs-v1:\(name):\(secret)"
-        let digest = SHA256.hash(data: Data(input.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        ffiDerivePeerAuthToken(networkName: networkName, networkSecret: networkSecret)
     }
 
     static func clipboardHash(_ text: String) -> String {
-        guard !text.isEmpty else { return "" }
-        let digest = SHA256.hash(data: Data(text.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        ffiClipboardContentHash(text: text)
     }
 
     private func makeBaseURL(host: String, port: Int, path: String, queryItems: [URLQueryItem]? = nil) throws -> URL {

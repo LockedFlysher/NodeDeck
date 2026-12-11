@@ -283,28 +283,7 @@ final class MeshManager: ObservableObject {
     // MARK: - TOML Builder (No-TUN Userspace Smoltcp + Port Forwarding)
 
     static func expandSeedUris(_ raw: String) -> [String] {
-        let tokens = raw
-            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if tokens.count > 1 {
-            let udps = tokens.filter { $0.hasPrefix("udp://") }
-            let others = tokens.filter { !$0.hasPrefix("udp://") }
-            var out: [String] = []
-            for u in udps + others where !out.contains(u) { out.append(u) }
-            return out
-        }
-        var ordered: [String] = []
-        for uri in tokens {
-            if uri.hasPrefix("tcp://") {
-                let udpUri = "udp://" + uri.dropFirst("tcp://".count)
-                if !ordered.contains(udpUri) { ordered.append(udpUri) }
-                if !ordered.contains(uri) { ordered.append(uri) }
-            } else {
-                if !ordered.contains(uri) { ordered.append(uri) }
-            }
-        }
-        return ordered
+        ffiExpandSeedUris(raw: raw)
     }
 
     private static func escapeToml(_ s: String) -> String {

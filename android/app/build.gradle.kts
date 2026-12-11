@@ -63,6 +63,12 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.all {
+            it.systemProperty("jna.library.path", rootProject.file("../target/release").absolutePath)
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -108,5 +114,9 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
 
+    // UniFFI Rust Core native bridge (JNA AAR for Android runtime + JVM JNA for unit tests)
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
+
     testImplementation("junit:junit:4.13.2")
+    testImplementation("net.java.dev.jna:jna:5.14.0")
 }

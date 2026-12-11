@@ -107,7 +107,7 @@ impl RoomVoiceEngine {
         if self.inner.running.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let bind_addr = format!("0.0.0.0:{}", nodedeck_core::ROOM_VOICE_UDP_PORT);
+        let bind_addr = format!("0.0.0.0:{}", crate::ROOM_VOICE_UDP_PORT);
         let sock = UdpSocket::bind(&bind_addr)
             .or_else(|_| UdpSocket::bind("0.0.0.0:0"))?;
         let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
@@ -218,7 +218,7 @@ impl RoomVoiceEngine {
                         if !is_room_mesh_ip(parsed_ip) {
                             continue;
                         }
-                        let addr = SocketAddr::new(parsed_ip, nodedeck_core::ROOM_VOICE_UDP_PORT);
+                        let addr = SocketAddr::new(parsed_ip, crate::ROOM_VOICE_UDP_PORT);
                         let _ = sock.send_to(&pkt, addr);
                     }
                 }

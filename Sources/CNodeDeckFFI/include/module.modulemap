@@ -1,0 +1,4 @@
+module nodedeck_ffiFFI {
+    header "nodedeck_ffiFFI.h"
+    export *
+}

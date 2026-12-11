@@ -14,9 +14,10 @@ LC_BUNDLE_ID="${LC_BUNDLE_ID:-}"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-echo "==> Step 1: Ensure iOS arm64 static dependencies (libcrypto.a, libopus.a, libnodedeck_easytier_ios.a)"
+echo "==> Step 1: Ensure iOS arm64 static dependencies (libcrypto.a, libopus.a, libnodedeck_easytier_ios.a, libnodedeck_ffi_ios.a)"
 "$IOS_DIR/scripts/build-deps-ios.sh"
 "$IOS_DIR/scripts/build-easytier-ios.sh"
+"$IOS_DIR/scripts/build-uniffi-ios.sh"
 
 echo "==> Step 2: Generate Xcode project with xcodegen"
 (cd "$IOS_DIR" && xcodegen generate --spec project.yml)

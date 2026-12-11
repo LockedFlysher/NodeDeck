@@ -53,6 +53,7 @@
 		8D252E279018C9EC0BB90789 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C21816B35B0B68525640028 /* Models.swift */; };
 		8E1314840CE42A86CCE1D7BB /* StreamInputView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9660F40818B55C8271A49884 /* StreamInputView.swift */; };
 		8E5ABCDE194C7BD9C028BA7D /* VideoStream.c in Sources */ = {isa = PBXBuildFile; fileRef = 7AEDE4F672B75542784A06F7 /* VideoStream.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
+		927902756B9D4F0B7307D6B1 /* IOSCoopRoomModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDB64A1E0658390E1A89F41E /* IOSCoopRoomModels.swift */; };
 		95549457B442DFA400BCE99C /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 41346F99AEA3773868D90177 /* Security.framework */; };
 		9625A96CB4D222F746DD4ECF /* RtspParser.c in Sources */ = {isa = PBXBuildFile; fileRef = B8D15645702063F7C4D6853C /* RtspParser.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		968799A35B09AE00902D369C /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C44D013AC83B9538F6E2C7EA /* ContentView.swift */; };
@@ -66,6 +67,7 @@
 		A6557409DCB62DE8F4DFAC57 /* Platform.c in Sources */ = {isa = PBXBuildFile; fileRef = C5B4BBB08F58D9F416242F0A /* Platform.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		BBEB5B144740A5DE6A2F9B86 /* SunshinePairSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C19EAB12563146254514A39 /* SunshinePairSheet.swift */; };
 		BC0CFB13EE95D263A00C64BD /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA1779D294DDD46F2DF1A662 /* AppStore.swift */; };
+		BE784D6701AFD2C2AA50D056 /* nodedeck_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9FB5E40D2693E9FA197E77F /* nodedeck_ffi.swift */; };
 		C3EB420E0B0765F633628834 /* ControlPlaneClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C081B766718758AF7528113A /* ControlPlaneClient.swift */; };
 		C555CF996212B648CB314F4E /* oblas_common.c in Sources */ = {isa = PBXBuildFile; fileRef = 71D028A24C66D7CB344943D9 /* oblas_common.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
 		C6ABFBB928B43C558C48C8DF /* ConnectionTester.c in Sources */ = {isa = PBXBuildFile; fileRef = 7D2E3B9BEFEA0397F02344F8 /* ConnectionTester.c */; settings = {COMPILER_FLAGS = "-DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_INET_PTON=1 -DHAS_INET_NTOP=1 -DHAS_MSGHDR_FLAGS=1 -DHAS_SOCKLEN_T=1 -D__APPLE_USE_RFC_3542=1 -DNDEBUG=1 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-shorten-64-to-32 -Wno-implicit-function-declaration"; }; };
@@ -82,6 +84,7 @@
 		F2B90BC929241CAF89D80CA9 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8FD5B7331715D0539E63B7E5 /* AVFoundation.framework */; };
 		F4482D6BCC83DDA37700B860 /* HostListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B23793B24B3C213B01916A1 /* HostListView.swift */; };
 		F9AF2459CEA90D57BE505F08 /* NodeDeckiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A65F1C5234C0CF144D9ED13F /* NodeDeckiOSApp.swift */; };
+		FC7DA4710D9D25D23E0D20D8 /* IOSCoopRoomsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6622C640F7A6684ECC6E858D /* IOSCoopRoomsSheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -125,6 +128,7 @@
 		5BCE3AD3E7DB775CB580838F /* VideoDepacketizer.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = VideoDepacketizer.c; sourceTree = "<group>"; };
 		5D3D9762A9C70FDCE055A1B6 /* protocol.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = protocol.c; sourceTree = "<group>"; };
 		62B7C6F860F31124093719CD /* RtpVideoQueue.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = RtpVideoQueue.h; sourceTree = "<group>"; };
+		6622C640F7A6684ECC6E858D /* IOSCoopRoomsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSCoopRoomsSheet.swift; sourceTree = "<group>"; };
 		662751EC47597910A251C876 /* Limelight.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Limelight.h; sourceTree = "<group>"; };
 		6B19AEF519D885567486C931 /* utility.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = utility.h; sourceTree = "<group>"; };
 		6B23793B24B3C213B01916A1 /* HostListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostListView.swift; sourceTree = "<group>"; };
@@ -178,9 +182,11 @@
 		C5B4BBB08F58D9F416242F0A /* Platform.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = Platform.c; sourceTree = "<group>"; };
 		C7519808DC06D0A2D4389A8A /* rs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = rs.h; sourceTree = "<group>"; };
 		C7BF5FC93ADDEFDC258AAC59 /* AudioStream.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = AudioStream.c; sourceTree = "<group>"; };
+		C9FB5E40D2693E9FA197E77F /* nodedeck_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = nodedeck_ffi.swift; sourceTree = "<group>"; };
 		CA43952C83AD6447A377DB82 /* HostDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostDetailView.swift; sourceTree = "<group>"; };
 		CCA4F22BD44938A651CADF0C /* Platform.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Platform.h; sourceTree = "<group>"; };
 		CD99852636D096F21C1A9908 /* Limelight.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Limelight.h; sourceTree = "<group>"; };
+		CDB64A1E0658390E1A89F41E /* IOSCoopRoomModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSCoopRoomModels.swift; sourceTree = "<group>"; };
 		CDE92CA82271F204AD83DC4F /* gf2_8_tables.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = gf2_8_tables.h; sourceTree = "<group>"; };
 		D623D6C7EA1E5CCC5AE0F06F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		DAD86DE1B816C050995DE415 /* LinkedBlockingQueue.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = LinkedBlockingQueue.c; sourceTree = "<group>"; };
@@ -218,6 +224,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		10D710621C27EEF89A7C0AD4 /* Generated */ = {
+			isa = PBXGroup;
+			children = (
+				C9FB5E40D2693E9FA197E77F /* nodedeck_ffi.swift */,
+			);
+			path = Generated;
+			sourceTree = "<group>";
+		};
 		3730C6C33018F2F55C825A77 /* nanors */ = {
 			isa = PBXGroup;
 			children = (
@@ -318,6 +332,7 @@
 				14DAF5EB508B873B83EB45C0 /* HostEditorSheet.swift */,
 				6B23793B24B3C213B01916A1 /* HostListView.swift */,
 				9717AFFC69D76CF34A63E455 /* HostProfileSheet.swift */,
+				6622C640F7A6684ECC6E858D /* IOSCoopRoomsSheet.swift */,
 				F71FA3B6993A8B7C6C116D25 /* PortForwardSheet.swift */,
 				C05B48730A5F269A7F123D8A /* SFTPBrowserView.swift */,
 				BC819070EC47E4F2355D7C80 /* SSHKeysAndImportSheet.swift */,
@@ -387,6 +402,14 @@
 			path = enet;
 			sourceTree = "<group>";
 		};
+		BA518E20DCF65AB5AA97AD11 /* NodeDeckCore */ = {
+			isa = PBXGroup;
+			children = (
+				10D710621C27EEF89A7C0AD4 /* Generated */,
+			);
+			path = NodeDeckCore;
+			sourceTree = "<group>";
+		};
 		C718F0B4694788C9FDA80E85 /* enet */ = {
 			isa = PBXGroup;
 			children = (
@@ -408,6 +431,7 @@
 			isa = PBXGroup;
 			children = (
 				3AF9CF7A7C6E588F04633641 /* CMoonlightCommon */,
+				BA518E20DCF65AB5AA97AD11 /* NodeDeckCore */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -479,6 +503,7 @@
 				BA1779D294DDD46F2DF1A662 /* AppStore.swift */,
 				AB69B48B66D54ED60DD23907 /* AppUpdater.swift */,
 				C081B766718758AF7528113A /* ControlPlaneClient.swift */,
+				CDB64A1E0658390E1A89F41E /* IOSCoopRoomModels.swift */,
 				9C8335ECB02FBDE17E82E6BB /* MeshManager.swift */,
 				2C21816B35B0B68525640028 /* Models.swift */,
 				2053E750EE7AA0866B47EE40 /* PeerFileClient.swift */,
@@ -576,6 +601,8 @@
 				553A4113228317E910CDBE02 /* HostEditorSheet.swift in Sources */,
 				F4482D6BCC83DDA37700B860 /* HostListView.swift in Sources */,
 				9C0EE5F9A118A527ECFC6749 /* HostProfileSheet.swift in Sources */,
+				927902756B9D4F0B7307D6B1 /* IOSCoopRoomModels.swift in Sources */,
+				FC7DA4710D9D25D23E0D20D8 /* IOSCoopRoomsSheet.swift in Sources */,
 				A0CE326B44C74B9417C975A4 /* InputStream.c in Sources */,
 				7E0D14BA776D752794D632DA /* LinkedBlockingQueue.c in Sources */,
 				88F48434B9B3E42245B954D7 /* Localization.swift in Sources */,
@@ -617,6 +644,7 @@
 				EC57E63B8CBF76D0741BF0C3 /* host.c in Sources */,
 				60D5A8A66FD650CF6A2ED74A /* iOSSystemConfigShim.c in Sources */,
 				CEB3BA68B6FA9472BB0A1FB4 /* list.c in Sources */,
+				BE784D6701AFD2C2AA50D056 /* nodedeck_ffi.swift in Sources */,
 				C555CF996212B648CB314F4E /* oblas_common.c in Sources */,
 				9B3558ACD62DB60F0B6C3107 /* oblas_lite.c in Sources */,
 				569377580EB432F497CE276C /* packet.c in Sources */,
@@ -704,6 +732,7 @@
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/NativeBridge",
+					"$(PROJECT_DIR)/../Sources/CNodeDeckFFI/include",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/include",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/src",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/enet/include",
@@ -729,6 +758,8 @@
 					"-lssh2",
 					"-lz",
 					"-lnodedeck_easytier_ios",
+					"-lnodedeck_ffi_ios",
+					"-liconv",
 					"-lresolv",
 					"-lc++",
 				);
@@ -748,6 +779,7 @@
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/NativeBridge",
+					"$(PROJECT_DIR)/../Sources/CNodeDeckFFI/include",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/include",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/src",
 					"$(PROJECT_DIR)/../Sources/CMoonlightCommon/enet/include",
@@ -773,6 +805,8 @@
 					"-lssh2",
 					"-lz",
 					"-lnodedeck_easytier_ios",
+					"-lnodedeck_ffi_ios",
+					"-liconv",
 					"-lresolv",
 					"-lc++",
 				);

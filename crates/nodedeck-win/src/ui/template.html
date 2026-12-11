@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>NodeDeck</title>
+<style>
+/*__NODEDECK_CSS__*/
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Left Sidebar (1:1 macOS SidebarView) -->
+  <aside class="sidebar">
+    <div class="sb-header">
+      <div class="sb-app-badge" id="brandBadge"></div>
+      <div class="sb-brand-meta">
+        <div class="sb-brand-name">NodeDeck</div>
+        <div class="sb-brand-sub">
+          <span class="dot idle" id="sbOnlineDot"></span>
+          <span id="onlineSummary">0/0 在线</span>
+        </div>
+      </div>
+      <div class="sb-hdr-actions">
+        <button class="sb-icon-btn" id="btnAccount" title="账号与内置组网"></button>
+        <button class="sb-icon-btn" id="btnAddHost" title="添加设备"></button>
+      </div>
+    </div>
+
+    <div class="sb-mesh-strip" id="meshCard">
+      <div class="sb-mesh-left">
+        <span class="dot idle" id="meshDot"></span>
+        <span class="sb-mesh-text" id="meshTitle">未登录账号</span>
+        <span class="sb-mesh-ip" id="meshSub"></span>
+      </div>
+      <span class="capsule compact" id="meshBadge">Local</span>
+    </div>
+
+    <div class="sb-search-wrap">
+      <div class="sb-search">
+        <span id="icoSearch"></span>
+        <input id="searchInput" placeholder="搜索主机名或 IP" />
+        <button class="sb-search-clear" id="btnSearchClear" title="Clear">×</button>
+      </div>
+    </div>
+
+    <div class="sb-filter-wrap">
+      <div class="sb-filter" id="filterSeg">
+        <button data-filter="all" class="active">全部 0</button>
+        <button data-filter="online">在线 0</button>
+        <button data-filter="gpu">GPU 0</button>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+    <div class="host-list" id="hostList"></div>
+
+    <div id="updateQuickWrap" style="display:none;">
+      <div class="divider"></div>
+      <button class="sb-local-host" id="btnUpdateQuick" style="background:rgba(10,132,255,0.10);">
+        <span id="icoUpdateQuick" style="color:var(--accent);display:inline-flex;"></span>
+        <span class="sb-local-label" id="updateQuickLabel" style="color:var(--accent);font-weight:600;">发现新版本</span>
+        <span id="icoUpdateChevron" style="color:var(--accent);display:inline-flex;"></span>
+      </button>
+    </div>
+
+    <div class="divider"></div>
+    <button class="sb-local-host" id="btnCoopRooms">
+      <span class="dot idle lg" id="coopRoomsDot"></span>
+      <span id="icoCoopRooms" style="color:var(--accent);display:inline-flex;"></span>
+      <span class="sb-local-label" id="coopRoomsLabel">游戏联机</span>
+      <span id="icoCoopChevron" style="color:var(--tertiary);display:inline-flex;"></span>
+    </button>
+
+    <div class="divider"></div>
+    <button class="sb-local-host" id="btnRemoteAssist">
+      <span class="dot idle lg" id="remoteAssistDot"></span>
+      <span id="icoRemoteAssist" style="color:var(--accent);display:inline-flex;"></span>
+      <span class="sb-local-label" id="remoteAssistLabel">远程协助</span>
+      <span id="icoAssistChevron" style="color:var(--tertiary);display:inline-flex;"></span>
+    </button>
+
+    <div class="divider"></div>
+    <button class="sb-local-host" id="btnLocalHost">
+      <span class="dot idle lg" id="lhQuickDot"></span>
+      <span id="icoLocalHost" style="color:var(--secondary);display:inline-flex;"></span>
+      <span class="sb-local-label" id="lhQuickLabel">本机与设置</span>
+      <span id="icoChevron" style="color:var(--tertiary);display:inline-flex;"></span>
+    </button>
+
+    <div class="divider"></div>
+    <div class="sb-footer">
+      <span id="liveSyncIndicator" style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--secondary);padding:0 4px;user-select:none;">
+        <span class="dot on" style="width:6px;height:6px;opacity:0.85;"></span>
+        <span id="liveSyncLabel">实时监测</span>
+      </span>
+      <div style="flex:1"></div>
+      <button class="sb-footer-btn" id="btnTheme" title="外观模式"></button>
+      <button class="sb-lang-pill" id="btnLang" title="中/EN">EN</button>
+      <button class="sb-footer-btn" id="btnSettings" title="本机与设置"></button>
+    </div>
+  </aside>
+
+  <!-- Right Detail Pane (1:1 macOS SplitView) -->
+  <main class="main" id="mainPane"></main>
+</div>
+
+<!-- Short Dialog Modal (Confirmations, Host Auth, Short Forms, Terms) -->
+<div class="modal-backdrop" id="modalBackdrop">
+  <div class="modal" id="modalBox"></div>
+</div>
+
+<!-- Floating Draggable Dual-Pane File Transfer Window -->
+<div class="ft-backdrop" id="ftBackdrop">
+  <div class="ft-window" id="ftWindow"></div>
+</div>
+
+<!-- Top-Layer Floating Toast Container -->
+<div class="toast-stack" id="toastContainer"></div>
+
+<script>
+/*__NODEDECK_JS__*/
+</script>
+</body>
+</html>
