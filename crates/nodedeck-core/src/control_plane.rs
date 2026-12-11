@@ -23,11 +23,15 @@ impl ControlPlaneError {
     }
 }
 
-/// Pure-Rust (`rustls`) Control Plane API client shared across macOS, Linux, and Android.
+/// Pure-Rust (`rustls`) Control Plane API client shared across macOS, Linux, Windows, and Android.
 /// Zero dependency on host OpenSSL / LibreSSL libraries.
+/// Uses direct-first networking (`no_proxy`) with short keep-alive idle timeout (20s) to avoid
+/// stale-socket resets behind reverse proxies and broken local Clash/WinHTTP rules, with automatic
+/// retry + system-proxy fallback for corporate networks.
 #[derive(Debug, Clone)]
 pub struct ControlPlaneClient {
-    http: Client,
+    http_direct: Client,
+    http_proxy: Client,
 }
 
 impl Default for ControlPlaneClient {
@@ -38,12 +42,27 @@ impl Default for ControlPlaneClient {
 
 impl ControlPlaneClient {
     pub fn new() -> Self {
-        let http = Client::builder()
+        let http_direct = Client::builder()
+            .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(15))
-            .user_agent("NodeDeckCore/3.0")
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(15))
+            .no_proxy()
+            .user_agent("NodeDeckCore/3.2")
             .build()
-            .expect("failed to build rustls reqwest client");
-        Self { http }
+            .expect("failed to build direct rustls reqwest client");
+        let http_proxy = Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(15))
+            .user_agent("NodeDeckCore/3.2")
+            .build()
+            .expect("failed to build proxy-aware rustls reqwest client");
+        Self {
+            http_direct,
+            http_proxy,
+        }
     }
 
     pub async fn register(
@@ -212,15 +231,15 @@ impl ControlPlaneClient {
         token: &str,
         command_id: i64,
     ) -> Result<ControlPlaneCommandStatus, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let url = format!("{base}/api/v1/commands/{command_id}");
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::GET,
+            server_url,
+            &format!("/api/v1/commands/{command_id}"),
+            None,
+            Some(token),
+            None,
+        )
+        .await
     }
 
     pub async fn ack_command(
@@ -251,14 +270,15 @@ impl ControlPlaneClient {
         server_url: &str,
         token: &str,
     ) -> Result<RoomsListResponse, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let resp = self
-            .http
-            .get(format!("{base}/api/v1/rooms"))
-            .bearer_auth(token)
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::GET,
+            server_url,
+            "/api/v1/rooms",
+            None,
+            Some(token),
+            None,
+        )
+        .await
     }
 
     pub async fn create_room(
@@ -429,14 +449,15 @@ impl ControlPlaneClient {
         server_url: &str,
         guest_token: &str,
     ) -> Result<RoomSingleResponse, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let resp = self
-            .http
-            .get(format!("{base}/api/v1/guest/room"))
-            .header("X-NodeDeck-Guest-Token", guest_token)
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::GET,
+            server_url,
+            "/api/v1/guest/room",
+            None,
+            None,
+            Some(guest_token),
+        )
+        .await
     }
 
     pub async fn guest_leave_room(
@@ -444,15 +465,15 @@ impl ControlPlaneClient {
         server_url: &str,
         guest_token: &str,
     ) -> Result<Value, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let resp = self
-            .http
-            .post(format!("{base}/api/v1/guest/room/leave"))
-            .header("X-NodeDeck-Guest-Token", guest_token)
-            .json(&json!({}))
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::POST,
+            server_url,
+            "/api/v1/guest/room/leave",
+            Some(&json!({})),
+            None,
+            Some(guest_token),
+        )
+        .await
     }
 
     pub async fn create_collab(
@@ -475,14 +496,16 @@ impl ControlPlaneClient {
         server_url: &str,
         invite_code: &str,
     ) -> Result<CollabInspectResponse, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
         let code = invite_code.trim().to_ascii_uppercase();
-        let resp = self
-            .http
-            .get(format!("{base}/api/v1/collab/inspect/{code}"))
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::GET,
+            server_url,
+            &format!("/api/v1/collab/inspect/{code}"),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,18 +541,15 @@ impl ControlPlaneClient {
         guest_token: Option<&str>,
         room_id: &str,
     ) -> Result<Value, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let mut req = self
-            .http
-            .post(format!("{base}/api/v1/collab/{room_id}/end"))
-            .json(&json!({}));
-        if let Some(bt) = bearer_token.filter(|s| !s.is_empty()) {
-            req = req.bearer_auth(bt);
-        } else if let Some(gt) = guest_token.filter(|s| !s.is_empty()) {
-            req = req.header("X-NodeDeck-Guest-Token", gt);
-        }
-        let resp = req.send().await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::POST,
+            server_url,
+            &format!("/api/v1/collab/{room_id}/end"),
+            Some(&json!({})),
+            bearer_token,
+            guest_token,
+        )
+        .await
     }
 
     pub async fn leave_room(
@@ -553,14 +573,15 @@ impl ControlPlaneClient {
         token: &str,
         room_id: &str,
     ) -> Result<Value, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let resp = self
-            .http
-            .delete(format!("{base}/api/v1/rooms/{room_id}"))
-            .bearer_auth(token)
-            .send()
-            .await?;
-        decode_response(resp).await
+        self.send_json(
+            reqwest::Method::DELETE,
+            server_url,
+            &format!("/api/v1/rooms/{room_id}"),
+            None,
+            Some(token),
+            None,
+        )
+        .await
     }
 
     pub async fn revoke_device(
@@ -602,18 +623,18 @@ impl ControlPlaneClient {
         display_name: &str,
         avatar: &str,
     ) -> Result<Value, ControlPlaneError> {
-        let base = server_url.trim_end_matches('/');
-        let resp = self
-            .http
-            .post(format!("{base}/api/v1/guest/profile"))
-            .header("X-NodeDeck-Guest-Token", guest_token)
-            .json(&json!({
+        self.send_json(
+            reqwest::Method::POST,
+            server_url,
+            "/api/v1/guest/profile",
+            Some(&json!({
                 "display_name": display_name,
                 "avatar": avatar,
-            }))
-            .send()
-            .await?;
-        decode_response(resp).await
+            })),
+            None,
+            Some(guest_token),
+        )
+        .await
     }
 
     async fn post_json<T: serde::de::DeserializeOwned>(
@@ -623,16 +644,66 @@ impl ControlPlaneClient {
         payload: &Value,
         token: Option<&str>,
     ) -> Result<T, ControlPlaneError> {
+        self.send_json(reqwest::Method::POST, server_url, path, Some(payload), token, None)
+            .await
+    }
+
+    /// Executes an HTTP JSON call against the Control Plane with:
+    /// 1) Direct connection (`no_proxy`) to bypass broken local Clash/WinHTTP proxy rules;
+    /// 2) Automatic retry after 200ms on stale-pool resets / transient 502-504 errors;
+    /// 3) Final fallback through system proxy for corporate networks requiring an HTTP proxy.
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        server_url: &str,
+        path: &str,
+        payload: Option<&Value>,
+        bearer_token: Option<&str>,
+        guest_token: Option<&str>,
+    ) -> Result<T, ControlPlaneError> {
         let base = server_url.trim_end_matches('/');
         let url = format!("{base}{path}");
-        let mut req = self.http.post(url).json(payload);
-        if let Some(tok) = token {
-            if !tok.is_empty() {
-                req = req.bearer_auth(tok);
+        let attempts: [&Client; 3] = [&self.http_direct, &self.http_direct, &self.http_proxy];
+        let mut last_err: Option<ControlPlaneError> = None;
+
+        for (idx, client) in attempts.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let mut req = client.request(method.clone(), &url);
+            if let Some(bt) = bearer_token.filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(bt);
+            } else if let Some(gt) = guest_token.filter(|s| !s.is_empty()) {
+                req = req.header("X-NodeDeck-Guest-Token", gt);
+            }
+            if let Some(body) = payload {
+                req = req.json(body);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    if matches!(st, 502 | 503 | 504) && idx < 1 {
+                        last_err = Some(ControlPlaneError::Server {
+                            status: st,
+                            message: format!("Transient upstream status HTTP {st}"),
+                        });
+                        continue;
+                    }
+                    return decode_response(resp).await;
+                }
+                Err(e) => {
+                    let retryable = e.is_connect() || e.is_timeout() || e.is_request() || e.is_body();
+                    last_err = Some(ControlPlaneError::Network(e));
+                    if !retryable {
+                        break;
+                    }
+                }
             }
         }
-        let resp = req.send().await?;
-        decode_response(resp).await
+        Err(last_err.unwrap_or_else(|| ControlPlaneError::Server {
+            status: 0,
+            message: "Unable to reach Control Plane server".to_string(),
+        }))
     }
 }
 

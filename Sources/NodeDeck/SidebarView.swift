@@ -104,16 +104,16 @@ struct SidebarView: View {
             Spacer(minLength: 4)
 
             Button {
-                store.isShowingAccountSheet = true
+                store.activeDestination = .account
             } label: {
                 Image(systemName: store.accountSession.isLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
-                    .foregroundStyle(store.accountSession.isLoggedIn ? AppTheme.accent : .secondary)
+                    .foregroundStyle((store.activeDestination == .account || store.accountSession.isLoggedIn) ? AppTheme.accent : .secondary)
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
             .help(store.accountSession.isLoggedIn
                 ? l10n.t("账号: \(store.accountSession.username) (\(store.accountSession.virtualIp))", "Account: \(store.accountSession.username) (\(store.accountSession.virtualIp))")
-                : l10n.t("账号登录与内置组网", "Sign In & Built-in Mesh"))
+                : l10n.t("账号与组网", "Account & Mesh"))
 
             Button {
                 store.presentAddHost()
@@ -208,11 +208,12 @@ struct SidebarView: View {
                 ForEach(filteredHosts) { host in
                     if let snapshot = store.snapshots[host.alias] {
                         Button {
+                            store.activeDestination = .host
                             store.selectedAlias = host.alias
                         } label: {
                             HostRow(
                                 snapshot: snapshot,
-                                isSelected: store.selectedAlias == host.alias,
+                                isSelected: store.activeDestination == .host && store.selectedAlias == host.alias,
                                 isPinned: store.isPinned(host.alias),
                                 isCloud: store.isCloudDevice(host),
                                 mountedCount: store.mountedItemsCount(for: host),
@@ -235,8 +236,8 @@ struct SidebarView: View {
     private func hostContextMenu(for host: SSHHost) -> some View {
         let snap = store.snapshots[host.alias]
         if snap?.isCurrentDevice == true {
-            Button(l10n.t("本机被控端设置…", "Local Host Settings…")) {
-                store.isShowingLocalHostSheet = true
+            Button(l10n.t("本机被控设置…", "Local Host Settings…")) {
+                store.activeDestination = .localHost
             }
         } else {
             if snap?.supportsRemoteDesktop ?? true {
@@ -358,8 +359,9 @@ struct SidebarView: View {
     private var coopRoomsQuickBar: some View {
         let activeName = store.activeCoopRoomName
         let isActive = activeName != nil && !(activeName?.isEmpty ?? true)
+        let isSelected = store.activeDestination == .coopRooms
         return Button {
-            store.isShowingCoopRoomsSheet = true
+            store.activeDestination = .coopRooms
         } label: {
             HStack(spacing: 8) {
                 Circle()
@@ -370,28 +372,29 @@ struct SidebarView: View {
                     .foregroundStyle(isActive ? Color.green : AppTheme.accent)
                 Text(isActive
                      ? l10n.t("联机中 · \(activeName ?? "")", "Co-op · \(activeName ?? "")")
-                     : l10n.t("跨用户联机房间", "Co-op Rooms"))
-                    .font(.system(size: 12, weight: .medium))
+                     : l10n.t("游戏联机", "Co-op Rooms"))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(AppTheme.accent) : AnyShapeStyle(.tertiary))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(isSelected ? AppTheme.accent.opacity(0.14) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(l10n.t("与不同账号的好友安全组网开黑（可见成员、房主与开放端口，EasyTier ACL 硬隔离）", "Secure cross-user multiplayer rooms with Host, Open Ports & EasyTier ACL firewall"))
     }
 
     private var remoteAssistQuickBar: some View {
         let activeName = store.activeRemoteAssistName
         let isActive = activeName != nil && !(activeName?.isEmpty ?? true)
+        let isSelected = store.activeDestination == .remoteAssist
         return Button {
-            store.isShowingRemoteAssistSheet = true
+            store.activeDestination = .remoteAssist
         } label: {
             HStack(spacing: 8) {
                 Circle()
@@ -402,28 +405,29 @@ struct SidebarView: View {
                     .foregroundStyle(isActive ? Color.green : AppTheme.accent)
                 Text(isActive
                      ? l10n.t("协助中 · \(activeName ?? "")", "Assisting · \(activeName ?? "")")
-                     : l10n.t("临时远程协助", "Remote Assistance"))
-                    .font(.system(size: 12, weight: .medium))
+                     : l10n.t("远程协助", "Remote Assistance"))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(AppTheme.accent) : AnyShapeStyle(.tertiary))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(isSelected ? AppTheme.accent.opacity(0.14) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(l10n.t("邀请好友临时远程协助本机，或通过分享链接协助他人（断开即刻收回权限）", "Invite a friend for temporary remote assistance or join via link (auto-revoked on disconnect)"))
     }
 
     private var localHostQuickBar: some View {
         let running = store.localSunshineHostState == .running
         let needsPerm = running && (!store.localHostPermissions.screenRecording || store.localHostPermissions.lastLogHint == "TCC_DENIED")
+        let isSelected = store.activeDestination == .localHost
         return Button {
-            store.isShowingLocalHostSheet = true
+            store.activeDestination = .localHost
         } label: {
             HStack(spacing: 8) {
                 Circle()
@@ -437,22 +441,22 @@ struct SidebarView: View {
                         ? (needsPerm
                             ? l10n.t("本机被控 · 需授权录屏", "Local Host · Grant Screen")
                             : l10n.t("本机被控 · 运行中", "Local Host · On"))
-                        : l10n.t("打开本机被控", "Enable Local Host"))
-                        .font(.system(size: 12, weight: .medium))
+                        : l10n.t("本机被控", "Local Host"))
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(needsPerm ? Color.orange : .primary)
                         .lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(AppTheme.accent) : AnyShapeStyle(.tertiary))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(isSelected ? AppTheme.accent.opacity(0.14) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(l10n.t("配置本机 Mac 被控开关与系统录屏/辅助功能权限", "Configure Local Mac Host & macOS permissions"))
     }
 
     private var footer: some View {
@@ -461,23 +465,12 @@ struct SidebarView: View {
                 Circle()
                     .fill(AppTheme.statusColor(.online))
                     .frame(width: 6, height: 6)
-                Text(l10n.t("后台实时监测", "Live Sync"))
+                Text(l10n.t("实时监测", "Live Sync"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .help(l10n.t("设备状态在后台静默自动同步，无需手动刷新", "Device status syncs silently in the background"))
 
             Spacer()
-
-            Button {
-                store.isShowingArchitectureGuide = true
-            } label: {
-                Image(systemName: "shield.checkered")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.accent)
-            }
-            .buttonStyle(.borderless)
-            .help(l10n.t("技术原理与安全透明", "How It Works & Security Model"))
 
             Button {
                 l10n.cycleAppearance()
@@ -487,7 +480,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
-            .help(l10n.t("外观模式：\(l10n.appearance.menuTitle)（点击切换）", "Appearance: \(l10n.appearance.menuTitle)"))
+            .help(l10n.t("外观模式：\(l10n.appearance.menuTitle)", "Appearance: \(l10n.appearance.menuTitle)"))
 
             Button {
                 l10n.toggleChineseEnglish()
@@ -539,10 +532,7 @@ struct SidebarView: View {
                 Button(l10n.t("检查更新… (v\(AppUpdaterCore.currentAppVersion()))", "Check for Updates… (v\(AppUpdaterCore.currentAppVersion()))")) {
                     store.checkForUpdates(userInitiated: true)
                 }
-                Button(l10n.t("技术原理与安全说明…", "How It Works & Security…")) {
-                    store.isShowingArchitectureGuide = true
-                }
-                Button(l10n.t("用户须知与开源致谢…", "Terms & Open-Source Credits…")) {
+                Button(l10n.t("安全声明与开源协议…", "Security & Open-Source Licenses…")) {
                     store.isShowingUserAgreementSheet = true
                 }
                 Divider()

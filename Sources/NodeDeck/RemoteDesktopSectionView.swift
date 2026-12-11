@@ -142,9 +142,6 @@ struct RemoteDesktopSectionView: View {
                                 NSWorkspace.shared.open(url)
                             }
                         }
-                        Button(l10n.t("重新免 PIN 配对…", "Re-pair Host…")) {
-                            store.presentPairSunshine(for: snapshot.host)
-                        }
                         Button(l10n.t("取消配对", "Unpair Host"), role: .destructive) {
                             store.removeSunshineHostConfig(config)
                         }
@@ -251,11 +248,11 @@ struct RemoteDesktopSectionView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.t("尚未配对远程桌面", "Remote Desktop Not Paired Yet"))
+                Text(l10n.t("首次连接需验证主机密码", "Host Password Required on First Connect"))
                     .font(.system(size: 12.5, weight: .medium))
                 Text(l10n.t(
-                    "通过你已信任的 SSH 通道直接注入本地证书到 \(snapshot.host.hostName)，零云端中转、免 PIN 一键配对。",
-                    "Injects a local client certificate over your SSH session to \(snapshot.host.hostName) — zero cloud relay, no manual PIN."
+                    "点击「连接桌面」并输入对方本机访问密码，即可完成加密自动配对（无需 OpenSSH 或手动 PIN）。",
+                    "Click Stream Desktop and enter the host's local access password to pair automatically (no OpenSSH or manual PIN)."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -264,8 +261,13 @@ struct RemoteDesktopSectionView: View {
 
             Spacer(minLength: 8)
 
-            Button(l10n.t("免 PIN 配对…", "Zero-PIN Pair…")) {
-                store.presentPairSunshine(for: snapshot.host)
+            Button(l10n.t("连接桌面", "Stream Desktop")) {
+                let targetAddr = snapshot.host.hostName.isEmpty ? snapshot.host.alias : snapshot.host.hostName
+                store.launchNativeMoonlightStream(
+                    hostAlias: snapshot.host.alias,
+                    address: targetAddr,
+                    httpPort: 47989
+                )
             }
             .buttonStyle(.borderedProminent)
             .tint(AppTheme.accent)

@@ -60,11 +60,24 @@ try:
     line = p.stdout.readline().strip()
     assert line.startswith("NODEDECK_URL="), f"Unexpected startup line: {line!r}"
     url = line.split("=", 1)[1]
+    base_url = url.split("?", 1)[0]
+    if not base_url.endswith("/"):
+        base_url += "/"
+    tok = ""
+    if "token=" in url:
+        tok = url.split("token=", 1)[1].split("&", 1)[0]
+    if not tok:
+        tok_path = os.path.join(fake_home, ".config/nodedeck/ui-token.txt")
+        if os.path.exists(tok_path):
+            tok = open(tok_path, "r", encoding="utf-8").read().strip()
+    hdrs = {"X-NodeDeck-UI-Token": tok} if tok else {}
 
     html = urllib.request.urlopen(url, timeout=5).read().decode("utf-8")
     assert "#1e1e1e" in html and "isLinuxHost" in html, "UI HTML missing macOS/Windows aligned theme or Linux detection"
+    assert "function runBtnAction(" in html and "id=\"toastContainer\"" in html and "function navigateView(" in html, "UI HTML missing v3.3.0 UX upgrades"
 
-    st = json.loads(urllib.request.urlopen(url + "api/state", timeout=5).read().decode("utf-8"))
+    st_req = urllib.request.Request(base_url + "api/state", headers=hdrs)
+    st = json.loads(urllib.request.urlopen(st_req, timeout=5).read().decode("utf-8"))
     assert st.get("host_platform") == "linux", f"Expected host_platform=linux, got {st.get('host_platform')}"
     assert st.get("client_unique_id") == "deadbeefcafebabe", (
         f"Legacy moonlight/uniqueid.txt was NOT migrated! Got {st.get('client_unique_id')}"

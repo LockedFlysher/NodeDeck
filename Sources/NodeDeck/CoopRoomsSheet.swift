@@ -131,7 +131,6 @@ struct CoopRoomsSheet: View {
                 if !store.accountSession.isLoggedIn {
                     guestModeBanner
                 }
-                securityBanner
                 if let errorMsg {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -162,12 +161,13 @@ struct CoopRoomsSheet: View {
                         case .join: joinFormView
                         }
                     }
-                    .padding(.bottom, 8)
+                    .frame(maxWidth: 880, alignment: .leading)
+                    .padding(.bottom, 12)
                 }
             }
-            .padding(16)
+            .padding(20)
         }
-        .frame(width: 740, height: 650)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             voice.refreshMicrophones()
             syncProfileFieldsFromCurrent()
@@ -225,42 +225,27 @@ struct CoopRoomsSheet: View {
     private var header: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(AppTheme.accent.opacity(0.14))
                 Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(AppTheme.accent)
             }
-            .frame(width: 28, height: 28)
+            .frame(width: 32, height: 32)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(l10n.t("跨用户安全联机房间", "Cross-User Co-op Rooms"))
-                    .font(.system(size: 14, weight: .semibold))
-                Text(l10n.t("独立虚拟局域网开黑 · 房主端口白名单 · 加密 P2P 语音", "Isolated LAN Mesh · Host Port Whitelist · Encrypted P2P Voice"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            Text(l10n.t("游戏联机", "Co-op Rooms"))
+                .font(.title2.weight(.semibold))
 
             Spacer()
 
-            if isLoading {
-                ProgressView().controlSize(.small)
-            }
-
-            Button {
-                Task { await refreshRooms() }
+            AsyncActionButton(variant: .bordered, controlSize: .small, disabled: isLoading) {
+                await refreshRooms()
             } label: {
                 Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button(l10n.t("关闭", "Close")) { dismiss() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     // Refined segmented pill bar matching SidebarView's filterBar aesthetic (zero harsh black blocks!)
@@ -614,14 +599,13 @@ struct CoopRoomsSheet: View {
         HStack(spacing: 8) {
             Image(systemName: "person.badge.plus").foregroundStyle(.orange)
             Text(l10n.t(
-                "访客模式可用：无需账号即可凭房间码加入好友房间；创建新房间需登录账号。",
-                "Guest Mode Ready: Join rooms by code without an account; sign in to create a room."
+                "访客模式可直接输入房间码加入；创建房间需登录账号。",
+                "Join rooms by code as a guest; sign in to create a room."
             ))
             .font(.caption)
             Spacer()
-            Button(l10n.t("登录账号", "Sign In")) {
-                dismiss()
-                store.isShowingAccountSheet = true
+            Button(l10n.t("登录", "Sign In")) {
+                store.activeDestination = .account
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
@@ -629,25 +613,6 @@ struct CoopRoomsSheet: View {
         .padding(9)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.orange.opacity(0.08)))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.orange.opacity(0.3), lineWidth: 1))
-    }
-
-    private var securityBanner: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.green)
-                .padding(.top, 1)
-            Text(l10n.t(
-                "安全隔离已启用：房间运行在独立 10.100.x.0/24 子网（与你 10.99.0.x 个人设备并行互不干扰）；EasyTier ACL 默认拒绝全部入站流量，房主仅放行下方声明的游戏端口，SSH / SMB / RDP / 远程桌面全部隔离。",
-                "Zero-Trust Isolation Active: Rooms run on an isolated 10.100.x.0/24 mesh parallel to your personal devices. EasyTier ACL denies all inbound traffic except declared game ports."
-            ))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.green.opacity(0.07)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.green.opacity(0.25), lineWidth: 1))
     }
 
     @ViewBuilder
@@ -730,7 +695,7 @@ struct CoopRoomsSheet: View {
                         .help(l10n.t("复制友好的房间邀请消息", "Copy friendly room invite"))
                     }
                     HStack(spacing: 6) {
-                        Text(l10n.t("我的房间 IP: \(rm.myVirtualIp)", "My Room IP: \(rm.myVirtualIp)"))
+                        Text(l10n.t("房间 IP: \(rm.myVirtualIp)", "Room IP: \(rm.myVirtualIp)"))
                         Text("·")
                         if rm.isHost {
                             Label(l10n.t("房主", "Host"), systemImage: "crown.fill")
@@ -738,44 +703,43 @@ struct CoopRoomsSheet: View {
                         } else {
                             Text(rm.isGuestViewer ? l10n.t("访客", "Guest") : l10n.t("成员", "Member"))
                         }
-                        Text("· ACL v\(rm.aclRevision)")
                     }
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if rm.isGuestViewer {
-                    Button(l10n.t("断开并退出", "Leave Room"), role: .destructive) {
-                        Task { await performGuestLeave() }
+                    AsyncActionButton(variant: .destructiveBordered, controlSize: .small, disabled: isLoading) {
+                        await performGuestLeave()
+                    } label: {
+                        Text(l10n.t("退出房间", "Leave"))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 } else {
                     if rm.isActiveOnThisDevice {
-                        Button(l10n.t("断开房间网络", "Disconnect")) {
-                            Task { await performDeactivate(rm.id) }
+                        AsyncActionButton(variant: .bordered, controlSize: .small, disabled: isLoading) {
+                            await performDeactivate(rm.id)
+                        } label: {
+                            Text(l10n.t("断开连接", "Disconnect"))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     } else {
-                        Button(l10n.t("接入房间联机", "Connect")) {
-                            Task { await performActivate(rm.id) }
+                        AsyncActionButton(variant: .prominent, controlSize: .small, disabled: isLoading) {
+                            await performActivate(rm.id)
+                        } label: {
+                            Text(l10n.t("连入房间", "Connect"))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.accent)
-                        .controlSize(.small)
                     }
-                    Button(l10n.t("退出", "Leave")) {
-                        Task { await performLeave(rm.id) }
+                    AsyncActionButton(variant: .bordered, controlSize: .small, disabled: isLoading) {
+                        await performLeave(rm.id)
+                    } label: {
+                        Text(l10n.t("退出", "Leave"))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                     if rm.isOwner {
                         Button(l10n.t("解散", "Disband"), role: .destructive) {
                             pendingDeleteRoom = rm
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(isLoading)
                     }
                 }
             }
@@ -812,13 +776,13 @@ struct CoopRoomsSheet: View {
                     Image(systemName: "network")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(l10n.t("开放的联机端口（已写入 EasyTier ACL 白名单）", "Open Game Ports (EasyTier ACL Whitelisted)"))
+                    Text(l10n.t("开放的游戏端口", "Open Game Ports"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
 
                 if rm.exposedPorts.isEmpty {
-                    Text(l10n.t("尚未开放任何游戏端口（入站全部拦截）", "No open ports declared (all inbound denied)"))
+                    Text(l10n.t("暂未开放端口", "No open ports"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -839,16 +803,13 @@ struct CoopRoomsSheet: View {
                         }
                         .labelsHidden()
                         .frame(width: 96)
-                        TextField(l10n.t("备注 (如 MC/语音)", "Label"), text: $addPortLabel)
+                        TextField(l10n.t("名称", "Label"), text: $addPortLabel)
                             .textFieldStyle(.roundedBorder)
-                        Button {
-                            Task { await performAddPort(rm) }
+                        AsyncActionButton(variant: .prominent, controlSize: .small, disabled: isLoading) {
+                            await performAddPort(rm)
                         } label: {
                             Label(l10n.t("开放端口", "Add Port"), systemImage: "plus")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.accent)
-                        .controlSize(.small)
                     }
                     .padding(.top, 2)
                 }
@@ -959,18 +920,18 @@ struct CoopRoomsSheet: View {
             }
             Spacer()
             if canManage && m.role != "host" && !m.isGuest {
-                Button(l10n.t("设为房主", "Make Host")) {
-                    Task { await performTransferHost(rm.id, member: m) }
+                AsyncActionButton(variant: .bordered, controlSize: .mini, disabled: isLoading) {
+                    await performTransferHost(rm.id, member: m)
+                } label: {
+                    Text(l10n.t("设为房主", "Make Host"))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
             if canManage && !m.isSelf {
-                Button(l10n.t("踢出", "Kick"), role: .destructive) {
-                    Task { await performKick(rm.id, member: m) }
+                AsyncActionButton(variant: .destructiveBordered, controlSize: .mini, disabled: isLoading) {
+                    await performKick(rm.id, member: m)
+                } label: {
+                    Text(l10n.t("踢出", "Kick"))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
@@ -980,15 +941,15 @@ struct CoopRoomsSheet: View {
 
     private var createFormView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(l10n.t("创建新的跨用户联机房间", "Create a New Co-op Room"))
+            Text(l10n.t("创建联机房间", "Create Co-op Room"))
                 .font(.headline)
             VStack(alignment: .leading, spacing: 4) {
                 Text(l10n.t("房间名称", "Room Name")).font(.caption).foregroundStyle(.secondary)
-                TextField(l10n.t("例如：周末 MC 整合包 / 僵尸毁灭工程开黑", "e.g. Weekend Minecraft Co-op"), text: $createName)
+                TextField(l10n.t("例如：周末 MC 联机", "e.g. Weekend Minecraft"), text: $createName)
                     .textFieldStyle(.roundedBorder)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("游戏预设（自动填充常用联机端口）", "Game Preset")).font(.caption).foregroundStyle(.secondary)
+                Text(l10n.t("游戏预设", "Game Preset")).font(.caption).foregroundStyle(.secondary)
                 Picker("", selection: $createGame) {
                     ForEach(CoopRoomClient.gamePresets, id: \.name) { preset in
                         Text(preset.name).tag(preset.name)
@@ -1002,26 +963,25 @@ struct CoopRoomsSheet: View {
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("开放给房间的端口（格式：端口/协议/备注，多个用逗号分隔；禁止 22/445/3389/47989/48025）", "Open Ports (port/proto/label, comma-separated)"))
+                Text(l10n.t("开放游戏端口（端口/协议/名称）", "Game Ports (port/proto/label)"))
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("25565/tcp/Minecraft", text: $createPortsText)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("入房密码（可选，留空凭房间码直接加入）", "Room Password (optional)")).font(.caption).foregroundStyle(.secondary)
-                SecureField(l10n.t("可选密码", "Optional password"), text: $createPassword)
+                Text(l10n.t("入房密码（可选）", "Room Password (optional)")).font(.caption).foregroundStyle(.secondary)
+                SecureField(l10n.t("留空则凭房间码加入", "Optional"), text: $createPassword)
                     .textFieldStyle(.roundedBorder)
             }
             HStack {
                 Spacer()
                 Button(l10n.t("取消", "Cancel")) { tab = .rooms }.buttonStyle(.bordered)
-                Button(l10n.t("创建并成为房主", "Create & Become Host")) {
-                    Task { await performCreate() }
+                AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: createName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading) {
+                    await performCreate()
+                } label: {
+                    Text(l10n.t("创建房间", "Create Room"))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
-                .disabled(createName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.top, 6)
         }
@@ -1032,38 +992,34 @@ struct CoopRoomsSheet: View {
 
     private var joinFormView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(l10n.t(
-                store.accountSession.isLoggedIn ? "输入好友分享的房间码加入" : "访客免账号加入联机房间",
-                store.accountSession.isLoggedIn ? "Join Friend's Co-op Room" : "Join Co-op Room as Guest"
-            ))
-            .font(.headline)
+            Text(l10n.t("加入联机房间", "Join Co-op Room"))
+                .font(.headline)
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("6 位房间码或好友分享的房间链接", "6-Character Room Code or Invite Link")).font(.caption).foregroundStyle(.secondary)
+                Text(l10n.t("房间码或链接", "Room Code or Link")).font(.caption).foregroundStyle(.secondary)
                 TextField("K7M9P2", text: $joinCode)
                     .textFieldStyle(.roundedBorder)
                     .font(.title3.monospaced())
             }
             if !store.accountSession.isLoggedIn {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.t("你的游戏昵称（房内成员可见）", "Your Display Name")).font(.caption).foregroundStyle(.secondary)
+                    Text(l10n.t("你的昵称", "Your Display Name")).font(.caption).foregroundStyle(.secondary)
                     TextField(l10n.t("例如：小王", "e.g. Alex"), text: $joinGuestName)
                         .textFieldStyle(.roundedBorder)
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("入房密码（如有）", "Room Password (if required)")).font(.caption).foregroundStyle(.secondary)
-                SecureField(l10n.t("无密码请留空", "Leave blank if none"), text: $joinPassword)
+                Text(l10n.t("密码（可选）", "Password (if any)")).font(.caption).foregroundStyle(.secondary)
+                SecureField(l10n.t("无密码留空", "Optional"), text: $joinPassword)
                     .textFieldStyle(.roundedBorder)
             }
             HStack {
                 Spacer()
                 Button(l10n.t("取消", "Cancel")) { tab = .rooms }.buttonStyle(.bordered)
-                Button(l10n.t(store.accountSession.isLoggedIn ? "加入并接入联机网络" : "以访客身份免账号加入", store.accountSession.isLoggedIn ? "Join & Connect" : "Join as Guest")) {
-                    Task { await performJoin() }
+                AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading) {
+                    await performJoin()
+                } label: {
+                    Text(l10n.t("加入房间", "Join Room"))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
-                .disabled(joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.top, 6)
         }

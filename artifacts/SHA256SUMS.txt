@@ -1,5 +1,5 @@
-0d81ca0025912a9cd2b0301b54790eb243a7d77ff0f0a8c88bf790b74ced7b64  NodeDeck-macos-arm64-v3.2.0.zip
-63a2baf89f387df13777e37c15c793526fb8de8f0d00624d032bda2c0c9599f9  NodeDeck-windows-x86_64-v3.2.0.msi
-e404e98c0ce985f336b936f045b6bbb1aa20d66935cab4185baaf961488ae6fb  nodedeck_3.2.0_amd64.deb
-2bffb3369b43147614dcbb417ebcf453c43c19ba2c4198c6f62bb88b66b7c62e  NodeDeck-ios-arm64-v3.2.0.ipa
-3dad27fc8c2c2e815a53a0ed39f1598da7f6b5e61d0cc27f191cd58766eb6b4b  NodeDeck-android-arm64-v3.2.0.apk
+3e61479ab52eb78a19e71469d5cdcf73e4145c45674bc9868d8931d3dc4aaa74  NodeDeck-macos-arm64-v3.3.0.zip
+8c0a4fb174f269b2ec257f7c077e8bdb21262504ad65254c6d72338a661df4bb  NodeDeck-windows-x86_64-v3.3.0.msi
+f38299cddc5005bbd32dffa5c146a3256bbb4aab9094beca14fb5cb82a1a762f  nodedeck_3.3.0_amd64.deb
+37226f80438a565cb048728a2e2c0e1e1fdbe3fd8e3bfbbedd6984c35cd9c645  NodeDeck-ios-arm64-v3.3.0.ipa
+13b35558d6ae10ed1c15ed4525eda380e530c17e51094043e6d87cdf769972d4  NodeDeck-android-arm64-v3.3.0.apk

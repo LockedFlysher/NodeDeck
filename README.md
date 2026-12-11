@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.2.0-0ea5e9?style=flat-square" alt="v3.2.0" />
+  <img src="https://img.shields.io/badge/Version-v3.3.0-0ea5e9?style=flat-square" alt="v3.3.0" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
   <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20Direct-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
 > [!IMPORTANT]
-> **Latest Release `v3.2.0` — End-to-End Security Architecture Hardening & Consolidation!**
+> **Latest Release `v3.3.0` — End-to-End Security Architecture Hardening & Consolidation!**
 > - **Local UI API Hardening (Tailscale LocalAPI + Syncthing CSRF Pattern)**: Per-launch CSPRNG `X-NodeDeck-UI-Token` authentication, strict loopback `Host` & `Origin`/`Referer` validation, and `X-Frame-Options: DENY` eliminate DNS-rebinding and cross-site CSRF risks on Windows & Linux desktop clients.
 > - **Strict Mesh Boundary & Credential Guard (TCP 48025 & UDP 28445)**: Peer File/Clipboard Agent (`TCP 48025`) now accepts ONLY encrypted private mesh (`10.99.0.0/16`) and loopback traffic and blocks remote access to credential stores and SSH private keys (`403 Protected Path`); Room Voice (`UDP 28445`) verifies every incoming packet strictly against active `10.100.0.0/16` room peers.
 > - **Hashed Control Plane Tokens, OS CSPRNG, Owner-Only ACLs & Zero-Restart Live Revocation**: Control Plane stores only SHA-256 hashed bearer/guest tokens in SQLite (with automatic migration) and trusts `X-Real-IP` only from loopback reverse proxies; OS CSPRNG (`getrandom`) + cross-platform owner-only file permissions (`0600` / Windows `icacls`); password rotation and revocation immediately unpair active clients via Sunshine's live Web API with zero restart.
@@ -64,15 +64,15 @@ NodeDeck embeds a pure-Rust **EasyTier full-mesh P2P virtual LAN**:
 
 ## Install & Upgrade
 
-Download `v3.2.0` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
+Download `v3.3.0` from [GitHub Releases](https://github.com/LockedFlysher/NodeDeck/releases/latest) (all assets verified via `SHA256SUMS.txt`):
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.2.0.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
-| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.2.0.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
-| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.2.0_amd64.deb` | `sudo apt install ./nodedeck_3.2.0_amd64.deb` |
-| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.2.0.ipa` | Install via AltStore / SideStore / TrollStore |
-| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.2.0.apk` | Direct APK install |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.3.0.zip` | Drag `NodeDeck.app` to `/Applications`; if Gatekeeper warns, run `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.3.0.msi` | All-in-one installer (0 MB VRAM tray UI + mesh daemon + host) |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.3.0_amd64.deb` | `sudo apt install ./nodedeck_3.3.0_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.3.0.ipa` | Install via AltStore / SideStore / TrollStore |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.3.0.apk` | Direct APK install |
 
 ---
 

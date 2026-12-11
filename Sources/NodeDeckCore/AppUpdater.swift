@@ -384,8 +384,17 @@ public enum AppUpdaterCore {
           i=$((i + 1))
         done
 
-        pkill -x nodedeck-host 2>/dev/null || true
-        sleep 0.3
+        # Only restart nodedeck-host if its binary actually changed (avoid dropping active host/TCC unnecessarily).
+        OLD_HOST="$DST/Contents/MacOS/nodedeck-host"
+        NEW_HOST="$SRC/Contents/MacOS/nodedeck-host"
+        if [ -f "$OLD_HOST" ] && [ -f "$NEW_HOST" ]; then
+          OLD_SHA=$(shasum -a 256 "$OLD_HOST" 2>/dev/null | awk '{print $1}' || echo "")
+          NEW_SHA=$(shasum -a 256 "$NEW_HOST" 2>/dev/null | awk '{print $1}' || echo "")
+          if [ -n "$OLD_SHA" ] && [ "$OLD_SHA" != "$NEW_SHA" ]; then
+            pkill -x nodedeck-host 2>/dev/null || true
+            sleep 0.3
+          fi
+        fi
 
         rm -rf "$BAK"
         if [ -d "$DST" ]; then

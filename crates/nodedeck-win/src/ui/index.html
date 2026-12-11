@@ -36,6 +36,10 @@
   --checking: #d18a21;
   --warning: #d6851f;
   --critical: #c73b40;
+  --err: var(--critical);
+  --red: var(--critical);
+  --bg: var(--win-bg);
+  --bg-elev: var(--card-bg);
 
   --route-tunnel: #1f8c7d;
   --route-lan: #2e7abf;
@@ -304,9 +308,14 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 .sb-local-host {
   display: flex; align-items: center; gap: 8px;
   padding: 8px 12px; width: 100%; text-align: left;
-  transition: background .12s;
+  transition: background .12s, color .12s;
+  border-left: 3px solid transparent;
 }
 .sb-local-host:hover { background: var(--hover-subtle); }
+.sb-local-host.active {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
 .sb-local-label { flex: 1; font-size: 12px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Sidebar Footer (1:1 SidebarView.swift line 331) */
@@ -365,15 +374,23 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
   white-space: nowrap;
 }
 .btn:hover:not(:disabled) { background: var(--hover-btn); }
-.btn:active:not(:disabled) { transform: scale(0.965); filter: brightness(0.88); }
-.btn:disabled { opacity: 0.52; cursor: default; }
-.btn.prominent {
+.btn:active:not(:disabled) { transform: scale(0.96); filter: brightness(0.88); }
+.btn:disabled { opacity: 0.56; cursor: default; }
+.btn.prominent, .btn.primary {
   background: var(--accent); color: #fff; border-color: rgba(255,255,255,0.14);
   font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.22);
 }
-.btn.prominent:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.prominent:hover:not(:disabled), .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.secondary { background: var(--btn-bg); color: var(--text); border-color: var(--btn-border); }
+.btn.secondary:hover:not(:disabled) { background: var(--hover-btn); }
 .btn.danger { background: rgba(199,59,64,0.18); color: #f28b8f; border-color: rgba(199,59,64,0.32); }
 .btn.danger:hover:not(:disabled) { background: rgba(199,59,64,0.28); }
+.btn.is-busy { opacity: 0.72; pointer-events: none; }
+.btn-spin {
+  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid currentColor; border-top-color: transparent;
+  display: inline-block; animation: ndSpin 0.72s linear infinite;
+}
 .btn.icon-only { width: 28px; padding: 0; color: var(--secondary); }
 .btn.icon-only:hover:not(:disabled) { color: var(--text); }
 .btn.icon-only.pinned { color: var(--accent); border-color: var(--accent-border); }
@@ -383,6 +400,38 @@ svg.ico { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vert
 }
 @keyframes ndSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .spinning svg { animation: ndSpin 0.85s linear infinite; }
+
+/* Top-Layer Floating Toast Stack (always above modals & scrolled panes) */
+.toast-stack {
+  position: fixed; top: 14px; right: 18px; z-index: 99999;
+  display: flex; flex-direction: column; gap: 8px;
+  max-width: min(440px, 88vw); pointer-events: none;
+}
+.toast-item {
+  pointer-events: auto;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 13px; border-radius: 9px; font-size: 12.5px; font-weight: 500;
+  background: var(--modal-bg); color: var(--text);
+  border: 1px solid var(--border); box-shadow: 0 10px 30px rgba(0,0,0,0.36);
+  animation: ndToastIn .16s ease-out;
+}
+.toast-item.ok { border-color: rgba(41,158,94,0.45); color: #3dc97c; }
+.toast-item.err { border-color: rgba(199,59,64,0.48); color: #f5979b; }
+.toast-item.info { border-color: rgba(46,107,179,0.45); color: #8ec1f7; }
+:root[data-theme="light"] .toast-item { box-shadow: 0 10px 28px rgba(0,0,0,0.14); }
+:root[data-theme="light"] .toast-item.ok { color: #156e3f; }
+:root[data-theme="light"] .toast-item.err { color: #b52b30; }
+:root[data-theme="light"] .toast-item.info { color: #1f5f9e; }
+@keyframes ndToastIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+
+/* Inline page header for top-level sidebar destinations */
+.view-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.view-title {
+  display: inline-flex; align-items: center; gap: 9px;
+  font-size: 20px; font-weight: 600; letter-spacing: -0.25px; margin: 0;
+}
 
 /* 3-Tab Segmented Pill Bar (1:1 HostDetailView.swift line 86) */
 .tab-bar {
@@ -527,9 +576,9 @@ select option { background: var(--select-opt-bg); color: var(--text); }
   gap: 12px; color: var(--secondary); text-align: center; padding: 40px;
 }
 
-/* macOS Sheet Modal */
+/* macOS Sheet Modal (avoid backdrop-filter blur for silky 60fps in 0-VRAM software WebView2) */
 .modal-backdrop {
-  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(5px);
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.56);
   display: none; align-items: center; justify-content: center; z-index: 100;
 }
 .modal-backdrop.open { display: flex; }
@@ -576,24 +625,27 @@ select option { background: var(--select-opt-bg); color: var(--text); }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 
-/* ---- Dual-Pane File Transfer Window (NodeDeck Theme + Reference Ergonomics) ---- */
+/* ---- Draggable Floating Dual-Pane File Transfer Window ---- */
 .ft-backdrop {
-  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(5px);
+  position: fixed; inset: 0; background: transparent; pointer-events: none;
   display: none; align-items: center; justify-content: center; z-index: 120; padding: 18px;
 }
-:root[data-theme="light"] .ft-backdrop { background: rgba(0, 0, 0, 0.28); }
+:root[data-theme="light"] .ft-backdrop { background: transparent; }
 .ft-backdrop.open { display: flex; }
 .ft-window {
-  width: min(1140px, 95vw); height: min(740px, 92vh);
+  pointer-events: auto; position: fixed;
+  width: min(1040px, 90vw); height: min(680px, 86vh);
+  min-width: 640px; min-height: 420px; resize: both;
   background: var(--win-bg); border: 1px solid var(--modal-border); border-radius: 12px;
-  box-shadow: 0 28px 72px rgba(0,0,0,0.42);
+  box-shadow: 0 24px 64px rgba(0,0,0,0.48);
   display: flex; flex-direction: column; overflow: hidden;
 }
 .ft-titlebar {
   display: flex; align-items: center; justify-content: space-between;
   padding: 9px 14px; background: var(--sidebar-bg); border-bottom: 1px solid var(--divider);
-  flex-shrink: 0;
+  flex-shrink: 0; cursor: grab; user-select: none;
 }
+.ft-titlebar:active { cursor: grabbing; }
 .ft-title-left { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--text); }
 .ft-title-badge {
   width: 22px; height: 22px; border-radius: 6px; background: var(--accent); color: #fff;
@@ -786,7 +838,7 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     <button class="sb-local-host" id="btnCoopRooms">
       <span class="dot idle lg" id="coopRoomsDot"></span>
       <span id="icoCoopRooms" style="color:var(--accent);display:inline-flex;"></span>
-      <span class="sb-local-label" id="coopRoomsLabel">跨用户联机房间</span>
+      <span class="sb-local-label" id="coopRoomsLabel">游戏联机</span>
       <span id="icoCoopChevron" style="color:var(--tertiary);display:inline-flex;"></span>
     </button>
 
@@ -794,7 +846,7 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     <button class="sb-local-host" id="btnRemoteAssist">
       <span class="dot idle lg" id="remoteAssistDot"></span>
       <span id="icoRemoteAssist" style="color:var(--accent);display:inline-flex;"></span>
-      <span class="sb-local-label" id="remoteAssistLabel">临时远程协助</span>
+      <span class="sb-local-label" id="remoteAssistLabel">远程协助</span>
       <span id="icoAssistChevron" style="color:var(--tertiary);display:inline-flex;"></span>
     </button>
 
@@ -802,7 +854,7 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     <button class="sb-local-host" id="btnLocalHost">
       <span class="dot idle lg" id="lhQuickDot"></span>
       <span id="icoLocalHost" style="color:var(--secondary);display:inline-flex;"></span>
-      <span class="sb-local-label" id="lhQuickLabel">打开本机被控</span>
+      <span class="sb-local-label" id="lhQuickLabel">本机与设置</span>
       <span id="icoChevron" style="color:var(--tertiary);display:inline-flex;"></span>
     </button>
 
@@ -810,29 +862,31 @@ select option { background: var(--select-opt-bg); color: var(--text); }
     <div class="sb-footer">
       <span id="liveSyncIndicator" style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--secondary);padding:0 4px;user-select:none;">
         <span class="dot on" style="width:6px;height:6px;opacity:0.85;"></span>
-        <span id="liveSyncLabel">后台实时监测</span>
+        <span id="liveSyncLabel">实时监测</span>
       </span>
       <div style="flex:1"></div>
-      <button class="sb-footer-btn" id="btnArch" title="技术原理与安全透明" style="color:var(--accent);"></button>
-      <button class="sb-footer-btn" id="btnTheme" title="外观模式：跟随系统 / 浅色 / 深色"></button>
+      <button class="sb-footer-btn" id="btnTheme" title="外观模式"></button>
       <button class="sb-lang-pill" id="btnLang" title="中/EN">EN</button>
-      <button class="sb-footer-btn" id="btnSettings" title="设置、开机自启与静默启动"></button>
+      <button class="sb-footer-btn" id="btnSettings" title="本机与设置"></button>
     </div>
   </aside>
 
-  <!-- Right Detail Pane (1:1 macOS HostDetailView) -->
+  <!-- Right Detail Pane (1:1 macOS SplitView) -->
   <main class="main" id="mainPane"></main>
 </div>
 
-<!-- Universal Sheet Modal -->
+<!-- Short Dialog Modal (Confirmations, Host Auth, Short Forms, Terms) -->
 <div class="modal-backdrop" id="modalBackdrop">
   <div class="modal" id="modalBox"></div>
 </div>
 
-<!-- Dual-Pane File Transfer Window Overlay -->
+<!-- Floating Draggable Dual-Pane File Transfer Window -->
 <div class="ft-backdrop" id="ftBackdrop">
   <div class="ft-window" id="ftWindow"></div>
 </div>
+
+<!-- Top-Layer Floating Toast Container -->
+<div class="toast-stack" id="toastContainer"></div>
 
 <script>
 // ---- Crisp SF-Symbol-equivalent inline SVG icons ----
@@ -900,21 +954,74 @@ document.getElementById('icoLocalHost').innerHTML = ICO.desktop;
 document.getElementById('icoChevron').innerHTML = ICO.chevronR;
 document.getElementById('icoCoopRooms').innerHTML = ICO.gamepad;
 document.getElementById('icoCoopChevron').innerHTML = ICO.chevronR;
-document.getElementById('btnCoopRooms').onclick = () => openCoopRoomsModal('rooms');
+document.getElementById('btnCoopRooms').onclick = () => navigateView('rooms', 'rooms');
 document.getElementById('icoRemoteAssist').innerHTML = ICO.assist;
 document.getElementById('icoAssistChevron').innerHTML = ICO.chevronR;
-document.getElementById('btnRemoteAssist').onclick = () => openRemoteAssistModal();
-document.getElementById('btnArch').innerHTML = ICO.shield;
+document.getElementById('btnRemoteAssist').onclick = () => navigateView('assist');
 document.getElementById('btnSettings').innerHTML = ICO.gear;
 
 let S = null;
 let selectedHostId = null;
+let activeView = 'host'; // host | rooms | assist | settings
+let settingsSubTab = 'host'; // host | account | general
 let activeTab = 'overview'; // overview | remote | ops
 let hostFilter = 'all';
 let searchText = '';
 let slurmFilter = 'idle';
 let bannerState = null;
 let sftpState = { hostId: null, cwd: '~', entries: [], loading: false };
+
+async function runBtnAction(btnOrEvt, fn, busyText = null) {
+  let el = null;
+  if (btnOrEvt && btnOrEvt.nodeType === 1) el = btnOrEvt;
+  else if (btnOrEvt && btnOrEvt.currentTarget && btnOrEvt.currentTarget.nodeType === 1) el = btnOrEvt.currentTarget;
+  else if (typeof window.event !== 'undefined' && window.event && window.event.target) {
+    el = window.event.target.closest ? window.event.target.closest('button') : null;
+  }
+  if (el) {
+    if (el.dataset.busy === '1') return;
+    el.dataset.busy = '1';
+    el.disabled = true;
+    el.classList.add('is-busy');
+    el.dataset.origHtml = el.innerHTML;
+    if (busyText) el.innerHTML = `<span class="btn-spin"></span><span>${esc(busyText)}</span>`;
+    else el.insertAdjacentHTML('afterbegin', '<span class="btn-spin"></span>');
+  }
+  try {
+    return await fn();
+  } finally {
+    if (el && document.body.contains(el)) {
+      delete el.dataset.busy;
+      el.disabled = false;
+      el.classList.remove('is-busy');
+      if (el.dataset.origHtml != null) el.innerHTML = el.dataset.origHtml;
+      delete el.dataset.origHtml;
+    }
+  }
+}
+
+function navigateView(view, subTab = null) {
+  activeView = view;
+  if (view === 'rooms' && subTab) _coopTab = subTab === 'collab' ? 'rooms' : subTab;
+  if (view === 'settings' && subTab) settingsSubTab = subTab;
+  if (_coopPollTimer) { clearInterval(_coopPollTimer); _coopPollTimer = null; }
+  renderSidebar();
+  renderMain();
+  if (view === 'rooms') {
+    refreshCoopRoomsModal();
+    refreshVoiceMicList();
+    _coopPollTimer = setInterval(() => {
+      if (activeView === 'rooms' && _coopTab === 'rooms') refreshCoopRoomsModal(true);
+    }, 4000);
+  } else if (view === 'assist') {
+    refreshCoopRoomsModal();
+    _coopPollTimer = setInterval(() => {
+      if (activeView === 'assist') refreshCoopRoomsModal(true);
+    }, 4000);
+  } else if (view === 'settings' && settingsSubTab === 'host') {
+    refreshLocalAccessPasswordUI();
+  }
+}
 
 const I18N = {
   zh: {
@@ -936,7 +1043,7 @@ const I18N = {
     resolution: '分辨率', refreshRate: '帧率', codec: '视频编码', hwaccel: '硬解',
     bitrate: '码率', auto: '自动', clipboardSync: '剪贴板无感同步', privacyScreen: '隐私屏模式',
     remoteApps: '远端应用', paired: '已配对', unpaired: '未配对',
-    sunshineOffline: '被控端未响应', sshPairBtn: 'SSH 免 PIN / PIN 配对',
+    sunshineOffline: '被控端未响应',
     vscodeTitle: 'VS Code Remote-SSH', openVscode: '打开 VS Code',
     portForwardsTitle: '端口转发', addForward: '新增转发',
     sftpTitle: 'SFTP 文件浏览', upload: '上传', mkdir: '新建文件夹', upDir: '上级',
@@ -965,7 +1072,7 @@ const I18N = {
     resolution: 'Res', refreshRate: 'FPS', codec: 'Codec', hwaccel: 'Decode',
     bitrate: 'Bitrate', auto: 'Auto', clipboardSync: 'Clipboard Sync', privacyScreen: 'Privacy Screen',
     remoteApps: 'Remote Apps', paired: 'Paired', unpaired: 'Not Paired',
-    sunshineOffline: 'Host Unreachable', sshPairBtn: 'SSH Pair / PIN',
+    sunshineOffline: 'Host Unreachable',
     vscodeTitle: 'VS Code Remote-SSH', openVscode: 'Open VS Code',
     portForwardsTitle: 'Port Forwards', addForward: 'Add Forward',
     sftpTitle: 'SFTP Browser', upload: 'Upload', mkdir: 'New Folder', upDir: 'Up',
@@ -1041,11 +1148,24 @@ async function api(path, payload = null) {
 }
 
 function showBanner(msg, kind = 'ok') {
-  bannerState = { msg, kind };
-  renderMain();
-  setTimeout(() => {
-    if (bannerState && bannerState.msg === msg) { bannerState = null; renderMain(); }
-  }, 6000);
+  // Defensive normalization in case any caller passes (kind, msg)
+  if ((msg === 'ok' || msg === 'err' || msg === 'info') && typeof kind === 'string' && kind !== 'ok' && kind !== 'err' && kind !== 'info') {
+    const tmp = msg;
+    msg = kind;
+    kind = tmp;
+  }
+  const text = String(msg || '').trim();
+  if (!text) return;
+  const k = (kind === 'err' || kind === 'info') ? kind : 'ok';
+  const stack = document.getElementById('toastContainer');
+  if (!stack) return;
+  const item = document.createElement('div');
+  item.className = `toast-item ${k}`;
+  item.innerHTML = `<span style="line-height:1.45;word-break:break-word;">${esc(text)}</span><button style="color:inherit;font-weight:700;padding:0 4px;flex-shrink:0;" aria-label="Close">×</button>`;
+  item.querySelector('button').onclick = () => item.remove();
+  stack.appendChild(item);
+  while (stack.children.length > 4) stack.firstElementChild.remove();
+  setTimeout(() => { if (item.parentNode) item.remove(); }, k === 'err' ? 6500 : 4200);
 }
 
 function sortedFilteredHosts() {
@@ -1080,11 +1200,17 @@ function routeCapsuleClass(badge) {
 function renderSidebar() {
   if (!S) return;
   document.getElementById('btnLang').textContent = lang() === 'zh' ? 'EN' : '中';
-  document.getElementById('btnSettings').title = lang() === 'zh' ? '设置、开机自启与静默启动' : 'Settings, Launch at Login & Silent Start';
+  document.getElementById('btnSettings').title = lang() === 'zh' ? '本机与设置' : 'Host & Settings';
   const coopLbl = document.getElementById('coopRoomsLabel');
   if (coopLbl && !window._coopActiveSummary) {
-    coopLbl.textContent = lang() === 'zh' ? '跨用户联机房间' : 'Co-op Rooms';
+    coopLbl.textContent = lang() === 'zh' ? '游戏联机' : 'Co-op Rooms';
   }
+  const btnCoop = document.getElementById('btnCoopRooms');
+  const btnAssist = document.getElementById('btnRemoteAssist');
+  const btnLh = document.getElementById('btnLocalHost');
+  if (btnCoop) btnCoop.classList.toggle('active', activeView === 'rooms');
+  if (btnAssist) btnAssist.classList.toggle('active', activeView === 'assist');
+  if (btnLh) btnLh.classList.toggle('active', activeView === 'settings');
   document.getElementById('searchInput').placeholder = t('searchPlaceholder');
   document.getElementById('btnSearchClear').classList.toggle('show', !!searchText);
 
@@ -1147,22 +1273,19 @@ function renderSidebar() {
     }
   }
 
-  // Local Host / Full Capabilities Quick Bar
+  // Local Host / Settings Quick Bar
   const lhObj = S.local_host || {};
   const lhFull = !!lhObj.full_ready;
   const lhRun = !!lhObj.running;
-  const isLin = isLinuxHost();
   document.getElementById('lhQuickDot').className = `dot lg ${lhFull ? 'on' : (lhRun ? 'warn' : 'idle')}`;
   document.getElementById('icoLocalHost').style.color = lhFull ? 'var(--online)' : 'var(--accent)';
   document.getElementById('lhQuickLabel').textContent = lhFull
-    ? (lang()==='zh' ? '远程桌面已就绪' : 'Remote Host · Ready')
-    : (isLin
-        ? (lang()==='zh' ? '⚡ 开启 Linux 远程桌面' : '⚡ Enable Linux Host')
-        : (lang()==='zh' ? '⚡ 开启远程桌面与防火墙' : '⚡ Enable Host & Firewall'));
+    ? (lang()==='zh' ? '本机与设置 · 已就绪' : 'Host & Settings · Ready')
+    : (lang()==='zh' ? '本机与设置' : 'Host & Settings');
 
   // Live background sync footer label
   const liveLbl = document.getElementById('liveSyncLabel');
-  if (liveLbl) liveLbl.textContent = lang() === 'zh' ? '后台实时监测' : 'Live Sync';
+  if (liveLbl) liveLbl.textContent = lang() === 'zh' ? '实时监测' : 'Live Sync';
 
   // Host list (1:1 HostRow — color-coded Cloud Blue vs Local SSH Amber!)
   const listEl = document.getElementById('hostList');
@@ -1197,7 +1320,7 @@ function renderSidebar() {
     const srcBadge = isCloud
       ? `<span class="src-badge-cloud" style="display:inline-flex;align-items:center;gap:3px;"><span style="display:inline-flex;width:10px;height:10px;">${ICO.cloud}</span>${lang()==='zh' ? '云端' : 'Cloud'}</span>`
       : `<span class="src-badge-local" style="display:inline-flex;align-items:center;gap:3px;"><span style="display:inline-flex;width:10px;height:10px;">${ICO.terminal}</span>SSH</span>`;
-    return `<div class="host-row ${isCloud ? 'src-cloud' : 'src-local'} ${h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
+    return `<div class="host-row ${isCloud ? 'src-cloud' : 'src-local'} ${activeView === 'host' && h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
       ${hostAvatarHtml(h, 'sm')}
       <div class="host-row-mid">
         <div class="host-row-top">
@@ -1221,6 +1344,8 @@ function renderSidebar() {
 
   listEl.querySelectorAll('.host-row').forEach(el => {
     el.onclick = () => {
+      activeView = 'host';
+      if (_coopPollTimer) { clearInterval(_coopPollTimer); _coopPollTimer = null; }
       selectedHostId = el.dataset.id;
       sftpState = { hostId: selectedHostId, cwd: '~', entries: [], loading: false };
       const hObj = S.hosts.find(x => x.id === selectedHostId);
@@ -1274,6 +1399,38 @@ function renderMain() {
   const pane = document.getElementById('mainPane');
   if (!S) return;
   lastMainFingerprint = computeMainFingerprint();
+
+  if (activeView === 'rooms') {
+    const isZh = lang() === 'zh';
+    pane.innerHTML = `<div class="detail-wrap">
+      <div class="view-header">
+        <h1 class="view-title"><span style="color:var(--accent);display:inline-flex;">${ICO.gamepad}</span>${isZh ? '游戏联机' : 'Co-op Rooms'}</h1>
+        <button class="btn" onclick="runBtnAction(this, () => refreshCoopRoomsModal())">${ICO.refresh} ${isZh ? '刷新' : 'Refresh'}</button>
+      </div>
+      <div id="coopModalBody"><div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载…' : 'Loading…'}</div></div>
+    </div>`;
+    renderCoopRoomsBody(_coopLoggedIn);
+    return;
+  }
+
+  if (activeView === 'assist') {
+    const isZh = lang() === 'zh';
+    pane.innerHTML = `<div class="detail-wrap">
+      <div class="view-header">
+        <h1 class="view-title"><span style="color:var(--accent);display:inline-flex;">${ICO.assist}</span>${isZh ? '远程协助' : 'Remote Assistance'}</h1>
+        <button class="btn" onclick="runBtnAction(this, () => refreshCoopRoomsModal())">${ICO.refresh} ${isZh ? '刷新' : 'Refresh'}</button>
+      </div>
+      <div id="assistModalBody"><div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载…' : 'Loading…'}</div></div>
+    </div>`;
+    renderRemoteAssistBody(_coopLoggedIn);
+    return;
+  }
+
+  if (activeView === 'settings') {
+    renderSettingsInlineView(pane);
+    return;
+  }
+
   const host = S.hosts.find(h => h.id === selectedHostId);
   if (!host) {
     pane.innerHTML = `<div class="empty-state">
@@ -1282,7 +1439,7 @@ function renderMain() {
       <div style="max-width:400px;font-size:12.5px;line-height:1.55">${t('noHostSub')}</div>
       <div style="display:flex;gap:8px;margin-top:6px;">
         <button class="btn prominent" onclick="openHostEditor(null)">${ICO.plus} ${t('addHost')}</button>
-        <button class="btn" onclick="openAccountModal()">${ICO.user} ${t('signInAccount')}</button>
+        <button class="btn" onclick="navigateView('settings', 'account')">${ICO.user} ${t('signInAccount')}</button>
       </div>
     </div>`;
     return;
@@ -1307,18 +1464,18 @@ function renderMain() {
 
   let primaryBtns = '';
   if (caps.isSelf) {
-    primaryBtns = `<button class="btn prominent" onclick="openLocalHostModal()">${ICO.sliders} ${lang()==='zh'?'本机被控端设置':'Local Host Settings'}</button>`;
+    primaryBtns = `<button class="btn prominent" onclick="navigateView('settings', 'host')">${ICO.sliders} ${lang()==='zh'?'本机被控设置':'Local Host Settings'}</button>`;
   } else if (caps.isMobile) {
     primaryBtns = '';
   } else if (!caps.supportsSSH) {
-    primaryBtns = `<button class="btn prominent" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+    primaryBtns = `<button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
       ${caps.supportsFileTransfer ? `<button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>` : ''}
-      ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+      ${host.device_id ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   } else {
-    primaryBtns = `<button class="btn prominent" onclick="openTerminalNow('${esc(host.id)}')">${ICO.terminal} ${t('openTerminal')}</button>
-      <button class="btn" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+    primaryBtns = `<button class="btn prominent" onclick="runBtnAction(this, () => openTerminalNow('${esc(host.id)}'))">${ICO.terminal} ${t('openTerminal')}</button>
+      <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
       <button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>
-      ${host.device_id ? `<button class="btn" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+      ${host.device_id ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   }
 
   let html = `<div class="detail-wrap">
@@ -1370,39 +1527,26 @@ function renderMain() {
     </div>`;
   }
 
-  if (bannerState) {
-    const cls = bannerState.kind === 'err' ? 'err' : (bannerState.kind === 'info' ? 'info' : '');
-    html += `<div class="banner ${cls}">
-      <span>${esc(bannerState.msg)}</span>
-      <button onclick="bannerState=null;renderMain();" style="color:inherit;font-weight:700;padding:0 4px;">×</button>
-    </div>`;
-  }
-
   if (caps.isSelf) {
     const lh = S.local_host || {};
     const osLbl = hostOsLabel();
-    const isLin = isLinuxHost();
     html += `<div class="card card-pad">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
-          <div style="font-size:15px;font-weight:600;margin-bottom:4px;">${lang()==='zh'?`当前设备（本机 ${osLbl}）`:`Current Device (This ${osLbl} Host)`}</div>
+          <div style="font-size:15px;font-weight:600;margin-bottom:4px;">${lang()==='zh'?`当前设备（${osLbl}）`:`This Device (${osLbl})`}</div>
           <div class="muted" style="font-size:12.5px;line-height:1.5;">${lh.full_ready
-            ? (lang()==='zh'?'远程桌面被控端与防火墙已就绪（远控、文件互传、无感剪贴板均无需 OpenSSH）。':'Remote Desktop host & firewall ready (no OpenSSH required for streaming, files, or clipboard).')
-            : (isLin
-                ? (lang()==='zh'?'一键启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。':'One-click start local nodedeck-host Remote Desktop & EasyTier Mesh.')
-                : (lang()==='zh'?'一键放行防火墙（48025 / 47989 / 47984 / 47998-48000）并启动本机远程桌面，纯离线 2 秒完成，无需下载 OpenSSH！':'One-click open Windows Firewall & start local Remote Desktop — 100% offline, <2s, no OpenSSH download!'))}</div>
+            ? (lang()==='zh'?'远程桌面与被控服务已就绪。':'Remote desktop host is ready.')
+            : (lang()==='zh'?'一键开启本机远程桌面与网络放行。':'Enable remote desktop host & network rules.')}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn prominent" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow(false)">${ICO.bolt} ${busyActions['activate_full'] ? (lang()==='zh'?'配置中…':'Applying…') : (lh.full_ready ? (lang()==='zh'?'重新同步防火墙与桌面':'Re-sync Host & Firewall') : (lang()==='zh'?'一键开启远程桌面与防火墙':'Enable Host & Firewall'))}</button>
-          ${!isLin ? `<button class="btn" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow(true)" title="${lang()==='zh'?'仅远程 SSH 终端需要，需能连接 Windows Update':'Optional: only needed for SSH terminal'}">${lang()==='zh'?'可选：安装 OpenSSH':'Optional: Install OpenSSH'}</button>` : ''}
-          <button class="btn" onclick="openLocalHostModal()">${lang()==='zh'?'详细设置':'Settings'}</button>
+          <button class="btn prominent ${busyActions['activate_full']?'is-busy':''}" ${busyActions['activate_full']?'disabled':''} onclick="activateFullWindowsNow(false)">${busyActions['activate_full']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['activate_full'] ? (lang()==='zh'?'配置中…':'Applying…') : (lh.full_ready ? (lang()==='zh'?'重新同步服务':'Re-sync Host') : (lang()==='zh'?'开启被控服务':'Enable Host'))}</button>
+          <button class="btn" onclick="navigateView('settings', 'host')">${lang()==='zh'?'密码与设置':'Password & Settings'}</button>
         </div>
       </div>
       <div style="display:flex;gap:22px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:10px;">
         <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'组网 IP':'Mesh IP'}</div><div class="mono" style="font-size:13px;margin-top:2px;">${esc(activeAddr || '—')}</div></div>
-        <div><div class="muted" style="font-size:11px;">OpenSSH (22)</div><div style="font-size:13px;font-weight:600;margin-top:2px;color:${lh.ssh_running?'var(--online)':'var(--warning)'}">${lh.ssh_running ? (lang()==='zh'?'运行中':'Running') : (lang()==='zh'?'未开启':'Not Enabled')}</div></div>
-        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'免密公钥':'SSH Keys'}</div><div class="mono" style="font-size:13px;margin-top:2px;">${lh.ssh_keys_synced || 0}</div></div>
         <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'远程桌面主机':'Remote Desktop'}</div><div style="font-size:13px;font-weight:600;margin-top:2px;color:${lh.running?'var(--online)':'var(--warning)'}">${lh.running ? (lang()==='zh'?'运行中':'Running') : (lang()==='zh'?'未启动':'Stopped')}</div></div>
+        <div><div class="muted" style="font-size:11px;">${lang()==='zh'?'虚拟组网':'Mesh Network'}</div><div style="font-size:13px;font-weight:600;margin-top:2px;color:${lh.mesh_running?'var(--online)':'var(--warning)'}">${lh.mesh_running ? (lang()==='zh'?'已连接':'Connected') : (lang()==='zh'?'未启动':'Stopped')}</div></div>
       </div>
     </div>`;
   } else if (caps.isMobile) {
@@ -1645,11 +1789,10 @@ function renderRemoteTab(host, p, fwds, caps) {
       <div class="section-hdr">
         <div class="section-title-group">
           <span class="section-title">${t('remoteDesktop')}</span>
-          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : t('notPairedYet')}</span>
+          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : (lang()==='zh' ? '点击连接，首次输入对方访问密码即可自动配对' : 'Click Stream; first connect auto-pairs with host password')}</span>
         </div>
         <div style="display:flex;gap:6px;">
-          <button class="btn sm" onclick="openPairModal('${esc(host.id)}')">${ICO.key} ${t('sshPairBtn')}</button>
-          <button class="btn sm" onclick="openEncoderModal('${esc(host.id)}')">${ICO.sliders} ${t('hostSettings')}</button>
+          ${caps.platform === 'linux' && caps.supportsSSH ? `<button class="btn sm" onclick="openEncoderModal('${esc(host.id)}')">${ICO.sliders} ${t('hostSettings')}</button>` : ''}
         </div>
       </div>
 
@@ -1661,13 +1804,12 @@ function renderRemoteTab(host, p, fwds, caps) {
               <span style="font-size:13.5px;font-weight:600;">${esc(host.alias)}</span>
               ${p.sunshine_paired
                 ? `<span class="capsule compact online">${t('readyPill')}</span>`
-                : `<span class="capsule compact ${p.sunshine_reachable?'relay':'offline'}">${p.sunshine_reachable ? t('unpaired') : t('sunshineOffline')}</span>`}
+                : `<span class="capsule compact ${p.sunshine_reachable?'relay':'offline'}">${p.sunshine_reachable ? (lang()==='zh'?'需密码验证':'Password Required') : t('sunshineOffline')}</span>`}
             </div>
             <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(addr)}:${host.http_port}</div>
           </div>
           <div style="display:flex;gap:7px;">
-            ${!p.sunshine_paired ? `<button class="btn" onclick="openPairModal('${esc(host.id)}')">${ICO.key} ${t('pair')}</button>` : ''}
-            <button class="btn prominent" onclick="launchStreamNow('${esc(host.id)}')">${ICO.playDisplay} ${t('streamDesktop')}</button>
+            <button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('streamDesktop')}</button>
           </div>
         </div>
 
@@ -1730,7 +1872,7 @@ function renderRemoteTab(host, p, fwds, caps) {
 
         ${apps.length > 0 ? `<div class="rd-extra" style="gap:7px;">
           <span class="muted">${t('remoteApps')}:</span>
-          ${apps.map(a => `<button class="btn sm" onclick="launchStreamNow('${esc(host.id)}','${esc(a.title)}')">${ICO.playDisplay} ${esc(a.title)}</button>`).join('')}
+          ${apps.map(a => `<button class="btn sm ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}','${esc(a.title)}')">${ICO.playDisplay} ${esc(a.title)}</button>`).join('')}
         </div>` : ''}
       </div>
     </div>
@@ -1761,8 +1903,8 @@ function renderRemoteTab(host, p, fwds, caps) {
                 </div>
                 <div style="display:flex;gap:6px;">
                   ${on && f.direction === 'local' ? `<button class="btn sm" onclick="openUrl('http://127.0.0.1:${f.local_port}')">Open</button>` : ''}
-                  <button class="btn sm ${on?'danger':'prominent'}" onclick="toggleForward('${esc(f.id)}')">${on ? 'Stop' : 'Start'}</button>
-                  <button class="btn sm" onclick="deleteForward('${esc(f.id)}')">×</button>
+                  <button class="btn sm ${on?'danger':'prominent'}" onclick="runBtnAction(this, () => toggleForward('${esc(f.id)}'))">${on ? 'Stop' : 'Start'}</button>
+                  <button class="btn sm" onclick="runBtnAction(this, () => deleteForward('${esc(f.id)}'))">×</button>
                 </div>
               </div>`;
             }).join('')}
@@ -1788,10 +1930,10 @@ function renderWorkspaceTab(host, p) {
       <div class="card card-pad">
         <div style="display:flex;gap:8px;">
           <input class="input mono" id="vscodePathInput" style="flex:1" value="${esc(defaultPath)}" placeholder="/home/user/project" />
-          <button class="btn prominent" onclick="openVscodeNow('${esc(host.id)}')">${t('openVscode')}</button>
+          <button class="btn prominent" onclick="runBtnAction(this, () => openVscodeNow('${esc(host.id)}'))">${t('openVscode')}</button>
         </div>
         ${(host.recent_vscode_paths||[]).length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
-          ${host.recent_vscode_paths.map(rp => `<button class="btn sm mono" onclick="openVscodeNow('${esc(host.id)}','${esc(rp)}')">${esc(rp)}</button>`).join('')}
+          ${host.recent_vscode_paths.map(rp => `<button class="btn sm mono" onclick="runBtnAction(this, () => openVscodeNow('${esc(host.id)}','${esc(rp)}'))">${esc(rp)}</button>`).join('')}
         </div>` : ''}
       </div>
     </div>
@@ -1879,23 +2021,20 @@ function openHostAccessPromptModal(hostId, onAuthorized) {
   const isZh = lang() === 'zh';
   _pendingHostAuthCallback = onAuthorized;
   openModal(`
-    <div class="modal-hdr"><span>${isZh ? '输入被控端访问密码' : 'Enter Host Access Password'}</span><button onclick="closeModal()">×</button></div>
+    <div class="modal-hdr"><span>${isZh ? '输入主机访问密码' : 'Host Access Password'}</span><button onclick="closeModal()">×</button></div>
     <div class="muted" style="font-size:12.5px;margin-bottom:12px;">
       ${isZh
-        ? `为防止同账号局域网联机时被越权远控，访问 <b>${esc(name)}</b> 的远程桌面、文件或剪贴板前需验证该主机的本机访问密码（可在对方「本机被控端设置」中查看）。`
-        : `Verify the local access password of <b>${esc(name)}</b> before remote control, file transfer, or clipboard sync (visible in the host's Local Host Settings).`}
+        ? `请输入 <b>${esc(name)}</b> 的本机访问密码（可在对方「本机与设置」中查看）。`
+        : `Enter the local access password for <b>${esc(name)}</b> (shown in Host & Settings).`}
     </div>
     <div class="field">
       <label>${isZh ? '访问密码' : 'Access Password'}</label>
-      <input class="input mono" id="hostAccessPwdInput" type="password" placeholder="${isZh ? '例如：7K4M-9P2X' : 'e.g. 7K4M-9P2X'}" onkeydown="if(event.key==='Enter')submitHostAccessPwd('${esc(hostId)}')" />
+      <input class="input mono" id="hostAccessPwdInput" type="password" placeholder="${isZh ? '例如：7K4M-9P2X' : 'e.g. 7K4M-9P2X'}" onkeydown="if(event.key==='Enter')runBtnAction(document.getElementById('btnSubmitHostPwd'), () => submitHostAccessPwd('${esc(hostId)}'))" />
     </div>
     <div id="hostAccessErr" style="color:var(--critical);font-size:12px;min-height:16px;"></div>
-    <div class="muted" style="font-size:11.5px;margin-top:6px;">
-      ${isZh ? '连通后将提示是否记住密码；选「记住密码」后下次将无感直连。' : 'After connecting, you can choose to remember this password for seamless future connections.'}
-    </div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
-      <button class="btn prominent" id="btnSubmitHostPwd" onclick="submitHostAccessPwd('${esc(hostId)}')">${isZh ? '验证并连接' : 'Verify & Connect'}</button>
+      <button class="btn prominent" id="btnSubmitHostPwd" onclick="runBtnAction(this, () => submitHostAccessPwd('${esc(hostId)}'))">${isZh ? '验证并连接' : 'Verify & Connect'}</button>
     </div>
   `);
   setTimeout(() => document.getElementById('hostAccessPwdInput')?.focus(), 40);
@@ -1904,10 +2043,8 @@ function openHostAccessPromptModal(hostId, onAuthorized) {
 async function submitHostAccessPwd(hostId) {
   const inp = document.getElementById('hostAccessPwdInput');
   const errEl = document.getElementById('hostAccessErr');
-  const btn = document.getElementById('btnSubmitHostPwd');
   const pwd = (inp?.value || '').trim();
   if (!pwd) return;
-  if (btn) btn.disabled = true;
   if (errEl) errEl.textContent = '';
   try {
     await api('/api/hosts/authorize', { host_id: hostId, password: pwd });
@@ -1917,7 +2054,6 @@ async function submitHostAccessPwd(hostId) {
     if (typeof cb === 'function') cb();
   } catch (e) {
     if (errEl) errEl.textContent = e.message || (lang() === 'zh' ? '访问密码错误' : 'Invalid access password');
-    if (btn) btn.disabled = false;
     inp?.select();
   }
 }
@@ -1927,15 +2063,15 @@ function openRememberPasswordModal(hostId) {
   const name = host ? (host.alias || host.hostname || hostId) : hostId;
   const isZh = lang() === 'zh';
   openModal(`
-    <div class="modal-hdr"><span>${isZh ? '是否记住此主机的访问密码？' : 'Remember Host Access Password?'}</span><button onclick="closeModal()">×</button></div>
+    <div class="modal-hdr"><span>${isZh ? '记住此主机密码？' : 'Remember This Host?'}</span><button onclick="closeModal()">×</button></div>
     <div style="font-size:13px;margin-bottom:14px;">
       ${isZh
-        ? `已成功连通 <b>${esc(name)}</b>。记住后，本机下次远控、文件传输及剪贴板同步将无感直连；若选「仅本次」，断开连接后将自动收回权限。`
-        : `Connected to <b>${esc(name)}</b>. Choose Remember for seamless future connections, or One-Time to automatically revoke access on disconnect.`}
+        ? `已连通 <b>${esc(name)}</b>。记住后下次将直接连接，选「仅本次」则在断开后失效。`
+        : `Connected to <b>${esc(name)}</b>. Remember for seamless future access, or choose One-Time.`}
     </div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${isZh ? '仅本次' : 'One-Time'}</button>
-      <button class="btn prominent" onclick="confirmRememberHostAuth('${esc(hostId)}')">${isZh ? '记住密码' : 'Remember Password'}</button>
+      <button class="btn prominent" onclick="runBtnAction(this, () => confirmRememberHostAuth('${esc(hostId)}'))">${isZh ? '记住密码' : 'Remember'}</button>
     </div>
   `);
 }
@@ -1944,7 +2080,7 @@ async function confirmRememberHostAuth(hostId) {
   try {
     await api('/api/hosts/remember-auth', { host_id: hostId });
     closeModal();
-    showBanner(lang() === 'zh' ? '✓ 已记住此主机访问密码，下次将无感直连' : '✓ Host access remembered for seamless future connections', 'ok');
+    showBanner(lang() === 'zh' ? '已记住此主机访问密码' : 'Host password remembered', 'ok');
   } catch (e) {
     showBanner(e.message, 'err');
   }
@@ -1953,10 +2089,11 @@ async function confirmRememberHostAuth(hostId) {
 async function launchStreamNow(hostId, appTitle = null) {
   if (busyActions['stream']) return;
   setBtnBusy('stream', true);
-  showBanner(lang() === 'zh' ? '正在启动原生硬件加速远程桌面…' : 'Launching native hardware-accelerated stream…', 'info');
+  renderMain();
+  showBanner(lang() === 'zh' ? '正在启动远程桌面…' : 'Launching remote desktop…', 'info');
   try {
     const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle });
-    showBanner(res.message || 'Started stream', 'ok');
+    showBanner(res.message || (lang() === 'zh' ? '远程桌面已启动' : 'Remote desktop started'), 'ok');
     if (res.prompt_remember) {
       openRememberPasswordModal(hostId);
     }
@@ -1974,10 +2111,11 @@ async function launchStreamNow(hostId, appTitle = null) {
 async function wakeHostNow(hostId) {
   if (busyActions['wake']) return;
   setBtnBusy('wake', true);
-  showBanner(lang() === 'zh' ? '正在发送远端唤醒信号…' : 'Sending remote wake signal…', 'info');
+  renderMain();
+  showBanner(lang() === 'zh' ? '正在发送唤醒信号…' : 'Sending wake signal…', 'info');
   try {
     const res = await api('/api/host/wake', { host_id: hostId });
-    showBanner(res.message || 'Wake sent', 'ok');
+    showBanner(res.message || (lang() === 'zh' ? '已发送唤醒信号' : 'Wake signal sent'), 'ok');
     setTimeout(probeSelected, 1500);
   } catch (e) { showBanner(e.message, 'err'); }
   finally { setBtnBusy('wake', false); renderMain(); }
@@ -2580,6 +2718,31 @@ document.addEventListener('keydown', e => {
   }
 });
 
+// Make floating File Transfer window freely draggable by its titlebar
+(function initFtDrag() {
+  let drag = null;
+  document.addEventListener('mousedown', e => {
+    const bar = e.target?.closest?.('.ft-titlebar');
+    if (!bar || e.target.closest('button')) return;
+    const win = document.getElementById('ftWindow');
+    if (!win) return;
+    const r = win.getBoundingClientRect();
+    win.style.left = r.left + 'px';
+    win.style.top = r.top + 'px';
+    win.style.margin = '0';
+    drag = { win, dx: e.clientX - r.left, dy: e.clientY - r.top };
+    e.preventDefault();
+  });
+  document.addEventListener('mousemove', e => {
+    if (!drag) return;
+    const x = Math.max(8, Math.min(window.innerWidth - 180, e.clientX - drag.dx));
+    const y = Math.max(8, Math.min(window.innerHeight - 80, e.clientY - drag.dy));
+    drag.win.style.left = x + 'px';
+    drag.win.style.top = y + 'px';
+  });
+  document.addEventListener('mouseup', () => { drag = null; });
+})();
+
 // ---- Modals ----
 const TERMS_VERSION = '2026-12-v1';
 let _modalLocked = false;
@@ -3003,7 +3166,7 @@ function updateCoopSidebarBadge(rooms, guestRoom) {
     } else {
       window._coopActiveSummary = '';
       dot.className = 'dot idle lg';
-      lbl.textContent = lang() === 'zh' ? '跨用户联机房间' : 'Co-op Rooms';
+      lbl.textContent = lang() === 'zh' ? '游戏联机' : 'Co-op Rooms';
     }
   }
 
@@ -3015,51 +3178,17 @@ function updateCoopSidebarBadge(rooms, guestRoom) {
       albl.textContent = (lang() === 'zh' ? '协助中 · ' : 'Assisting · ') + (activeCollab.owner_username || activeCollab.room_code);
     } else {
       adot.className = 'dot idle lg';
-      albl.textContent = lang() === 'zh' ? '临时远程协助' : 'Remote Assistance';
+      albl.textContent = lang() === 'zh' ? '远程协助' : 'Remote Assistance';
     }
   }
 }
 
 async function openCoopRoomsModal(initialTab = 'rooms') {
-  _coopTab = initialTab === 'collab' ? 'rooms' : initialTab;
-  const isZh = lang() === 'zh';
-  openModal(`
-    <div class="modal-hdr">
-      <span style="display:inline-flex;align-items:center;gap:8px;"><span style="color:var(--accent);display:inline-flex;">${ICO.gamepad}</span>${isZh ? '跨用户安全联机房间' : 'Cross-User Co-op Rooms'}</span>
-      <button onclick="closeModal(true)">×</button>
-    </div>
-    <div id="coopModalBody" style="max-height:76vh;overflow:auto;padding-right:4px;">
-      <div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载…' : 'Loading…'}</div>
-    </div>
-  `);
-  await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-  if (_coopPollTimer) clearInterval(_coopPollTimer);
-  _coopPollTimer = setInterval(() => {
-    if (document.getElementById('coopModalBody') && _coopTab === 'rooms') {
-      refreshCoopRoomsModal(true);
-    }
-  }, 4000);
+  navigateView('rooms', initialTab);
 }
 
 async function openRemoteAssistModal() {
-  const isZh = lang() === 'zh';
-  openModal(`
-    <div class="modal-hdr">
-      <span style="display:inline-flex;align-items:center;gap:8px;"><span style="color:var(--accent);display:inline-flex;">${ICO.assist}</span>${isZh ? '临时远程协助' : 'Temporary Remote Assistance'}</span>
-      <button onclick="closeModal(true)">×</button>
-    </div>
-    <div id="assistModalBody" style="max-height:76vh;overflow:auto;padding-right:4px;">
-      <div class="muted" style="padding:20px;text-align:center;">${isZh ? '正在加载…' : 'Loading…'}</div>
-    </div>
-  `);
-  await refreshCoopRoomsModal();
-  if (_coopPollTimer) clearInterval(_coopPollTimer);
-  _coopPollTimer = setInterval(() => {
-    if (document.getElementById('assistModalBody')) {
-      refreshCoopRoomsModal(true);
-    }
-  }, 4000);
+  navigateView('assist');
 }
 
 async function refreshCoopRoomsModal(silent = false) {
@@ -3076,6 +3205,7 @@ async function refreshCoopRoomsModal(silent = false) {
     if (!silent) {
       const el = document.getElementById('coopModalBody') || document.getElementById('assistModalBody');
       if (el) el.innerHTML = `<div class="card card-pad" style="color:var(--err);">${esc(e.message)}</div>`;
+      showBanner(e.message, 'err');
     }
   }
 }
@@ -3109,14 +3239,6 @@ function renderRemoteAssistBody(loggedIn) {
   const activeCollab = getActiveCollabRoom();
   const selfProf = getSelfProfileSummary();
 
-  const shieldHtml = `
-    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.32);font-size:12px;line-height:1.55;display:flex;gap:8px;align-items:flex-start;">
-      <span style="color:#10b981;display:inline-flex;margin-top:2px;">${ICO.shield}</span>
-      <div><strong>${isZh ? '零信任临时隔离保障：' : 'Zero-Trust Isolation: '}</strong>${isZh
-        ? '临时协助运行在独立加密通道，屏蔽 SSH / SMB / 文件传输且与你的个人设备完全隔离；对方无需注册账号即可接入，任意一方断开后，临时证书与控制权限立即收回。'
-        : 'Runs over an isolated temporary tunnel blocking SSH/SMB/File Shares. Friends need no account, and disconnecting immediately revokes control.'}</div>
-    </div>`;
-
   let activeHtml = '';
   if (activeCollab) {
     const isHost = activeCollab.my_role === 'host';
@@ -3124,39 +3246,38 @@ function renderRemoteAssistBody(loggedIn) {
     const who = selfProf.displayName || activeCollab.owner_username || '好友';
     const shareText = (_collabLastInvite && _collabLastInvite.invite_code === activeCollab.room_code)
       ? _collabLastInvite.share_text
-      : (activeCollab.share_text || `嘿，我是 ${who}，邀请你通过 NodeDeck 临时远程协助我的电脑，断开后权限会自动收回。\n协作口令：${activeCollab.room_code}`);
+      : (activeCollab.share_text || `嘿，我是 ${who}，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：${activeCollab.room_code}`);
     activeHtml = `
-      <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.48);">
+      <div class="card card-pad" style="margin-bottom:14px;border-color:rgba(16,185,129,0.48);">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
           <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span style="color:#10b981;display:inline-flex;">${ICO.link}</span>
-            <strong style="font-size:14px;">${esc(activeCollab.name || (isZh ? '进行中的临时远程协助' : 'Active Remote Assistance'))}</strong>
+            <strong style="font-size:14px;">${esc(activeCollab.name || (isZh ? '进行中的远程协助' : 'Active Assistance'))}</strong>
             <span class="capsule compact online">${isHost ? (isZh ? '发起人' : 'Host') : (isZh ? '协作者' : 'Assistant')}</span>
             <span class="capsule compact mono">${esc(activeCollab.room_code)}</span>
           </div>
-          <button class="btn primary" style="background:#dc2626;border-color:#dc2626;" onclick="collabEndNow('${esc(activeCollab.id)}')">${isZh ? '断开并收回权限' : 'Disconnect & Revoke'}</button>
+          <button class="btn danger" onclick="runBtnAction(this, () => collabEndNow('${esc(activeCollab.id)}'))">${isZh ? '断开并结束' : 'End Session'}</button>
         </div>
         ${isHost ? `
           <div style="background:rgba(128,128,128,0.07);padding:10px;border-radius:8px;margin-bottom:8px;">
-            <div style="font-size:12px;font-weight:600;margin-bottom:5px;">${isZh ? '直接复制下方消息发给好友即可：' : 'Copy and send this invite to your friend:'}</div>
-            <div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;padding:8px 10px;background:var(--bg);border-radius:6px;border:1px solid var(--border);line-height:1.55;">${esc(shareText)}</div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:5px;">${isZh ? '发送下方邀请给好友' : 'Send this invite to your friend'}</div>
+            <div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;padding:8px 10px;background:var(--bg);border-radius:6px;border:1px solid var(--border);line-height:1.55;user-select:text;">${esc(shareText)}</div>
             <div style="display:flex;gap:8px;margin-top:8px;">
-              <button class="btn primary" style="padding:5px 12px;font-size:12px;display:inline-flex;align-items:center;gap:5px;" onclick="coopCopy(${JSON.stringify(shareText)})">${ICO.copy} ${isZh ? '复制邀请内容' : 'Copy Invite'}</button>
+              <button class="btn prominent" onclick="coopCopy(${JSON.stringify(shareText)})">${ICO.copy} ${isZh ? '复制邀请' : 'Copy Invite'}</button>
             </div>
           </div>
           <div style="font-size:12.5px;display:flex;align-items:center;gap:6px;">
             ${peer
-              ? `<span class="dot on"></span> <strong>${isZh ? '好友已接入：' : 'Connected: '}</strong>${esc(peer.display_name || peer.device_name)} (${esc(peer.platform || '')})`
-              : `<span class="dot idle"></span> <span class="muted">${isZh ? '等待好友打开链接…' : 'Waiting for friend to open the link…'}</span>`}
+              ? `<span class="dot on"></span> <strong>${isZh ? '已接入：' : 'Connected: '}</strong>${esc(peer.display_name || peer.device_name)} (${esc(peer.platform || '')})`
+              : `<span class="dot idle"></span> <span class="muted">${isZh ? '等待好友接入…' : 'Waiting for friend…'}</span>`}
           </div>
         ` : `
           <div style="font-size:12.5px;margin-bottom:10px;">
             <strong>${isZh ? '发起人：' : 'Host: '}</strong>${esc(activeCollab.owner_username)} · ${esc(activeCollab.host?.device_name || '')}
-            <div class="muted" style="margin-top:4px;">${isZh ? '关闭远程桌面窗口后，本次临时通道与控制权限将自动销毁。' : 'Closing the stream window automatically ends this session.'}</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" style="display:inline-flex;align-items:center;gap:5px;" onclick="collabLaunchStream()">${ICO.playDisplay} ${isZh ? '打开远程协助桌面' : 'Open Remote Desktop'}</button>
-            <button class="btn secondary" style="color:var(--err);" onclick="collabEndNow('${esc(activeCollab.id)}')">${isZh ? '断开并结束' : 'Disconnect'}</button>
+            <button class="btn prominent" onclick="runBtnAction(this, () => collabLaunchStream())">${ICO.playDisplay} ${isZh ? '打开远程桌面' : 'Open Desktop'}</button>
+            <button class="btn danger" onclick="runBtnAction(this, () => collabEndNow('${esc(activeCollab.id)}'))">${isZh ? '断开' : 'Disconnect'}</button>
           </div>
         `}
       </div>`;
@@ -3164,43 +3285,43 @@ function renderRemoteAssistBody(loggedIn) {
 
   const inspectCard = _collabInspectResult ? `
     <div class="card card-pad" style="margin-top:10px;border-color:rgba(10,132,255,0.4);background:rgba(10,132,255,0.05);">
-      <div style="font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '识别到远程协助邀请' : 'Remote Assistance Invite'}</div>
+      <div style="font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '协助邀请信息' : 'Assistance Invite'}</div>
       <div style="font-size:12.5px;line-height:1.7;">
         <div><strong>${isZh ? '发起人：' : 'Host: '}</strong>${esc(_collabInspectResult.info.inviter_username)}</div>
-        <div><strong>${isZh ? '目标设备：' : 'Device: '}</strong>${esc(_collabInspectResult.info.host_device_name)} (${esc(_collabInspectResult.info.host_platform)})</div>
-        <div><strong>${isZh ? '协作口令：' : 'Code: '}</strong><span class="mono">${esc(_collabInspectResult.info.invite_code)}</span></div>
+        <div><strong>${isZh ? '设备：' : 'Device: '}</strong>${esc(_collabInspectResult.info.host_device_name)} (${esc(_collabInspectResult.info.host_platform)})</div>
+        <div><strong>${isZh ? '口令：' : 'Code: '}</strong><span class="mono">${esc(_collabInspectResult.info.invite_code)}</span></div>
       </div>
-      ${!loggedIn ? `<div class="form-row" style="margin-top:8px;"><label>${isZh ? '你的称呼（无需账号）' : 'Your Name (No Account Needed)'}</label><input id="caGuestName" value="协作者" /></div>` : ''}
-      ${_collabInspectResult.info.has_password ? `<div class="form-row" style="margin-top:8px;"><label>${isZh ? '附加密码' : 'Password'}</label><input id="caPwd" type="password" /></div>` : ''}
+      ${!loggedIn ? `<div class="field" style="margin-top:8px;"><label>${isZh ? '你的称呼' : 'Your Name'}</label><input class="input" id="caGuestName" value="协作者" /></div>` : ''}
+      ${_collabInspectResult.info.has_password ? `<div class="field" style="margin-top:8px;"><label>${isZh ? '密码' : 'Password'}</label><input class="input" id="caPwd" type="password" /></div>` : ''}
       <div id="caErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
-        <button class="btn secondary" onclick="_collabInspectResult=null;renderRemoteAssistBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
-        <button class="btn primary" style="display:inline-flex;align-items:center;gap:5px;" onclick="collabSubmitAcceptAndStream()">${ICO.playDisplay} ${isZh ? '接受邀请并连接桌面' : 'Accept & Connect Desktop'}</button>
+        <button class="btn" onclick="_collabInspectResult=null;renderRemoteAssistBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+        <button class="btn prominent" onclick="runBtnAction(this, () => collabSubmitAcceptAndStream())">${ICO.playDisplay} ${isZh ? '接受并连接' : 'Accept & Connect'}</button>
       </div>
     </div>` : '';
 
-  el.innerHTML = shieldHtml + activeHtml + `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+  el.innerHTML = activeHtml + `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;">
       <div class="card card-pad">
-        <div style="font-weight:650;margin-bottom:8px;display:flex;align-items:center;gap:6px;">${ICO.link} ${isZh ? '请好友协助我的电脑' : 'Invite Friend to Assist This PC'}</div>
+        <div style="font-weight:600;font-size:14px;margin-bottom:10px;display:flex;align-items:center;gap:6px;">${ICO.link} ${isZh ? '邀请好友协助我' : 'Request Assistance'}</div>
         ${loggedIn ? `
-          <div class="form-row"><label>${isZh ? '附言（可选）' : 'Note (optional)'}</label><input id="ccTitle" placeholder="${isZh ? '例如：帮我看看这个报错' : 'e.g. Help me check an error'}" /></div>
-          <div class="form-row"><label>${isZh ? '附加口令密码（可选）' : 'Optional Password'}</label><input id="ccPwd" type="password" placeholder="${isZh ? '留空则凭单次链接直接接入' : 'Optional'}" /></div>
+          <div class="field"><label>${isZh ? '备注（可选）' : 'Note (optional)'}</label><input class="input" id="ccTitle" placeholder="${isZh ? '例如：帮我看下报错' : 'e.g. Check an error'}" /></div>
+          <div class="field"><label>${isZh ? '附加密码（可选）' : 'Password (optional)'}</label><input class="input" id="ccPwd" type="password" placeholder="${isZh ? '留空则凭链接直接接入' : 'Optional'}" /></div>
           <div id="ccErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
-          <button class="btn primary" style="margin-top:10px;width:100%;display:inline-flex;align-items:center;justify-content:center;gap:6px;" onclick="collabSubmitCreate()">${ICO.link} ${isZh ? '生成协助邀请并复制' : 'Create & Copy Invite'}</button>
+          <button class="btn prominent" style="margin-top:10px;width:100%;" onclick="runBtnAction(this, () => collabSubmitCreate())">${ICO.link} ${isZh ? '生成邀请并复制' : 'Create & Copy Invite'}</button>
         ` : `
-          <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '发起协助需先登录 NodeDeck 账号；受邀协助他人的朋友无需账号即可接入。' : 'Sign in to host assistance; friends assisting you need no account.'}</div>
-          <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '登录账号' : 'Sign In'}</button>
+          <div class="muted" style="font-size:12.5px;margin-bottom:10px;">${isZh ? '发起协助需先登录账号。' : 'Sign in to host an assistance session.'}</div>
+          <button class="btn prominent" onclick="navigateView('settings', 'account')">${isZh ? '去登录' : 'Sign In'}</button>
         `}
       </div>
       <div class="card card-pad">
-        <div style="font-weight:650;margin-bottom:8px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '协助他人的电脑（免账号可用）' : 'Assist a Friend (No Account Needed)'}</div>
-        <div class="form-row">
-          <label>${isZh ? '粘贴好友分享的邀请消息、链接或协作口令' : 'Paste friend’s invite message, URL, or code'}</label>
-          <textarea id="caInput" rows="3" style="width:100%;font-size:12px;" placeholder="${isZh ? '粘贴整段邀请消息、链接或 C- 开头的协作口令' : 'Paste invite message, link, or C-XXXXXXXX'}">${esc(_collabPrefillInput)}</textarea>
+        <div style="font-weight:600;font-size:14px;margin-bottom:10px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '协助好友电脑' : 'Assist a Friend'}</div>
+        <div class="field">
+          <label>${isZh ? '邀请链接或协作口令' : 'Invite Link or Code'}</label>
+          <textarea class="input" id="caInput" rows="3" style="width:100%;font-size:12px;" placeholder="${isZh ? '粘贴邀请链接或 C- 开头的口令' : 'Paste invite link or C-XXXXXXXX'}">${esc(_collabPrefillInput)}</textarea>
         </div>
         <div id="caInspectErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
-        <button class="btn primary" style="margin-top:8px;width:100%;display:inline-flex;align-items:center;justify-content:center;gap:6px;" onclick="collabInspectInput()">${ICO.search} ${isZh ? '识别邀请' : 'Check Invite'}</button>
+        <button class="btn prominent" style="margin-top:8px;width:100%;" onclick="runBtnAction(this, () => collabInspectInput())">${ICO.search} ${isZh ? '识别邀请' : 'Check Invite'}</button>
         ${inspectCard}
       </div>
     </div>`;
@@ -3215,34 +3336,33 @@ function renderCoopRoomsBody(loggedIn) {
   const selfProf = getSelfProfileSummary();
   const hasActiveGameRoom = gameRooms.some(r => r.is_active_on_this_device || r.is_guest_viewer);
   const profileBarHtml = `
-    <div class="card card-pad" style="margin-bottom:10px;padding:8px 12px;">
+    <div class="card card-pad" style="margin-bottom:12px;padding:10px 14px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:8px;">
           ${renderAvatarChipHtml(selfProf.avatar, selfProf.displayName, _voiceState.localSpeaking)}
           <div>
             <div style="font-size:13px;font-weight:600;">${esc(selfProf.displayName)} ${selfProf.username && selfProf.username !== selfProf.displayName ? `<span class="muted" style="font-weight:400;font-size:11.5px;">(@${esc(selfProf.username)})</span>` : ''}</div>
-            <div class="muted" style="font-size:11px;">${isZh ? '房间内显示的昵称与头像（实时同步给所有队友）' : 'Your display name & avatar visible to room members'}</div>
+            <div class="muted" style="font-size:11px;">${isZh ? '房间昵称与头像' : 'Room profile'}</div>
           </div>
         </div>
-        <button class="btn secondary" style="padding:4px 10px;font-size:11.5px;display:inline-flex;align-items:center;gap:5px;" onclick="openProfileEditorInline()">${ICO.edit} ${isZh ? (_profileEditorOpen ? '收起资料' : '修改资料') : (_profileEditorOpen ? 'Close' : 'Edit Profile')}</button>
+        <button class="btn sm" onclick="openProfileEditorInline()">${ICO.edit} ${isZh ? (_profileEditorOpen ? '收起' : '编辑资料') : (_profileEditorOpen ? 'Close' : 'Edit Profile')}</button>
       </div>
       ${_profileEditorOpen ? `
         <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
             <span id="profAvatarPreview">${renderAvatarChipHtml(_profileAvatarDraft || selfProf.avatar, selfProf.displayName, false)}</span>
-            <input id="profNickInput" value="${esc(selfProf.displayName)}" maxlength="32" placeholder="${isZh ? '输入自定义昵称' : 'Display name'}" style="flex:1;min-width:150px;padding:6px 10px;" />
-            <label class="btn secondary" style="padding:5px 10px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;">
-              ${ICO.image} ${isZh ? '上传图片' : 'Upload Photo'}
+            <input class="input" id="profNickInput" value="${esc(selfProf.displayName)}" maxlength="32" placeholder="${isZh ? '昵称' : 'Display name'}" style="flex:1;min-width:150px;" />
+            <label class="btn sm" style="cursor:pointer;">
+              ${ICO.image} ${isZh ? '上传头像' : 'Upload Photo'}
               <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="handleProfileAvatarFile(this)" />
             </label>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
-            <span class="muted" style="font-size:11px;">${isZh ? '矢量徽标：' : 'Badges:'}</span>
-            ${PROFILE_AVATAR_PRESETS.map(p => `<button class="btn secondary" style="padding:4px 6px;display:inline-flex;align-items:center;justify-content:center;color:${p.color};border-color:${_profileAvatarDraft===p.code ? p.color : 'var(--border)'};background:${p.color}18;" onclick="selectProfileAvatarPreset('${p.code}')">${ICO[p.icon] || ICO.user}</button>`).join('')}
+            ${PROFILE_AVATAR_PRESETS.map(p => `<button class="btn sm" style="padding:4px 7px;color:${p.color};border-color:${_profileAvatarDraft===p.code ? p.color : 'var(--border)'};background:${p.color}18;" onclick="selectProfileAvatarPreset('${p.code}')">${ICO[p.icon] || ICO.user}</button>`).join('')}
           </div>
           <div style="display:flex;justify-content:flex-end;gap:6px;">
-            <button class="btn secondary" style="padding:4px 10px;font-size:12px;" onclick="_profileEditorOpen=false;renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
-            <button class="btn primary" style="padding:4px 12px;font-size:12px;" onclick="saveProfileInline()">${isZh ? '保存资料' : 'Save Profile'}</button>
+            <button class="btn sm" onclick="_profileEditorOpen=false;renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+            <button class="btn sm prominent" onclick="runBtnAction(this, () => saveProfileInline())">${isZh ? '保存' : 'Save'}</button>
           </div>
         </div>` : ''}
     </div>
@@ -3251,24 +3371,24 @@ function renderCoopRoomsBody(loggedIn) {
   const micOptionsHtml = `<option value="">${isZh ? '系统默认麦克风' : 'System Default Mic'}</option>` +
     _voiceState.mics.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === _voiceState.micDeviceId ? 'selected' : ''}>${esc(d.label || ((isZh ? '麦克风 ' : 'Microphone ') + (i + 1)))}</option>`).join('');
   const voiceBarHtml = hasActiveGameRoom ? `
-    <div class="card card-pad" style="margin-bottom:10px;border-color:${_voiceState.joined ? 'rgba(16,185,129,0.5)' : 'var(--border)'};padding:9px 12px;">
+    <div class="card card-pad" style="margin-bottom:12px;border-color:${_voiceState.joined ? 'rgba(16,185,129,0.5)' : 'var(--border)'};padding:10px 14px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:13px;display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--accent);display:inline-flex;">${_voiceState.muted ? ICO.micOff : ICO.mic}</span>${isZh ? '房间加密语音' : 'Room P2P Voice'}</strong>
+          <strong style="font-size:13px;display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--accent);display:inline-flex;">${_voiceState.muted ? ICO.micOff : ICO.mic}</span>${isZh ? '房间语音' : 'Room Voice'}</strong>
           <span id="voiceActiveSpeakersPill" class="speaking-pill" style="display:none;"><span class="voice-eq"><i></i><i></i><i></i><i></i></span><span class="voice-speakers-text"></span></span>
           <select id="voiceMicSelect" onchange="selectVoiceMic(this.value)" style="max-width:210px;padding:4px 8px;font-size:12px;">${micOptionsHtml}</select>
-          <button class="btn secondary" style="padding:4px 7px;display:inline-flex;align-items:center;" onclick="refreshVoiceMicList()" title="${isZh ? '刷新麦克风列表' : 'Refresh Mics'}">${ICO.refresh}</button>
+          <button class="btn sm" onclick="runBtnAction(this, () => refreshVoiceMicList())" title="${isZh ? '刷新麦克风' : 'Refresh Mics'}">${ICO.refresh}</button>
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           ${_voiceState.joined
-            ? `<button class="btn ${_voiceState.muted ? 'primary' : 'secondary'}" style="display:inline-flex;align-items:center;gap:5px;${_voiceState.muted ? 'background:#d97706;border-color:#d97706;' : ''}" onclick="toggleVoiceMute()">${_voiceState.muted ? ICO.micOff + ' ' + (isZh ? '已静音' : 'Muted') : ICO.mic + ' ' + (isZh ? '开麦中' : 'Live Mic')}</button>
-               <button class="btn secondary" style="color:var(--err);" onclick="stopRoomVoice()">${isZh ? '退出语音' : 'Leave'}</button>`
-            : `<button class="btn primary" style="display:inline-flex;align-items:center;gap:5px;" onclick="startRoomVoice()">${ICO.mic} ${isZh ? '加入语音' : 'Join Voice'}</button>`}
+            ? `<button class="btn sm ${_voiceState.muted ? 'prominent' : ''}" style="${_voiceState.muted ? 'background:#d97706;border-color:#d97706;' : ''}" onclick="toggleVoiceMute()">${_voiceState.muted ? ICO.micOff + ' ' + (isZh ? '已静音' : 'Muted') : ICO.mic + ' ' + (isZh ? '开麦中' : 'Live Mic')}</button>
+               <button class="btn sm danger" onclick="runBtnAction(this, () => stopRoomVoice())">${isZh ? '退出语音' : 'Leave'}</button>`
+            : `<button class="btn sm prominent" onclick="runBtnAction(this, () => startRoomVoice())">${ICO.mic} ${isZh ? '加入语音' : 'Join Voice'}</button>`}
         </div>
       </div>
       ${_voiceState.joined ? `
         <div style="display:flex;align-items:center;gap:10px;margin-top:8px;font-size:11.5px;">
-          <span class="muted">${isZh ? '麦克风电平' : 'Mic Level'}</span>
+          <span class="muted">${isZh ? '音量' : 'Level'}</span>
           <div style="flex:1;height:6px;background:rgba(128,128,128,0.18);border-radius:999px;overflow:hidden;">
             <div id="voiceLocalMeter" style="height:100%;width:${Math.min(100, Math.round((_voiceState.localLevel / 255) * 100))}%;background:${_voiceState.localSpeaking ? '#10b981' : '#64748b'};transition:width 60ms;"></div>
           </div>
@@ -3280,56 +3400,42 @@ function renderCoopRoomsBody(loggedIn) {
   ` : '';
 
   const tabsHtml = `
-    <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
-      <button class="btn ${_coopTab === 'rooms' ? 'primary' : 'secondary'}" style="display:inline-flex;align-items:center;gap:5px;" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${ICO.gamepad} ${isZh ? `我的房间 (${gameRooms.length})` : `Rooms (${gameRooms.length})`}</button>
-      <button class="btn ${_coopTab === 'create' ? 'primary' : 'secondary'}" style="display:inline-flex;align-items:center;gap:5px;" onclick="_coopTab='create';renderCoopRoomsBody(${loggedIn})">${ICO.plus} ${isZh ? '创建房间' : 'Create Room'}</button>
-      <button class="btn ${_coopTab === 'join' ? 'primary' : 'secondary'}" style="display:inline-flex;align-items:center;gap:5px;" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">${ICO.key} ${isZh ? '房间码加入' : 'Join Room'}</button>
-      <div style="flex:1"></div>
-      <button class="btn secondary" style="display:inline-flex;align-items:center;gap:5px;" onclick="refreshCoopRoomsModal()">${ICO.refresh} ${isZh ? '刷新' : 'Refresh'}</button>
+    <div class="tab-bar" style="margin-bottom:14px;">
+      <button class="tab-pill ${_coopTab === 'rooms' ? 'active' : ''}" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${ICO.gamepad} ${isZh ? `我的房间` : `Rooms`}${gameRooms.length ? `<span class="tab-badge">${gameRooms.length}</span>` : ''}</button>
+      <button class="tab-pill ${_coopTab === 'create' ? 'active' : ''}" onclick="_coopTab='create';renderCoopRoomsBody(${loggedIn})">${ICO.plus} ${isZh ? '创建房间' : 'Create Room'}</button>
+      <button class="tab-pill ${_coopTab === 'join' ? 'active' : ''}" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">${ICO.key} ${isZh ? '加入房间' : 'Join Room'}</button>
     </div>
     ${profileBarHtml}
     ${voiceBarHtml}
-    ${!loggedIn ? `
-      <div class="card card-pad" style="margin-bottom:10px;border-color:rgba(245,158,11,0.38);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-        <span>${isZh ? '<strong>访客模式可用：</strong>无需账号即可凭房间码加入好友联机房间；创建新房间需登录账号。' : '<strong>Guest Mode Ready:</strong> Join rooms by code without an account; sign in to create a room.'}</span>
-        <button class="btn secondary" style="padding:4px 10px;font-size:11.5px;" onclick="closeModal(true);openAccountModal();">${isZh ? '登录账号' : 'Sign In'}</button>
-      </div>` : ''}
-    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.32);font-size:12px;line-height:1.5;display:flex;gap:8px;align-items:flex-start;">
-      <span style="color:#10b981;display:inline-flex;margin-top:2px;">${ICO.shield}</span>
-      <div><strong>${isZh ? '安全隔离已启用：' : 'Zero-Trust Isolation: '}</strong>${isZh
-        ? '联机房间运行在独立 10.100.x.0/24 子网，EasyTier ACL 默认拒绝所有入站，仅放行房主声明的游戏端口，SSH / SMB / RDP / 个人设备严格隔离。'
-        : 'Runs on an isolated 10.100.x.0/24 EasyTier ACL mesh (default DENY ALL; only declared game ports open).'}</div>
-    </div>
   `;
 
   if (_coopTab === 'create') {
     if (!loggedIn) {
       el.innerHTML = tabsHtml + `
         <div class="card card-pad" style="text-align:center;padding:24px;">
-          <div style="font-weight:700;margin-bottom:8px;">${isZh ? '创建跨用户联机房间需先登录账号' : 'Sign in required to create a room'}</div>
-          <div class="muted" style="font-size:12px;margin-bottom:12px;">${isZh ? '发起人需要有 NodeDeck 账号；你的好友拿到房间码后无需账号即可作为访客加入！' : 'Room hosts need a NodeDeck account, while friends can join as accountless guests.'}</div>
-          <button class="btn primary" onclick="closeModal(true);openAccountModal();">${isZh ? '去登录 / 注册' : 'Sign In / Register'}</button>
+          <div style="font-weight:600;margin-bottom:8px;">${isZh ? '创建房间需先登录账号' : 'Sign in to create a room'}</div>
+          <button class="btn prominent" onclick="navigateView('settings', 'account')">${isZh ? '去登录' : 'Sign In'}</button>
         </div>`;
       return;
     }
     const presetOpts = Object.keys(COOP_GAME_PRESETS).map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
     el.innerHTML = tabsHtml + `
-      <div class="card card-pad">
-        <div style="font-weight:700;margin-bottom:10px;">${isZh ? '创建新的跨用户联机房间' : 'Create a New Co-op Room'}</div>
-        <div class="form-row"><label>${isZh ? '房间名称' : 'Room Name'}</label><input id="crName" placeholder="${isZh ? '例如：周末 MC 整合包 / 僵尸毁灭工程开黑' : 'e.g. Weekend Minecraft Co-op'}" /></div>
-        <div class="form-row"><label>${isZh ? '游戏预设（自动填充常用联机端口）' : 'Game Preset (auto-fills ports)'}</label>
+      <div class="card card-pad" style="max-width:560px;">
+        <div style="font-weight:600;font-size:14px;margin-bottom:12px;">${isZh ? '创建联机房间' : 'Create Co-op Room'}</div>
+        <div class="field"><label>${isZh ? '房间名称' : 'Room Name'}</label><input class="input" id="crName" placeholder="${isZh ? '例如：周末 MC 联机' : 'e.g. Weekend Minecraft'}" /></div>
+        <div class="field"><label>${isZh ? '游戏预设' : 'Game Preset'}</label>
           <select id="crGame" onchange="coopApplyPreset(this.value)">${presetOpts}</select>
         </div>
-        <div class="form-row"><label>${isZh ? '开放给房间的端口（格式：端口/协议/备注，多个用逗号分隔；禁止 22/445/3389/47989/48025）' : 'Open Ports (port/proto/label, comma-separated)'}</label>
-          <input id="crPorts" class="mono" value="25565/tcp/Minecraft" />
+        <div class="field"><label>${isZh ? '开放游戏端口（端口/协议/名称）' : 'Game Ports (port/proto/label)'}</label>
+          <input class="input mono" id="crPorts" value="25565/tcp/Minecraft" />
         </div>
-        <div class="form-row"><label>${isZh ? '入房密码（可选，留空则凭房间码直接加入）' : 'Room Password (optional)'}</label>
-          <input id="crPwd" type="password" placeholder="${isZh ? '可选安全密码' : 'Optional password'}" />
+        <div class="field"><label>${isZh ? '入房密码（可选）' : 'Room Password (optional)'}</label>
+          <input class="input" id="crPwd" type="password" placeholder="${isZh ? '留空则凭房间码加入' : 'Optional'}" />
         </div>
         <div id="crErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
-          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
-          <button class="btn primary" onclick="coopSubmitCreate()">${isZh ? '创建并成为房主' : 'Create & Become Host'}</button>
+          <button class="btn" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn prominent" onclick="runBtnAction(this, () => coopSubmitCreate())">${isZh ? '创建房间' : 'Create Room'}</button>
         </div>
       </div>`;
     return;
@@ -3337,19 +3443,19 @@ function renderCoopRoomsBody(loggedIn) {
 
   if (_coopTab === 'join') {
     el.innerHTML = tabsHtml + `
-      <div class="card card-pad">
-        <div style="font-weight:700;margin-bottom:10px;">${isZh ? (loggedIn ? '输入好友分享的房间码加入' : '访客免账号加入联机房间') : (loggedIn ? 'Join Friend’s Co-op Room' : 'Join Co-op Room as Guest (No Account)')}</div>
-        <div class="form-row"><label>${isZh ? '6 位房间码或房间链接' : '6-Char Room Code or Link'}</label>
-          <input id="jrCode" class="mono" value="${esc(_roomPrefillCode)}" placeholder="例如 K7M9P2" style="text-transform:uppercase;letter-spacing:2px;font-size:15px;" />
+      <div class="card card-pad" style="max-width:520px;">
+        <div style="font-weight:600;font-size:14px;margin-bottom:12px;">${isZh ? '加入联机房间' : 'Join Co-op Room'}</div>
+        <div class="field"><label>${isZh ? '房间码或链接' : 'Room Code or Link'}</label>
+          <input class="input mono" id="jrCode" value="${esc(_roomPrefillCode)}" placeholder="K7M9P2" style="text-transform:uppercase;letter-spacing:2px;font-size:15px;" />
         </div>
-        ${!loggedIn ? `<div class="form-row"><label>${isZh ? '你的游戏昵称（房内成员可见）' : 'Your Nickname (Visible to Room)'}</label><input id="jrGuestName" placeholder="${isZh ? '例如：小王' : 'e.g. Alex'}" /></div>` : ''}
-        <div class="form-row"><label>${isZh ? '入房密码（如房主设置了密码）' : 'Room Password (if required)'}</label>
-          <input id="jrPwd" type="password" placeholder="${isZh ? '无密码请留空' : 'Leave blank if none'}" />
+        ${!loggedIn ? `<div class="field"><label>${isZh ? '你的昵称' : 'Nickname'}</label><input class="input" id="jrGuestName" placeholder="${isZh ? '例如：小王' : 'e.g. Alex'}" /></div>` : ''}
+        <div class="field"><label>${isZh ? '密码（可选）' : 'Password (if any)'}</label>
+          <input class="input" id="jrPwd" type="password" placeholder="${isZh ? '无密码留空' : 'Optional'}" />
         </div>
         <div id="jrErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
-          <button class="btn secondary" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
-          <button class="btn primary" onclick="coopSubmitJoin()">${isZh ? (loggedIn ? '加入并接入联机网络' : '以访客身份免账号加入') : (loggedIn ? 'Join & Connect' : 'Join as Guest')}</button>
+          <button class="btn" onclick="_coopTab='rooms';renderCoopRoomsBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn prominent" onclick="runBtnAction(this, () => coopSubmitJoin())">${isZh ? '加入房间' : 'Join Room'}</button>
         </div>
       </div>`;
     return;
@@ -3359,11 +3465,11 @@ function renderCoopRoomsBody(loggedIn) {
     el.innerHTML = tabsHtml + `
       <div class="card card-pad" style="text-align:center;padding:28px;">
         <div style="color:var(--secondary);margin-bottom:10px;display:inline-flex;transform:scale(1.6);">${ICO.gamepad}</div>
-        <div style="font-weight:600;margin-bottom:6px;">${isZh ? '还没有加入任何联机房间' : 'No co-op rooms yet'}</div>
-        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '创建一个房间邀请好友联机开黑（好友可免账号加入），或直接输入房间码加入好友的房间。' : 'Create a room to host games or join by room code without an account.'}</div>
+        <div style="font-weight:600;margin-bottom:6px;">${isZh ? '暂无联机房间' : 'No co-op rooms yet'}</div>
+        <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '创建房间或输入好友房间码即可联机开黑。' : 'Create a room or join with a friend’s code.'}</div>
         <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
-          ${loggedIn ? `<button class="btn primary" style="display:inline-flex;align-items:center;gap:5px;" onclick="_coopTab='create';renderCoopRoomsBody(true)">${ICO.plus} ${isZh ? '创建房间' : 'Create Room'}</button>` : ''}
-          <button class="btn ${loggedIn ? 'secondary' : 'primary'}" style="display:inline-flex;align-items:center;gap:5px;" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">${ICO.key} ${isZh ? '输入房间码加入' : 'Join by Code'}</button>
+          ${loggedIn ? `<button class="btn prominent" onclick="_coopTab='create';renderCoopRoomsBody(true)">${ICO.plus} ${isZh ? '创建房间' : 'Create Room'}</button>` : ''}
+          <button class="btn ${loggedIn ? '' : 'prominent'}" onclick="_coopTab='join';renderCoopRoomsBody(${loggedIn})">${ICO.key} ${isZh ? '房间码加入' : 'Join by Code'}</button>
         </div>
       </div>`;
     return;
@@ -3378,14 +3484,14 @@ function renderCoopRoomsBody(loggedIn) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span class="capsule compact online mono">${esc((p.protocol || 'tcp').toUpperCase())} :${p.port}</span>
               <strong>${esc(p.label || rm.game_name || 'Game')}</strong>
-              ${p.connect_address ? `<span class="mono" style="color:var(--accent);font-weight:600;">${esc(p.connect_address)}</span>` : ''}
+              ${p.connect_address ? `<span class="mono" style="color:var(--accent);font-weight:600;user-select:text;">${esc(p.connect_address)}</span>` : ''}
             </div>
             <div style="display:flex;gap:6px;align-items:center;">
-              ${p.connect_address ? `<button class="btn secondary" style="padding:3px 9px;font-size:11.5px;" onclick="coopCopy('${esc(p.connect_address)}')">${isZh ? '复制连接地址' : 'Copy Address'}</button>` : ''}
-              ${canManage ? `<button class="btn secondary" style="padding:3px 8px;font-size:11.5px;color:var(--err);" onclick="coopRemovePort('${esc(rm.id)}', ${idx})">×</button>` : ''}
+              ${p.connect_address ? `<button class="btn sm" onclick="coopCopy('${esc(p.connect_address)}')">${isZh ? '复制地址' : 'Copy'}</button>` : ''}
+              ${canManage ? `<button class="btn sm danger" onclick="runBtnAction(this, () => coopRemovePort('${esc(rm.id)}', ${idx}))">×</button>` : ''}
             </div>
           </div>`).join('')
-      : `<div class="muted" style="font-size:12px;margin-top:6px;">${isZh ? '当前尚未声明任何开放游戏端口（防火墙已默认拦截全部入站）' : 'No open game ports declared yet (all inbound blocked)'}</div>`;
+      : `<div class="muted" style="font-size:12px;margin-top:6px;">${isZh ? '暂未开放端口' : 'No open ports'}</div>`;
 
     const membersHtml = (rm.members || []).map(m => {
       const tp = coopFindPeerTransport(m.virtual_ip, m.device_name);
@@ -3393,7 +3499,7 @@ function renderCoopRoomsBody(loggedIn) {
       const isSpk = m.is_self ? _voiceState.localSpeaking : _voiceState.speakingIps.has(m.virtual_ip);
       const tpBadge = m.is_self
         ? `<span class="capsule compact">${isZh ? '本机' : 'This Device'}</span>`
-        : (tp ? `<span class="capsule compact ${tp.is_p2p ? 'online' : ''}">${esc(tp.is_p2p ? 'P2P UDP' : 'Relay')}${tp.latency_ms != null ? ' · ' + Math.round(tp.latency_ms) + 'ms' : ''}</span>` : '');
+        : (tp ? `<span class="capsule compact ${tp.is_p2p ? 'online' : ''}">${esc(tp.is_p2p ? 'P2P' : 'Relay')}${tp.latency_ms != null ? ' · ' + Math.round(tp.latency_ms) + 'ms' : ''}</span>` : '');
       return `
         <div class="voice-member-row ${isSpk ? 'speaking' : ''}" data-voice-ip="${esc(m.virtual_ip || '')}" data-voice-self="${m.is_self ? '1' : '0'}" data-voice-name="${esc(shownName)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid var(--border);font-size:12.5px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -3402,16 +3508,14 @@ function renderCoopRoomsBody(loggedIn) {
             <strong>${esc(shownName)}</strong>
             <span class="speaking-pill voice-speaking-badge" style="display:${isSpk ? 'inline-flex' : 'none'};"><span class="voice-eq"><i></i><i></i><i></i><i></i></span> ${isZh ? '发言中' : 'Speaking'}</span>
             ${m.is_guest ? `<span class="capsule compact">${isZh ? '访客' : 'Guest'}</span>` : ''}
-            <span class="muted">· ${esc(m.device_name)} (${esc(m.platform)})</span>
+            <span class="muted">· ${esc(m.device_name)}</span>
             <span class="mono muted">${esc(m.virtual_ip)}</span>
             ${m.role === 'host' ? `<span class="capsule compact" style="background:rgba(245,158,11,0.16);color:#d97706;border-color:rgba(245,158,11,0.36);display:inline-flex;align-items:center;gap:3px;">${ICO.crown} ${isZh ? '房主' : 'Host'}</span>` : ''}
-            ${m.is_owner ? `<span class="capsule compact">${isZh ? '创建者' : 'Owner'}</span>` : ''}
-            ${m.active ? `<span class="capsule compact online">${isZh ? '已连入' : 'Active'}</span>` : `<span class="capsule compact">${isZh ? '未连入' : 'Idle'}</span>`}
             ${tpBadge}
           </div>
           <div style="display:flex;gap:6px;">
-            ${canManage && m.role !== 'host' && !m.is_guest ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;" onclick="coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}')">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
-            ${canManage && !m.is_self ? `<button class="btn secondary" style="padding:3px 8px;font-size:11px;color:var(--err);" onclick="coopKickMember('${esc(rm.id)}', ${m.user_id || 0}, '${esc(m.device_id || '')}', ${m.guest_id || 0}, '${esc(shownName)}')">${isZh ? '踢出' : 'Kick'}</button>` : ''}
+            ${canManage && m.role !== 'host' && !m.is_guest ? `<button class="btn sm" onclick="runBtnAction(this, () => coopTransferHost('${esc(rm.id)}', ${m.user_id}, '${esc(m.device_id)}'))">${isZh ? '设为房主' : 'Make Host'}</button>` : ''}
+            ${canManage && !m.is_self ? `<button class="btn sm danger" onclick="runBtnAction(this, () => coopKickMember('${esc(rm.id)}', ${m.user_id || 0}, '${esc(m.device_id || '')}', ${m.guest_id || 0}, '${esc(shownName)}'))">${isZh ? '踢出' : 'Kick'}</button>` : ''}
           </div>
         </div>`;
     }).join('');
@@ -3423,54 +3527,52 @@ function renderCoopRoomsBody(loggedIn) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <strong style="font-size:15px;">${esc(rm.name)}</strong>
               <span class="capsule compact">${esc(rm.game_name || 'Co-op')}</span>
-              ${rm.is_guest_viewer ? `<span class="capsule compact online">${isZh ? '访客已连入' : 'Guest Connected'}</span>` : ''}
-              ${rm.has_password ? `<span class="capsule compact" style="display:inline-flex;align-items:center;gap:3px;">${ICO.lock} ${isZh ? '密码保护' : 'Password'}</span>` : ''}
-              <span class="capsule compact mono" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;" title="Copy Room Invite" onclick="coopCopy(${JSON.stringify((selfProf.displayName || '好友') + ' 邀请你一起玩「' + (rm.game_name || '联机游戏') + '」，房间「' + rm.name + '」已就绪，无需账号也能直接加入！\\n房间码：' + rm.room_code)})">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> ${ICO.copy}</span>
+              ${rm.is_guest_viewer ? `<span class="capsule compact online">${isZh ? '访客已连入' : 'Guest'}</span>` : ''}
+              ${rm.has_password ? `<span class="capsule compact" style="display:inline-flex;align-items:center;gap:3px;">${ICO.lock}</span>` : ''}
+              <button class="capsule compact mono" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;" title="Copy Room Invite" onclick="coopCopy(${JSON.stringify((selfProf.displayName || '好友') + ' 邀请你一起玩「' + (rm.game_name || '联机游戏') + '」，房间「' + rm.name + '」已就绪！\\n房间码：' + rm.room_code)})">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> ${ICO.copy}</button>
             </div>
             <div class="muted mono" style="font-size:11.5px;margin-top:3px;">
-              ${isZh ? '我的房间 IP' : 'My Room IP'}: ${esc(rm.my_virtual_ip)} · ${isZh ? '角色' : 'Role'}: ${rm.is_host ? (isZh ? '房主' : 'Host') : (rm.is_guest_viewer ? (isZh ? '访客' : 'Guest') : (isZh ? '成员' : 'Member'))} · ACL v${rm.acl_revision}
+              ${isZh ? '房间 IP' : 'Room IP'}: ${esc(rm.my_virtual_ip)} · ${rm.is_host ? (isZh ? '房主' : 'Host') : (rm.is_guest_viewer ? (isZh ? '访客' : 'Guest') : (isZh ? '成员' : 'Member'))}
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${rm.is_guest_viewer
-              ? `<button class="btn secondary" style="color:var(--err);" onclick="coopGuestLeave()">${isZh ? '断开并退出房间' : 'Leave Room'}</button>`
+              ? `<button class="btn sm danger" onclick="runBtnAction(this, () => coopGuestLeave())">${isZh ? '退出房间' : 'Leave'}</button>`
               : `${rm.is_active_on_this_device
-                  ? `<button class="btn secondary" onclick="coopDeactivate('${esc(rm.id)}')">${isZh ? '断开房间网络' : 'Disconnect'}</button>`
-                  : `<button class="btn primary" onclick="coopActivate('${esc(rm.id)}')">${isZh ? '接入房间联机' : 'Connect Room'}</button>`}
-                 <button class="btn secondary" onclick="coopLeave('${esc(rm.id)}')">${isZh ? '退出' : 'Leave'}</button>
-                 ${rm.is_owner ? `<button class="btn secondary" style="color:var(--err);" onclick="requestCoopDelete('${esc(rm.id)}','${esc(rm.name)}')">${isZh ? '解散' : 'Disband'}</button>` : ''}`}
+                  ? `<button class="btn sm" onclick="runBtnAction(this, () => coopDeactivate('${esc(rm.id)}'))">${isZh ? '断开连接' : 'Disconnect'}</button>`
+                  : `<button class="btn sm prominent" onclick="runBtnAction(this, () => coopActivate('${esc(rm.id)}'))">${isZh ? '连入房间' : 'Connect'}</button>`}
+                 <button class="btn sm" onclick="runBtnAction(this, () => coopLeave('${esc(rm.id)}'))">${isZh ? '退出' : 'Leave'}</button>
+                 ${rm.is_owner ? `<button class="btn sm danger" onclick="requestCoopDelete('${esc(rm.id)}','${esc(rm.name)}')">${isZh ? '解散' : 'Disband'}</button>` : ''}`}
           </div>
         </div>
 
         <div style="padding:10px 12px;border-radius:10px;background:rgba(10,132,255,0.06);border:1px solid rgba(10,132,255,0.22);margin-bottom:10px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-            <div style="font-size:13px;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span style="color:#d97706;display:inline-flex;">${ICO.crown}</span>
-              <strong>${isZh ? '当前房主' : 'Host'}：</strong>
-              <span>${esc(host.display_name || host.username || '-')} · ${esc(host.device_name || '-')}</span>
-              <span class="mono" style="color:var(--accent);font-weight:700;">${esc(host.virtual_ip || '')}</span>
-              <span class="capsule compact ${host.online ? 'online' : ''}">${host.online ? (isZh ? '在线' : 'Online') : (isZh ? '离线' : 'Offline')}</span>
-            </div>
+          <div style="font-size:13px;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span style="color:#d97706;display:inline-flex;">${ICO.crown}</span>
+            <strong>${isZh ? '房主' : 'Host'}：</strong>
+            <span>${esc(host.display_name || host.username || '-')} · ${esc(host.device_name || '-')}</span>
+            <span class="mono" style="color:var(--accent);font-weight:700;user-select:text;">${esc(host.virtual_ip || '')}</span>
+            <span class="capsule compact ${host.online ? 'online' : ''}">${host.online ? (isZh ? '在线' : 'Online') : (isZh ? '离线' : 'Offline')}</span>
           </div>
-          <div style="font-size:12px;font-weight:600;margin-top:8px;display:inline-flex;align-items:center;gap:5px;">${ICO.network} ${isZh ? '开放的联机端口（已写入 EasyTier 白名单）' : 'Open Game Ports (EasyTier ACL Whitelisted)'}</div>
+          <div style="font-size:12px;font-weight:600;margin-top:8px;display:flex;align-items:center;gap:5px;">${ICO.network} ${isZh ? '开放的联机端口' : 'Open Game Ports'}</div>
           ${portsHtml}
           ${canManage ? `
             <div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap;">
-              <input id="addPortNum_${esc(rm.id)}" type="number" min="1" max="65535" placeholder="${isZh ? '端口号 (如 25565)' : 'Port'}" style="width:120px;padding:5px 8px;font-size:12px;" />
-              <select id="addPortProto_${esc(rm.id)}" style="width:92px;padding:5px 6px;font-size:12px;">
+              <input class="input" id="addPortNum_${esc(rm.id)}" type="number" min="1" max="65535" placeholder="${isZh ? '端口 (如 25565)' : 'Port'}" style="width:120px;" />
+              <select id="addPortProto_${esc(rm.id)}" style="width:92px;">
                 <option value="tcp">TCP</option>
                 <option value="udp">UDP</option>
                 <option value="both">TCP+UDP</option>
               </select>
-              <input id="addPortLbl_${esc(rm.id)}" placeholder="${isZh ? '备注 (如 MC/语音)' : 'Label'}" style="flex:1;min-width:100px;padding:5px 8px;font-size:12px;" />
-              <button class="btn primary" style="padding:5px 10px;font-size:12px;" onclick="coopAddPort('${esc(rm.id)}')">+ ${isZh ? '开放端口' : 'Add Port'}</button>
+              <input class="input" id="addPortLbl_${esc(rm.id)}" placeholder="${isZh ? '名称' : 'Label'}" style="flex:1;min-width:100px;" />
+              <button class="btn sm prominent" onclick="runBtnAction(this, () => coopAddPort('${esc(rm.id)}'))">+ ${isZh ? '开放端口' : 'Add Port'}</button>
             </div>` : ''}
         </div>
 
         <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;">
           <div style="padding:7px 10px;font-size:12px;font-weight:600;background:rgba(128,128,128,0.06);display:flex;align-items:center;gap:6px;">
             <span style="color:var(--secondary);display:inline-flex;">${ICO.users}</span>
-            ${isZh ? `房间成员 (${(rm.members || []).length}/${rm.max_members || 16})` : `Room Members (${(rm.members || []).length}/${rm.max_members || 16})`}
+            ${isZh ? `房间成员 (${(rm.members || []).length}/${rm.max_members || 16})` : `Members (${(rm.members || []).length}/${rm.max_members || 16})`}
           </div>
           ${membersHtml}
         </div>
@@ -3498,7 +3600,7 @@ function parsePortsSpec(raw) {
 
 function coopCopy(text) {
   navigator.clipboard?.writeText(text).catch(() => {});
-  showBanner('ok', (lang() === 'zh' ? '已复制：' : 'Copied: ') + text);
+  showBanner((lang() === 'zh' ? '已复制：' : 'Copied: ') + text, 'ok');
 }
 
 async function coopSubmitCreate() {
@@ -3511,9 +3613,9 @@ async function coopSubmitCreate() {
     await api('/api/rooms/create', { name, game_name, password, exposed_ports });
     _coopTab = 'rooms';
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '联机房间已创建，房间安全隧道将在数秒内自动接入！' : 'Room created! Secure room tunnel activating.');
-  } catch (e) { if (errEl) errEl.textContent = e.message; }
+    refreshVoiceMicList();
+    showBanner(lang() === 'zh' ? '联机房间已创建' : 'Room created', 'ok');
+  } catch (e) { if (errEl) errEl.textContent = e.message; showBanner(e.message, 'err'); }
 }
 
 async function coopSubmitJoin() {
@@ -3530,16 +3632,16 @@ async function coopSubmitJoin() {
     _roomPrefillCode = '';
     _coopTab = 'rooms';
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '已加入房间，安全联机隧道正在接入！' : 'Joined room! Connecting secure room tunnel.');
-  } catch (e) { if (errEl) errEl.textContent = e.message; }
+    refreshVoiceMicList();
+    showBanner(lang() === 'zh' ? '已加入房间' : 'Joined room', 'ok');
+  } catch (e) { if (errEl) errEl.textContent = e.message; showBanner(e.message, 'err'); }
 }
 
 async function coopGuestLeave() {
   await api('/api/guest/room/leave', {});
   await refreshCoopRoomsModal();
   refreshVoiceMicList();
-  showBanner('ok', lang() === 'zh' ? '已断开并退出联机房间' : 'Disconnected and left room.');
+  showBanner(lang() === 'zh' ? '已退出房间' : 'Left room', 'ok');
 }
 
 async function collabSubmitCreate() {
@@ -3553,9 +3655,8 @@ async function collabSubmitCreate() {
       navigator.clipboard?.writeText(res.share_text).catch(() => {});
     }
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '协作邀请链接已生成并复制到剪贴板！好友打开即可临时协作。' : 'Collab invite copied to clipboard!');
-  } catch (e) { if (errEl) errEl.textContent = e.message; }
+    showBanner(lang() === 'zh' ? '协助邀请已生成并复制' : 'Invite copied', 'ok');
+  } catch (e) { if (errEl) errEl.textContent = e.message; showBanner(e.message, 'err'); }
 }
 
 async function collabInspectInput(overrideRaw) {
@@ -3563,7 +3664,7 @@ async function collabInspectInput(overrideRaw) {
   _collabPrefillInput = raw;
   const errEl = document.getElementById('caInspectErr');
   if (!raw) {
-    if (errEl) errEl.textContent = lang() === 'zh' ? '请粘贴协作邀请链接或邀请码' : 'Paste an invite link or code';
+    if (errEl) errEl.textContent = lang() === 'zh' ? '请粘贴协助邀请链接或口令' : 'Paste an invite link or code';
     return;
   }
   try {
@@ -3573,6 +3674,7 @@ async function collabInspectInput(overrideRaw) {
   } catch (e) {
     _collabInspectResult = null;
     if (errEl) errEl.textContent = e.message;
+    showBanner(e.message, 'err');
   }
 }
 
@@ -3591,23 +3693,22 @@ async function collabSubmitAcceptAndStream() {
     _collabInspectResult = null;
     _collabPrefillInput = '';
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '临时加密协作组网已建立，正在打开对方远程桌面…' : 'Temp collab mesh ready, launching remote desktop…');
+    showBanner(lang() === 'zh' ? '正在打开对方远程桌面…' : 'Opening remote desktop…', 'info');
     const st = await api('/api/collab/stream', {});
-    showBanner('ok', st.message || 'Collab stream started');
+    showBanner(st.message || (lang() === 'zh' ? '远程协助已连接' : 'Remote desktop connected'), 'ok');
   } catch (e) {
     if (errEl) errEl.textContent = e.message;
-    else showBanner('err', e.message);
+    showBanner(e.message, 'err');
   }
 }
 
 async function collabLaunchStream() {
   try {
-    showBanner('ok', lang() === 'zh' ? '正在通过 10.100.x.1 临时协作通道连接远程桌面…' : 'Connecting via isolated collab tunnel…');
+    showBanner(lang() === 'zh' ? '正在连接远程桌面…' : 'Connecting remote desktop…', 'info');
     const st = await api('/api/collab/stream', {});
-    showBanner('ok', st.message || 'Collab stream started');
+    showBanner(st.message || (lang() === 'zh' ? '远程协助已连接' : 'Connected'), 'ok');
   } catch (e) {
-    showBanner('err', e.message);
+    showBanner(e.message, 'err');
   }
 }
 
@@ -3616,10 +3717,9 @@ async function collabEndNow(room_id) {
     await api('/api/collab/end', { room_id: room_id || '' });
     _collabLastInvite = null;
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '已断开临时协作，隧道与临时控制权已永久销毁！' : 'Collaboration ended and control revoked.');
+    showBanner(lang() === 'zh' ? '已断开远程协助' : 'Assistance ended', 'ok');
   } catch (e) {
-    showBanner('err', e.message);
+    showBanner(e.message, 'err');
   }
 }
 
@@ -3630,27 +3730,33 @@ async function pollIncomingDeepLink() {
       const inv = r.invite;
       if (inv.kind === 'collab') {
         _collabPrefillInput = inv.code;
-        await openRemoteAssistModal();
+        navigateView('assist');
         await collabInspectInput(inv.server_url ? `nodedeck://collab?code=${encodeURIComponent(inv.code)}&server=${encodeURIComponent(inv.server_url)}` : inv.code);
       } else {
         _roomPrefillCode = inv.code;
-        await openCoopRoomsModal('join');
+        navigateView('rooms', 'join');
       }
     }
   } catch (_) {}
 }
-setInterval(pollIncomingDeepLink, 1600);
+// Deep links are triggered reactively via `S.has_pending_deeplink` on `/api/state` ticks
 setTimeout(pollIncomingDeepLink, 800);
 
 async function coopActivate(room_id) {
-  await api('/api/rooms/activate', { room_id });
-  await refreshCoopRoomsModal();
-  refreshVoiceMicList();
+  try {
+    await api('/api/rooms/activate', { room_id });
+    await refreshCoopRoomsModal();
+    refreshVoiceMicList();
+    showBanner(lang() === 'zh' ? '已连入房间' : 'Connected to room', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function coopDeactivate(room_id) {
-  await api('/api/rooms/deactivate', { room_id });
-  await refreshCoopRoomsModal();
-  refreshVoiceMicList();
+  try {
+    await api('/api/rooms/deactivate', { room_id });
+    await refreshCoopRoomsModal();
+    refreshVoiceMicList();
+    showBanner(lang() === 'zh' ? '已断开房间连接' : 'Disconnected from room', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function coopAddPort(room_id) {
   const rm = _coopRoomsCache.find(r => r.id === room_id);
@@ -3663,8 +3769,8 @@ async function coopAddPort(room_id) {
   try {
     await api('/api/rooms/ports', { room_id, exposed_ports: next });
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-  } catch (e) { showBanner('err', e.message); }
+    showBanner(lang() === 'zh' ? `已开放端口 :${port}` : `Opened port :${port}`, 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function coopRemovePort(room_id, idx) {
   const rm = _coopRoomsCache.find(r => r.id === room_id);
@@ -3673,70 +3779,71 @@ async function coopRemovePort(room_id, idx) {
   try {
     await api('/api/rooms/ports', { room_id, exposed_ports: next });
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-  } catch (e) { showBanner('err', e.message); }
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function coopTransferHost(room_id, user_id, device_id) {
   try {
     await api('/api/rooms/transfer-host', { room_id, user_id, device_id });
     await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? '房主已移交，ACL 防火墙规则已自动切换！' : 'Host transferred; ACL rules updated.');
-  } catch (e) { showBanner('err', e.message); }
+    showBanner(lang() === 'zh' ? '已移交房主' : 'Host transferred', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function coopKickMember(room_id, user_id, device_id, guest_id, uname) {
-  if (!confirm(lang() === 'zh' ? `确定将 ${uname} 移出房间？系统将自动轮换房间密钥，对方会立即断开。` : `Kick ${uname}? Room mesh secret will rotate immediately.`)) return;
-  try {
-    await api('/api/rooms/kick', { room_id, user_id, device_id, guest_id });
-    await refreshCoopRoomsModal();
-  refreshVoiceMicList();
-    showBanner('ok', lang() === 'zh' ? `已移出 ${uname} 并轮换房间加密密钥` : `Removed ${uname} and rotated room key.`);
-  } catch (e) { showBanner('err', e.message); }
+  const isZh = lang() === 'zh';
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? '移出成员' : 'Remove Member'}</span><button onclick="closeModal()">×</button></div>
+    <div style="font-size:13px;line-height:1.55;margin-bottom:14px;">${isZh ? `确定将「<strong>${esc(uname)}</strong>」移出房间吗？` : `Remove "<strong>${esc(uname)}</strong>" from this room?`}</div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+      <button class="btn danger" id="btnConfirmKick">${isZh ? '确认移出' : 'Remove'}</button>
+    </div>
+  `);
+  document.getElementById('btnConfirmKick').onclick = function() {
+    runBtnAction(this, async () => {
+      try {
+        await api('/api/rooms/kick', { room_id, user_id, device_id, guest_id });
+        closeModal();
+        await refreshCoopRoomsModal();
+        showBanner(isZh ? `已移出 ${uname}` : `Removed ${uname}`, 'ok');
+      } catch (e) { closeModal(); showBanner(e.message, 'err'); }
+    });
+  };
 }
 async function coopLeave(room_id) {
-  await api('/api/rooms/leave', { room_id });
-  await refreshCoopRoomsModal();
-  refreshVoiceMicList();
+  try {
+    await api('/api/rooms/leave', { room_id });
+    await refreshCoopRoomsModal();
+    refreshVoiceMicList();
+    showBanner(lang() === 'zh' ? '已退出房间' : 'Left room', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 function requestCoopDelete(room_id, room_name) {
   const isZh = lang() === 'zh';
-  const existing = document.getElementById('disbandConfirmOverlay');
-  if (existing) existing.remove();
-  const ov = document.createElement('div');
-  ov.id = 'disbandConfirmOverlay';
-  ov.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,0.48);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;';
-  ov.innerHTML = `
-    <div style="width:100%;max-width:400px;background:var(--card-bg,#fff);color:var(--text,#0f172a);border:1px solid var(--border);border-radius:14px;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,0.28);">
-      <div style="font-size:15px;font-weight:700;margin-bottom:8px;color:var(--err,#dc2626);">
-        ${isZh ? '确认解散联机房间' : 'Disband Co-op Room'}
-      </div>
-      <div style="font-size:13px;line-height:1.6;color:var(--secondary);margin-bottom:16px;">
-        ${isZh
-          ? `确定要解散房间「<strong>${esc(room_name || '')}</strong>」吗？解散后所有成员将立即断开连接，房间与房间码将永久失效且不可恢复。`
-          : `Are you sure you want to disband room "<strong>${esc(room_name || '')}</strong>"? All members will disconnect immediately and the room code cannot be recovered.`}
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="btn secondary" id="btnCancelDisband">${isZh ? '取消' : 'Cancel'}</button>
-        <button class="btn danger" id="btnConfirmDisband">${isZh ? '确认解散' : 'Confirm Disband'}</button>
-      </div>
+  openModal(`
+    <div class="modal-hdr"><span style="color:var(--critical);">${isZh ? '解散房间' : 'Disband Room'}</span><button onclick="closeModal()">×</button></div>
+    <div style="font-size:13px;line-height:1.6;color:var(--secondary);margin-bottom:16px;">
+      ${isZh
+        ? `确定解散房间「<strong>${esc(room_name || '')}</strong>」？所有成员将立即断开，操作不可撤销。`
+        : `Disband "<strong>${esc(room_name || '')}</strong>"? All members will disconnect immediately.`}
     </div>
-  `;
-  document.body.appendChild(ov);
-  ov.querySelector('#btnCancelDisband').onclick = () => ov.remove();
-  ov.onclick = (e) => { if (e.target === ov) ov.remove(); };
-  ov.querySelector('#btnConfirmDisband').onclick = async () => {
-    const btn = ov.querySelector('#btnConfirmDisband');
-    btn.disabled = true;
-    try {
-      await api('/api/rooms/delete', { room_id });
-      ov.remove();
-      await refreshCoopRoomsModal();
-      refreshVoiceMicList();
-      showBanner('ok', isZh ? '房间已解散' : 'Room disbanded');
-    } catch (e) {
-      ov.remove();
-      showBanner('err', e.message);
-    }
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+      <button class="btn danger" id="btnConfirmDisband">${isZh ? '确认解散' : 'Disband'}</button>
+    </div>
+  `);
+  document.getElementById('btnConfirmDisband').onclick = function() {
+    runBtnAction(this, async () => {
+      try {
+        await api('/api/rooms/delete', { room_id });
+        closeModal();
+        await refreshCoopRoomsModal();
+        refreshVoiceMicList();
+        showBanner(isZh ? '房间已解散' : 'Room disbanded', 'ok');
+      } catch (e) {
+        closeModal();
+        showBanner(e.message, 'err');
+      }
+    });
   };
 }
 async function coopDelete(room_id, room_name) {
@@ -3788,8 +3895,8 @@ function openUserAgreementModal(requireAcceptance = false) {
       <button class="btn" onclick="openUrl('https://github.com/LockedFlysher/NodeDeck/blob/main/THIRD_PARTY_LICENSES.md')">${isZh ? '查看开源许可' : 'View Licenses'}</button>
       <div style="display:flex;gap:8px;">
         ${requireAcceptance
-          ? `<button class="btn danger" onclick="quitAppNow()">${isZh ? '不同意并退出' : 'Decline & Quit'}</button>
-             <button class="btn prominent" onclick="acceptUserAgreementNow()">${isZh ? '我已阅读并同意' : 'I Agree & Continue'}</button>`
+          ? `<button class="btn danger" onclick="runBtnAction(this, () => quitAppNow())">${isZh ? '不同意并退出' : 'Decline & Quit'}</button>
+             <button class="btn prominent" onclick="runBtnAction(this, () => acceptUserAgreementNow())">${isZh ? '我已阅读并同意' : 'I Agree & Continue'}</button>`
           : `<button class="btn prominent" onclick="closeModal(true)">${t('close')}</button>`}
       </div>
     </div>
@@ -3807,52 +3914,215 @@ async function acceptUserAgreementNow() {
 }
 
 function openAccountModal() {
-  const m = S.mesh;
-  if (m.logged_in) {
-    openModal(`
-      <div class="modal-hdr"><span>账号与内置组网</span><button onclick="closeModal()">×</button></div>
-      <div class="form-row"><span class="muted">账号</span><strong>${esc(m.username)}</strong></div>
-      <div class="form-row"><span class="muted">设备名</span><span class="mono">${esc(m.device_name)}</span></div>
-      <div class="form-row"><span class="muted">组网 IP</span><span class="mono">${esc(m.virtual_cidr || m.virtual_ip)}</span></div>
-      <div class="form-row">
-        <span>${t('routingMode')}</span>
-        <select onchange="saveRoutingMode(this.value)">
-          <option value="latency" ${m.routing_mode==='latency'?'selected':''}>${t('latencyFirst')}</option>
-          <option value="quality" ${m.routing_mode==='quality'?'selected':''}>${t('qualityFirst')}</option>
-        </select>
-      </div>
-      <div style="margin-top:12px;font-weight:600;font-size:12px;color:var(--secondary);">活跃组网节点 (${m.peers.length})</div>
-      <div class="card" style="max-height:200px;overflow-y:auto;margin-top:6px;">
-        ${m.peers.map(p => `<div class="row-item">
-          <div><strong>${esc(p.hostname)}</strong> <span class="mono muted" style="font-size:11px;">${esc(p.ipv4)}</span></div>
-          <span class="capsule compact mono ${routeCapsuleClass(p.tunnel_proto + (p.is_p2p?' p2p':' relay'))}">${p.is_p2p?'P2P':'Relay'} · ${esc(p.tunnel_proto||'udp')}${p.latency_ms?` · ${Math.round(p.latency_ms)}ms`:''}</span>
-        </div>`).join('') || '<div class="muted" style="padding:12px;font-size:12px;">正在发现节点...</div>'}
-      </div>
-      <div class="modal-footer">
-        <button class="btn" onclick="syncAccountModal()">${ICO.refresh} 同步设备</button>
-        <button class="btn danger" onclick="logoutNow()">退出登录</button>
-        <button class="btn prominent" onclick="closeModal()">${t('close')}</button>
-      </div>
-    `);
-  } else {
-    openModal(`
-      <div class="modal-hdr"><span>登录或注册 NodeDeck 账号</span><button onclick="closeModal()">×</button></div>
-      <div class="field"><label>控制面地址</label><input class="input mono" id="acServer" value="${esc(m.server_url)}" /></div>
-      <div class="field"><label>用户名</label><input class="input" id="acUser" /></div>
-      <div class="field"><label>密码</label><input class="input" type="password" id="acPass" /></div>
-      <div class="field"><label>本机设备名称</label><input class="input" id="acDev" value="${esc(m.device_name)}" /></div>
-      <div class="field"><label>邀请码（仅新注册时填写）</label><input class="input" id="acInvite" /></div>
-      <div id="acErr" style="color:var(--critical);font-size:12px;margin-bottom:6px;"></div>
-      <div class="modal-footer">
-        <button class="btn" onclick="submitAccount(true)">注册并加入</button>
-        <button class="btn prominent" onclick="submitAccount(false)">登录并组网</button>
-      </div>
-    `);
-  }
+  navigateView('settings', 'account');
 }
+function openLocalHostModal() {
+  navigateView('settings', 'host');
+}
+function openSettingsModal() {
+  navigateView('settings', 'general');
+}
+
+function renderSettingsInlineView(pane) {
+  const isZh = lang() === 'zh';
+  const isLin = isLinuxHost();
+  const osLbl = hostOsLabel();
+  const m = S.mesh || {};
+  const lh = S.local_host || {};
+  const s = S.settings || {};
+  const curTheme = (s.theme || 'system').toLowerCase();
+  const busyAct = !!busyActions['activate_full'];
+  const encList = isLin
+    ? [['auto','自动'],['nvenc','NVIDIA NVENC'],['vaapi','VAAPI'],['software','CPU 软编']]
+    : [['auto','自动'],['nvenc','NVIDIA NVENC'],['amdvce','AMD AMF'],['quicksync','Intel QuickSync'],['software','CPU 软编']];
+
+  let bodyHtml = '';
+  if (settingsSubTab === 'host') {
+    bodyHtml = `
+      <div class="card card-pad">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+          <div>
+            <div style="font-weight:600;font-size:14.5px;">${lh.full_ready ? (isZh ? `本机被控已就绪` : `Local Host Ready`) : (isZh ? `本机被控服务` : `Local Host Service`)}</div>
+            <div class="muted" style="font-size:12px;margin-top:2px;">${isZh ? '开启远程桌面与网络放行，使其他设备可以连接本机。' : 'Enable remote desktop host and firewall rules for this device.'}</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn prominent ${busyAct ? 'is-busy' : ''}" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(false)">
+              ${busyAct ? '<span class="btn-spin"></span>' : ICO.bolt} ${busyAct ? (isZh ? '配置中…' : 'Applying…') : (lh.full_ready ? (isZh ? '重新同步服务' : 'Re-sync') : (isZh ? '开启被控服务' : 'Enable Host'))}
+            </button>
+            ${!isLin ? `<button class="btn ${busyAct ? 'is-busy' : ''}" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(true)">${isZh ? '安装 OpenSSH' : 'Install OpenSSH'}</button>` : ''}
+            ${lh.running
+              ? `<button class="btn danger" onclick="runBtnAction(this, () => localHostAction('stop'))">${t('stopHost')}</button>`
+              : `<button class="btn" onclick="runBtnAction(this, () => localHostAction('start'))">${t('startHost')}</button>`}
+          </div>
+        </div>
+        <div style="border-top:1px solid var(--border);padding-top:8px;">
+          <div class="form-row"><span>${isZh ? '远程桌面主机' : 'Remote Desktop Host'}</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')} · ${lh.paired_clients_count || 0} ${isZh?'台已配对':'paired'}</span></div>
+          <div class="form-row"><span>${isZh ? '虚拟组网服务' : 'Mesh Service'}</span><span class="capsule compact ${lh.mesh_running?'online':'relay'}">${lh.mesh_running ? (isZh?'运行中':'Running') : (isZh?'未启动':'Stopped')}</span></div>
+          <div class="form-row"><span>OpenSSH</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
+        </div>
+      </div>
+
+      <div class="card card-pad">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+          <div style="font-weight:600;font-size:14px;">${isZh ? '本机访问密码' : 'Local Access Password'}</div>
+          <span class="muted" id="lhAuthCount" style="font-size:11.5px;">${isZh ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`}</span>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '仅存于本机，远控与文件传输时验证。' : 'Stored locally; required before remote desktop or file transfer.'}</div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <code id="lhAccessPwdDisplay" class="mono" style="padding:5px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--border);font-size:14px;font-weight:700;letter-spacing:0.06em;user-select:text;">${_hostAccessCache.revealed ? esc(_hostAccessCache.password || '...') : '•••••••••'}</code>
+          <button class="btn sm" onclick="toggleRevealLocalAccessPwd()">${_hostAccessCache.revealed ? (isZh?'隐藏':'Hide') : (isZh?'显示':'Show')}</button>
+          <button class="btn sm" onclick="runBtnAction(this, () => copyLocalAccessPwd())">${isZh?'复制':'Copy'}</button>
+          <button class="btn sm" onclick="editLocalAccessPwd()">${isZh?'修改':'Edit'}</button>
+          <button class="btn sm" onclick="runBtnAction(this, () => resetLocalAccessPwd())">${isZh?'重置':'Reset'}</button>
+          <button class="btn sm danger" id="btnRevokeAllClients" style="${_hostAccessCache.authorized_count > 0 ? '' : 'display:none;'}" onclick="runBtnAction(this, () => revokeAllLocalClients())">${isZh?'撤销全部':'Revoke All'}</button>
+        </div>
+        <div id="lhAccessFb" style="font-size:11.5px;color:var(--accent);margin-top:6px;"></div>
+      </div>
+
+      <div class="card card-pad">
+        <div style="font-weight:600;font-size:14px;margin-bottom:10px;">${isZh ? '编码器与端口' : 'Encoder & Port'}</div>
+        <div class="grid-2">
+          <div class="field"><label>${isZh?'硬件编码器':'Hardware Encoder'}</label>
+            <select id="lhEnc">${encList.map(([v,l]) => `<option value="${v}" ${lh.encoder===v?'selected':''}>${l}</option>`).join('')}</select>
+          </div>
+          <div class="field"><label>${isZh?'监听端口':'Host Port'}</label><input class="input mono" id="lhPort" type="number" value="${lh.port || 47989}" /></div>
+        </div>
+        <div id="lhErr" style="color:var(--critical);font-size:12px;"></div>
+        <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+          <button class="btn prominent" onclick="runBtnAction(this, () => localHostSave())">${t('saveAndApply')}</button>
+        </div>
+      </div>
+    `;
+  } else if (settingsSubTab === 'account') {
+    if (m.logged_in) {
+      bodyHtml = `
+        <div class="card card-pad">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="font-weight:600;font-size:14.5px;">${isZh ? '当前账号与组网' : 'Account & Mesh'}</div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" onclick="runBtnAction(this, () => syncAccountModal())">${ICO.refresh} ${isZh ? '同步设备' : 'Sync'}</button>
+              <button class="btn sm danger" onclick="runBtnAction(this, () => logoutNow())">${isZh ? '退出登录' : 'Sign Out'}</button>
+            </div>
+          </div>
+          <div class="form-row"><span class="muted">${isZh ? '账号' : 'Account'}</span><strong>${esc(m.username)}</strong></div>
+          <div class="form-row"><span class="muted">${isZh ? '本机名称' : 'Device'}</span><span class="mono">${esc(m.device_name)}</span></div>
+          <div class="form-row"><span class="muted">${isZh ? '组网 IP' : 'Mesh IP'}</span><span class="mono" style="user-select:text;">${esc(m.virtual_cidr || m.virtual_ip)}</span></div>
+          <div class="form-row">
+            <span>${t('routingMode')}</span>
+            <select onchange="saveRoutingMode(this.value)">
+              <option value="latency" ${m.routing_mode==='latency'?'selected':''}>${t('latencyFirst')}</option>
+              <option value="quality" ${m.routing_mode==='quality'?'selected':''}>${t('qualityFirst')}</option>
+            </select>
+          </div>
+        </div>
+        <div class="card">
+          <div style="padding:10px 14px;font-weight:600;font-size:13px;border-bottom:1px solid var(--divider);">${isZh ? `活跃组网节点 (${(m.peers || []).length})` : `Active Mesh Peers (${(m.peers || []).length})`}</div>
+          ${(m.peers || []).map(p => `<div class="row-item">
+            <div><strong>${esc(p.hostname)}</strong> <span class="mono muted" style="font-size:11px;">${esc(p.ipv4)}</span></div>
+            <span class="capsule compact mono ${routeCapsuleClass(p.tunnel_proto + (p.is_p2p?' p2p':' relay'))}">${p.is_p2p?'P2P':'Relay'} · ${esc(p.tunnel_proto||'udp')}${p.latency_ms?` · ${Math.round(p.latency_ms)}ms`:''}</span>
+          </div>`).join('') || `<div class="muted" style="padding:14px;font-size:12px;">${isZh ? '正在发现节点…' : 'Discovering peers…'}</div>`}
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="card card-pad" style="max-width:480px;">
+          <div style="font-weight:600;font-size:15px;margin-bottom:12px;">${isZh ? '登录或注册账号' : 'Sign In or Register'}</div>
+          <div class="field"><label>${isZh ? '服务器地址' : 'Server URL'}</label><input class="input mono" id="acServer" value="${esc(m.server_url || '')}" /></div>
+          <div class="field"><label>${isZh ? '用户名' : 'Username'}</label><input class="input" id="acUser" /></div>
+          <div class="field"><label>${isZh ? '密码' : 'Password'}</label><input class="input" type="password" id="acPass" /></div>
+          <div class="field"><label>${isZh ? '本机设备名' : 'Device Name'}</label><input class="input" id="acDev" value="${esc(m.device_name || '')}" /></div>
+          <div class="field"><label>${isZh ? '邀请码（注册时填写）' : 'Invite Code (Register only)'}</label><input class="input" id="acInvite" /></div>
+          <div id="acErr" style="color:var(--critical);font-size:12px;margin-bottom:8px;"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+            <button class="btn" onclick="runBtnAction(this, () => submitAccount(true))">${isZh ? '注册' : 'Register'}</button>
+            <button class="btn prominent" onclick="runBtnAction(this, () => submitAccount(false))">${isZh ? '登录' : 'Sign In'}</button>
+          </div>
+        </div>
+      `;
+    }
+  } else {
+    bodyHtml = `
+      <div class="card card-pad">
+        <div class="form-row">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '开机自启动' : 'Launch at Login'}</div>
+            <div class="switch-row-sub">${isZh ? '登录系统时自动启动 NodeDeck' : 'Start NodeDeck automatically on login'}</div>
+          </div>
+          <label class="nd-switch">
+            <input type="checkbox" id="chkLaunchAtLogin" ${s.launch_at_login ? 'checked' : ''} onchange="toggleStartupSetting('launch_at_login', this.checked)" />
+            <span class="nd-switch-track"></span>
+          </label>
+        </div>
+        <div class="form-row">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '静默启动' : 'Silent Start'}</div>
+            <div class="switch-row-sub">${isZh ? '启动后最小化到系统托盘并在后台保活' : 'Start minimized to system tray'}</div>
+          </div>
+          <label class="nd-switch">
+            <input type="checkbox" id="chkSilentStart" ${s.silent_start ? 'checked' : ''} onchange="toggleStartupSetting('silent_start', this.checked)" />
+            <span class="nd-switch-track"></span>
+          </label>
+        </div>
+        <div class="form-row">
+          <span style="font-weight:500;">${isZh ? '外观模式' : 'Appearance'}</span>
+          <div class="seg-picker">
+            <button class="${curTheme === 'system' ? 'active' : ''}" onclick="setThemeFromModal('system')">${isZh ? '跟随系统' : 'System'}</button>
+            <button class="${curTheme === 'light' ? 'active' : ''}" onclick="setThemeFromModal('light')">${isZh ? '浅色' : 'Light'}</button>
+            <button class="${curTheme === 'dark' ? 'active' : ''}" onclick="setThemeFromModal('dark')">${isZh ? '深色' : 'Dark'}</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <span style="font-weight:500;">${isZh ? '界面语言' : 'Language'}</span>
+          <div class="seg-picker">
+            <button class="${isZh ? 'active' : ''}" onclick="setLangFromModal('zh')">简体中文</button>
+            <button class="${!isZh ? 'active' : ''}" onclick="setLangFromModal('en')">English</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="form-row">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '软件更新' : 'Software Update'}</div>
+            <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '3.3.0')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
+          </div>
+          <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
+            ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}
+          </button>
+        </div>
+        <div class="form-row">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '安全声明与开源协议' : 'Security & Open-Source Licenses'}</div>
+            <div class="switch-row-sub">Sunshine · Moonlight · EasyTier</div>
+          </div>
+          <button class="btn" onclick="openUserAgreementModal(false)">${isZh ? '查看' : 'View'}</button>
+        </div>
+        <div class="form-row">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '退出应用' : 'Quit Application'}</div>
+          </div>
+          <button class="btn danger" onclick="runBtnAction(this, () => quitAppNow())">${isZh ? '退出 NodeDeck' : 'Quit NodeDeck'}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  pane.innerHTML = `<div class="detail-wrap">
+    <div class="view-header">
+      <h1 class="view-title"><span style="color:var(--accent);display:inline-flex;">${ICO.gear}</span>${isZh ? `本机与设置 (${osLbl})` : `Host & Settings (${osLbl})`}</h1>
+    </div>
+    <div class="tab-bar">
+      <button class="tab-pill ${settingsSubTab === 'host' ? 'active' : ''}" onclick="settingsSubTab='host';renderMain();refreshLocalAccessPasswordUI();">${ICO.desktop} ${isZh ? '本机被控' : 'Local Host'}</button>
+      <button class="tab-pill ${settingsSubTab === 'account' ? 'active' : ''}" onclick="settingsSubTab='account';renderMain();">${ICO.user} ${isZh ? '账号与组网' : 'Account'}</button>
+      <button class="tab-pill ${settingsSubTab === 'general' ? 'active' : ''}" onclick="settingsSubTab='general';renderMain();">${ICO.gear} ${isZh ? '通用与关于' : 'General'}</button>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
 async function submitAccount(isReg) {
   const errEl = document.getElementById('acErr');
-  errEl.textContent = '';
+  if (errEl) errEl.textContent = '';
   try {
     const r = await api(isReg ? '/api/account/register' : '/api/account/login', {
       server_url: document.getElementById('acServer').value,
@@ -3862,74 +4132,42 @@ async function submitAccount(isReg) {
       invite_code: document.getElementById('acInvite').value,
     });
     if (r && r.state) S = r.state;
-    if (!S.hosts.some(h => h.id === selectedId)) {
-      selectedId = S.hosts[0]?.id || null;
+    if (!S.hosts.some(h => h.id === selectedHostId)) {
+      selectedHostId = S.hosts[0]?.id || null;
     }
     _coopRoomsCache = [];
     _coopPeersCache = [];
     _coopLoggedIn = !!(S && S.mesh && S.mesh.logged_in);
-    closeModal(); renderSidebar(); renderMain();
-    showBanner('账号已登录，正在同步组网节点...', 'ok');
+    renderSidebar(); renderMain();
+    showBanner(lang() === 'zh' ? '登录成功，正在同步设备…' : 'Signed in, syncing devices…', 'ok');
     setTimeout(probeAll, 1500);
-  } catch (e) { errEl.textContent = e.message; }
+  } catch (e) { if (errEl) errEl.textContent = e.message; showBanner(e.message, 'err'); }
 }
 async function syncAccountModal() {
-  try { await api('/api/account/sync', {}); renderSidebar(); renderMain(); openAccountModal(); }
-  catch (e) { showBanner(e.message, 'err'); }
+  try {
+    await api('/api/account/sync', {});
+    renderSidebar(); renderMain();
+    showBanner(lang() === 'zh' ? '设备列表已同步' : 'Devices synced', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
-async function saveRoutingMode(mode) { await api('/api/settings', { mesh_routing_mode: mode }); renderSidebar(); }
+async function saveRoutingMode(mode) {
+  try {
+    await api('/api/settings', { mesh_routing_mode: mode });
+    renderSidebar();
+    showBanner(lang() === 'zh' ? '路由策略已更新' : 'Routing mode updated', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
+}
 async function logoutNow() {
-  const r = await api('/api/account/logout', {});
-  if (r && r.state) S = r.state;
-  selectedId = S.hosts[0]?.id || null;
-  _coopRoomsCache = [];
-  _coopPeersCache = [];
-  _coopLoggedIn = false;
-  closeModal(); renderSidebar(); renderMain();
-  showBanner(lang() === 'zh' ? '已退出登录并清理该账号设备缓存' : 'Signed out and cleared account devices', 'ok');
-}
-
-function openPairModal(hostId) {
-  const h = S.hosts.find(x => x.id === hostId);
-  if (!h) return;
-  openModal(`
-    <div class="modal-hdr"><span>配对 ${esc(h.alias)}</span><button onclick="closeModal()">×</button></div>
-    <div style="font-weight:600;margin-bottom:8px;">SSH 免 PIN 证书配对</div>
-    <div class="field"><label>SSH 用户名</label><input class="input" id="pairUser" value="${esc(h.ssh_user)}" /></div>
-    <div class="field"><label>SSH 密码（留空则使用本机 SSH 公钥）</label><input class="input" type="password" id="pairPass" value="${esc(h.ssh_password)}" /></div>
-    <div style="margin-bottom:10px;"><label style="font-size:12px;"><input type="checkbox" id="pairRem" checked /> 记住凭据用于实时监控与剪贴板同步</label></div>
-    <button class="btn prominent" style="width:100%;" onclick="submitSshPair('${esc(hostId)}')">${ICO.key} SSH 一键配对</button>
-    <div class="divider" style="margin:14px 0;"></div>
-    <div style="font-weight:600;margin-bottom:8px;">备用方式：4 位 PIN 码配对</div>
-    <div style="display:flex;gap:8px;">
-      <input class="input mono" id="pairPin" placeholder="4位数字 PIN" style="flex:1" value="${Math.floor(1000+Math.random()*9000)}" />
-      <button class="btn" onclick="submitPinPair('${esc(hostId)}')">发起 PIN 配对</button>
-    </div>
-    <div id="pairErr" style="color:var(--critical);font-size:12px;margin-top:10px;"></div>
-  `);
-}
-async function submitSshPair(hostId) {
-  const errEl = document.getElementById('pairErr');
-  errEl.textContent = '正在配对并重启远端被控端...'; errEl.style.color = 'var(--secondary)';
   try {
-    await api('/api/pair/ssh', {
-      host_id: hostId,
-      ssh_user: document.getElementById('pairUser').value,
-      ssh_password: document.getElementById('pairPass').value,
-      remember_password: document.getElementById('pairRem').checked,
-    });
-    closeModal(); renderSidebar(); renderMain();
-    showBanner('SSH 配对成功，可以立即发起串流。', 'ok');
-  } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
-}
-async function submitPinPair(hostId) {
-  const errEl = document.getElementById('pairErr');
-  errEl.style.color = 'var(--secondary)'; errEl.textContent = '请在远端被控端管理台输入该 PIN 码...';
-  try {
-    await api('/api/pair/pin', { host_id: hostId, pin: document.getElementById('pairPin').value });
-    closeModal(); renderSidebar(); renderMain();
-    showBanner('PIN 码配对成功。', 'ok');
-  } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
+    const r = await api('/api/account/logout', {});
+    if (r && r.state) S = r.state;
+    selectedHostId = S.hosts[0]?.id || null;
+    _coopRoomsCache = [];
+    _coopPeersCache = [];
+    _coopLoggedIn = false;
+    renderSidebar(); renderMain();
+    showBanner(lang() === 'zh' ? '已退出登录' : 'Signed out', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 
 async function openEncoderModal(hostId) {
@@ -3974,7 +4212,7 @@ async function openEncoderModal(hostId) {
       <div id="encErr" style="color:var(--critical);font-size:12px;"></div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-        <button class="btn prominent" onclick="saveEncoderNow('${esc(hostId)}')">${t('saveAndApply')}</button>
+        <button class="btn prominent" onclick="runBtnAction(this, () => saveEncoderNow('${esc(hostId)}'))">${t('saveAndApply')}</button>
       </div>
     `;
   } catch (e) {
@@ -4001,78 +4239,8 @@ async function saveEncoderNow(hostId) {
   } catch (e) { errEl.style.color = 'var(--critical)'; errEl.textContent = e.message; }
 }
 
-function openLocalHostModal() {
-  const lh = S.local_host || {};
-  const isZh = lang() === 'zh';
-  const isLin = isLinuxHost();
-  const osLbl = hostOsLabel();
-  const busyAct = !!busyActions['activate_full'];
-  const encList = isLin
-    ? [['auto','自动 (auto)'],['nvenc','NVIDIA NVENC'],['vaapi','VAAPI (Intel/AMD)'],['software','CPU 软编']]
-    : [['auto','自动 (auto)'],['nvenc','NVIDIA NVENC'],['amdvce','AMD AMF'],['quicksync','Intel QuickSync'],['software','CPU 软编']];
-  openModal(`
-    <div class="modal-hdr"><span>${isZh ? `本机 ${osLbl} 全功能被控端` : `Local ${osLbl} Full Host`}</span><button onclick="closeModal()">×</button></div>
-    <div class="card card-pad" style="margin-bottom:12px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-        <div>
-          <div style="font-weight:600;font-size:13.5px;">${lh.full_ready ? (isZh ? `✓ ${osLbl} 远程桌面与防火墙已就绪` : `✓ ${osLbl} Remote Host Ready`) : (isZh ? `开启 ${osLbl} 远程桌面与防火墙` : `Enable ${osLbl} Host & Firewall`)}</div>
-          <div class="muted" style="font-size:11.5px;margin-top:2px;">${isLin
-            ? (isZh ? '启动本机 nodedeck-host 远程桌面服务与 EasyTier 组网守护进程。' : 'Starts local nodedeck-host Remote Desktop & EasyTier Mesh daemon.')
-            : (isZh ? '纯离线 2 秒放行防火墙（48025 / 47989 / 47984 / 47998-48000）并启动远程桌面；不强制下载 OpenSSH，避免因网络卡住！' : '100% offline (<2s) Firewall setup + Remote Desktop host start without forcing OpenSSH Windows Update download.')}</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn prominent" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(false)">
-            ${ICO.bolt} ${busyAct ? (isZh ? '配置中…' : 'Applying…') : (lh.full_ready ? (isZh ? '重新放行与启动' : 'Re-sync') : (isZh ? '一键开启（离线秒完成）' : 'Enable Now (Offline)'))}
-          </button>
-          ${!isLin ? `<button class="btn" ${busyAct ? 'disabled' : ''} onclick="activateFullWindowsNow(true)">${isZh ? '可选：安装 OpenSSH' : 'Optional: OpenSSH'}</button>` : ''}
-        </div>
-      </div>
-      <div style="border-top:1px solid var(--border);padding-top:8px;">
-        <div class="form-row"><span>1. OpenSSH Server (TCP 22 · ${esc(lh.ssh_user || osLbl)})</span><span class="capsule compact ${lh.ssh_running?'online':'relay'}">${lh.ssh_running ? (isZh?'运行中':'Running') : (lh.ssh_installed ? (isZh?'已安装未启动':'Stopped') : (isZh?'未安装':'Not Installed'))}</span></div>
-        <div class="form-row"><span>2. ${isZh?'本机远程桌面主机 (Sunshine)':'Local Remote Desktop Host'}</span><span class="capsule compact ${lh.running?'online':'offline'}">${lh.running ? t('running') : t('stopped')} · ${lh.paired_clients_count || 0} ${isZh?'已授权':'trusted'}</span></div>
-        <div class="form-row"><span>3. ${isZh?'EasyTier 虚拟网卡组网':'EasyTier Virtual Mesh'}</span><span class="capsule compact ${lh.mesh_running?'online':'relay'}">${lh.mesh_running ? (isZh?'运行中':'Running') : (isZh?'未启动':'Stopped')}</span></div>
-      </div>
-    </div>
-    <div class="card card-pad" style="margin-bottom:12px;border-color:rgba(16,185,129,0.35);">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-        <div style="font-weight:600;font-size:13px;">🔒 ${isZh ? '本机访问密码（防同账号联机越权远控）' : 'Local Access Password (Zero Auto-Trust)'}</div>
-        <span class="muted" id="lhAuthCount" style="font-size:11.5px;">${isZh ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`}</span>
-      </div>
-      <div class="muted" style="font-size:11.5px;margin-bottom:10px;">
-        ${isZh
-          ? '密码仅保存在本机，永不上传服务器。同账号好友可正常局域网联机，但远控/传文件/剪贴板必须输入此密码。'
-          : 'Stored strictly locally and never uploaded. Same-account peers can play LAN games freely, while remote desktop, files & clipboard require this password.'}
-      </div>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <code id="lhAccessPwdDisplay" class="mono" style="padding:5px 10px;border-radius:7px;background:var(--bg-elev);border:1px solid var(--border);font-size:14px;font-weight:700;letter-spacing:0.06em;">${_hostAccessCache.revealed ? esc(_hostAccessCache.password || '...') : '•••••••••'}</code>
-        <button class="btn" onclick="toggleRevealLocalAccessPwd()">${_hostAccessCache.revealed ? (isZh?'隐藏':'Hide') : (isZh?'显示':'Show')}</button>
-        <button class="btn" onclick="copyLocalAccessPwd()">${isZh?'复制':'Copy'}</button>
-        <button class="btn" onclick="editLocalAccessPwd()">${isZh?'修改':'Edit'}</button>
-        <button class="btn" onclick="resetLocalAccessPwd()">${isZh?'重置密码':'Reset'}</button>
-        <button class="btn danger" id="btnRevokeAllClients" style="${_hostAccessCache.authorized_count > 0 ? '' : 'display:none;'}" onclick="revokeAllLocalClients()">${isZh?'撤销全部已授权':'Revoke All'}</button>
-      </div>
-      <div id="lhAccessFb" style="font-size:11.5px;color:var(--accent);margin-top:6px;"></div>
-    </div>
-    <div class="field"><label>${isZh?'本机硬件编码器':'Hardware Encoder'}</label>
-      <select id="lhEnc">
-        ${encList.map(([v,l]) => `<option value="${v}" ${lh.encoder===v?'selected':''}>${l}</option>`).join('')}
-      </select>
-    </div>
-    <div class="field"><label>${isZh?'远程桌面监听端口':'Remote Desktop Port'}</label><input class="input mono" id="lhPort" type="number" value="${lh.port || 47989}" /></div>
-    <div id="lhErr" style="color:var(--critical);font-size:12px;"></div>
-    <div class="modal-footer">
-      ${lh.running
-        ? `<button class="btn danger" onclick="localHostAction('stop')">${t('stopHost')}</button>`
-        : `<button class="btn" onclick="localHostAction('start')">${t('startHost')}</button>`}
-      <button class="btn" onclick="localHostSave()">${t('saveAndApply')}</button>
-      <button class="btn" onclick="closeModal()">${t('close')}</button>
-    </div>
-  `);
-  refreshLocalAccessPasswordUI();
-}
-async function refreshLocalAccessPasswordUI() {
-  try {
-    const res = await api('/api/local-host/access-password');
+function refreshLocalAccessPasswordUI() {
+  api('/api/local-host/access-password').then(res => {
     _hostAccessCache.password = res.password || '';
     _hostAccessCache.authorized_count = res.authorized_count || 0;
     const disp = document.getElementById('lhAccessPwdDisplay');
@@ -4081,36 +4249,48 @@ async function refreshLocalAccessPasswordUI() {
     if (cnt) cnt.textContent = lang() === 'zh' ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`;
     const btnRev = document.getElementById('btnRevokeAllClients');
     if (btnRev) btnRev.style.display = _hostAccessCache.authorized_count > 0 ? '' : 'none';
-  } catch (_) {}
+  }).catch(() => {});
 }
 function toggleRevealLocalAccessPwd() {
   _hostAccessCache.revealed = !_hostAccessCache.revealed;
-  openLocalHostModal();
+  renderMain();
 }
 async function copyLocalAccessPwd() {
   if (!_hostAccessCache.password) await refreshLocalAccessPasswordUI();
   try {
     await navigator.clipboard.writeText(_hostAccessCache.password);
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = lang() === 'zh' ? '✓ 已复制本机访问密码' : '✓ Access password copied';
+    showBanner(lang() === 'zh' ? '已复制本机访问密码' : 'Access password copied', 'ok');
   } catch (_) {}
 }
 async function editLocalAccessPwd() {
   const isZh = lang() === 'zh';
-  const next = prompt(isZh ? '请输入新的本机访问密码（4-64位，修改后旧设备需重新验证）：' : 'Enter new local access password (4-64 chars; existing trusted devices will be revoked):', _hostAccessCache.password);
-  if (!next) return;
-  try {
-    const res = await api('/api/local-host/access-password', { action: 'set', password: next.trim() });
-    _hostAccessCache.password = res.password;
-    _hostAccessCache.authorized_count = 0;
-    _hostAccessCache.revealed = true;
-    openLocalHostModal();
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = isZh ? '✓ 访问密码已更新，已撤销旧设备授权' : '✓ Password updated; previous devices revoked';
-  } catch (e) {
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = e.message;
-  }
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? '修改本机访问密码' : 'Change Local Password'}</span><button onclick="closeModal()">×</button></div>
+    <div class="field"><label>${isZh ? '新密码（4–64 位，修改后旧设备需重新验证）' : 'New password (4–64 chars)'}</label>
+      <input class="input mono" id="editLocalPwdInput" value="${esc(_hostAccessCache.password || '')}" />
+    </div>
+    <div id="editLocalPwdErr" style="color:var(--critical);font-size:12px;"></div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+      <button class="btn prominent" id="btnSaveLocalPwd">${isZh ? '保存' : 'Save'}</button>
+    </div>
+  `);
+  document.getElementById('btnSaveLocalPwd').onclick = function() {
+    runBtnAction(this, async () => {
+      const next = (document.getElementById('editLocalPwdInput')?.value || '').trim();
+      const errEl = document.getElementById('editLocalPwdErr');
+      if (!next) return;
+      try {
+        const res = await api('/api/local-host/access-password', { action: 'set', password: next });
+        _hostAccessCache.password = res.password;
+        _hostAccessCache.authorized_count = 0;
+        _hostAccessCache.revealed = true;
+        closeModal();
+        renderMain();
+        showBanner(isZh ? '访问密码已更新' : 'Password updated', 'ok');
+      } catch (e) { if (errEl) errEl.textContent = e.message; }
+    });
+  };
 }
 async function resetLocalAccessPwd() {
   const isZh = lang() === 'zh';
@@ -4119,64 +4299,50 @@ async function resetLocalAccessPwd() {
     _hostAccessCache.password = res.password;
     _hostAccessCache.authorized_count = 0;
     _hostAccessCache.revealed = true;
-    openLocalHostModal();
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = isZh ? '✓ 已生成新密码并撤销全部已授权设备' : '✓ New password generated; all trusted devices revoked';
-  } catch (e) {
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = e.message;
-  }
+    renderMain();
+    showBanner(isZh ? '已重置访问密码' : 'Password regenerated', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function revokeAllLocalClients() {
   const isZh = lang() === 'zh';
   try {
     await api('/api/local-host/access-password', { action: 'revoke_all' });
     _hostAccessCache.authorized_count = 0;
-    openLocalHostModal();
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = isZh ? '✓ 已撤销全部已授权设备' : '✓ All trusted devices revoked';
-  } catch (e) {
-    const fb = document.getElementById('lhAccessFb');
-    if (fb) fb.textContent = e.message;
-  }
+    renderMain();
+    showBanner(isZh ? '已撤销全部已授权设备' : 'All trusted devices revoked', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function activateFullWindowsNow(includeOpenssh = false) {
   if (busyActions['activate_full']) return;
   busyActions['activate_full'] = true;
-  const modalOpen = !document.getElementById('modalBackdrop').classList.contains('hidden');
-  if (modalOpen) openLocalHostModal();
   renderMain();
   try {
     const res = await api('/api/local_host/activate_full', { include_openssh: !!includeOpenssh });
     busyActions['activate_full'] = false;
     renderSidebar();
     renderMain();
-    if (!document.getElementById('modalBackdrop').classList.contains('hidden')) openLocalHostModal();
     const lh = S.local_host || {};
     const errs = res?.detail?.script?.errors || [];
-    const osLbl = hostOsLabel();
     if (lh.full_ready) {
-      showBanner(lang()==='zh' ? `✓ ${osLbl} 远程桌面与防火墙已就绪（无需 OpenSSH 即可远控/传文件/同步剪贴板）！` : `✓ ${osLbl} Remote Desktop & Firewall ready!`, 'ok');
+      showBanner(lang()==='zh' ? '本机被控服务已就绪' : 'Local host is ready', 'ok');
     } else if (errs.length > 0) {
-      showBanner((lang()==='zh' ? '部分步骤需要处理：' : 'Partial activation: ') + errs.join('; '), 'err');
+      showBanner((lang()==='zh' ? '部分步骤需处理：' : 'Partial setup: ') + errs.join('; '), 'err');
     } else {
-      showBanner(lang()==='zh' ? '已完成配置，请检查服务状态。' : 'Provisioning finished. Check service statuses.', 'info');
+      showBanner(lang()==='zh' ? '已完成配置' : 'Configuration completed', 'info');
     }
   } catch (e) {
     busyActions['activate_full'] = false;
     renderSidebar();
     renderMain();
-    const errEl = document.getElementById('lhErr');
-    if (errEl) errEl.textContent = e.message;
-    showBanner((lang()==='zh' ? '配置失败：' : 'Activation failed: ') + e.message, 'err');
+    showBanner((lang()==='zh' ? '配置失败：' : 'Setup failed: ') + e.message, 'err');
   }
 }
 async function localHostAction(act) {
   try {
     await api(act === 'start' ? '/api/local_host/start' : '/api/local_host/stop', { restart: false });
-    renderSidebar(); openLocalHostModal();
-    showBanner(act === 'start' ? `本机 ${hostOsLabel()} 被控端已启动。` : '本机被控端已停止。', 'ok');
-  } catch (e) { document.getElementById('lhErr').textContent = e.message; }
+    renderSidebar(); renderMain();
+    showBanner(act === 'start' ? (lang()==='zh'?'本机被控已启动':'Local host started') : (lang()==='zh'?'本机被控已停止':'Local host stopped'), 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 async function localHostSave() {
   try {
@@ -4184,9 +4350,9 @@ async function localHostSave() {
       encoder: document.getElementById('lhEnc').value,
       port: Number(document.getElementById('lhPort').value) || 47989,
     });
-    renderSidebar(); openLocalHostModal();
-    showBanner('本机被控端配置已保存。', 'ok');
-  } catch (e) { document.getElementById('lhErr').textContent = e.message; }
+    renderSidebar(); renderMain();
+    showBanner(lang()==='zh' ? '本机配置已保存' : 'Host settings saved', 'ok');
+  } catch (e) { showBanner(e.message, 'err'); }
 }
 
 function openHostEditor(hostId) {
@@ -4214,9 +4380,9 @@ function openHostEditor(hostId) {
     </div>
     <div class="field"><label>Sunshine HTTP 端口</label><input class="input mono" id="heSunPort" type="number" value="${ex?.http_port||47989}" /></div>
     <div class="modal-footer">
-      ${ex ? `<button class="btn danger" onclick="deleteHostNow('${esc(ex.id)}')">删除</button>` : ''}
+      ${ex ? `<button class="btn danger" onclick="runBtnAction(this, () => deleteHostNow('${esc(ex.id)}'))">删除</button>` : ''}
       <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-      <button class="btn prominent" onclick="saveHostEditor('${esc(ex?.id||'')}')">${t('save')}</button>
+      <button class="btn prominent" onclick="runBtnAction(this, () => saveHostEditor('${esc(ex?.id||'')}') )">${t('save')}</button>
     </div>
   `);
 }
@@ -4288,7 +4454,7 @@ function openForwardModal(hostId) {
     <div class="field"><label>远端目标地址</label><input class="input mono" id="fwRHost" value="127.0.0.1" /></div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${t('cancel')}</button>
-      <button class="btn prominent" onclick="saveForwardNow('${esc(hostId)}')">${t('save')}</button>
+      <button class="btn prominent" onclick="runBtnAction(this, () => saveForwardNow('${esc(hostId)}'))">${t('save')}</button>
     </div>
   `);
 }
@@ -4309,101 +4475,6 @@ async function saveForwardNow(hostId) {
     }
   });
   closeModal(); renderMain();
-}
-
-function openArchitectureModal() {
-  openModal(`
-    <div class="modal-hdr"><span>技术原理与安全透明</span><button onclick="closeModal()">×</button></div>
-    <div style="line-height:1.65;color:var(--secondary);font-size:12.5px;">
-      <p><strong style="color:var(--text);">本地优先、零遥测架构</strong>：NodeDeck 将所有主机配置、RSA-2048 客户端证书、被控端配置保存在本机目录：</p>
-      <div class="card card-pad mono" style="font-size:11px;margin:8px 0 12px;color:var(--text);">${esc(S.state_dir)}</div>
-      <p><strong style="color:var(--text);">原生硬件加速串流</strong>：远程桌面由独立原生进程 <code>${isLinuxHost() ? 'nodedeck-stream' : 'nodedeck-stream.exe'}</code> 承载（Moonlight 协议栈 + ${isLinuxHost() ? 'FFmpeg VAAPI/NVDEC 硬解 + SDL2 硬件渲染' : 'FFmpeg D3D11VA/DXVA2/CUDA 硬解 + SDL2 D3D11 渲染'} + Opus 48kHz 音频），不经由网页渲染视频。</p>
-      <p><strong style="color:var(--text);">端到端加密</strong>：组网层通过 EasyTier 加密（优先局域网直连与 UDP P2P），串流层使用 TLS 1.2 互信与 AES-GCM 加密，剪贴板无感同步优先经由本机加密 Mesh 通道直达目标主机（自动回退 SSH）。</p>
-      <p style="font-size:11.5px;">开源组件：NodeDeck（MIT）、moonlight-common-c（GPL-3.0）、Sunshine（GPL-3.0）、EasyTier（LGPL-3.0）、FFmpeg、SDL2、Opus、OpenSSL。</p>
-    </div>
-    <div class="modal-footer"><button class="btn prominent" onclick="closeModal()">${t('close')}</button></div>
-  `);
-}
-
-function openSettingsModal() {
-  const s = S?.settings || {};
-  const isZh = lang() === 'zh';
-  const isLin = isLinuxHost();
-  const curTheme = (s.theme || 'system').toLowerCase();
-  const launchSub = isZh
-    ? (isLin ? '登录桌面时自动启动（写入 ~/.config/autostart/nodedeck.desktop）' : '登录 Windows 时自动启动（写入当前用户启动项注册表）')
-    : (isLin ? 'Start automatically on login (~/.config/autostart/nodedeck.desktop)' : 'Start automatically when signing in to Windows (HKCU Run)');
-  const silentSub = isZh
-    ? '启动时不弹出主窗口，最小化驻留系统托盘并在后台保持组网与本机被控在线；关闭窗口也会收起到托盘'
-    : 'Launch minimized to system tray without popping open the main window; closing the window hides to tray while keeping Mesh & Local Host active';
-
-  openModal(`
-    <div class="modal-hdr"><span>${isZh ? '通用设置与启动项' : 'Settings & Startup'}</span><button onclick="closeModal()">×</button></div>
-    <div class="card card-pad" style="margin-bottom:12px;">
-      <div class="form-row">
-        <div class="switch-row-meta">
-          <div class="switch-row-title">${isZh ? '开机自启动' : 'Launch at Login'}</div>
-          <div class="switch-row-sub">${launchSub}</div>
-        </div>
-        <label class="nd-switch">
-          <input type="checkbox" id="chkLaunchAtLogin" ${s.launch_at_login ? 'checked' : ''} onchange="toggleStartupSetting('launch_at_login', this.checked)" />
-          <span class="nd-switch-track"></span>
-        </label>
-      </div>
-      <div class="form-row">
-        <div class="switch-row-meta">
-          <div class="switch-row-title">${isZh ? '静默启动（驻留系统托盘）' : 'Silent Start (System Tray)'}</div>
-          <div class="switch-row-sub">${silentSub}</div>
-        </div>
-        <label class="nd-switch">
-          <input type="checkbox" id="chkSilentStart" ${s.silent_start ? 'checked' : ''} onchange="toggleStartupSetting('silent_start', this.checked)" />
-          <span class="nd-switch-track"></span>
-        </label>
-      </div>
-    </div>
-
-    <div class="card card-pad" style="margin-bottom:12px;">
-      <div class="form-row">
-        <span style="font-weight:500;">${isZh ? '外观模式' : 'Appearance'}</span>
-        <div class="seg-picker">
-          <button class="${curTheme === 'system' ? 'active' : ''}" onclick="setThemeFromModal('system')">${isZh ? '跟随系统' : 'System'}</button>
-          <button class="${curTheme === 'light' ? 'active' : ''}" onclick="setThemeFromModal('light')">${isZh ? '浅色' : 'Light'}</button>
-          <button class="${curTheme === 'dark' ? 'active' : ''}" onclick="setThemeFromModal('dark')">${isZh ? '深色' : 'Dark'}</button>
-        </div>
-      </div>
-      <div class="form-row">
-        <span style="font-weight:500;">${isZh ? '界面语言' : 'Language'}</span>
-        <div class="seg-picker">
-          <button class="${isZh ? 'active' : ''}" onclick="setLangFromModal('zh')">简体中文</button>
-          <button class="${!isZh ? 'active' : ''}" onclick="setLangFromModal('en')">English</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card card-pad" style="margin-bottom:12px;">
-      <div class="form-row">
-        <div class="switch-row-meta">
-          <div class="switch-row-title">${isZh ? '软件版本与自动更新' : 'Software Update'}</div>
-          <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '3.0.0')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
-        </div>
-        <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
-          ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}
-        </button>
-      </div>
-      <div class="form-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
-        <div class="switch-row-meta">
-          <div class="switch-row-title">${isZh ? '用户须知与开源致谢' : 'Terms & Open-Source Credits'}</div>
-          <div class="switch-row-sub">${isZh ? 'Sunshine (GPL-3.0) · Moonlight (GPL-3.0) · EasyTier (LGPL-3.0)' : 'Sunshine (GPL-3.0) · Moonlight (GPL-3.0) · EasyTier (LGPL-3.0)'}</div>
-        </div>
-        <button class="btn" onclick="openUserAgreementModal(false)">${isZh ? '查看协议' : 'View Terms'}</button>
-      </div>
-    </div>
-
-    <div class="modal-footer" style="justify-content:space-between;">
-      <button class="btn danger" onclick="quitAppNow()">${isZh ? '退出 NodeDeck' : 'Quit NodeDeck'}</button>
-      <button class="btn prominent" onclick="closeModal()">${t('close')}</button>
-    </div>
-  `);
 }
 
 let updateModalPollTimer = null;
@@ -4466,9 +4537,9 @@ function renderUpdateModalBody() {
     footerBtns += `<button class="btn" disabled>${isZh ? '安装中…' : 'Installing…'}</button>`;
   } else if (u.has_update) {
     footerBtns += `<button class="btn" onclick="closeUpdateModal()">${isZh ? '稍后' : 'Later'}</button>
-      <button class="btn prominent" onclick="installUpdateNow()">${ICO.downloadCircle} ${isZh ? '一键更新并重启' : 'Update & Restart'}</button>`;
+      <button class="btn prominent" onclick="runBtnAction(this, () => installUpdateNow())">${ICO.downloadCircle} ${isZh ? '一键更新并重启' : 'Update & Restart'}</button>`;
   } else {
-    footerBtns += `<button class="btn" onclick="checkUpdateNow()">${isZh ? '重新检查' : 'Check Again'}</button>
+    footerBtns += `<button class="btn" onclick="runBtnAction(this, () => checkUpdateNow())">${isZh ? '重新检查' : 'Check Again'}</button>
       <button class="btn prominent" onclick="closeUpdateModal()">${t('close')}</button>`;
   }
   box.innerHTML = `${html}<div class="modal-footer" style="margin-top:14px;">${footerBtns}</div>`;
@@ -4533,24 +4604,14 @@ async function toggleStartupSetting(key, checked) {
   try {
     await api('/api/settings', { [key]: !!checked });
     if (key === 'launch_at_login') {
-      showBanner(
-        checked
-          ? (isZh ? '已开启开机自启动' : 'Enabled Launch at Login')
-          : (isZh ? '已关闭开机自启动' : 'Disabled Launch at Login'),
-        'ok'
-      );
+      showBanner(checked ? (isZh ? '已开启开机自启动' : 'Launch at Login enabled') : (isZh ? '已关闭开机自启动' : 'Launch at Login disabled'), 'ok');
     } else {
-      showBanner(
-        checked
-          ? (isZh ? '已开启静默启动（启动与关闭窗口将驻留系统托盘）' : 'Enabled Silent Start (stays in system tray)')
-          : (isZh ? '已关闭静默启动（启动时显示主窗口）' : 'Disabled Silent Start (opens main window on launch)'),
-        'ok'
-      );
+      showBanner(checked ? (isZh ? '已开启静默启动' : 'Silent Start enabled') : (isZh ? '已关闭静默启动' : 'Silent Start disabled'), 'ok');
     }
-    openSettingsModal();
+    renderMain();
   } catch (e) {
     showBanner(e.message, 'err');
-    openSettingsModal();
+    renderMain();
   }
 }
 
@@ -4558,7 +4619,7 @@ async function setThemeFromModal(mode) {
   try {
     await api('/api/settings', { theme: mode });
     applyTheme();
-    openSettingsModal();
+    renderMain();
   } catch (e) { showBanner(e.message, 'err'); }
 }
 
@@ -4568,7 +4629,6 @@ async function setLangFromModal(code) {
     applyTheme();
     renderSidebar();
     renderMain();
-    openSettingsModal();
   } catch (e) { showBanner(e.message, 'err'); }
 }
 
@@ -4579,13 +4639,12 @@ async function quitAppNow() {
 }
 
 // ---- Wire toolbar & boot ----
-document.getElementById('btnAccount').onclick = openAccountModal;
-document.getElementById('meshCard').onclick = openAccountModal;
+document.getElementById('btnAccount').onclick = () => navigateView('settings', 'account');
+document.getElementById('meshCard').onclick = () => navigateView('settings', 'account');
 document.getElementById('btnAddHost').onclick = () => openHostEditor(null);
-document.getElementById('btnLocalHost').onclick = openLocalHostModal;
+document.getElementById('btnLocalHost').onclick = () => navigateView('settings', 'host');
 document.getElementById('btnUpdateQuick').onclick = () => openUpdateModal(false);
-document.getElementById('btnArch').onclick = openArchitectureModal;
-document.getElementById('btnSettings').onclick = openSettingsModal;
+document.getElementById('btnSettings').onclick = () => navigateView('settings', 'general');
 const _mqlLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
 function applyTheme() {
   const pref = (S?.settings?.theme || 'system').toLowerCase();
@@ -4642,12 +4701,47 @@ function checkStreamExitNotice() {
 }
 
 let lastMainFingerprint = '';
+let lastSidebarFingerprint = '';
+let _statePollInFlight = false;
+function computeSidebarFingerprint() {
+  if (!S) return '';
+  const hosts = (S.hosts || []).map(h => {
+    const p = (S.probes || {})[h.id] || {};
+    return [h.id, h.alias, h.pinned, h.source, h.platform, h.virtual_ip, !!p.online, p.latency_ms != null ? Math.round(p.latency_ms) : -1, p.route_badge || '', !!p.sunshine_paired, p.metrics?.gpu_util ?? -1];
+  });
+  return JSON.stringify({
+    view: activeView,
+    sel: selectedHostId,
+    filter: hostFilter,
+    q: searchText,
+    hosts,
+    mesh: S.mesh ? [S.mesh.logged_in, S.mesh.username, S.mesh.display_name, S.mesh.avatar, S.mesh.virtual_ip, S.mesh.daemon_running] : null,
+    lh: S.local_host ? [S.local_host.full_ready, S.local_host.running] : null,
+    upd: S.update ? [S.update.has_update, S.update.latest_version, S.update.state] : null,
+    lang: lang(),
+  });
+}
+function syncSidebarIfChanged() {
+  const fp = computeSidebarFingerprint();
+  if (fp !== lastSidebarFingerprint) {
+    lastSidebarFingerprint = fp;
+    renderSidebar();
+  }
+}
 function computeMainFingerprint() {
-  if (!S || !selectedHostId) return '';
+  if (!S) return '';
+  if (activeView === 'rooms' || activeView === 'assist') {
+    return JSON.stringify({ view: activeView, lang: lang() });
+  }
+  if (activeView === 'settings') {
+    return JSON.stringify({ view: 'settings', sub: settingsSubTab, lh: S.local_host, mesh: S.mesh, settings: S.settings, upd: S.update, lang: lang() });
+  }
+  if (!selectedHostId) return '';
   const h = S.hosts.find(x => x.id === selectedHostId);
   const p = S.probes[selectedHostId] || null;
   const fwds = (S.port_forwards || []).filter(f => f.host_id === selectedHostId);
   return JSON.stringify({
+    view: 'host',
     tab: activeTab,
     h,
     p: p ? { ...p, last_checked_epoch: 0 } : null,
@@ -4673,25 +4767,39 @@ function syncMainIfChanged() {
   }
 }
 
+async function pollStateTick() {
+  if (_statePollInFlight || document.hidden) return;
+  _statePollInFlight = true;
+  try {
+    S = await api('/api/state');
+    checkStreamExitNotice();
+    syncSidebarIfChanged();
+    syncMainIfChanged();
+    if (S && S.has_pending_deeplink) {
+      pollIncomingDeepLink();
+    }
+  } catch {}
+  finally {
+    _statePollInFlight = false;
+  }
+}
+
 async function boot() {
   try {
     S = await api('/api/state');
     if (S?.last_stream_notice?.id) lastSeenStreamNoticeId = S.last_stream_notice.id;
     applyTheme();
+    lastSidebarFingerprint = computeSidebarFingerprint();
     renderSidebar();
     lastMainFingerprint = computeMainFingerprint();
     renderMain();
     if ((S?.settings?.accepted_terms_version || '') !== TERMS_VERSION) {
       openUserAgreementModal(true);
     }
-    setInterval(async () => {
-      try {
-        S = await api('/api/state');
-        checkStreamExitNotice();
-        renderSidebar();
-        syncMainIfChanged();
-      } catch {}
-    }, 3000);
+    setInterval(pollStateTick, 4000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollStateTick();
+    });
   } catch (e) {
     document.getElementById('mainPane').innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
   }

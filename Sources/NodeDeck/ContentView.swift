@@ -40,27 +40,8 @@ struct ContentView: View {
                 .environmentObject(store)
             }
         }
-        .sheet(isPresented: $store.isShowingArchitectureGuide) {
-            ArchitectureGuideSheet()
-        }
-        .sheet(isPresented: $store.isShowingAccountSheet) {
-            AccountSheet()
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.isShowingLocalHostSheet) {
-            LocalHostSheet()
-                .environmentObject(store)
-        }
         .sheet(isPresented: $store.isShowingUpdateSheet) {
             UpdateSheet()
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.isShowingCoopRoomsSheet) {
-            CoopRoomsSheet()
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.isShowingRemoteAssistSheet) {
-            RemoteAssistSheet()
                 .environmentObject(store)
         }
         .sheet(isPresented: $store.isShowingUserAgreementSheet) {
@@ -133,35 +114,46 @@ private struct DetailPane: View {
 
     var body: some View {
         Group {
-            if let snapshot = visibleSnapshot {
-                HostDetailView(snapshot: snapshot)
-            } else if store.isScanning {
-                EmptyStateView(
-                    symbol: "terminal",
-                    title: l10n.t("正在读取 SSH 配置", "Reading SSH config"),
-                    message: nil,
-                    showsProgress: true
-                )
-            } else if let scanError = store.scanError {
-                EmptyStateView(
-                    symbol: "exclamationmark.triangle",
-                    title: l10n.t("尚未配置设备", "No Devices Configured"),
-                    message: scanError,
-                    showsProgress: false,
-                    actionTitle: l10n.t("添加设备", "Add Device"),
-                    action: { store.presentAddHost() }
-                )
-            } else {
-                EmptyStateView(
-                    symbol: "magnifyingglass",
-                    title: l10n.t("无匹配主机", "No matching hosts"),
-                    message: store.sidebarFilter != .all
-                        ? l10n.t("没有符合「\(store.sidebarFilter.localizedTitle)」筛选条件的主机。", "No hosts match the \"\(store.sidebarFilter.localizedTitle)\" filter.")
-                        : nil,
-                    showsProgress: false,
-                    actionTitle: store.sidebarFilter != .all ? l10n.t("显示全部主机", "Show All Hosts") : nil,
-                    action: store.sidebarFilter != .all ? { store.sidebarFilter = .all } : nil
-                )
+            switch store.activeDestination {
+            case .coopRooms:
+                CoopRoomsSheet()
+            case .remoteAssist:
+                RemoteAssistSheet()
+            case .localHost:
+                LocalHostSheet()
+            case .account:
+                AccountSheet()
+            case .host:
+                if let snapshot = visibleSnapshot {
+                    HostDetailView(snapshot: snapshot)
+                } else if store.isScanning {
+                    EmptyStateView(
+                        symbol: "terminal",
+                        title: l10n.t("正在读取 SSH 配置", "Reading SSH config"),
+                        message: nil,
+                        showsProgress: true
+                    )
+                } else if let scanError = store.scanError {
+                    EmptyStateView(
+                        symbol: "exclamationmark.triangle",
+                        title: l10n.t("尚未配置设备", "No Devices Configured"),
+                        message: scanError,
+                        showsProgress: false,
+                        actionTitle: l10n.t("添加设备", "Add Device"),
+                        action: { store.presentAddHost() }
+                    )
+                } else {
+                    EmptyStateView(
+                        symbol: "magnifyingglass",
+                        title: l10n.t("无匹配主机", "No matching hosts"),
+                        message: store.sidebarFilter != .all
+                            ? l10n.t("没有符合「\(store.sidebarFilter.localizedTitle)」筛选条件的主机。", "No hosts match the \"\(store.sidebarFilter.localizedTitle)\" filter.")
+                            : nil,
+                        showsProgress: false,
+                        actionTitle: store.sidebarFilter != .all ? l10n.t("显示全部主机", "Show All Hosts") : nil,
+                        action: store.sidebarFilter != .all ? { store.sidebarFilter = .all } : nil
+                    )
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

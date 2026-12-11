@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
@@ -108,9 +108,11 @@ def _record_auth_failure(client_ip: str) -> None:
 
 def get_db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -2820,12 +2822,18 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
 
+class ControlPlaneHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 256
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     init_db()
-    server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), ControlPlaneHandler)
+    server = ControlPlaneHTTPServer((BIND_HOST, BIND_PORT), ControlPlaneHandler)
     print(
         f"[nodedeck-control] v{VERSION} listening on http://{BIND_HOST}:{BIND_PORT} "
-        f"(db={DB_PATH}, seed={SEED_URI}, invite_enabled={bool(INVITE_CODE)})",
+        f"(db={DB_PATH}, seed={SEED_URI}, invite_enabled={bool(INVITE_CODE)}, backlog={server.request_queue_size})",
         flush=True,
     )
     server.serve_forever()

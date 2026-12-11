@@ -573,21 +573,9 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     .filter(|a| !a.token.is_empty())
                     .map(|a| (a.server_url.clone(), a.token.clone()))
             };
-            let room_peers = tokio::task::spawn_blocking(|| {
-                let paths = nodedeck_core::platform::default_platform_paths();
-                if let Some(cli) = nodedeck_core::platform::resolve_first_executable(&paths.easytier_cli_candidates) {
-                    nodedeck_core::fetch_live_peer_transports_on_portal(
-                        &cli,
-                        Some(nodedeck_core::ROOM_EASYTIER_RPC_PORTAL),
-                    )
-                } else {
-                    Vec::new()
-                }
-            })
-            .await
-            .unwrap_or_default();
 
-            // Also refresh any active accountless guest session
+            // Refresh accountless guest session (if any) & account room list FIRST — never block on
+            // spawning easytier-cli against an idle/closed room portal (15889) before contacting server!
             let mut guest_room_out: Option<nodedeck_core::CoopRoom> = None;
             if let Some(mut guest) = state.load_guest_room() {
                 match state.cp.guest_get_room(&guest.server_url, &guest.guest_token).await {
@@ -615,24 +603,48 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 }
             }
 
-            if let Some((server_url, token)) = acct_opt {
+            let (logged_in, rooms) = if let Some((server_url, token)) = acct_opt {
                 let resp = state.cp.list_rooms(&server_url, &token).await?;
-                Ok(json!({
-                    "ok": true,
-                    "logged_in": true,
-                    "rooms": resp.rooms,
-                    "guest_room": guest_room_out,
-                    "room_peers": room_peers,
-                }))
+                (true, resp.rooms)
             } else {
-                Ok(json!({
-                    "ok": true,
-                    "logged_in": false,
-                    "rooms": [],
-                    "guest_room": guest_room_out,
-                    "room_peers": room_peers,
-                }))
-            }
+                (false, Vec::new())
+            };
+
+            let has_active_room = guest_room_out.is_some() || !rooms.is_empty();
+            let room_peers = if has_active_room {
+                tokio::task::spawn_blocking(|| {
+                    // Fast 40ms loopback probe avoids spawning easytier-cli when no room tunnel is up.
+                    let portal_open = std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], 15889)),
+                        Duration::from_millis(40),
+                    )
+                    .is_ok();
+                    if !portal_open {
+                        return Vec::new();
+                    }
+                    let paths = nodedeck_core::platform::default_platform_paths();
+                    if let Some(cli) = nodedeck_core::platform::resolve_first_executable(&paths.easytier_cli_candidates) {
+                        nodedeck_core::fetch_live_peer_transports_on_portal(
+                            &cli,
+                            Some(nodedeck_core::ROOM_EASYTIER_RPC_PORTAL),
+                        )
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            Ok(json!({
+                "ok": true,
+                "logged_in": logged_in,
+                "rooms": rooms,
+                "guest_room": guest_room_out,
+                "room_peers": room_peers,
+            }))
         }
 
         ("POST", "/api/rooms/create") => {

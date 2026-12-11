@@ -16,129 +16,141 @@ struct AccountSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(l10n.t("NodeDeck 统一账号与内置组网", "NodeDeck Account & Built-in Mesh"))
-                        .font(.title3.weight(.semibold))
-                    Text(l10n.t(
-                        "一次登录即可自动加入私有 EasyTier 组网、同步名下设备与远程桌面证书",
-                        "Sign in once to auto-join your private EasyTier mesh, sync devices, and auto-pair Moonlight"
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(l10n.t("关闭", "Done")) { dismiss() }
-            }
-
-            Divider()
-
-            if !store.accountSession.isLoggedIn {
-                Picker("", selection: $authMode) {
-                    Text(l10n.t("登录", "Sign In")).tag(0)
-                    Text(l10n.t("邀请码注册", "Register")).tag(1)
-                }
-                .pickerStyle(.segmented)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    TextField(l10n.t("用户名", "Username"), text: $username)
-                        .textFieldStyle(.roundedBorder)
-
-                    SecureField(l10n.t("密码", "Password"), text: $password)
-                        .textFieldStyle(.roundedBorder)
-
-                    if authMode == 1 {
-                        TextField(l10n.t("邀请码", "Invite Code"), text: $inviteCode)
-                            .textFieldStyle(.roundedBorder)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(AppTheme.accent.opacity(0.16))
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(AppTheme.accent)
                     }
-
-                    DisclosureGroup(l10n.t("控制服务器地址", "Control Server URL"), isExpanded: $showServerConfig) {
-                        TextField("https://...", text: $serverUrl)
-                            .textFieldStyle(.roundedBorder)
-                            .padding(.top, 4)
-                    }
-                    .font(.caption)
-                }
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                HStack {
+                    .frame(width: 34, height: 34)
+                    Text(l10n.t("账号与组网", "Account & Mesh"))
+                        .font(.title2.weight(.semibold))
                     Spacer()
-                    Button {
-                        submitAuth()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if busy { ProgressView().controlSize(.small) }
-                            Text(authMode == 0
-                                ? l10n.t("登录并自动组网", "Sign In & Connect")
-                                : l10n.t("注册并自动组网", "Register & Connect"))
+                }
+
+                Divider()
+
+                if !store.accountSession.isLoggedIn {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Picker("", selection: $authMode) {
+                            Text(l10n.t("登录", "Sign In")).tag(0)
+                            Text(l10n.t("注册", "Register")).tag(1)
+                        }
+                        .pickerStyle(.segmented)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField(l10n.t("用户名", "Username"), text: $username)
+                                .textFieldStyle(.roundedBorder)
+
+                            SecureField(l10n.t("密码", "Password"), text: $password)
+                                .textFieldStyle(.roundedBorder)
+
+                            if authMode == 1 {
+                                TextField(l10n.t("邀请码", "Invite Code"), text: $inviteCode)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            DisclosureGroup(l10n.t("服务器地址", "Server URL"), isExpanded: $showServerConfig) {
+                                TextField("https://...", text: $serverUrl)
+                                    .textFieldStyle(.roundedBorder)
+                                    .padding(.top, 4)
+                            }
+                            .font(.caption)
+                        }
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button {
+                                submitAuth()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if busy { ProgressView().controlSize(.small) }
+                                    Text(authMode == 0
+                                        ? l10n.t("登录", "Sign In")
+                                        : l10n.t("注册", "Register"))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.accent)
+                            .disabled(busy || username.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                    .disabled(busy || username.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
-                }
-            } else {
-                // Logged-in dashboard
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("\(store.accountSession.username) · \(store.accountSession.virtualCidr)")
-                                .font(.headline)
-                            Text("\(store.accountSession.deviceName) · \(store.accountSession.serverUrl)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(l10n.t("同步", "Sync")) {
-                            Task { await store.syncAccountState() }
-                        }
-                        if EmbeddedEasyTierManager.isAutoMeshDaemonInstalled() {
-                            HStack(spacing: 5) {
-                                Circle().fill(Color.green).frame(width: 7, height: 7)
-                                Text(l10n.t("自动组网运行中", "Auto-Mesh Active"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
+                    .frame(maxWidth: 460)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(store.accountSession.username) · \(store.accountSession.virtualCidr)")
+                                    .font(.headline)
+                                Text(store.accountSession.deviceName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.green.opacity(0.14), in: Capsule())
-                        } else {
-                            Button(l10n.t("启用后台自动组网", "Enable Auto-Mesh")) {
-                                busy = true
-                                errorMessage = nil
-                                Task {
+                            Spacer()
+                            AsyncActionButton(variant: .bordered, controlSize: .small) {
+                                await store.syncAccountState()
+                            } label: {
+                                Label(l10n.t("同步设备", "Sync"), systemImage: "arrow.clockwise")
+                            }
+                            if EmbeddedEasyTierManager.isAutoMeshDaemonInstalled() {
+                                if EmbeddedEasyTierManager.isAutoMeshDaemonDecoupled() {
+                                    HStack(spacing: 5) {
+                                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                                        Text(l10n.t("常驻组网已就绪", "Mesh Active"))
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.green.opacity(0.14), in: Capsule())
+                                } else {
+                                    AsyncActionButton(variant: .prominent, controlSize: .small) {
+                                        errorMessage = nil
+                                        do {
+                                            try await store.startBuiltInMacMesh()
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    } label: {
+                                        Text(l10n.t("升级常驻服务", "Upgrade Daemon"))
+                                    }
+                                    .help(l10n.t("将组网服务迁移至独立系统目录，此后更新应用不断网", "Move mesh daemon to system directory so app updates never drop mesh"))
+                                }
+                            } else {
+                                AsyncActionButton(variant: .prominent, controlSize: .small) {
+                                    errorMessage = nil
                                     do {
                                         try await store.startBuiltInMacMesh()
                                     } catch {
                                         errorMessage = error.localizedDescription
                                     }
-                                    busy = false
+                                } label: {
+                                    Text(l10n.t("开启后台组网", "Enable Mesh"))
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppTheme.accent)
-                            .disabled(busy)
                         }
-                    }
 
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
 
-                    Divider()
+                        Divider()
 
-                    Text(l10n.t("账号下设备 (\(store.accountDevices.count))", "Account Devices (\(store.accountDevices.count))"))
-                        .font(.subheadline.weight(.semibold))
+                        Text(l10n.t("名下设备 (\(store.accountDevices.count))", "Devices (\(store.accountDevices.count))"))
+                            .font(.subheadline.weight(.semibold))
 
-                    ScrollView {
                         VStack(spacing: 8) {
                             ForEach(store.accountDevices) { dev in
                                 HStack {
@@ -146,32 +158,35 @@ struct AccountSheet: View {
                                         .fill(dev.online ? Color.green : Color.secondary.opacity(0.4))
                                         .frame(width: 8, height: 8)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(dev.deviceName) (\(dev.platform)/\(dev.role))")
+                                        Text("\(dev.deviceName) (\(dev.platform))")
                                             .font(.subheadline.weight(.medium))
-                                        Text("\(dev.virtualIp)" + (dev.sunshineEnabled ? " · Remote :\(dev.sunshineHttpPort)" : ""))
+                                        Text(dev.virtualIp)
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                 }
-                                .padding(8)
+                                .padding(10)
                                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
-                    }
-                    .frame(maxHeight: 180)
 
-                    HStack {
-                        Button(l10n.t("退出登录", "Sign Out"), role: .destructive) {
-                            Task { await store.logoutAccount() }
+                        HStack {
+                            AsyncActionButton(variant: .destructiveBordered, controlSize: .regular) {
+                                await store.logoutAccount()
+                            } label: {
+                                Text(l10n.t("退出登录", "Sign Out"))
+                            }
+                            Spacer()
                         }
-                        Spacer()
+                        .padding(.top, 4)
                     }
                 }
             }
+            .padding(24)
+            .frame(maxWidth: 820, alignment: .leading)
         }
-        .padding(20)
-        .frame(width: 480)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             if !store.accountSession.serverUrl.isEmpty {
                 serverUrl = store.accountSession.serverUrl

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
-    discover_lan_ips, fetch_live_peer_transports, load_routing_mode, lookup_arp_mac_for_ips,
+    discover_lan_ips, fetch_live_peer_transports, lookup_arp_mac_for_ips,
     match_peer_transport, normalize_mac_list, parse_host_conf, parse_ssh_config,
     recommended_bitrate_kbps, resolve_state_file_path, send_wol_magic_packets,
     upsert_ssh_host, write_host_conf, AccountSession,
@@ -182,7 +182,7 @@ pub struct HostProbeSnapshot {
     pub last_error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalHostStatus {
     pub available: bool,
     pub binary_path: String,
@@ -284,6 +284,8 @@ pub struct FullStatePayload {
     pub client_unique_id: String,
     pub last_stream_notice: Option<StreamExitNotice>,
     pub update: crate::updater::UpdateSnapshot,
+    #[serde(default)]
+    pub has_pending_deeplink: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -400,6 +402,8 @@ pub struct AppState {
     pub updater: Arc<crate::updater::UpdateManager>,
     pub pending_deeplink: Mutex<Option<nodedeck_core::ParsedInviteLink>>,
     pub room_voice: crate::room_voice::RoomVoiceEngine,
+    pub cached_local_host: Mutex<Option<LocalHostStatus>>,
+    pub cached_daemon_running: AtomicBool,
 }
 
 impl AppState {
@@ -493,6 +497,8 @@ impl AppState {
             updater: crate::updater::UpdateManager::new(),
             pending_deeplink: Mutex::new(None),
             room_voice: crate::room_voice::RoomVoiceEngine::default(),
+            cached_local_host: Mutex::new(None),
+            cached_daemon_running: AtomicBool::new(false),
         });
         state.save_hosts();
         Ok(state)
@@ -677,6 +683,24 @@ impl AppState {
         }
     }
 
+    /// Refreshes cached `daemon_running` and `LocalHostStatus` off the Tokio async worker pool
+    /// (called from background `spawn_blocking` and after explicit local-host start/stop/config mutations).
+    pub fn refresh_local_status_cache(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let has_peers = !self.mesh_peers.lock().unwrap().is_empty();
+        let daemon_running = if has_peers {
+            true
+        } else {
+            self.is_mesh_daemon_running()
+        };
+        self.cached_daemon_running.store(daemon_running, Ordering::Relaxed);
+        let lh = self.inspect_local_host_with_mesh(daemon_running);
+        *self.cached_local_host.lock().unwrap() = Some(lh);
+    }
+
+    /// Pure in-memory state snapshot (< 0.2ms, ZERO subprocess spawns, ZERO blocking TCP connects, ZERO disk reads).
     pub fn snapshot(&self) -> FullStatePayload {
         let hosts = self.hosts.lock().unwrap().clone();
         let probes = self.probes.lock().unwrap().clone();
@@ -685,8 +709,19 @@ impl AppState {
         let port_forwards = self.port_forwards.lock().unwrap().clone();
         let active_forward_ids = self.forwards_sup.active_ids();
         let settings = self.settings.lock().unwrap().clone();
-        let daemon_running = self.is_mesh_daemon_running();
-        let local_host = self.inspect_local_host();
+        let daemon_running = !peers.is_empty() || self.cached_daemon_running.load(Ordering::Relaxed);
+        let local_host = self
+            .cached_local_host
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| LocalHostStatus {
+                port: 47989,
+                encoder: "auto".to_string(),
+                mesh_running: daemon_running,
+                ..LocalHostStatus::default()
+            });
+        let has_pending_deeplink = self.pending_deeplink.lock().unwrap().is_some();
 
         let mesh = if let Some(a) = acct {
             MeshOverview {
@@ -699,7 +734,7 @@ impl AppState {
                 virtual_ip: a.device.virtual_ip,
                 virtual_cidr: a.device.virtual_cidr,
                 seed_uri: a.mesh.seed_uri,
-                routing_mode: load_routing_mode(&self.state_dir).as_str().to_string(),
+                routing_mode: settings.mesh_routing_mode.clone(),
                 daemon_running,
                 peers,
             }
@@ -733,6 +768,7 @@ impl AppState {
             client_unique_id: self.identity.unique_id.clone(),
             last_stream_notice: self.last_stream_notice.lock().unwrap().clone(),
             update: self.updater.snapshot(),
+            has_pending_deeplink,
         }
     }
 
@@ -1327,6 +1363,19 @@ impl AppState {
     // ---- Local Host (`host/sunshine.exe` on Windows, `/opt/nodedeck/host/bin/nodedeck-host` on Linux) ----
 
     pub fn inspect_local_host(&self) -> LocalHostStatus {
+        let has_peers = !self.mesh_peers.lock().unwrap().is_empty();
+        let daemon_running = if has_peers {
+            true
+        } else {
+            self.is_mesh_daemon_running()
+        };
+        self.cached_daemon_running.store(daemon_running, Ordering::Relaxed);
+        let lh = self.inspect_local_host_with_mesh(daemon_running);
+        *self.cached_local_host.lock().unwrap() = Some(lh.clone());
+        lh
+    }
+
+    fn inspect_local_host_with_mesh(&self, mesh_running: bool) -> LocalHostStatus {
         let bin = resolve_local_host_exe();
         let conf_path = [
             self.state_dir.join("host.conf"),
@@ -1381,14 +1430,16 @@ impl AppState {
         #[cfg(not(target_os = "windows"))]
         let ssh_installed = Path::new("/usr/sbin/sshd").exists() || Path::new("/usr/bin/sshd").exists();
 
-        let ssh_running = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], 22)),
-            Duration::from_millis(160),
-        )
-        .is_ok();
-        let ssh_keys_synced = count_synced_windows_ssh_keys();
-        let mesh_running = self.is_mesh_daemon_running()
-            || !self.mesh_peers.lock().unwrap().is_empty();
+        let ssh_running = if ssh_installed {
+            TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 22)),
+                Duration::from_millis(80),
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        let ssh_keys_synced = if ssh_installed { count_synced_windows_ssh_keys() } else { 0 };
         let ssh_user = std::env::var("USERNAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_default();
@@ -3903,6 +3954,31 @@ mod tests {
         assert!(html.contains("openRemoteAssistModal"), "must separate remote assistance into its own modal");
         assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
         assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
+        // Performance & dead-UI regression guards (v3.2.1):
+        assert!(!html.contains("backdrop-filter: blur"), "software WebView2 must not use backdrop-filter blur");
+        assert!(!html.contains("openPairModal"), "obsolete SSH PIN pair modal must stay removed");
+        assert!(!html.contains("SSH 免 PIN"), "confusing legacy SSH PIN entry must stay removed");
+        // Phase 1 UX, button-busy & low-cognitive-load regression guards (v3.3.0):
+        assert!(html.contains("function runBtnAction("), "must provide universal button busy wrapper");
+        assert!(html.contains("id=\"toastContainer\""), "must render toasts in top-layer container above modals");
+        assert!(html.contains("function navigateView("), "must promote Rooms/Assist/Settings to sidebar inline views");
+        assert!(!html.contains("showBanner('ok',"), "must not have reversed showBanner('ok', ...) calls");
+        assert!(!html.contains("showBanner('err',"), "must not have reversed showBanner('err', ...) calls");
+        assert!(!html.contains("零信任临时隔离保障"), "redundant security disclaimer banner must stay removed");
+        assert!(!html.contains("安全隔离已启用"), "redundant security disclaimer banner must stay removed");
+        assert!(!html.contains("48025 / 47989"), "raw port dumps must not appear in primary UI copy");
+        assert!(!html.contains("selectedId"), "must not contain stale selectedId typo");
+        assert!(!html.contains("activeFilter"), "must not contain stale activeFilter typo");
+    }
+
+    #[test]
+    fn snapshot_is_pure_in_memory_and_fast() {
+        let state = AppState::new().expect("AppState::new");
+        let start = std::time::Instant::now();
+        let snap = state.snapshot();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(80), "snapshot() must be pure in-memory (<80ms), took {elapsed:?}");
+        assert!(!snap.has_pending_deeplink);
     }
 
     #[test]

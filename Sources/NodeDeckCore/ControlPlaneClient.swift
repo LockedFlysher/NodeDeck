@@ -831,9 +831,12 @@ public enum EmbeddedEasyTierManager {
         return (uid, cert)
     }
 
+    public static let systemDaemonBinDir = "/Library/Application Support/NodeDeck/bin"
+
     public static func resolveMeshDaemonBinary() -> String? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/nodedeck-mesh-daemon").path,
+            "\(systemDaemonBinDir)/nodedeck-mesh-daemon",
             "/Applications/NodeDeck.app/Contents/Helpers/nodedeck-mesh-daemon",
             "/usr/local/bin/nodedeck-mesh-daemon"
         ]
@@ -841,6 +844,17 @@ public enum EmbeddedEasyTierManager {
             return p
         }
         return nil
+    }
+
+    /// Returns true when the LaunchDaemon runs out of the decoupled system directory
+    /// (`/Library/Application Support/NodeDeck/bin/`) so replacing `/Applications/NodeDeck.app`
+    /// never drops the EasyTier mesh tunnel.
+    public static func isAutoMeshDaemonDecoupled() -> Bool {
+        let plistPath = "/Library/LaunchDaemons/io.nodedeck.mesh.plist"
+        guard let txt = try? String(contentsOfFile: plistPath, encoding: .utf8) else {
+            return false
+        }
+        return txt.contains("\(systemDaemonBinDir)/nodedeck-mesh-daemon")
     }
 
     /// Returns true once the self-healing pure-Rust `nodedeck-mesh-daemon` LaunchDaemon is installed,
@@ -859,17 +873,18 @@ public enum EmbeddedEasyTierManager {
     }
 
     /// Installs or upgrades the macOS system LaunchDaemon (`io.nodedeck.mesh`) ONCE via macOS Admin prompt.
-    /// Uses the pure-Rust `nodedeck-mesh-daemon` pointing directly at `appSupportDir` so future
-    /// upgrades, seed_uri / Wi-Fi / account / Co-op Room / Remote Assist updates reload
-    /// `easytier-core` 100% automatically with zero user interaction.
+    /// Copies `nodedeck-mesh-daemon`, `easytier-core`, and `easytier-cli` into `/Library/Application Support/NodeDeck/bin/`
+    /// so future `/Applications/NodeDeck.app` replacements NEVER interrupt or tear down the running mesh.
     public static func installAndStartSystemMeshDaemon(tomlURL: URL) async throws {
         let daemonBin = resolveMeshDaemonBinary()
         guard let etBin = resolveEasyTierBinary() else {
             throw ControlPlaneError.serverError("Built-in easytier-core binary not found")
         }
+        let etCliBin = resolveEasyTierCliBinary()
         let plistPath = "/Library/LaunchDaemons/io.nodedeck.mesh.plist"
         let stateDirPath = appSupportDir.path
         let escapedStateDir = stateDirPath.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedSysBin = systemDaemonBinDir.replacingOccurrences(of: "'", with: "'\\''")
         let xmlStateDir = stateDirPath
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
@@ -877,10 +892,20 @@ public enum EmbeddedEasyTierManager {
         let confDst = appSupportDir.appendingPathComponent("easytier-runtime.toml").path
         let escapedConfDst = confDst.replacingOccurrences(of: "'", with: "'\\''")
         let escapedSrc = tomlURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedEtSrc = etBin.replacingOccurrences(of: "'", with: "'\\''")
+
+        var copyLines = "mkdir -p '\(escapedSysBin)' && cp -f '\(escapedEtSrc)' '\(escapedSysBin)/easytier-core.tmp' && chmod 755 '\(escapedSysBin)/easytier-core.tmp' && mv -f '\(escapedSysBin)/easytier-core.tmp' '\(escapedSysBin)/easytier-core' && "
+        if let etCliBin {
+            let escapedCliSrc = etCliBin.replacingOccurrences(of: "'", with: "'\\''")
+            copyLines += "cp -f '\(escapedCliSrc)' '\(escapedSysBin)/easytier-cli.tmp' && chmod 755 '\(escapedSysBin)/easytier-cli.tmp' && mv -f '\(escapedSysBin)/easytier-cli.tmp' '\(escapedSysBin)/easytier-cli' && "
+        }
 
         let programArgsXml: String
         if let daemonBin {
-            let xmlDaemon = daemonBin
+            let escapedDaemonSrc = daemonBin.replacingOccurrences(of: "'", with: "'\\''")
+            copyLines += "cp -f '\(escapedDaemonSrc)' '\(escapedSysBin)/nodedeck-mesh-daemon.tmp' && chmod 755 '\(escapedSysBin)/nodedeck-mesh-daemon.tmp' && mv -f '\(escapedSysBin)/nodedeck-mesh-daemon.tmp' '\(escapedSysBin)/nodedeck-mesh-daemon' && "
+            let decoupledDaemon = "\(systemDaemonBinDir)/nodedeck-mesh-daemon"
+            let xmlDaemon = decoupledDaemon
                 .replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
@@ -891,7 +916,8 @@ public enum EmbeddedEasyTierManager {
             <string>daemon</string>
             """
         } else {
-            let xmlBin = etBin
+            let decoupledEt = "\(systemDaemonBinDir)/easytier-core"
+            let xmlBin = decoupledEt
                 .replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
@@ -908,7 +934,7 @@ public enum EmbeddedEasyTierManager {
 
         let shellCmd = """
         mkdir -p '\(escapedStateDir)' && \
-        ([ '\(escapedSrc)' != '\(escapedConfDst)' ] && cp '\(escapedSrc)' '\(escapedConfDst)' || true) && \
+        \(copyLines)([ '\(escapedSrc)' != '\(escapedConfDst)' ] && cp '\(escapedSrc)' '\(escapedConfDst)' || true) && \
         launchctl bootout system '\(plistPath)' 2>/dev/null || true; \
         pkill -x nodedeck-mesh-daemon 2>/dev/null || true; \
         pkill -x easytier-core 2>/dev/null || true; \
@@ -945,6 +971,7 @@ public enum EmbeddedEasyTierManager {
 
     public static func resolveEasyTierCliBinary() -> String? {
         var candidates: [String] = []
+        candidates.append("\(systemDaemonBinDir)/easytier-cli")
         let bundleHelpers = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/easytier-cli").path
         candidates.append(bundleHelpers)

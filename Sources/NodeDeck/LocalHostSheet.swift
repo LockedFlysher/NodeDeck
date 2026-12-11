@@ -24,111 +24,92 @@ struct LocalHostSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Header
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isRunning ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.12))
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(isRunning ? AppTheme.accent : .secondary)
-                }
-                .frame(width: 40, height: 40)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(l10n.t("本机 Mac 被控端设置", "Local Mac Remote Host"))
-                        .font(.headline)
-                    Text(l10n.t(
-                        "开启后，同账号联机好友仅能进行局域网游戏；远控/文件/剪贴板必须输入下方本机访问密码。",
-                        "Same-account peers can play LAN games freely; remote desktop, files & clipboard require this local access password."
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            // Master Toggle Card
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(isRunning ? (perms.screenRecording && perms.lastLogHint == nil ? Color.green : Color.orange) : Color.secondary.opacity(0.5))
-                            .frame(width: 9, height: 9)
-                        Text(l10n.t("打开本机被控", "Enable Local Mac Host"))
-                            .font(.system(size: 14, weight: .semibold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Header
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isRunning ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.12))
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(isRunning ? AppTheme.accent : .secondary)
                     }
-                    if isRunning {
-                        let ip = store.accountSession.virtualIp.isEmpty ? "127.0.0.1" : store.accountSession.virtualIp
-                        Text(l10n.t("服务运行中 · 监听 \(ip):47989", "Running · Listening on \(ip):47989"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if store.localSunshineHostState == .notInstalled {
-                        Text(l10n.t("未检测到内置 nodedeck-host 引擎", "Built-in nodedeck-host binary not found"))
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    } else {
-                        Text(l10n.t("当前未开启，其他设备无法串流本机桌面", "Stopped · Remote desktop disabled on this Mac"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                    .frame(width: 38, height: 38)
 
-                Spacer()
+                    Text(l10n.t("本机被控", "Local Host"))
+                        .font(.title2.weight(.semibold))
 
-                Toggle(
-                    "",
-                    isOn: Binding(
-                        get: { isRunning },
-                        set: { enabled in
-                            store.setLocalSunshineHostEnabled(enabled)
-                        }
-                    )
-                )
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(store.localSunshineHostState == .notInstalled)
-            }
-            .padding(14)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(AppTheme.subtleBorder, lineWidth: 1)
-            )
-
-            // Local Access Password Security Card (strictly local, never uploaded to server)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill")
-                        .foregroundStyle(AppTheme.accent)
-                    Text(l10n.t("本机访问密码（防同账号越权远控）", "Local Access Password (Zero Auto-Trust)"))
-                        .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    Text(l10n.t("已记住设备: \(authorizedCount)", "Trusted: \(authorizedCount)"))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
 
-                Text(l10n.t(
-                    "密码仅保存在本机，永不上传服务器。其他设备（含同账号好友）首次远控、传文件或同步剪贴板前必须验证此密码。",
-                    "Stored strictly on this Mac and never uploaded. Any peer must enter this password before remote control, file transfer, or clipboard sync."
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                // Master Toggle Card
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isRunning ? (perms.screenRecording && perms.lastLogHint == nil ? Color.green : Color.orange) : Color.secondary.opacity(0.5))
+                                .frame(width: 9, height: 9)
+                            Text(l10n.t("开启本机被控", "Enable Local Host"))
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        if isRunning {
+                            let ip = store.accountSession.virtualIp.isEmpty ? "127.0.0.1" : store.accountSession.virtualIp
+                            Text(l10n.t("运行中 · \(ip)", "Running · \(ip)"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if store.localSunshineHostState == .notInstalled {
+                            Text(l10n.t("未检测到内置远程桌面组件", "Built-in remote host component not found"))
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        } else {
+                            Text(l10n.t("已停止", "Stopped"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { isRunning },
+                            set: { enabled in
+                                store.setLocalSunshineHostEnabled(enabled)
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(store.localSunshineHostState == .notInstalled)
+                }
+                .padding(14)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(AppTheme.subtleBorder, lineWidth: 1)
+                )
+
+                // Local Access Password Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(AppTheme.accent)
+                        Text(l10n.t("本机访问密码", "Local Access Password"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Spacer()
+                        Text(l10n.t("已记住设备: \(authorizedCount)", "Trusted: \(authorizedCount)"))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(l10n.t("仅存于本机，远控与文件传输时验证。", "Stored locally; required for remote control and file transfer."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                 if isEditingPassword {
                     HStack(spacing: 8) {
@@ -304,7 +285,7 @@ struct LocalHostSheet: View {
 
             // Footer Actions
             HStack(spacing: 10) {
-                Button {
+                BriefBusyButton(prominent: false, busyDurationMs: 600) {
                     store.refreshLocalSunshineHostState()
                 } label: {
                     Label(l10n.t("重新检测权限", "Re-check"), systemImage: "arrow.clockwise")
@@ -319,26 +300,23 @@ struct LocalHostSheet: View {
                             store.refreshLocalSunshineHostState()
                         }
                     } label: {
-                        if isRestarting {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label(l10n.t("重启本机被控使权限生效", "Restart Host"), systemImage: "arrow.triangle.2.circlepath")
+                        HStack(spacing: 6) {
+                            if isRestarting { ProgressView().controlSize(.mini) }
+                            Label(l10n.t("重启本机被控", "Restart Host"), systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
                     .disabled(isRestarting)
                 }
 
                 Spacer()
-
-                Button(l10n.t("完成", "Done")) {
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
             }
+            }
+            .padding(24)
+            .frame(maxWidth: 760, alignment: .leading)
         }
-        .padding(20)
-        .frame(width: 520)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             store.refreshLocalSunshineHostState()
             hostAccessPassword = HostAccessManager.shared.currentPassword

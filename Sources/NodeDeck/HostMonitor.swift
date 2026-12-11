@@ -24,11 +24,20 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SidebarDestination: Hashable {
+    case host
+    case coopRooms
+    case remoteAssist
+    case localHost
+    case account
+}
+
 @MainActor
 final class HostMonitor: ObservableObject {
     @Published private(set) var hosts: [SSHHost] = []
     @Published private(set) var snapshots: [String: HostSnapshot] = [:]
     @Published var selectedAlias: String?
+    @Published var activeDestination: SidebarDestination = .host
     @Published var sidebarFilter: SidebarFilter = .all
     @Published var pinnedAliases: Set<String>
     @Published private(set) var isScanning = false
@@ -103,9 +112,9 @@ final class HostMonitor: ObservableObject {
         if let parsed = CoopRoomClient.parseInviteLink(url.absoluteString) {
             pendingDeepLinkInvite = parsed
             if parsed.kind == "collab" {
-                isShowingRemoteAssistSheet = true
+                activeDestination = .remoteAssist
             } else {
-                isShowingCoopRoomsSheet = true
+                activeDestination = .coopRooms
             }
         }
     }

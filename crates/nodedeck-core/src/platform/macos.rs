@@ -9,11 +9,13 @@ pub fn default_paths() -> PlatformPaths {
     PlatformPaths {
         state_dir: app_support,
         easytier_core_candidates: vec![
+            PathBuf::from("/Library/Application Support/NodeDeck/bin/easytier-core"),
             PathBuf::from("/Applications/NodeDeck.app/Contents/Helpers/easytier-core"),
             PathBuf::from("/usr/local/bin/easytier-core"),
             PathBuf::from("/opt/homebrew/bin/easytier-core"),
         ],
         easytier_cli_candidates: vec![
+            PathBuf::from("/Library/Application Support/NodeDeck/bin/easytier-cli"),
             PathBuf::from("/Applications/NodeDeck.app/Contents/Helpers/easytier-cli"),
             PathBuf::from("/usr/local/bin/easytier-cli"),
             PathBuf::from("/opt/homebrew/bin/easytier-cli"),

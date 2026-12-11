@@ -897,7 +897,17 @@ async fn main() -> Result<()> {
             let _ = fs::write(&ver_marker, env!("CARGO_PKG_VERSION"));
             preserve_dir_owner(&ver_marker);
 
-            let et_bin = resolve_first_executable(&paths.easytier_core_candidates)
+            let mut et_candidates = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    #[cfg(windows)]
+                    et_candidates.push(dir.join("easytier-core.exe"));
+                    #[cfg(not(windows))]
+                    et_candidates.push(dir.join("easytier-core"));
+                }
+            }
+            et_candidates.extend(paths.easytier_core_candidates.iter().cloned());
+            let et_bin = resolve_first_executable(&et_candidates)
                 .context("easytier-core binary not found")?;
             let toml_path = runtime_toml_file(&state_dir);
             let mut room_sup = RoomTunnelSupervisor::new();
@@ -910,11 +920,13 @@ async fn main() -> Result<()> {
                     room_sup.stop(&state_dir).await;
                     return Ok(());
                 }
-                if boot_exe_fp.is_some() && current_exe_fingerprint() != boot_exe_fp {
-                    println!("[nodedeck-mesh-daemon] binary updated on disk -> exiting cleanly so supervisor respawns new version");
-                    collab_guard.clear(&state_dir).await;
-                    room_sup.stop(&state_dir).await;
-                    return Ok(());
+                if let (Some(boot), Some(now)) = (boot_exe_fp, current_exe_fingerprint()) {
+                    if now != boot {
+                        println!("[nodedeck-mesh-daemon] binary updated on disk -> exiting cleanly so supervisor respawns new version");
+                        collab_guard.clear(&state_dir).await;
+                        room_sup.stop(&state_dir).await;
+                        return Ok(());
+                    }
                 }
                 let loaded = load_session(&state_dir).filter(|s| !s.token.is_empty());
                 let Some(mut sess) = loaded else {
@@ -1072,15 +1084,19 @@ async fn main() -> Result<()> {
                         }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
                             hb_ticks += 1;
-                            // Auto-restart on app upgrade: if the on-disk binary changed, exit cleanly
-                            // so launchd (KeepAlive) / systemd (Restart=always) respawns the new binary
-                            // without requiring any user admin prompt.
-                            if hb_ticks % 5 == 0 && boot_exe_fp.is_some() && current_exe_fingerprint() != boot_exe_fp {
-                                println!("[nodedeck-mesh-daemon] binary updated on disk -> stopping easytier-core and exiting for respawn");
-                                let _ = child.kill().await;
-                                collab_guard.clear(&state_dir).await;
-                                room_sup.stop(&state_dir).await;
-                                return Ok(());
+                            // Auto-restart on daemon binary upgrade: only trigger when the on-disk
+                            // daemon binary still exists and its fingerprint actually changed.
+                            // Transient None (e.g. during atomic app replacement) must NOT drop mesh.
+                            if hb_ticks % 5 == 0 {
+                                if let (Some(boot), Some(now)) = (boot_exe_fp, current_exe_fingerprint()) {
+                                    if now != boot {
+                                        println!("[nodedeck-mesh-daemon] binary updated on disk -> stopping easytier-core and exiting for respawn");
+                                        let _ = child.kill().await;
+                                        collab_guard.clear(&state_dir).await;
+                                        room_sup.stop(&state_dir).await;
+                                        return Ok(());
+                                    }
+                                }
                             }
                             // Instant (<2s) hot-reload when the user switches Latency vs Quality mode in the GUI.
                             let now_mode = load_routing_mode(&state_dir);

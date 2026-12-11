@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.2.0-0ea5e9?style=flat-square" alt="v3.2.0" />
+  <img src="https://img.shields.io/badge/Version-v3.3.0-0ea5e9?style=flat-square" alt="v3.3.0" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-1f6f78?style=flat-square" alt="All 5 Platforms" />
   <img src="https://img.shields.io/badge/P2P%20Mesh-EasyTier%20UDP%20直连-2d6a4f?style=flat-square" alt="P2P Mesh" />
   <img src="https://img.shields.io/badge/License-MIT%20%2B%20GPL--3.0-4a5568?style=flat-square" alt="License" />
 </p>
 
 > [!IMPORTANT]
-> **全新版本 `v3.2.0` 发布 — 全链路安全架构重构与加固，强烈推荐所有用户升级！**
+> **全新版本 `v3.3.0` 发布 — 全链路安全架构重构与加固，强烈推荐所有用户升级！**
 > - **本地 UI API 防护（Tailscale LocalAPI + Syncthing CSRF 范式）**：Windows / Linux 桌面端每次启动生成独立 CSPRNG `X-NodeDeck-UI-Token` 令牌，严格校验 `Host` 与 `Origin/Referer` 并附带 `X-Frame-Options: DENY`，彻底阻断 DNS Rebinding 与跨站请求伪造。
 > - **严格加密网段边界与敏感凭据保护（TCP 48025 & UDP 28445）**：文件与剪贴板代理 `TCP 48025` 收紧为仅接受个人加密网格（`10.99.0.0/16`）与回环流量，禁止远程读取/篡改凭据文件与 SSH 私钥（返回 `403`）；联机语音 `UDP 28445` 逐包强校验 `10.100.0.0/16` 房间成员源 IP。
 > - **控制面令牌落盘哈希、OS CSPRNG、属主级权限与零重启即时吊销**：服务端数据库仅存 SHA-256 哈希后的会话/访客令牌（兼容平滑升级），仅信任本机反代 `X-Real-IP`；跨端统一 `getrandom` 真随机与属主级文件权限（`0600` / Windows `icacls`）；改密与吊销设备通过 Sunshine Live Web API 零重启瞬间踢出。
@@ -67,15 +67,15 @@ NodeDeck 内置纯 Rust 驱动的 **EasyTier 全互联 P2P 虚拟局域网**：
 
 ## 安装与升级
 
-前往 [GitHub Releases 最新版（v3.2.0）](https://github.com/LockedFlysher/NodeDeck/releases/latest) 下载对应平台安装包（均附 `SHA256SUMS.txt` 校验）：
+前往 [GitHub Releases 最新版（v3.3.0）](https://github.com/LockedFlysher/NodeDeck/releases/latest) 下载对应平台安装包（均附 `SHA256SUMS.txt` 校验）：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.2.0.zip` | 解压拖入 `/Applications`，首次打开若拦截可执行 `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
-| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.2.0.msi` | 双击一键安装，含零显存托盘主程序 + 守护进程 + 被控端 |
-| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.2.0_amd64.deb` | `sudo apt install ./nodedeck_3.2.0_amd64.deb` |
-| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.2.0.ipa` | AltStore / SideStore / TrollStore 侧载安装 |
-| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.2.0.apk` | 直接安装即可 |
+| **macOS** (Apple Silicon, 14+) | `NodeDeck-macos-arm64-v3.3.0.zip` | 解压拖入 `/Applications`，首次打开若拦截可执行 `xattr -dr com.apple.quarantine "/Applications/NodeDeck.app"` |
+| **Windows** (10/11 x64) | `NodeDeck-windows-x86_64-v3.3.0.msi` | 双击一键安装，含零显存托盘主程序 + 守护进程 + 被控端 |
+| **Linux** (Ubuntu / Debian x64) | `nodedeck_3.3.0_amd64.deb` | `sudo apt install ./nodedeck_3.3.0_amd64.deb` |
+| **iOS / iPadOS** (17+) | `NodeDeck-ios-arm64-v3.3.0.ipa` | AltStore / SideStore / TrollStore 侧载安装 |
+| **Android** (9+ arm64) | `NodeDeck-android-arm64-v3.3.0.apk` | 直接安装即可 |
 
 ---
 

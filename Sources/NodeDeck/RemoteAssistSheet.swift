@@ -37,8 +37,6 @@ struct RemoteAssistSheet: View {
             Divider()
 
             VStack(spacing: 12) {
-                securityBanner
-
                 if let errorMsg {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -63,19 +61,20 @@ struct RemoteAssistSheet: View {
                 }
 
                 ScrollView {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 14) {
                         if let active = activeCollabRoom {
                             activeCollabCard(active)
                         }
                         collabCreateCard
                         collabAcceptCard
                     }
-                    .padding(.bottom, 8)
+                    .frame(maxWidth: 820, alignment: .leading)
+                    .padding(.bottom, 12)
                 }
             }
-            .padding(16)
+            .padding(20)
         }
-        .frame(width: 680, height: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             consumePendingDeepLinkIfNeeded()
             Task { await refreshCollab() }
@@ -106,74 +105,40 @@ struct RemoteAssistSheet: View {
     private var header: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(AppTheme.accent.opacity(0.14))
                 Image(systemName: "person.2.wave.2.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(AppTheme.accent)
             }
-            .frame(width: 28, height: 28)
+            .frame(width: 32, height: 32)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(l10n.t("临时远程协助", "Temporary Remote Assistance"))
-                    .font(.system(size: 14, weight: .semibold))
-                Text(l10n.t("单次有效加密通道 · 断开即刻收回全部控制权", "Single-use encrypted tunnel · Control revoked immediately on disconnect"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            Text(l10n.t("远程协助", "Remote Assistance"))
+                .font(.title2.weight(.semibold))
 
             Spacer()
 
-            if isLoading {
-                ProgressView().controlSize(.small)
-            }
-
-            Button {
-                Task { await refreshCollab() }
+            AsyncActionButton(variant: .bordered, controlSize: .small, disabled: isLoading) {
+                await refreshCollab()
             } label: {
                 Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button(l10n.t("关闭", "Close")) { dismiss() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private var securityBanner: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.green)
-                .padding(.top, 1)
-            Text(l10n.t(
-                "安全保障：临时协助运行在独立加密通道，屏蔽 SSH / SMB / 文件传输且与你的个人设备完全隔离；对方无需注册账号即可接入，任意一方关闭窗口或点击断开后，临时证书立刻失效并销毁。",
-                "Zero-Trust Guarantee: Runs over an isolated temporary tunnel blocking SSH/SMB/File Shares. Guests need no account, and closing the stream or clicking Disconnect permanently revokes control."
-            ))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.green.opacity(0.07)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.green.opacity(0.25), lineWidth: 1))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     private func activeCollabCard(_ rm: CoopRoom) -> some View {
         let isHost = rm.myRole == "host"
         let who = store.accountSession.effectiveDisplayName.isEmpty ? rm.ownerUsername : store.accountSession.effectiveDisplayName
-        let fallbackShare = "嘿，我是 \(who)，邀请你通过 NodeDeck 临时远程协助我的电脑，断开后权限会自动收回。\n协作口令：\(rm.roomCode)"
+        let fallbackShare = "嘿，我是 \(who)，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：\(rm.roomCode)"
         let shareStr = collabShareText.isEmpty ? fallbackShare : collabShareText
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "link.circle.fill")
                     .foregroundStyle(.green)
-                Text(rm.name.isEmpty ? l10n.t("正在进行临时远程协助", "Active Remote Assistance") : rm.name)
+                Text(rm.name.isEmpty ? l10n.t("进行中的远程协助", "Active Assistance") : rm.name)
                     .font(.system(size: 13.5, weight: .semibold))
                 Text(isHost ? l10n.t("发起人", "Host") : l10n.t("协作者", "Assistant"))
                     .font(.caption2.weight(.semibold))
@@ -184,14 +149,11 @@ struct RemoteAssistSheet: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button(role: .destructive) {
-                    Task { await performEndCollab(rm.id) }
+                AsyncActionButton(variant: .destructiveProminent, controlSize: .small, disabled: isLoading) {
+                    await performEndCollab(rm.id)
                 } label: {
-                    Label(l10n.t("断开并收回权限", "Disconnect & Revoke"), systemImage: "xmark.shield.fill")
+                    Label(l10n.t("断开并结束", "End Session"), systemImage: "xmark.circle.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
             }
 
             if isHost {
@@ -207,7 +169,7 @@ struct RemoteAssistSheet: View {
                     Button {
                         copyText(shareStr)
                     } label: {
-                        Label(l10n.t("复制邀请内容发送给好友", "Copy Invite Message"), systemImage: "doc.on.doc")
+                        Label(l10n.t("复制邀请", "Copy Invite"), systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AppTheme.accent)
@@ -225,7 +187,7 @@ struct RemoteAssistSheet: View {
                     } else {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
-                            Text(l10n.t("等待好友打开链接…", "Waiting for friend…"))
+                            Text(l10n.t("等待好友接入…", "Waiting for friend…"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -233,19 +195,17 @@ struct RemoteAssistSheet: View {
                 }
             } else {
                 Text(l10n.t(
-                    "发起人：\(rm.ownerUsername) · 设备：\(rm.host?.deviceName ?? "-") — 关闭远程桌面窗口后将自动销毁本次协助通道并收回控制权。",
-                    "Host: \(rm.ownerUsername) (\(rm.host?.deviceName ?? "-")) — closing the desktop window automatically ends this session."
+                    "发起人：\(rm.ownerUsername) · \(rm.host?.deviceName ?? "-")",
+                    "Host: \(rm.ownerUsername) · \(rm.host?.deviceName ?? "-")"
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                Button {
+                BriefBusyButton(prominent: true, busyDurationMs: 1200) {
                     launchActiveCollabStream(rm)
                 } label: {
-                    Label(l10n.t("打开远程协助桌面", "Open Remote Desktop"), systemImage: "play.display")
+                    Label(l10n.t("打开远程桌面", "Open Desktop"), systemImage: "play.display")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
                 .controlSize(.small)
             }
         }
@@ -260,37 +220,30 @@ struct RemoteAssistSheet: View {
                 Image(systemName: "paperplane.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(AppTheme.accent)
-                Text(l10n.t("请好友协助我的电脑", "Invite a Friend to Assist This Mac"))
+                Text(l10n.t("邀请好友协助我", "Request Assistance"))
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
-                Text(l10n.t("发起人需登录", "Sign-in required"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
 
             if store.accountSession.isLoggedIn {
-                TextField(l10n.t("附言（可选，例如：帮我看看这个报错）", "Optional note (e.g. Help me check an error)"), text: $collabNote)
+                TextField(l10n.t("备注（可选）", "Note (optional)"), text: $collabNote)
                     .textFieldStyle(.roundedBorder)
                 HStack {
-                    Button {
-                        Task { await performCreateCollab() }
+                    AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: isLoading) {
+                        await performCreateCollab()
                     } label: {
-                        Label(l10n.t("生成协助邀请并复制", "Create & Copy Invite"), systemImage: "link.badge.plus")
+                        Label(l10n.t("生成邀请并复制", "Create & Copy Invite"), systemImage: "link.badge.plus")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                    .controlSize(.regular)
                     Spacer()
                 }
             } else {
                 HStack {
-                    Text(l10n.t("发起协助前请先登录 NodeDeck 账号；受邀协助他人无需账号。", "Sign in to host assistance; friends assisting you do not need an account."))
+                    Text(l10n.t("发起协助需先登录账号。", "Sign in to request assistance."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button(l10n.t("前往登录", "Sign In")) {
-                        dismiss()
-                        store.isShowingAccountSheet = true
+                        store.activeDestination = .account
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -308,15 +261,12 @@ struct RemoteAssistSheet: View {
                 Image(systemName: "arrow.down.forward.circle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(AppTheme.accent)
-                Text(l10n.t("协助他人的电脑", "Assist a Friend's Computer"))
+                Text(l10n.t("协助好友电脑", "Assist a Friend"))
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
-                Text(l10n.t("免账号可用", "No account required"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
 
-            TextField(l10n.t("粘贴好友发来的邀请消息、链接或协作口令（如 C-XXXXXXXX）", "Paste friend's invite message, URL, or code (e.g. C-XXXXXXXX)"), text: $collabInviteInput)
+            TextField(l10n.t("粘贴邀请链接或 C- 开头的口令", "Paste invite link or C-XXXXXXXX"), text: $collabInviteInput)
                 .textFieldStyle(.roundedBorder)
 
             HStack(spacing: 8) {
@@ -325,13 +275,11 @@ struct RemoteAssistSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 150)
                 }
-                Button {
-                    Task { await performInspectCollab() }
+                AsyncActionButton(variant: .bordered, controlSize: .regular, disabled: collabInviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading) {
+                    await performInspectCollab()
                 } label: {
                     Label(l10n.t("识别邀请", "Check Invite"), systemImage: "magnifyingglass")
                 }
-                .buttonStyle(.bordered)
-                .disabled(collabInviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
                 Spacer()
             }
 
@@ -341,23 +289,22 @@ struct RemoteAssistSheet: View {
                         Image(systemName: "desktopcomputer")
                             .foregroundStyle(AppTheme.accent)
                         Text(l10n.t(
-                            "发起人：\(info.inviterUsername) · 目标设备：\(info.hostDeviceName) (\(info.hostPlatform))",
-                            "Host: \(info.inviterUsername) · Device: \(info.hostDeviceName) (\(info.hostPlatform))"
+                            "发起人：\(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))",
+                            "Host: \(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))"
                         ))
                         .font(.callout.weight(.medium))
                     }
                     HStack(spacing: 8) {
-                        Button {
-                            Task { await performAcceptCollabAndStream(info) }
+                        AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: isLoading) {
+                            await performAcceptCollabAndStream(info)
                         } label: {
-                            Label(l10n.t("接受邀请并连接桌面", "Accept & Connect Desktop"), systemImage: "play.display")
+                            Label(l10n.t("接受并连接", "Accept & Connect"), systemImage: "play.display")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.accent)
                         Button(l10n.t("取消", "Cancel")) {
                             collabInspectInfo = nil
                         }
                         .buttonStyle(.bordered)
+                        .disabled(isLoading)
                     }
                 }
                 .padding(10)

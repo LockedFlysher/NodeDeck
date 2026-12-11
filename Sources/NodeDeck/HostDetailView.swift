@@ -387,9 +387,9 @@ struct HostDetailView: View {
     private var primaryActionButtons: some View {
         if snapshot.isCurrentDevice {
             Button {
-                store.isShowingLocalHostSheet = true
+                store.activeDestination = .localHost
             } label: {
-                Label(l10n.t("本机被控端设置", "Local Host Settings"), systemImage: "desktopcomputer")
+                Label(l10n.t("本机被控设置", "Local Host Settings"), systemImage: "desktopcomputer")
                     .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
@@ -398,8 +398,7 @@ struct HostDetailView: View {
         } else if snapshot.platform.isMobile {
             EmptyView()
         } else if !snapshot.supportsSSH {
-            // Windows / Remote-Desktop-first host without SSH: make Remote Desktop the primary prominent CTA
-            Button {
+            BriefBusyButton(prominent: true, busyDurationMs: 1200) {
                 store.launchMoonlightDesktop(for: snapshot.host)
             } label: {
                 Label(
@@ -408,37 +407,28 @@ struct HostDetailView: View {
                         : l10n.t("配对远程桌面", "Pair Desktop"),
                     systemImage: "play.display"
                 )
-                .lineLimit(1)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
 
             if snapshot.supportsFileTransfer {
-                Button {
+                BriefBusyButton(prominent: false, busyDurationMs: 1200) {
                     store.openFileTransfer(for: snapshot.host)
                 } label: {
                     Label(l10n.t("文件传输", "File Transfer"), systemImage: "arrow.left.arrow.right")
-                        .lineLimit(1)
                 }
-                .buttonStyle(.bordered)
                 .fixedSize(horizontal: true, vertical: false)
-                .help(l10n.t("通过 NodeDeck Mesh 免 SSH 直传文件", "Open Zero-SSH Mesh File Transfer window"))
             }
         } else {
-            Button {
+            BriefBusyButton(prominent: true, busyDurationMs: 500) {
                 store.openSSHInTerminal(for: snapshot.host)
             } label: {
                 Label(l10n.t("打开终端", "Terminal"), systemImage: "terminal")
-                    .lineLimit(1)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
             .help("\(snapshot.host.terminalCommand) (⌘↩)")
 
             if let native = store.sunshineConfig(for: snapshot.host) {
-                Button {
+                BriefBusyButton(prominent: false, busyDurationMs: 1200) {
                     store.launchNativeMoonlightStream(
                         hostAlias: snapshot.host.alias,
                         address: native.address,
@@ -446,25 +436,16 @@ struct HostDetailView: View {
                     )
                 } label: {
                     Label(l10n.t("远程桌面", "Remote Desktop"), systemImage: "play.display")
-                        .lineLimit(1)
                 }
-                .buttonStyle(.bordered)
                 .fixedSize(horizontal: true, vertical: false)
-                .help(l10n.t(
-                    "启动内置硬件加速远程桌面 (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)",
-                    "Stream native hardware-accelerated desktop (\(store.streamResolution.label) @ \(store.streamRefreshRate.label) · ⇧⌘D)"
-                ))
             }
 
-            Button {
+            BriefBusyButton(prominent: false, busyDurationMs: 1200) {
                 store.openFileTransfer(for: snapshot.host)
             } label: {
                 Label(l10n.t("文件传输", "File Transfer"), systemImage: "arrow.left.arrow.right")
-                    .lineLimit(1)
             }
-            .buttonStyle(.bordered)
             .fixedSize(horizontal: true, vertical: false)
-            .help(l10n.t("打开本地与远程双栏文件互传窗口", "Open dual-pane file transfer window"))
 
             if store.sunshineConfig(for: snapshot.host) == nil {
                 Button {

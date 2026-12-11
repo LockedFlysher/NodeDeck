@@ -198,7 +198,12 @@ fn main() {
 
         let bg = Arc::clone(&state);
         tokio::spawn(async move {
-            bg.refresh_mesh_peers();
+            let bg_init = Arc::clone(&bg);
+            let _ = tokio::task::spawn_blocking(move || {
+                bg_init.refresh_mesh_peers();
+                bg_init.refresh_local_status_cache();
+            })
+            .await;
             let _ = bg.sync_account_now().await;
             // Silent initial host discovery on boot (non-blocking for UI startup)
             let init_probe = Arc::clone(&bg);
@@ -224,7 +229,11 @@ fn main() {
                 }
                 tick += 1;
                 let bg_mesh = Arc::clone(&bg);
-                let _ = tokio::task::spawn_blocking(move || bg_mesh.refresh_mesh_peers()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    bg_mesh.refresh_mesh_peers();
+                    bg_mesh.refresh_local_status_cache();
+                })
+                .await;
                 if bg.is_shutting_down() {
                     break;
                 }
