@@ -39,25 +39,32 @@ def extract_cli_deeplink(argv: list[str]) -> str | None:
 
 def try_handoff_existing_instance(cli_silent: bool, deeplink: str | None = None) -> bool:
     port_file = CONF_DIR / "ui-port.txt"
+    token_file = CONF_DIR / "ui-token.txt"
     try:
         if not port_file.is_file():
             return False
         port = int(port_file.read_text(encoding="utf-8").strip())
         if port <= 0:
             return False
+        ui_token = token_file.read_text(encoding="utf-8").strip() if token_file.is_file() else ""
+        base_headers = {"X-NodeDeck-UI-Token": ui_token}
         if deeplink:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/deeplink",
                 data=json.dumps({"url": deeplink}).encode("utf-8"),
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={**base_headers, "Content-Type": "application/json"},
             )
         elif cli_silent:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/window/poll", method="GET")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/window/poll",
+                method="GET",
+                headers=base_headers,
+            )
         else:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/window/show", data=b"{}", method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={**base_headers, "Content-Type": "application/json"},
             )
         with urllib.request.urlopen(req, timeout=0.9) as resp:
             if resp.status == 200:

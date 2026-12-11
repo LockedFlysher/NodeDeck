@@ -4,7 +4,7 @@ use nodedeck_core::{
     discover_lan_ips, fetch_live_peer_transports, load_routing_mode, lookup_arp_mac_for_ips,
     match_peer_transport, normalize_mac_list, parse_host_conf, parse_ssh_config,
     recommended_bitrate_kbps, resolve_state_file_path, send_wol_magic_packets,
-    sync_client_certs_to_state, upsert_ssh_host, write_host_conf, AccountSession,
+    upsert_ssh_host, write_host_conf, AccountSession,
     ControlPlaneClient, HostConfPatch, MeshPeerTransport, SshHost,
     DEFAULT_CONTROL_PLANE_URL,
 };
@@ -670,7 +670,7 @@ impl AppState {
         let path = self.state_dir.join("account.json");
         if let Some(a) = acct {
             if let Ok(json) = serde_json::to_string_pretty(&a) {
-                let _ = fs::write(path, json);
+                let _ = nodedeck_core::platform::secure_write_file(&path, json.as_bytes());
             }
         } else {
             let _ = fs::remove_file(path);
@@ -3106,7 +3106,10 @@ $out = @{{
                                 })
                         });
                         if let Ok(json_str) = serde_json::to_string_pretty(a) {
-                            let _ = fs::write(self.state_dir.join("account.json"), json_str);
+                            let _ = nodedeck_core::platform::secure_write_file(
+                                &self.state_dir.join("account.json"),
+                                json_str.as_bytes(),
+                            );
                         }
                     }
                 }

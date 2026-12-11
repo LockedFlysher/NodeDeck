@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 
 DB_PATH = Path(os.environ.get("NODEDECK_DB_PATH", "/var/lib/nodedeck-control/control.db"))
 INVITE_CODE = os.environ.get("NODEDECK_INVITE_CODE", "").strip()
@@ -63,6 +63,27 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
 UNIQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 DB_LOCK = threading.RLock()
 AUTH_FAILURES: dict[str, list[float]] = {}
+AUTH_FAILURES_MAX_IPS = 4096
+TOKEN_HASH_PREFIX = "sha256:"
+
+
+def hash_token(raw_token: str) -> str:
+    """Stores only SHA-256 hashes of bearer/guest tokens in SQLite (Headscale pattern)."""
+    t = raw_token.strip()
+    if t.startswith(TOKEN_HASH_PREFIX):
+        return t
+    return TOKEN_HASH_PREFIX + hashlib.sha256(t.encode("utf-8")).hexdigest()
+
+
+def _prune_auth_failures_unlocked(now: float) -> None:
+    if len(AUTH_FAILURES) <= AUTH_FAILURES_MAX_IPS:
+        return
+    expired = [ip for ip, ts in AUTH_FAILURES.items() if not any((now - t) <= AUTH_RATE_WINDOW_SEC for t in ts)]
+    for ip in expired:
+        AUTH_FAILURES.pop(ip, None)
+    while len(AUTH_FAILURES) > AUTH_FAILURES_MAX_IPS:
+        oldest_ip = min(AUTH_FAILURES.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
+        AUTH_FAILURES.pop(oldest_ip, None)
 
 
 def _check_auth_rate_limit(client_ip: str) -> bool:
@@ -79,6 +100,7 @@ def _check_auth_rate_limit(client_ip: str) -> bool:
 def _record_auth_failure(client_ip: str) -> None:
     now = time.monotonic()
     with DB_LOCK:
+        _prune_auth_failures_unlocked(now)
         stamps = [t for t in AUTH_FAILURES.get(client_ip, []) if (now - t) <= AUTH_RATE_WINDOW_SEC]
         stamps.append(now)
         AUTH_FAILURES[client_ip] = stamps
@@ -256,6 +278,18 @@ def init_db() -> None:
             gcols = {r["name"] for r in conn.execute("PRAGMA table_info(room_guests)").fetchall()}
             if "avatar" not in gcols:
                 conn.execute("ALTER TABLE room_guests ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+            # One-time seamless migration: hash any legacy plaintext bearer/guest tokens at rest
+            legacy_sess = conn.execute(
+                "SELECT token FROM sessions WHERE token NOT LIKE 'sha256:%'"
+            ).fetchall()
+            for row in legacy_sess:
+                raw_t = row["token"]
+                conn.execute("UPDATE OR IGNORE sessions SET token = ? WHERE token = ?", (hash_token(raw_t), raw_t))
+            legacy_guests = conn.execute(
+                "SELECT id, guest_token FROM room_guests WHERE guest_token NOT LIKE 'sha256:%'"
+            ).fetchall()
+            for row in legacy_guests:
+                conn.execute("UPDATE room_guests SET guest_token = ? WHERE id = ?", (hash_token(row["guest_token"]), row["id"]))
             conn.commit()
         finally:
             conn.close()
@@ -745,10 +779,11 @@ def format_room_payload(
             my_role = "host" if is_host else "member"
             is_active_self = active
 
+    viewer_guest_hash = hash_token(viewer_guest_token) if viewer_guest_token else None
     for g in guest_rows:
         is_self_g = (
-            viewer_guest_token is not None
-            and hmac.compare_digest(g["guest_token"], viewer_guest_token)
+            viewer_guest_hash is not None
+            and hmac.compare_digest(g["guest_token"], viewer_guest_hash)
         )
         last_seen = int(g["last_seen"] or 0)
         online = (now - last_seen) <= DEVICE_ONLINE_TTL_SEC
@@ -1116,6 +1151,14 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _client_ip(self) -> str:
+        peer_ip = self.client_address[0]
+        if peer_ip in ("127.0.0.1", "::1"):
+            forwarded = (self.headers.get("X-Real-IP") or "").strip()
+            if forwarded:
+                return forwarded
+        return peer_ip
+
     def _authenticate(self, conn: sqlite3.Connection) -> tuple[sqlite3.Row, sqlite3.Row, str] | None:
         auth = self.headers.get("Authorization") or ""
         if not auth.startswith("Bearer "):
@@ -1123,12 +1166,13 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         token = auth[7:].strip()
         if not token:
             return None
-        sess = conn.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
+        token_key = hash_token(token)
+        sess = conn.execute("SELECT * FROM sessions WHERE token = ?", (token_key,)).fetchone()
         if sess is None:
             return None
         now = int(time.time())
         if SESSION_TTL_SEC > 0 and (now - int(sess["last_used_at"])) > SESSION_TTL_SEC:
-            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token_key,))
             conn.commit()
             return None
         user = conn.execute("SELECT * FROM users WHERE id = ?", (sess["user_id"],)).fetchone()
@@ -1140,8 +1184,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         ).fetchone()
         if dev is None:
             return None
-        conn.execute("UPDATE sessions SET last_used_at = ? WHERE token = ?", (now, token))
-        return user, dev, token
+        conn.execute("UPDATE sessions SET last_used_at = ? WHERE token = ?", (now, token_key))
+        return user, dev, token_key
 
     def _authenticate_guest(self, conn: sqlite3.Connection) -> tuple[sqlite3.Row, sqlite3.Row, str] | None:
         tok = (self.headers.get("X-NodeDeck-Guest-Token") or "").strip()
@@ -1152,7 +1196,8 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         if not tok:
             return None
         now = int(time.time())
-        g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (tok,)).fetchone()
+        tok_key = hash_token(tok)
+        g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (tok_key,)).fetchone()
         if g is None:
             return None
         if int(g["expires_at"] or 0) > 0 and now >= int(g["expires_at"]):
@@ -1317,7 +1362,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def _handle_register(self, body: dict[str, Any]) -> None:
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed authentication attempts; try again later"})
             return
@@ -1364,7 +1409,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 token = secrets.token_urlsafe(32)
                 conn.execute(
                     "INSERT INTO sessions (token, user_id, device_id, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
-                    (token, user["id"], dev["device_id"], now, now),
+                    (hash_token(token), user["id"], dev["device_id"], now, now),
                 )
                 conn.commit()
                 self._send_json(HTTPStatus.CREATED, build_state_payload(conn, user, dev, token=token))
@@ -1372,7 +1417,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def _handle_login(self, body: dict[str, Any]) -> None:
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed login attempts; try again later"})
             return
@@ -1395,7 +1440,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 token = secrets.token_urlsafe(32)
                 conn.execute(
                     "INSERT INTO sessions (token, user_id, device_id, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
-                    (token, user["id"], dev["device_id"], now, now),
+                    (hash_token(token), user["id"], dev["device_id"], now, now),
                 )
                 conn.commit()
                 self._send_json(HTTPStatus.OK, build_state_payload(conn, user, dev, token=token))
@@ -1582,7 +1627,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         with DB_LOCK:
             conn = get_db()
             try:
-                g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (guest_token,)).fetchone()
+                g = conn.execute("SELECT * FROM room_guests WHERE guest_token = ?", (hash_token(guest_token),)).fetchone()
                 if g is None or (int(g["expires_at"] or 0) > 0 and now >= int(g["expires_at"])):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or expired guest session"})
                     return
@@ -1924,7 +1969,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def _handle_join_room(self, body: dict[str, Any]) -> None:
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
             return
@@ -2366,7 +2411,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def _handle_guest_join_room(self, body: dict[str, Any]) -> None:
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
             return
@@ -2411,7 +2456,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                         virtual_ip, active, last_seen, joined_at, expires_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                     """,
-                    (room["id"], gtok, guest_name, device_id, device_name, platform, vip, now, now, exp),
+                    (room["id"], hash_token(gtok), guest_name, device_id, device_name, platform, vip, now, now, exp),
                 )
                 conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room["id"]))
                 conn.commit()
@@ -2564,7 +2609,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def _handle_collab_inspect(self, invite_code: str) -> None:
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many requests; try again later"})
             return
@@ -2619,7 +2664,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
 
     def _handle_collab_accept(self, body: dict[str, Any]) -> None:
         # Works BOTH for logged-in users (Bearer) AND accountless Guests!
-        client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+        client_ip = self._client_ip()
         if not _check_auth_rate_limit(client_ip):
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; try again later"})
             return
@@ -2707,7 +2752,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                             virtual_ip, client_unique_id, client_cert_pem, active, last_seen, joined_at, expires_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                         """,
-                        (room["id"], gtok, guest_name, device_id, device_name, platform, vip, unique_id, cert_pem + "\n", now, now, exp),
+                        (room["id"], hash_token(gtok), guest_name, device_id, device_name, platform, vip, unique_id, cert_pem + "\n", now, now, exp),
                     )
                     peer_obj = {
                         "username": guest_name,

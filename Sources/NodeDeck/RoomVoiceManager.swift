@@ -58,6 +58,17 @@ private final class VoiceTxState: @unchecked Sendable {
         lock.unlock()
         return snap
     }
+
+    /// Strict P0-3 source verification: accept ONLY `10.100.0.0/16` room mesh IPs
+    /// belonging to active room members (when populated). Drops LAN/WAN audio injection!
+    func isAllowedSourceIP(_ ip: String) -> Bool {
+        guard ip.hasPrefix("10.100.") else { return false }
+        lock.lock()
+        let peers = peerIPs
+        lock.unlock()
+        if peers.isEmpty { return true }
+        return peers.contains(ip)
+    }
 }
 
 /// Thread-safe dynamic converter holder so macOS CoreAudio tap callbacks always match
@@ -542,7 +553,7 @@ final class RoomVoiceManager: ObservableObject {
         }
 
         let portBE = Self.voicePort.bigEndian
-        for ip in targets {
+        for ip in targets where ip.hasPrefix("10.100.") {
             var dst = sockaddr_in()
             dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             dst.sin_family = sa_family_t(AF_INET)
@@ -572,6 +583,12 @@ final class RoomVoiceManager: ObservableObject {
                 }
             }
             if n <= 0 { break }
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sinAddr = srcAddr.sin_addr
+            guard inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let senderIP = String(cString: ipBuf)
+            guard txState.isAllowedSourceIP(senderIP) else { continue }
+
             guard n >= 11 else { continue }
             guard buf[0] == 0x4E, buf[1] == 0x44, buf[2] == 0x56, buf[3] == 0x43, buf[4] == 1 else { continue }
             let flags = buf[5]
@@ -579,11 +596,6 @@ final class RoomVoiceManager: ObservableObject {
             let nameLen = Int(buf[9])
             let audioOffset = 10 + nameLen
             guard audioOffset <= n else { continue }
-
-            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            var sinAddr = srcAddr.sin_addr
-            guard inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
-            let senderIP = String(cString: ipBuf)
 
             let audioLen = n - audioOffset
             let isSpeaking = (flags & 1) != 0 && (audioLen > 0 || levelByte > 0)

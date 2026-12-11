@@ -341,26 +341,13 @@ fn load_or_create_local_api_auth(state_dir: &Path) -> Option<LocalSunshineApiAut
             }
         }
     }
-    use sha2::{Digest, Sha256};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut h = Sha256::new();
-    h.update(format!("nd-sun-api:{}:{}:{:?}", std::process::id(), nanos, state_dir).as_bytes());
-    let hex_pw: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let hex_pw = crate::platform::generate_secure_hex_token(24);
     let creds = LocalSunshineApiAuth {
         username: "nodedeck-local".to_string(),
         password: format!("Nd!{hex_pw}"),
     };
-    let _ = fs::create_dir_all(state_dir);
     if let Ok(body) = serde_json::to_string_pretty(&creds) {
-        let _ = fs::write(&auth_path, body);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::platform::secure_write_file(&auth_path, body.as_bytes());
     }
     Some(creds)
 }
@@ -581,6 +568,66 @@ pub async fn revoke_collab_clients_live(state_dir: &Path, api_port: u16) -> Opti
         }
     }
     Some(removed)
+}
+
+/// Zero-restart live revocation of a single paired client by UUID via Sunshine's official Web API
+/// (`POST /api/apps/close` + `POST /api/clients/unpair`). Returns `Some(true)` if unpaired live,
+/// or `None` if Sunshine Web API is unavailable/unauthenticated (caller should fall back to `host_state.json`).
+pub async fn unpair_client_by_uuid_live(state_dir: &Path, api_port: u16, uuid: &str) -> Option<bool> {
+    let target = uuid.trim();
+    if target.is_empty() {
+        return Some(false);
+    }
+    let (user, pass) = ensure_sunshine_api_creds(state_dir, api_port).await?;
+    let client = local_sunshine_https_client()?;
+    let close_url = format!("https://127.0.0.1:{api_port}/api/apps/close");
+    let _ = client
+        .post(&close_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({}))
+        .send()
+        .await;
+    let unpair_url = format!("https://127.0.0.1:{api_port}/api/clients/unpair");
+    let resp = client
+        .post(&unpair_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({ "uuid": target }))
+        .send()
+        .await
+        .ok()?;
+    if resp.status().is_success() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Zero-restart live revocation of ALL paired clients via Sunshine's official Web API
+/// (`POST /api/apps/close` + `POST /api/clients/unpair-all`). Used when rotating host access password
+/// or revoking all trusted devices.
+pub async fn unpair_all_clients_live(state_dir: &Path, api_port: u16) -> Option<bool> {
+    let (user, pass) = ensure_sunshine_api_creds(state_dir, api_port).await?;
+    let client = local_sunshine_https_client()?;
+    let close_url = format!("https://127.0.0.1:{api_port}/api/apps/close");
+    let _ = client
+        .post(&close_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({}))
+        .send()
+        .await;
+    let unpair_all_url = format!("https://127.0.0.1:{api_port}/api/clients/unpair-all");
+    let resp = client
+        .post(&unpair_all_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .ok()?;
+    if resp.status().is_success() {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

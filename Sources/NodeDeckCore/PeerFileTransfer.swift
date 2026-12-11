@@ -140,14 +140,66 @@ public enum PeerFileAgentProtocol {
         return diff == 0
     }
 
-    public static func isPrivateOrLoopbackIPv4(_ ip: String) -> Bool {
+    /// Tailscale PeerAPI boundary: TCP 48025 MUST ONLY accept connections over the encrypted
+    /// private personal EasyTier mesh (`10.99.0.0/16`) or local loopback (`127.0.0.0/8`).
+    /// Plaintext LAN subnets (`192.168.x.x`, `172.16-31.x.x`), cross-user co-op/collab
+    /// tunnels (`10.100.x.x`), CGNAT, and public IPs are unconditionally rejected.
+    public static func isAllowedMeshOrLoopbackIPv4(_ ip: String) -> Bool {
         let parts = ip.split(separator: ".").compactMap { UInt8($0) }
         guard parts.count == 4 else { return false }
         let a = parts[0], b = parts[1]
-        if a == 127 || a == 10 { return true }
-        if a == 192 && b == 168 { return true }
-        if a == 172 && (16...31).contains(b) { return true }
-        if a == 100 && (64...127).contains(b) { return true } // CGNAT / overlay VPN
+        return a == 127 || (a == 10 && b == 99)
+    }
+
+    /// Blocks remote file-agent read/write/delete operations against sensitive NodeDeck
+    /// credentials/keys and SSH private keys / `authorized_keys`.
+    public static func isProtectedSecurityPath(_ rawPath: String) -> Bool {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+        let norm = standardized.replacingOccurrences(of: "\\", with: "/").lowercased()
+        let trimmed = norm.hasSuffix("/") ? String(norm.dropLast()) : norm
+        let fileName = trimmed.split(separator: "/").last.map(String.init) ?? ""
+
+        if trimmed.hasSuffix("/.ssh") || trimmed.contains("/.ssh/") {
+            if trimmed.hasSuffix("/.ssh")
+                || fileName == "authorized_keys"
+                || fileName == "config"
+                || (fileName.hasPrefix("id_") && !fileName.hasSuffix(".pub"))
+                || fileName.hasSuffix(".pem")
+                || fileName.hasSuffix(".key") {
+                return true
+            }
+        }
+
+        let inNodeDeckStore = trimmed.contains("/.config/nodedeck")
+            || trimmed.contains("/appdata/roaming/nodedeck")
+            || trimmed.contains("/library/application support/nodedeck")
+        if inNodeDeckStore {
+            if trimmed.hasSuffix("/nodedeck") {
+                return true
+            }
+            let protectedFiles: Set<String> = [
+                "host_access.json",
+                "sunshine_api_auth.json",
+                "account.json",
+                "remembered_host_tokens.json",
+                "ui-token.txt",
+                "credentials.json",
+                "host.key",
+                "client.key",
+                "client.p12",
+                "host_state.json",
+                "easytier.toml",
+                "easytier-runtime.toml",
+                "room_easytier.toml",
+                "easytier-room.toml",
+                "guest_session.json",
+                "guest_room.json",
+            ]
+            if protectedFiles.contains(fileName) || fileName.hasSuffix(".key") || fileName.hasSuffix(".p12") {
+                return true
+            }
+        }
         return false
     }
 
@@ -431,8 +483,8 @@ public final class PeerFileTransferServer: @unchecked Sendable {
     private func handleClient(fd: Int32, peerIP: String) {
         defer { Darwin.close(fd) }
 
-        guard PeerFileAgentProtocol.isPrivateOrLoopbackIPv4(peerIP) else {
-            Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "error": "Private/Mesh IP required"])
+        guard PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4(peerIP) else {
+            Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "error": "Encrypted private mesh (10.99.x.x) or loopback required"])
             return
         }
 
@@ -681,6 +733,10 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
                 return
             }
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(targetPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                return
+            }
             do {
                 let expanded = (targetPath as NSString).expandingTildeInPath
                 try FileManager.default.createDirectory(atPath: expanded, withIntermediateDirectories: true)
@@ -696,6 +752,10 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
                 return
             }
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(targetPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                return
+            }
             do {
                 try FileTransferService.deleteLocalItem(at: (targetPath as NSString).expandingTildeInPath)
                 Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: ["ok": true])
@@ -708,6 +768,10 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let targetPath = obj["path"] as? String else {
                 Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(targetPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
                 return
             }
             let expanded = (targetPath as NSString).expandingTildeInPath
@@ -733,6 +797,12 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 return
             }
             let dirExpanded = (dirRaw as NSString).expandingTildeInPath
+            let targetUploadPath = FileTransferService.joinPath(dirExpanded, nameRaw)
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(dirExpanded),
+                  !PeerFileAgentProtocol.isProtectedSecurityPath(targetUploadPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                return
+            }
             try? FileManager.default.createDirectory(atPath: dirExpanded, withIntermediateDirectories: true)
 
             let existing = (try? FileManager.default.contentsOfDirectory(atPath: dirExpanded)) ?? []
@@ -821,6 +891,10 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         case ("GET", "/peer/v1/download"):
             guard let reqPath = query["path"], !reqPath.isEmpty else {
                 Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Missing path"])
+                return
+            }
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(reqPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
                 return
             }
             let expanded = (reqPath as NSString).expandingTildeInPath

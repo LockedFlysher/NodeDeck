@@ -11,16 +11,19 @@ use nodedeck_core::{
     approve_collab_pin_if_pending, build_easytier_runtime_toml_with_mode,
     build_room_easytier_runtime_toml, derive_collab_pin, discover_lan_ips,
     ensure_sunshine_api_creds, fetch_live_peer_transports, load_routing_mode, parse_host_conf,
-    remove_client_cert_from_state, resolve_state_file_path, revoke_collab_clients_live,
-    sync_client_certs_to_state, AccountSession, ControlPlaneClient, ControlPlaneClientCert,
-    ControlPlaneSshKey, CoopRoom, GuestRoomSession, MeshRoutingMode, DEFAULT_CONTROL_PLANE_URL,
-    ROOM_EASYTIER_RPC_PORTAL,
+    revoke_collab_clients_live, AccountSession, ControlPlaneClient, CoopRoom, GuestRoomSession,
+    MeshRoutingMode, DEFAULT_CONTROL_PLANE_URL, ROOM_EASYTIER_RPC_PORTAL,
+};
+#[cfg(not(target_os = "macos"))]
+use nodedeck_core::{
+    remove_client_cert_from_state, resolve_state_file_path, sync_client_certs_to_state,
+    ControlPlaneClientCert,
 };
 #[cfg(not(target_os = "macos"))]
 use serde_json::json;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -153,15 +156,9 @@ fn load_guest_room(state_dir: &Path) -> Option<GuestRoomSession> {
 }
 
 fn save_guest_room(state_dir: &Path, guest: &GuestRoomSession) {
-    let _ = fs::create_dir_all(state_dir);
     let path = guest_room_file(state_dir);
     if let Ok(data) = serde_json::to_string_pretty(guest) {
-        let _ = fs::write(&path, data);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = nodedeck_core::platform::secure_write_file(&path, data.as_bytes());
         preserve_dir_owner(&path);
     }
 }
@@ -553,6 +550,10 @@ impl CollabCertGuard {
         if port == 0 {
             return false;
         }
+        let ui_token = fs::read_to_string(state_dir.join("ui-token.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
             return false;
@@ -561,7 +562,7 @@ impl CollabCertGuard {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let body = "{\"restart\":true}";
         let req = format!(
-            "POST /api/local_host/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/local_host/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {ui_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         if stream.write_all(req.as_bytes()).is_err() {
@@ -761,75 +762,6 @@ fn detect_local_sunshine(state_dir: &Path) -> (bool, u16, u16) {
     )
     .is_ok();
     (running, http_port, https_port)
-}
-
-fn ensure_local_ssh_pubkey() -> Option<String> {
-    let home = dirs::home_dir()?;
-    let ssh_dir = home.join(".ssh");
-    let pub_path = ssh_dir.join("id_ed25519.pub");
-    let key_path = ssh_dir.join("id_ed25519");
-    if !pub_path.exists() {
-        let _ = fs::create_dir_all(&ssh_dir);
-        let _ = StdCommand::new("ssh-keygen")
-            .args(["-t", "ed25519", "-N", "", "-f"])
-            .arg(&key_path)
-            .status();
-    }
-    fs::read_to_string(&pub_path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("ssh-"))
-}
-
-fn sync_ssh_authorized_keys(keys: &[ControlPlaneSshKey]) {
-    let Some(home) = dirs::home_dir() else {
-        return;
-    };
-    let ssh_dir = home.join(".ssh");
-    let auth_path = ssh_dir.join("authorized_keys");
-    let _ = fs::create_dir_all(&ssh_dir);
-    let existing = fs::read_to_string(&auth_path).unwrap_or_default();
-    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
-    let mut blobs: HashSet<String> = lines
-        .iter()
-        .filter_map(|ln| {
-            let mut it = ln.split_whitespace();
-            Some(format!("{} {}", it.next()?, it.next()?))
-        })
-        .collect();
-
-    let mut added = 0usize;
-    for k in keys {
-        let pub_key = k.public_key.trim();
-        if pub_key.is_empty() || pub_key.contains('\n') || pub_key.contains('\r') {
-            continue;
-        }
-        let mut it = pub_key.split_whitespace();
-        let (Some(algo), Some(b64)) = (it.next(), it.next()) else {
-            continue;
-        };
-        if !(algo.starts_with("ssh-ed25519") || algo.starts_with("ssh-rsa") || algo.starts_with("ecdsa-sha2-")) {
-            continue;
-        }
-        let blob = format!("{algo} {b64}");
-        if blobs.insert(blob.clone()) {
-            let safe_name = k.device_name.replace(' ', "_");
-            lines.push(format!("{blob} nodedeck-{safe_name}"));
-            added += 1;
-        }
-    }
-    if added > 0 {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        if fs::write(&auth_path, out).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
-                let _ = fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600));
-            }
-        }
-    }
 }
 
 fn restart_user_mesh_service_if_linux() {

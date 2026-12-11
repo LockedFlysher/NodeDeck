@@ -93,9 +93,7 @@ impl HostAccessStore {
     }
 
     fn generate_client_token() -> String {
-        let mut rng = rand::thread_rng();
-        let bytes: [u8; 32] = rng.gen();
-        hex::encode(bytes)
+        nodedeck_core::platform::generate_secure_hex_token(32)
     }
 
     fn now_secs() -> f64 {
@@ -106,16 +104,8 @@ impl HostAccessStore {
     }
 
     fn persist(path: &Path, payload: &DiskPayload) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(payload) {
-            let _ = fs::write(path, json);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            }
+            let _ = nodedeck_core::platform::secure_write_file(path, json.as_bytes());
         }
     }
 
@@ -485,16 +475,8 @@ impl RememberedHostAuthStore {
     }
 
     fn persist(&self, map: &HashMap<String, String>) {
-        if let Some(parent) = self.file_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(map) {
-            let _ = fs::write(&self.file_path, json);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&self.file_path, fs::Permissions::from_mode(0o600));
-            }
+            let _ = nodedeck_core::platform::secure_write_file(&self.file_path, json.as_bytes());
         }
     }
 }

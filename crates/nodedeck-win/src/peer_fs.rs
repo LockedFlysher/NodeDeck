@@ -78,30 +78,99 @@ pub fn derive_auth_token(network_name: &str, network_secret: &str) -> String {
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.is_empty() || ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for i in 0..ab.len() {
-        diff |= ab[i] ^ bb[i];
-    }
-    diff == 0
+    !a.is_empty() && nodedeck_core::platform::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
-pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+/// Tailscale PeerAPI boundary: TCP 48025 MUST ONLY accept connections over the encrypted
+/// private personal EasyTier mesh (`10.99.0.0/16`) or local loopback (`127.0.0.0/8`, `::1`).
+/// Plaintext Wi-Fi/LAN subnets (`192.168.x.x`, `172.16-31.x.x`), cross-user co-op/collab
+/// tunnels (`10.100.x.x`), CGNAT, and public IPs are unconditionally rejected.
+pub fn is_allowed_mesh_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            a == 127
-                || a == 10
-                || (a == 192 && b == 168)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 100 && (64..=127).contains(&b))
+            a == 127 || (a == 10 && b == 99)
         }
-        IpAddr::V6(v6) => v6.is_loopback(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, _, _] = v4.octets();
+                return a == 127 || (a == 10 && b == 99);
+            }
+            false
+        }
     }
+}
+
+/// Blocks remote file-agent read/write/delete operations against sensitive NodeDeck
+/// credentials/keys and SSH private keys / `authorized_keys`.
+pub fn is_protected_security_path(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    });
+    let norm = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = norm.trim_end_matches('/');
+    let file_name = trimmed.rsplit('/').next().unwrap_or("");
+
+    // Block SSH directory mutations & private keys / authorized_keys
+    if trimmed.ends_with("/.ssh") || trimmed.contains("/.ssh/") {
+        if trimmed.ends_with("/.ssh")
+            || file_name == "authorized_keys"
+            || file_name == "config"
+            || (file_name.starts_with("id_") && !file_name.ends_with(".pub"))
+            || file_name.ends_with(".pem")
+            || file_name.ends_with(".key")
+        {
+            return true;
+        }
+    }
+
+    // Block NodeDeck credential/token/key store paths on macOS, Linux, and Windows
+    let in_nodedeck_store = trimmed.contains("/.config/nodedeck")
+        || trimmed.contains("/appdata/roaming/nodedeck")
+        || trimmed.contains("/library/application support/nodedeck");
+    if in_nodedeck_store {
+        if trimmed.ends_with("/nodedeck") {
+            return true;
+        }
+        const PROTECTED_FILES: &[&str] = &[
+            "host_access.json",
+            "sunshine_api_auth.json",
+            "account.json",
+            "remembered_host_tokens.json",
+            "ui-token.txt",
+            "credentials.json",
+            "host.key",
+            "client.key",
+            "client.p12",
+            "host_state.json",
+            "easytier.toml",
+            "easytier-runtime.toml",
+            "room_easytier.toml",
+            "easytier-room.toml",
+            "guest_session.json",
+            "guest_room.json",
+        ];
+        if PROTECTED_FILES.contains(&file_name) || file_name.ends_with(".key") || file_name.ends_with(".p12") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Canonical cross-platform conflict rename helper (identical to Swift `PeerFileAgentProtocol.makeNonCollidingName`).
@@ -377,12 +446,12 @@ async fn handle_peer_conn(
     auth_token: Arc<Mutex<String>>,
     hooks: PeerServerHooks,
 ) -> Result<()> {
-    if !is_private_or_loopback_ip(peer_addr.ip()) {
+    if !is_allowed_mesh_or_loopback_ip(peer_addr.ip()) {
         write_peer_json(
             &mut stream,
             403,
             "Forbidden",
-            json!({"ok": false, "error": "Private/Mesh IP required"}),
+            json!({"ok": false, "error": "Encrypted private mesh (10.99.x.x) or loopback required"}),
         )
         .await?;
         return Ok(());
@@ -724,6 +793,17 @@ async fn handle_peer_conn(
             let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(256 * 1024)).await?;
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let check_p = expand_local_path(&req_path);
+            if is_protected_security_path(&check_p) {
+                write_peer_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
             match tokio::task::spawn_blocking(move || {
                 let p = expand_local_path(&req_path);
                 std::fs::create_dir_all(&p)?;
@@ -744,6 +824,17 @@ async fn handle_peer_conn(
             let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(256 * 1024)).await?;
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let check_p = expand_local_path(&req_path);
+            if is_protected_security_path(&check_p) {
+                write_peer_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
             match tokio::task::spawn_blocking(move || ssh_ops::local_delete(&req_path)).await? {
                 Ok(_) => {
                     write_peer_json(&mut stream, 200, "OK", json!({"ok": true})).await?;
@@ -759,6 +850,16 @@ async fn handle_peer_conn(
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             let req_path = v["path"].as_str().unwrap_or("").to_string();
             let p = expand_local_path(&req_path);
+            if is_protected_security_path(&p) {
+                write_peer_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
             if let Ok(meta) = std::fs::metadata(&p) {
                 let is_dir = meta.is_dir();
                 let size = if is_dir { 0 } else { meta.len() };
@@ -791,6 +892,16 @@ async fn handle_peer_conn(
                 return Ok(());
             }
             let dir_path = expand_local_path(&dir_raw);
+            if is_protected_security_path(&dir_path) || is_protected_security_path(&dir_path.join(&name_raw)) {
+                write_peer_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
             let _ = std::fs::create_dir_all(&dir_path);
 
             let mut existing = HashSet::new();
@@ -893,6 +1004,16 @@ async fn handle_peer_conn(
         ("GET", "/peer/v1/download") => {
             let req_path = query.get("path").cloned().unwrap_or_default();
             let p = expand_local_path(&req_path);
+            if is_protected_security_path(&p) {
+                write_peer_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
             let meta = match std::fs::metadata(&p) {
                 Ok(m) if !m.is_dir() => m,
                 _ => {
@@ -2176,14 +2297,34 @@ mod tests {
     }
 
     #[test]
-    fn private_ip_filter_allows_mesh_and_rejects_public_wan() {
-        assert!(is_private_or_loopback_ip("127.0.0.1".parse().unwrap()));
-        assert!(is_private_or_loopback_ip("10.99.0.8".parse().unwrap()));
-        assert!(is_private_or_loopback_ip("192.168.1.3".parse().unwrap()));
-        assert!(is_private_or_loopback_ip("172.16.0.5".parse().unwrap()));
-        assert!(is_private_or_loopback_ip("100.64.1.2".parse().unwrap()));
-        assert!(!is_private_or_loopback_ip("8.8.8.8".parse().unwrap()));
-        assert!(!is_private_or_loopback_ip("124.220.202.57".parse().unwrap()));
+    fn mesh_only_ip_filter_allows_10_99_and_loopback_and_rejects_lan_and_coop() {
+        assert!(is_allowed_mesh_or_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_allowed_mesh_or_loopback_ip("::1".parse().unwrap()));
+        assert!(is_allowed_mesh_or_loopback_ip("10.99.0.8".parse().unwrap()));
+        assert!(is_allowed_mesh_or_loopback_ip("10.99.42.1".parse().unwrap()));
+        // Plaintext LAN, cross-user 10.100 co-op rooms, CGNAT, and WAN MUST all be rejected!
+        assert!(!is_allowed_mesh_or_loopback_ip("10.100.1.2".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("10.211.55.3".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("192.168.1.3".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("172.16.0.5".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("100.64.1.2".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_allowed_mesh_or_loopback_ip("198.51.100.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn protected_security_path_blocks_credentials_and_ssh_keys() {
+        assert!(is_protected_security_path(Path::new("/home/alice/.config/nodedeck/host_access.json")));
+        assert!(is_protected_security_path(Path::new("/home/alice/.config/nodedeck/sunshine_api_auth.json")));
+        assert!(is_protected_security_path(Path::new("/home/alice/.config/nodedeck/ui-token.txt")));
+        assert!(is_protected_security_path(Path::new(r"C:\Users\alice\AppData\Roaming\nodedeck\account.json")));
+        assert!(is_protected_security_path(Path::new("/Users/alice/Library/Application Support/NodeDeck/client.p12")));
+        assert!(is_protected_security_path(Path::new("/home/alice/.ssh/authorized_keys")));
+        assert!(is_protected_security_path(Path::new("/home/alice/.ssh/id_ed25519")));
+        assert!(is_protected_security_path(Path::new("/home/alice/Documents/../.ssh/id_rsa")));
+        // Normal user files & public keys remain allowed
+        assert!(!is_protected_security_path(Path::new("/home/alice/Documents/report.pdf")));
+        assert!(!is_protected_security_path(Path::new("/home/alice/.ssh/id_ed25519.pub")));
     }
 
     #[test]

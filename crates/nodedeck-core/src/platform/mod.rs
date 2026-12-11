@@ -87,3 +87,119 @@ pub fn default_platform_paths() -> PlatformPaths {
 pub fn resolve_first_executable(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
+
+/// Cryptographically secure random hex token generator backed by OS CSPRNG (`getrandom`).
+pub fn generate_secure_hex_token(num_bytes: usize) -> String {
+    let n = num_bytes.max(16);
+    let mut buf = vec![0u8; n];
+    if getrandom::getrandom(&mut buf).is_err() {
+        // Impossible on supported OSes; deterministic-free fallback mixing time + pid + stack addr.
+        use sha2::{Digest, Sha256};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = Sha256::new();
+        h.update(nanos.to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        h.update((buf.as_ptr() as usize).to_le_bytes());
+        let digest = h.finalize();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = digest[i % digest.len()];
+        }
+    }
+    let mut out = String::with_capacity(buf.len() * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Constant-time byte comparison to prevent timing attacks on bearer/UI/host tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Writes a sensitive file (tokens, credentials, private keys) with strict owner-only permissions:
+/// - Unix: mode `0600` (owner read/write only)
+/// - Windows: removes inherited ACLs and grants Full Control strictly to current user, SYSTEM, and Administrators.
+pub fn secure_write_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    std::fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(user) = std::env::var("USERNAME") {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() {
+                let mut cmd = std::process::Command::new("icacls.exe");
+                cmd.arg(path)
+                    .arg("/inheritance:r")
+                    .arg("/grant:r")
+                    .arg(format!("{trimmed}:(F)"))
+                    .arg("*S-1-5-18:(F)")
+                    .arg("*S-1-5-32-544:(F)")
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.output();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod security_primitive_tests {
+    use super::*;
+
+    #[test]
+    fn csprng_tokens_are_unique_and_correct_length() {
+        let a = generate_secure_hex_token(32);
+        let b = generate_secure_hex_token(32);
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq(b"secret123", b"secret123"));
+        assert!(!constant_time_eq(b"secret123", b"secret124"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn secure_write_file_sets_0600_on_unix() {
+        let dir = std::env::temp_dir().join(format!("nd-secwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("secret.json");
+        secure_write_file(&file, b"{\"secret\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"secret\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

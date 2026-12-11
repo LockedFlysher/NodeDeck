@@ -12,8 +12,8 @@
 
 use base64::Engine;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +21,35 @@ use std::time::{Duration, Instant};
 const MAGIC: &[u8; 4] = b"NDVC";
 const VERSION: u8 = 1;
 const MAX_RX_QUEUE: usize = 128;
+
+/// Returns `true` strictly for IPs inside the isolated encrypted EasyTier Co-op Room mesh (`10.100.0.0/16`).
+pub fn is_room_mesh_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 10 && b == 100
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| {
+                let [a, b, _, _] = v4.octets();
+                a == 10 && b == 100
+            })
+            .unwrap_or(false),
+    }
+}
+
+/// Verifies an incoming UDP voice packet originates strictly from the `10.100.0.0/16` room subnet
+/// AND matches the active room member IP allowlist (when populated).
+pub fn is_allowed_room_voice_source(ip: IpAddr, allowed_peers: &HashSet<IpAddr>) -> bool {
+    if !is_room_mesh_ip(ip) {
+        return false;
+    }
+    if allowed_peers.is_empty() {
+        return true;
+    }
+    allowed_peers.contains(&ip)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceRxFrame {
@@ -50,6 +79,7 @@ struct Inner {
     socket: Mutex<Option<Arc<UdpSocket>>>,
     rx_queue: Mutex<VecDeque<VoiceRxFrame>>,
     peers: Mutex<HashMap<String, PeerVoiceMeta>>,
+    allowed_peers: Mutex<HashSet<IpAddr>>,
 }
 
 #[derive(Clone)]
@@ -66,6 +96,7 @@ impl Default for RoomVoiceEngine {
                 socket: Mutex::new(None),
                 rx_queue: Mutex::new(VecDeque::with_capacity(MAX_RX_QUEUE)),
                 peers: Mutex::new(HashMap::new()),
+                allowed_peers: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -90,6 +121,13 @@ impl RoomVoiceEngine {
             while inner.running.load(Ordering::SeqCst) {
                 match sock_arc.recv_from(&mut buf) {
                     Ok((n, src)) => {
+                        let source_ok = {
+                            let allowed = inner.allowed_peers.lock().unwrap();
+                            is_allowed_room_voice_source(src.ip(), &allowed)
+                        };
+                        if !source_ok {
+                            continue;
+                        }
                         if let Some(frame) = parse_packet(&buf[..n], src) {
                             let now = Instant::now();
                             {
@@ -129,6 +167,7 @@ impl RoomVoiceEngine {
         *self.inner.socket.lock().unwrap() = None;
         self.inner.rx_queue.lock().unwrap().clear();
         self.inner.peers.lock().unwrap().clear();
+        self.inner.allowed_peers.lock().unwrap().clear();
     }
 
     pub fn send_frames_and_poll(
@@ -139,6 +178,17 @@ impl RoomVoiceEngine {
         level: u8,
         frames_b64: &[String],
     ) -> (Vec<VoiceRxFrame>, VoiceStatusSnapshot) {
+        {
+            let mut allowed = self.inner.allowed_peers.lock().unwrap();
+            allowed.clear();
+            for ip_s in peer_ips {
+                if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
+                    if is_room_mesh_ip(ip) {
+                        allowed.insert(ip);
+                    }
+                }
+            }
+        }
         if !self.inner.running.load(Ordering::SeqCst) {
             let _ = self.start();
         }
@@ -164,7 +214,11 @@ impl RoomVoiceEngine {
                     if clean.is_empty() {
                         continue;
                     }
-                    if let Ok(addr) = format!("{clean}:{}", nodedeck_core::ROOM_VOICE_UDP_PORT).parse::<SocketAddr>() {
+                    if let Ok(parsed_ip) = clean.parse::<IpAddr>() {
+                        if !is_room_mesh_ip(parsed_ip) {
+                            continue;
+                        }
+                        let addr = SocketAddr::new(parsed_ip, nodedeck_core::ROOM_VOICE_UDP_PORT);
                         let _ = sock.send_to(&pkt, addr);
                     }
                 }
@@ -259,5 +313,22 @@ mod tests {
         assert!(parsed.speaking);
         let dec = base64::engine::general_purpose::STANDARD.decode(&parsed.b64).unwrap();
         assert_eq!(dec.len(), 320);
+    }
+
+    #[test]
+    fn room_voice_rejects_lan_wan_and_non_member_sources() {
+        let mut allowed = HashSet::new();
+        allowed.insert("10.100.3.2".parse::<IpAddr>().unwrap());
+        allowed.insert("10.100.3.3".parse::<IpAddr>().unwrap());
+
+        assert!(is_allowed_room_voice_source("10.100.3.2".parse().unwrap(), &allowed));
+        // Non-member in 10.100.x.x MUST be rejected when active peer allowlist is populated
+        assert!(!is_allowed_room_voice_source("10.100.9.9".parse().unwrap(), &allowed));
+        // LAN / personal mesh / WAN MUST always be rejected
+        assert!(!is_allowed_room_voice_source("192.168.1.99".parse().unwrap(), &allowed));
+        assert!(!is_allowed_room_voice_source("10.99.0.5".parse().unwrap(), &allowed));
+        assert!(!is_allowed_room_voice_source("127.0.0.1".parse().unwrap(), &allowed));
+        assert!(!is_allowed_room_voice_source("8.8.8.8".parse().unwrap(), &allowed));
+        assert!(!is_allowed_room_voice_source("192.168.1.99".parse().unwrap(), &HashSet::new()));
     }
 }

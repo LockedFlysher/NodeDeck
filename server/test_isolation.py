@@ -396,7 +396,20 @@ def main():
         st, st_after = req(base, "GET", "/api/v1/state", None, tok_a1)
         assert not any(d["device_id"] == "a-dev-del-me" for d in st_after["devices"])
 
-        print("ALL MULTI-USER ISOLATION, GUEST CO-OP, EPHEMERAL COLLAB, PROFILE & CLOUD DELETE TESTS PASSED (25/25).")
+        # 26. Security Hardening: SQLite MUST store ONLY SHA-256 hashed bearer & guest tokens (zero plaintext at rest)!
+        import sqlite3
+        db_conn = sqlite3.connect(str(ctrl.DB_PATH))
+        try:
+            sess_tokens = [r[0] for r in db_conn.execute("SELECT token FROM sessions").fetchall()]
+            guest_tokens = [r[0] for r in db_conn.execute("SELECT guest_token FROM room_guests").fetchall()]
+            assert sess_tokens and all(t.startswith("sha256:") for t in sess_tokens), sess_tokens
+            assert guest_tokens and all(t.startswith("sha256:") for t in guest_tokens), guest_tokens
+            assert tok_a1 not in sess_tokens, "Raw bearer token leaked into SQLite!"
+            assert gp_tok not in guest_tokens, "Raw guest token leaked into SQLite!"
+        finally:
+            db_conn.close()
+
+        print("ALL MULTI-USER ISOLATION, GUEST CO-OP, EPHEMERAL COLLAB, PROFILE, DELETE & HASHED-TOKEN TESTS PASSED (26/26).")
     finally:
         srv.shutdown()
         TMP_DIR.cleanup()

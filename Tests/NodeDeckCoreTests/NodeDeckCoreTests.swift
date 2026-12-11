@@ -869,10 +869,19 @@ final class NodeDeckCoreTests: XCTestCase {
         XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: ".env", isDirectory: false, existingNames: existing), ".env (1)")
         XCTAssertEqual(PeerFileAgentProtocol.makeNonCollidingName(originalName: "fresh.txt", isDirectory: false, existingNames: existing), "fresh.txt")
 
-        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("127.0.0.1"))
-        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("10.99.0.8"))
-        XCTAssertTrue(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("192.168.1.3"))
-        XCTAssertFalse(PeerFileAgentProtocol.isPrivateOrLoopbackIPv4("8.8.8.8"))
+        XCTAssertTrue(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("127.0.0.1"))
+        XCTAssertTrue(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("10.99.0.8"))
+        XCTAssertFalse(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("10.100.1.2"))
+        XCTAssertFalse(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("192.168.1.3"))
+        XCTAssertFalse(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("172.16.0.5"))
+        XCTAssertFalse(PeerFileAgentProtocol.isAllowedMeshOrLoopbackIPv4("8.8.8.8"))
+
+        XCTAssertTrue(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/.config/nodedeck/host_access.json"))
+        XCTAssertTrue(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/Library/Application Support/NodeDeck/sunshine_api_auth.json"))
+        XCTAssertTrue(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/.ssh/authorized_keys"))
+        XCTAssertTrue(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/.ssh/id_ed25519"))
+        XCTAssertFalse(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/Documents/demo.txt"))
+        XCTAssertFalse(PeerFileAgentProtocol.isProtectedSecurityPath("/Users/alice/.ssh/id_ed25519.pub"))
 
         // 2. Real loopback PeerFileTransferServer round-trip (auth reject, password gate, upload+progress, skip, rename, download, delete)
         let testPort = 48125

@@ -15,6 +15,9 @@ const INDEX_HTML: &str = include_str!("ui/index.html");
 pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
+    let ui_token = Arc::new(nodedeck_core::platform::generate_secure_hex_token(32));
+    let token_path = state.state_dir.join("ui-token.txt");
+    let _ = nodedeck_core::platform::secure_write_file(&token_path, ui_token.as_bytes());
 
     tokio::spawn(async move {
         loop {
@@ -22,8 +25,9 @@ pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
                 continue;
             };
             let st = Arc::clone(&state);
+            let tok = Arc::clone(&ui_token);
             tokio::spawn(async move {
-                let _ = handle_conn(stream, st).await;
+                let _ = handle_conn(stream, st, port, tok).await;
             });
         }
     });
@@ -31,7 +35,60 @@ pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
     Ok(port)
 }
 
-async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
+fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    h == format!("127.0.0.1:{port}")
+        || h == format!("localhost:{port}")
+        || h == format!("[::1]:{port}")
+        || h == "127.0.0.1"
+        || h == "localhost"
+        || h == "[::1]"
+}
+
+fn is_allowed_loopback_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{port}")
+        || o == format!("http://localhost:{port}")
+        || o == format!("http://[::1]:{port}")
+}
+
+fn is_allowed_loopback_referer(referer: &str, port: u16) -> bool {
+    let r = referer.trim().to_ascii_lowercase();
+    r == format!("http://127.0.0.1:{port}")
+        || r.starts_with(&format!("http://127.0.0.1:{port}/"))
+        || r == format!("http://localhost:{port}")
+        || r.starts_with(&format!("http://localhost:{port}/"))
+        || r == format!("http://[::1]:{port}")
+        || r.starts_with(&format!("http://[::1]:{port}/"))
+}
+
+fn render_authenticated_index_html(ui_token: &str) -> String {
+    let bootstrap = format!(
+        "<script>(function(){{const t={:?};window.__NODEDECK_UI_TOKEN__=t;const origFetch=window.fetch.bind(window);window.fetch=function(input,init){{try{{const u=typeof input==='string'?input:(input&&input.url?input.url:'');if(u.startsWith('/api/')||u.startsWith(window.location.origin+'/api/')){{init=Object.assign({{}},init||{{}});const h=new Headers(init.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));h.set('X-NodeDeck-UI-Token',t);init.headers=h;}}}}catch(_){{}}return origFetch(input,init);}};}})();</script>",
+        ui_token
+    );
+    if let Some(idx) = INDEX_HTML.find("<head>") {
+        let insert_at = idx + "<head>".len();
+        let mut out = String::with_capacity(INDEX_HTML.len() + bootstrap.len() + 2);
+        out.push_str(&INDEX_HTML[..insert_at]);
+        out.push('\n');
+        out.push_str(&bootstrap);
+        out.push_str(&INDEX_HTML[insert_at..]);
+        out
+    } else {
+        format!("{bootstrap}{INDEX_HTML}")
+    }
+}
+
+async fn handle_conn(
+    mut stream: TcpStream,
+    state: Arc<AppState>,
+    bound_port: u16,
+    ui_token: Arc<String>,
+) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -59,14 +116,54 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     let mut content_len: usize = 0;
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
+    let mut referer_hdr: Option<String> = None;
+    let mut token_hdr: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("host") {
+                host_hdr = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("referer") {
+                referer_hdr = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-nodedeck-ui-token") {
+                token_hdr = Some(val.to_string());
             }
         }
     }
     content_len = content_len.min(32 * 1024 * 1024);
+
+    // Tailscale LocalAPI pattern: strict Host + Origin/Referer validation blocks DNS rebinding & cross-site CSRF.
+    if !is_allowed_loopback_host(host_hdr.as_deref().unwrap_or(""), bound_port) {
+        let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Forbidden: invalid Host header" }))?;
+        write_response(&mut stream, 403, "application/json; charset=utf-8", &bytes).await?;
+        return Ok(());
+    }
+    if let Some(ref origin) = origin_hdr {
+        if !is_allowed_loopback_origin(origin, bound_port) {
+            let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Forbidden: cross-origin request rejected" }))?;
+            write_response(&mut stream, 403, "application/json; charset=utf-8", &bytes).await?;
+            return Ok(());
+        }
+    }
+    if let Some(ref referer) = referer_hdr {
+        if !is_allowed_loopback_referer(referer, bound_port) {
+            let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Forbidden: external Referer rejected" }))?;
+            write_response(&mut stream, 403, "application/json; charset=utf-8", &bytes).await?;
+            return Ok(());
+        }
+    }
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Forbidden: CORS preflight not allowed" }))?;
+        write_response(&mut stream, 403, "application/json; charset=utf-8", &bytes).await?;
+        return Ok(());
+    }
 
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_len {
@@ -79,7 +176,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
     body.truncate(content_len);
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        write_response(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await?;
+        let html = render_authenticated_index_html(&ui_token);
+        write_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes()).await?;
+        return Ok(());
+    }
+
+    // Syncthing CSRF/API-Key pattern: every /api/* endpoint requires the per-launch CSPRNG token.
+    let provided = token_hdr.as_deref().unwrap_or("");
+    if !nodedeck_core::platform::constant_time_eq(provided.as_bytes(), ui_token.as_bytes()) {
+        let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Unauthorized: missing or invalid X-NodeDeck-UI-Token" }))?;
+        write_response(&mut stream, 401, "application/json; charset=utf-8", &bytes).await?;
         return Ok(());
     }
 
@@ -204,21 +310,25 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/local-host/access-password") => {
             let action = body["action"].as_str().unwrap_or("set");
+            let revoke_sunshine_all = || async {
+                let api_port = state.inspect_local_host().port.saturating_add(1);
+                if nodedeck_core::unpair_all_clients_live(&state.state_dir, api_port).await.is_some() {
+                    return;
+                }
+                let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
+                if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
+                    crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
+                }
+            };
             match action {
                 "regenerate" => {
                     let pwd = state.host_access.regenerate_password(true);
-                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
-                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
-                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
-                    }
+                    revoke_sunshine_all().await;
                     Ok(json!({ "ok": true, "password": pwd, "authorized_count": 0 }))
                 }
                 "revoke_all" => {
                     state.host_access.revoke_all_clients();
-                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
-                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
-                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
-                    }
+                    revoke_sunshine_all().await;
                     Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
                 }
                 _ => {
@@ -226,10 +336,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     if !state.host_access.set_password(new_pwd, true) {
                         anyhow::bail!("密码长度需为 4~64 位");
                     }
-                    let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
-                    if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
-                        crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
-                    }
+                    revoke_sunshine_all().await;
                     Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
                 }
             }
@@ -1431,9 +1538,16 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 }
 
 async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
-    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Error",
+    };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -1444,4 +1558,80 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod local_api_security_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_http_request(port: u16, raw: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[tokio::test]
+    async fn local_ui_api_blocks_dns_rebinding_csrf_and_unauthenticated_requests() {
+        let state = AppState::new().expect("AppState::new");
+        let port = start_http_api(Arc::clone(&state)).await.expect("start_http_api");
+        let token = std::fs::read_to_string(state.state_dir.join("ui-token.txt"))
+            .expect("ui-token.txt written")
+            .trim()
+            .to_string();
+        assert_eq!(token.len(), 64);
+
+        // 1. DNS rebinding Host header MUST return 403 Forbidden
+        let r_dns = raw_http_request(
+            port,
+            &format!("GET /api/state HTTP/1.1\r\nHost: evil.attacker.test:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_dns.starts_with("HTTP/1.1 403 Forbidden"), "DNS rebinding must be rejected: {r_dns}");
+
+        // 2. Cross-origin CSRF Origin header MUST return 403 Forbidden
+        let r_csrf = raw_http_request(
+            port,
+            &format!("POST /api/local_host/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        )
+        .await;
+        assert!(r_csrf.starts_with("HTTP/1.1 403 Forbidden"), "Cross-origin must be rejected: {r_csrf}");
+
+        // 3. Missing X-NodeDeck-UI-Token MUST return 401 Unauthorized
+        let r_no_tok = raw_http_request(
+            port,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_no_tok.starts_with("HTTP/1.1 401 Unauthorized"), "Unauthenticated /api/state must be 401: {r_no_tok}");
+
+        // 4. Wrong X-NodeDeck-UI-Token MUST return 401 Unauthorized
+        let r_bad_tok = raw_http_request(
+            port,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: deadbeef\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_bad_tok.starts_with("HTTP/1.1 401 Unauthorized"), "Invalid token must be 401: {r_bad_tok}");
+
+        // 5. GET / injects window.__NODEDECK_UI_TOKEN__ and sets X-Frame-Options: DENY
+        let r_index = raw_http_request(
+            port,
+            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index.starts_with("HTTP/1.1 200 OK"), "GET / must succeed");
+        assert!(r_index.contains("X-Frame-Options: DENY"));
+        assert!(r_index.contains("__NODEDECK_UI_TOKEN__"));
+        assert!(r_index.contains(&token));
+
+        // 6. Valid /api/state with Host + same-origin Origin + valid X-NodeDeck-UI-Token succeeds 200 OK
+        let r_ok = raw_http_request(
+            port,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "Authenticated /api/state must succeed: {r_ok}");
+    }
 }

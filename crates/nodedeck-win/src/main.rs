@@ -81,9 +81,8 @@ fn try_handoff_existing_instance(cli_silent: bool, deeplink: Option<&str>) -> bo
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
 
-    let port_file = nodedeck_core::platform::default_platform_paths()
-        .state_dir
-        .join("ui-port.txt");
+    let state_dir = nodedeck_core::platform::default_platform_paths().state_dir;
+    let port_file = state_dir.join("ui-port.txt");
     let Ok(raw) = std::fs::read_to_string(&port_file) else {
         return false;
     };
@@ -93,6 +92,10 @@ fn try_handoff_existing_instance(cli_silent: bool, deeplink: Option<&str>) -> bo
     if port == 0 {
         return false;
     }
+    let ui_token = std::fs::read_to_string(state_dir.join("ui-token.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
         return false;
@@ -102,14 +105,18 @@ fn try_handoff_existing_instance(cli_silent: bool, deeplink: Option<&str>) -> bo
     let req = if let Some(dl) = deeplink {
         let payload = serde_json::json!({ "url": dl }).to_string();
         format!(
-            "POST /api/deeplink HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /api/deeplink HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {ui_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             payload.len(),
             payload
         )
     } else if cli_silent {
-        "GET /api/window/poll HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_string()
+        format!(
+            "GET /api/window/poll HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {ui_token}\r\nConnection: close\r\n\r\n"
+        )
     } else {
-        "POST /api/window/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        format!(
+            "POST /api/window/show HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {ui_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     };
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
