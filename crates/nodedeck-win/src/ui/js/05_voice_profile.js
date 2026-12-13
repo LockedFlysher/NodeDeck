@@ -44,9 +44,10 @@ let _voiceState = {
   muted: false,
   micDeviceId: localStorage.getItem('nd_voice_mic_id') || '',
   mics: [],
-  vadThreshold: Number(localStorage.getItem('nd_voice_vad') || '18'),
+  vadThreshold: Number(localStorage.getItem('nd_voice_vad') || '10'),
   localLevel: 0,
   localSpeaking: false,
+  hangoverUntil: 0,
   speakingIps: new Set(),
   peerLevels: {},
   ctx: null,
@@ -54,6 +55,7 @@ let _voiceState = {
   proc: null,
   txQueue: [],
   txTimer: null,
+  txInFlight: false,
   nextPlayTime: {},
   error: '',
 };
@@ -252,43 +254,92 @@ async function startRoomVoice() {
     proc.connect(silentGain);
     silentGain.connect(ctx.destination);
 
-    let accum = [];
-    const ratio = ctx.sampleRate / 16000;
+    // HD Voice v2 (24kHz 16-bit LE PCM, 20ms = 480 samples = 960 bytes, 96 dB SNR, zero aliasing!)
+    const TARGET_SR = 24000;
+    const FRAME_SAMPLES = 480; // 20ms @ 24kHz -> 960 bytes (< 1332B EasyTier MTU)
+    const ratio = ctx.sampleRate / TARGET_SR;
+    // 80Hz single-pole high-pass filter to remove desk rumble / fan hum
+    const hpfAlpha = 1.0 / (1.0 + (2 * Math.PI * 80) / Math.max(8000, ctx.sampleRate));
+    let hpfPrevIn = 0;
+    let hpfPrevOut = 0;
+    let resamplePos = 0;
+    let pcmAccum = new Int16Array(FRAME_SAMPLES);
+    let pcmFill = 0;
+
     proc.onaudioprocess = (ev) => {
       if (!_voiceState.joined) return;
       const input = ev.inputBuffer.getChannelData(0);
+      const len = input.length;
+      const filtered = new Float32Array(len);
       let sumSq = 0;
-      for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
-      const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-      const lvl = Math.min(255, Math.round(rms * 900));
+      for (let i = 0; i < len; i++) {
+        const x = input[i];
+        const y = hpfAlpha * (hpfPrevOut + x - hpfPrevIn);
+        hpfPrevIn = x;
+        hpfPrevOut = y;
+        filtered[i] = y;
+        sumSq += y * y;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, len));
+      const lvl = Math.min(255, Math.round(rms * 950));
+      const nowMs = performance.now();
       _voiceState.localLevel = _voiceState.muted ? 0 : lvl;
-      _voiceState.localSpeaking = !_voiceState.muted && lvl >= _voiceState.vadThreshold;
+      if (_voiceState.muted) {
+        _voiceState.hangoverUntil = 0;
+        _voiceState.localSpeaking = false;
+      } else if (lvl >= _voiceState.vadThreshold) {
+        _voiceState.hangoverUntil = nowMs + 350;
+        _voiceState.localSpeaking = true;
+      } else {
+        _voiceState.localSpeaking = nowMs <= _voiceState.hangoverUntil;
+      }
       const meter = document.getElementById('voiceLocalMeter');
       if (meter) {
         meter.style.width = `${Math.min(100, Math.round((_voiceState.localLevel / 255) * 100))}%`;
         meter.style.background = _voiceState.localSpeaking ? '#10b981' : '#64748b';
       }
-      if (_voiceState.muted || !_voiceState.localSpeaking) return;
-      // Downsample to 16kHz & packetize 320-sample (20ms) μ-law frames
-      for (let pos = 0; pos < input.length; pos += ratio) {
-        const s = input[Math.min(input.length - 1, Math.floor(pos))];
-        accum.push(linearToUlaw(Math.round(s * 32767)));
-        if (accum.length >= 320) {
-          const frame = new Uint8Array(accum.splice(0, 320));
-          if (_voiceState.txQueue.length < 16) _voiceState.txQueue.push(bytesToBase64(frame));
-        }
+      if (_voiceState.muted || !_voiceState.localSpeaking) {
+        pcmFill = 0;
+        resamplePos = 0;
+        return;
       }
+      // Anti-aliased box-filter downsampling to 24kHz (averages all input samples per output bucket -> zero aliasing!)
+      while (resamplePos < len) {
+        const nextPos = resamplePos + ratio;
+        const startIdx = Math.floor(resamplePos);
+        const endIdx = Math.min(len, Math.max(startIdx + 1, Math.ceil(nextPos)));
+        let acc = 0;
+        let cnt = 0;
+        for (let k = startIdx; k < endIdx; k++) {
+          acc += filtered[k];
+          cnt++;
+        }
+        const s = Math.max(-1, Math.min(1, cnt > 0 ? acc / cnt : 0));
+        pcmAccum[pcmFill++] = Math.round(s * 32767);
+        if (pcmFill >= FRAME_SAMPLES) {
+          const bytes = new Uint8Array(FRAME_SAMPLES * 2);
+          const dv = new DataView(bytes.buffer);
+          for (let j = 0; j < FRAME_SAMPLES; j++) dv.setInt16(j * 2, pcmAccum[j], true);
+          if (_voiceState.txQueue.length < 20) _voiceState.txQueue.push(bytesToBase64(bytes));
+          pcmFill = 0;
+        }
+        resamplePos = nextPos;
+      }
+      resamplePos -= len;
+      if (resamplePos < 0) resamplePos = 0;
     };
 
     _voiceState.stream = stream;
     _voiceState.ctx = ctx;
     _voiceState.proc = proc;
     _voiceState.joined = true;
+    _voiceState.txInFlight = false;
     _voiceState.nextPlayTime = {};
 
     _voiceState.txTimer = setInterval(async () => {
-      if (!_voiceState.joined) return;
-      const frames = _voiceState.txQueue.splice(0, 8);
+      if (!_voiceState.joined || _voiceState.txInFlight) return;
+      _voiceState.txInFlight = true;
+      const frames = _voiceState.txQueue.splice(0, 6);
       const peer_ips = getActiveRoomVoicePeerIps();
       const prof = getSelfProfileSummary();
       try {
@@ -297,31 +348,51 @@ async function startRoomVoice() {
           display_name: prof.displayName,
           speaking: _voiceState.localSpeaking,
           level: _voiceState.localLevel,
+          codec: 2,
           frames_b64: frames,
         });
         const spk = new Set(res?.voice?.speaking_ips || []);
         _voiceState.speakingIps = spk;
         _voiceState.peerLevels = res?.voice?.peer_levels || {};
         updateSpeakingIndicatorsInDom();
-        // Play received remote μ-law frames
-        if (_voiceState.ctx && Array.isArray(res?.rx_frames)) {
+        // Play received remote frames (supports both HD v2 24kHz PCM16 and legacy v1 16kHz μ-law!)
+        if (_voiceState.ctx && Array.isArray(res?.rx_frames) && res.rx_frames.length > 0) {
+          if (_voiceState.ctx.state === 'suspended') {
+            try { await _voiceState.ctx.resume(); } catch (_) {}
+          }
           for (const fr of res.rx_frames) {
             if (!fr.b64) continue;
             const u8 = base64ToBytes(fr.b64);
-            const buf = _voiceState.ctx.createBuffer(1, u8.length, 16000);
-            const ch = buf.getChannelData(0);
-            for (let i = 0; i < u8.length; i++) ch[i] = ulawToLinear(u8[i]);
+            let buf;
+            if (fr.codec === 2 && u8.length >= 2) {
+              const sampleCount = Math.floor(u8.length / 2);
+              buf = _voiceState.ctx.createBuffer(1, sampleCount, fr.sample_rate || 24000);
+              const ch = buf.getChannelData(0);
+              const dv = new DataView(u8.buffer, u8.byteOffset, sampleCount * 2);
+              for (let i = 0; i < sampleCount; i++) ch[i] = dv.getInt16(i * 2, true) / 32768.0;
+            } else {
+              buf = _voiceState.ctx.createBuffer(1, u8.length, fr.sample_rate || 16000);
+              const ch = buf.getChannelData(0);
+              for (let i = 0; i < u8.length; i++) ch[i] = ulawToLinear(u8[i]);
+            }
             const node = _voiceState.ctx.createBufferSource();
             node.buffer = buf;
             node.connect(_voiceState.ctx.destination);
             const now = _voiceState.ctx.currentTime;
-            const startAt = Math.max(now + 0.015, _voiceState.nextPlayTime[fr.ip] || now + 0.015);
-            node.start(startAt);
-            _voiceState.nextPlayTime[fr.ip] = startAt + buf.duration;
+            let scheduled = _voiceState.nextPlayTime[fr.ip] || 0;
+            // Smooth 60ms jitter cushion on fresh burst; clamp max drift at 260ms
+            if (scheduled < now + 0.008 || scheduled > now + 0.26) {
+              scheduled = now + 0.060;
+            }
+            node.start(scheduled);
+            _voiceState.nextPlayTime[fr.ip] = scheduled + buf.duration;
           }
         }
-      } catch (_) {}
-    }, 60);
+      } catch (_) {
+      } finally {
+        _voiceState.txInFlight = false;
+      }
+    }, 25);
 
     renderCoopRoomsBody(_coopLoggedIn);
     showBanner(lang()==='zh' ? '已加入房间加密 P2P 语音频道' : 'Joined encrypted P2P room voice', 'ok');

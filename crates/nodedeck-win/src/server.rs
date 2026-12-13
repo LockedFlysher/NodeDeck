@@ -1198,6 +1198,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let display_name = body["display_name"].as_str().unwrap_or("Player");
             let speaking = body["speaking"].as_bool().unwrap_or(false);
             let level = body["level"].as_u64().unwrap_or(0).min(255) as u8;
+            let codec = body["codec"].as_u64().unwrap_or(1) as u8;
             let frames_b64: Vec<String> = body["frames_b64"]
                 .as_array()
                 .map(|arr| {
@@ -1206,11 +1207,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                         .collect()
                 })
                 .unwrap_or_default();
-            let (rx_frames, status) = state.room_voice.send_frames_and_poll(
+            let (rx_frames, status) = state.room_voice.send_frames_and_poll_codec(
                 &peer_ips,
                 display_name,
                 speaking,
                 level,
+                codec,
                 &frames_b64,
             );
             Ok(json!({

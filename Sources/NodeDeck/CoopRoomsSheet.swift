@@ -578,7 +578,7 @@ struct CoopRoomsSheet: View {
                     .frame(width: 70, height: 6)
 
                     Text(l10n.t("灵敏度", "VAD")).font(.caption2).foregroundStyle(.secondary)
-                    Slider(value: $voice.vadThreshold, in: 0.005...0.12)
+                    Slider(value: $voice.vadThreshold, in: 0.003...0.08)
                         .frame(width: 80)
                         .onChange(of: voice.vadThreshold) { _, _ in
                             voice.syncLiveSettings()
