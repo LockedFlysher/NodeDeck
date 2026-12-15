@@ -638,6 +638,7 @@ function openHostAccessPromptModal(hostId, onAuthorized) {
       <label>${isZh ? '配对码（访问密码）' : 'Pairing Code'}</label>
       <input class="input mono" id="hostAccessPwdInput" type="password" placeholder="${isZh ? '例如：7K4M-9P2X' : 'e.g. 7K4M-9P2X'}" onkeydown="if(event.key==='Enter')runBtnAction(document.getElementById('btnSubmitHostPwd'), () => submitHostAccessPwd('${esc(hostId)}'))" />
     </div>
+    <label class="chk" style="margin:6px 0 8px;"><input type="checkbox" id="hostAccessRememberChk" checked /> ${isZh ? '记住此设备（更新或重启后依然无感直连）' : 'Remember this device (persists across host updates)'}</label>
     <div id="hostAccessErr" style="color:var(--critical);font-size:12px;min-height:16px;"></div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
@@ -654,7 +655,8 @@ async function submitHostAccessPwd(hostId) {
   if (!pwd) return;
   if (errEl) errEl.textContent = '';
   try {
-    await api('/api/hosts/authorize', { host_id: hostId, password: pwd });
+    const remember = document.getElementById('hostAccessRememberChk')?.checked !== false;
+    await api('/api/hosts/authorize', { host_id: hostId, password: pwd, remember });
     const cb = _pendingHostAuthCallback;
     _pendingHostAuthCallback = null;
     closeModal();

@@ -198,7 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun verifyHostAccessPassword(password: String, req: HostAccessPromptState): String? {
+    suspend fun verifyHostAccessPassword(password: String, req: HostAccessPromptState, remember: Boolean = true): String? {
         val meshTok = currentPeerAuthToken()
         val acct = store.loadAccountSession()
         val clientId = acct?.deviceId?.ifBlank { android.os.Build.MODEL } ?: android.os.Build.MODEL
@@ -212,13 +212,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             deviceName = deviceName,
             uniqueId = uid,
             certPem = certPem,
-            remember = false
+            remember = remember
         )
         val tok = resp.clientToken
         if (!resp.ok || tok.isNullOrBlank()) {
             return resp.error.ifBlank { "访问密码错误" }
         }
-        store.saveEphemeralHostToken(tok, hostAuthKeys(req.host, req.peerAddress))
+        val keys = hostAuthKeys(req.host, req.peerAddress)
+        if (remember) {
+            store.saveRememberedHostToken(tok, keys)
+        } else {
+            store.saveEphemeralHostToken(tok, keys)
+        }
         _pendingHostAccess.value = null
         if (resp.sunshinePaired) {
             delay(350L)

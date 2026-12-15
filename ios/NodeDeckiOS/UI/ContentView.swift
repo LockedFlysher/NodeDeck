@@ -138,6 +138,7 @@ struct IOSHostAccessPromptSheet: View {
     let request: HostAccessPromptRequest
 
     @State private var password: String = ""
+    @State private var rememberDevice: Bool = true
     @State private var isVerifying: Bool = false
     @State private var errorMessage: String? = nil
 
@@ -165,6 +166,9 @@ struct IOSHostAccessPromptSheet: View {
                         .autocorrectionDisabled()
                         .submitLabel(.go)
                         .onSubmit { submit() }
+
+                    Toggle(L("Remember this device", "记住此设备（更新或重启后依然无感直连）"), isOn: $rememberDevice)
+                        .tint(AppTheme.accent)
                 }
 
                 if let err = errorMessage, !err.isEmpty {
@@ -214,7 +218,7 @@ struct IOSHostAccessPromptSheet: View {
         isVerifying = true
         errorMessage = nil
         Task {
-            let err = await store.verifyHostAccessPassword(pwd, for: request)
+            let err = await store.verifyHostAccessPassword(pwd, for: request, remember: rememberDevice)
             isVerifying = false
             if let err {
                 errorMessage = err

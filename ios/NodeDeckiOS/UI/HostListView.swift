@@ -29,189 +29,298 @@ struct HostListView: View {
                 return true
             case .online:
                 return store.isHostOnline(host)
+            case .paired:
+                if let info = store.probes[host.id]?.serverInfo, info.pairVerified {
+                    return info.pairStatus
+                }
+                return host.isPaired || host.sunshineEnabled
             case .gpu:
                 return !(store.probes[host.id]?.metrics?.gpus.isEmpty ?? true)
             }
         }
     }
 
-    var body: some View {
-        List(selection: $store.selectedHostId) {
-            Section {
-                accountHeaderButton
+    private var pairedCount: Int {
+        store.hosts.filter { h in
+            if let info = store.probes[h.id]?.serverInfo, info.pairVerified {
+                return info.pairStatus
             }
+            return h.isPaired || h.sunshineEnabled
+        }.count
+    }
 
-            if let updInfo = store.updateState.availableInfo {
-                Section {
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact Brand Header (1:1 macOS SidebarView & Windows/Linux desktop)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(AppTheme.accent)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("NodeDeck")
+                        .font(.system(size: 15, weight: .bold))
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(store.onlineCount > 0 ? AppTheme.online : AppTheme.offline)
+                            .frame(width: 6, height: 6)
+                        Text(L("\(store.onlineCount)/\(store.hosts.count) online", "\(store.onlineCount)/\(store.hosts.count) 在线"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button {
+                    showingAccountSheet = true
+                } label: {
+                    Image(systemName: store.account.isLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
+                        .font(.system(size: 17))
+                        .foregroundStyle(store.account.isLoggedIn ? AppTheme.accent : .secondary)
+                }
+                .buttonStyle(.plain)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+
+                Button {
+                    showingAddHost = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            // Always-visible compact search field (1:1 macOS / Windows)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                TextField(L("Search hosts or IPs", "搜索主机名或 IP"), text: $searchText)
+                    .font(.system(size: 13))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
                     Button {
-                        showingUpdateSheet = true
+                        searchText = ""
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(AppTheme.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L("Update Ready · v\(updInfo.latestVersion)", "发现新版本 v\(updInfo.latestVersion)"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(AppTheme.accent)
-                                Text(L("Tap to download verified IPA", "点击一键下载校验并导入安装"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(AppTheme.accent)
-                        }
-                        .padding(.vertical, 2)
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
 
-            Section {
-                Picker("", selection: $store.sidebarFilter) {
-                    Text("\(SidebarFilter.all.title) \(store.hosts.count)").tag(SidebarFilter.all)
-                    Text("\(SidebarFilter.online.title) \(store.onlineCount)").tag(SidebarFilter.online)
-                    Text("\(SidebarFilter.gpu.title) \(store.gpuHostCount)").tag(SidebarFilter.gpu)
-                }
-                .pickerStyle(.segmented)
-                .listRowInsets(EdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10))
-                .listRowBackground(Color.clear)
+            // 4-Pill Unified Filter Bar (All / Online / Paired / GPU)
+            HStack(spacing: 4) {
+                sidebarFilterChip(.all, count: store.hosts.count)
+                sidebarFilterChip(.online, count: store.onlineCount)
+                sidebarFilterChip(.paired, count: pairedCount)
+                sidebarFilterChip(.gpu, count: store.gpuHostCount)
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
 
-            if filteredHosts.isEmpty {
-                Section {
-                    VStack(spacing: 10) {
-                        Image(systemName: "display.trianglebadge.exclamationmark")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.secondary)
-                        Text(store.hosts.isEmpty ? L("No Hosts Yet", "暂无主机") : L("No Matching Hosts", "无匹配主机"))
-                            .font(.headline)
-                        Text(store.hosts.isEmpty
-                            ? L("Sign in to your NodeDeck account to sync devices, or tap + to add a host.", "登录 NodeDeck 账号自动同步设备，或点击右上角 + 添加主机。")
-                            : L("Try switching the filter or clearing your search.", "尝试切换筛选条件或清空搜索关键词。"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 20)
+            // Compact Source Legend (1:1 macOS)
+            HStack(spacing: 10) {
+                HStack(spacing: 3) {
+                    Image(systemName: "cloud.fill").font(.system(size: 9))
+                    Text(L("Cloud", "云端设备")).font(.system(size: 10.5, weight: .medium))
                 }
-            } else {
-                Section {
-                    ForEach(filteredHosts) { host in
-                        HostRowView(
-                            host: host,
-                            probe: store.probes[host.id],
-                            meshPeer: store.mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
-                        )
+                .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
+                HStack(spacing: 3) {
+                    Image(systemName: "terminal.fill").font(.system(size: 9))
+                    Text(L("Local SSH", "本地 SSH")).font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
+                Spacer()
+                if store.account.isLoggedIn {
+                    meshMiniPill
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+
+            Divider()
+
+            // Main Host List
+            List(selection: $store.selectedHostId) {
+                if let updInfo = store.updateState.availableInfo {
+                    Section {
+                        Button {
+                            showingUpdateSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundStyle(AppTheme.accent)
+                                Text(L("Update v\(updInfo.latestVersion)", "发现新版本 v\(updInfo.latestVersion)"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AppTheme.accent)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(AppTheme.accent)
+                            }
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                store.selectedHostId = host.id
-                            }
-                            .tag(host.id)
-                            .contextMenu {
-                                Button {
-                                    store.selectedHostId = host.id
-                                    store.startStream(for: host)
-                                } label: {
-                                    Label(L("Connect Remote Desktop", "连接远程桌面"), systemImage: "play.display")
-                                }
-                                Button {
-                                    store.togglePin(id: host.id)
-                                } label: {
-                                    Label(host.isPinned ? L("Unpin", "取消置顶") : L("Pin to Top", "置顶显示"), systemImage: host.isPinned ? "pin.slash" : "pin")
-                                }
-                                Button {
-                                    UIPasteboard.general.string = host.sshCommandString
-                                    store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
-                                } label: {
-                                    Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    store.deleteHost(id: host.id)
-                                } label: {
-                                    Label(
-                                        host.source == .synced
-                                            ? L("Delete (Sync to Cloud)", "删除设备（同步云端）")
-                                            : L("Delete Host", "删除本地主机"),
-                                        systemImage: "trash"
-                                    )
-                                }
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                Button {
-                                    store.togglePin(id: host.id)
-                                } label: {
-                                    Label(
-                                        host.isPinned ? L("Unpin", "取消置顶") : L("Pin", "置顶"),
-                                        systemImage: host.isPinned ? "pin.slash" : "pin"
-                                    )
-                                }
-                                .tint(AppTheme.warning)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    store.deleteHost(id: host.id)
-                                } label: {
-                                    Label(
-                                        host.source == .synced ? L("Delete Cloud", "删云端") : L("Delete", "删除"),
-                                        systemImage: "trash"
-                                    )
-                                }
-                            }
+                        }
+                        .buttonStyle(.plain)
                     }
-                } header: {
-                    HStack(spacing: 8) {
-                        Text(L("Hosts (\(filteredHosts.count))", "主机列表 (\(filteredHosts.count))"))
-                        HStack(spacing: 3) {
-                            Image(systemName: "cloud.fill").font(.system(size: 9))
-                            Text(L("Cloud", "云端")).font(.system(size: 10, weight: .semibold))
+                }
+
+                if filteredHosts.isEmpty {
+                    Section {
+                        VStack(spacing: 8) {
+                            Image(systemName: "display.trianglebadge.exclamationmark")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.secondary)
+                            Text(store.hosts.isEmpty ? L("No Hosts Yet", "暂无主机") : L("No Matching Hosts", "无匹配主机"))
+                                .font(.subheadline.weight(.semibold))
+                            Text(store.hosts.isEmpty
+                                ? L("Sign in or tap + to add a host.", "登录账号自动同步设备，或点击右上角 + 添加主机。")
+                                : L("Try switching the filter or clearing your search.", "尝试切换筛选条件或清空搜索关键词。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                         }
-                        .foregroundStyle(Color(red: 0.055, green: 0.647, blue: 0.914))
-                        HStack(spacing: 3) {
-                            Image(systemName: "terminal.fill").font(.system(size: 9))
-                            Text("SSH").font(.system(size: 10, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                } else {
+                    Section {
+                        ForEach(filteredHosts) { host in
+                            HostRowView(
+                                host: host,
+                                probe: store.probes[host.id],
+                                meshPeer: store.mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
+                            )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    store.selectedHostId = host.id
+                                }
+                                .tag(host.id)
+                                .contextMenu {
+                                    Button {
+                                        store.selectedHostId = host.id
+                                        store.startStream(for: host)
+                                    } label: {
+                                        Label(L("Connect Remote Desktop", "连接远程桌面"), systemImage: "play.display")
+                                    }
+                                    Button {
+                                        store.selectedHostId = host.id
+                                        Task { _ = try? await store.activateRemoteHost(host) }
+                                    } label: {
+                                        Label(L("Wake Host", "唤醒主机"), systemImage: "bolt.fill")
+                                    }
+                                    Divider()
+                                    Button {
+                                        store.togglePin(id: host.id)
+                                    } label: {
+                                        Label(host.isPinned ? L("Unpin", "取消置顶") : L("Pin to Top", "置顶显示"), systemImage: host.isPinned ? "pin.slash" : "pin")
+                                    }
+                                    Divider()
+                                    Button {
+                                        UIPasteboard.general.string = host.sshCommandString
+                                        store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
+                                    } label: {
+                                        Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
+                                    }
+                                    Button {
+                                        UIPasteboard.general.string = host.primaryDisplayAddress
+                                        store.showFeedback(L("Copied \(host.primaryDisplayAddress)", "已复制 \(host.primaryDisplayAddress)"))
+                                    } label: {
+                                        Label(L("Copy Host Address", "复制主机地址"), systemImage: "network")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        store.deleteHost(id: host.id)
+                                    } label: {
+                                        Label(
+                                            host.source == .synced
+                                                ? L("Delete (Sync to Cloud)", "删除设备（同步云端）")
+                                                : L("Delete Host", "删除本地主机"),
+                                            systemImage: "trash"
+                                        )
+                                    }
+                                }
+                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                    Button {
+                                        store.togglePin(id: host.id)
+                                    } label: {
+                                        Label(
+                                            host.isPinned ? L("Unpin", "取消置顶") : L("Pin", "置顶"),
+                                            systemImage: host.isPinned ? "pin.slash" : "pin"
+                                        )
+                                    }
+                                    .tint(AppTheme.warning)
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        store.deleteHost(id: host.id)
+                                    } label: {
+                                        Label(
+                                            host.source == .synced ? L("Delete Cloud", "删云端") : L("Delete", "删除"),
+                                            systemImage: "trash"
+                                        )
+                                    }
+                                }
                         }
-                        .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
-                        Spacer()
-                        Text(L("\(store.onlineCount)/\(store.hosts.count) online", "\(store.onlineCount)/\(store.hosts.count) 在线"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
-        }
-        .listStyle(.insetGrouped)
-        .searchable(text: $searchText, prompt: L("Search hosts or IPs", "搜索主机名或 IP"))
-        .navigationTitle("NodeDeck")
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            .listStyle(.plain)
+
+            // Bottom Primary Navigation Bar (1:1 macOS SidebarView & Windows/Linux desktop!)
+            Divider()
+            VStack(spacing: 0) {
+                sidebarBottomNavButton(
+                    icon: "gamecontroller.fill",
+                    title: L("Co-op Rooms", "游戏联机"),
+                    dotColor: nil
+                ) {
+                    store.isShowingCoopRooms = true
+                }
+                Divider().padding(.leading, 36)
+                sidebarBottomNavButton(
+                    icon: "person.2.wave.2.fill",
+                    title: L("Remote Assistance", "远程协助"),
+                    dotColor: nil
+                ) {
+                    store.isShowingRemoteAssist = true
+                }
+                Divider().padding(.leading, 36)
                 Menu {
                     Picker(L("Appearance", "外观模式"), selection: $i18n.appearance) {
                         ForEach(AppAppearance.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
                     }
-
                     Picker(L("Language", "语言"), selection: $i18n.language) {
                         ForEach(AppLanguage.allCases) { lang in
                             Text(lang.displayName).tag(lang)
                         }
                     }
-
                     Divider()
-
                     Button {
                         showingKeysAndImport = true
                     } label: {
                         Label(L("SSH Keys & Config Import", "SSH 密钥与配置导入"), systemImage: "key.fill")
                     }
-
-                    Divider()
-
                     Button {
                         showingUpdateSheet = true
                         if store.updateState.availableInfo == nil && !store.updateState.isBusy {
@@ -223,44 +332,42 @@ struct HostListView: View {
                             systemImage: "arrow.down.circle"
                         )
                     }
-
                     Button {
                         showingGuide = true
                     } label: {
                         Label(L("About NodeDeck", "关于 NodeDeck"), systemImage: "info.circle")
                     }
-
                     Button {
                         store.isShowingUserAgreement = true
                     } label: {
                         Label(L("Terms & Open-Source Credits", "用户须知与开源致谢"), systemImage: "doc.text.magnifyingglass")
                     }
                 } label: {
-                    Image(systemName: "gearshape")
+                    HStack(spacing: 9) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                        Text(L("Settings & Updates", "设置与更新"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("v\(AppUpdaterCore.currentAppVersion())")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    store.isShowingRemoteAssist = true
-                } label: {
-                    Image(systemName: "person.2.wave.2.fill")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    store.isShowingCoopRooms = true
-                } label: {
-                    Image(systemName: "gamecontroller.fill")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showingAddHost = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-            }
+            .background(AppTheme.groupedBackground.opacity(0.6))
         }
+        .navigationBarHidden(true)
         .sheet(isPresented: $showingKeysAndImport) {
             SSHKeysAndImportSheet()
         }
@@ -270,6 +377,51 @@ struct HostListView: View {
         .sheet(isPresented: $showingUpdateSheet) {
             UpdateSheet()
         }
+    }
+
+    private func sidebarFilterChip(_ filter: SidebarFilter, count: Int) -> some View {
+        let active = store.sidebarFilter == filter
+        return Button {
+            store.sidebarFilter = filter
+        } label: {
+            Text("\(filter.title) \(count)")
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                    active ? AppTheme.accent.opacity(0.16) : Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .foregroundStyle(active ? AppTheme.accent : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sidebarBottomNavButton(icon: String, title: String, dotColor: Color?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundStyle(AppTheme.accent)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let dotColor {
+                    Circle().fill(dotColor).frame(width: 7, height: 7)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var accountHeaderButton: some View {

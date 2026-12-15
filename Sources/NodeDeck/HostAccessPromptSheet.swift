@@ -29,6 +29,7 @@ struct HostAccessPromptSheet: View {
     let request: HostAccessAuthRequest
 
     @State private var password: String = ""
+    @State private var rememberDevice: Bool = true
     @State private var isVerifying: Bool = false
     @State private var errorMessage: String? = nil
     @FocusState private var isFocused: Bool
@@ -83,12 +84,9 @@ struct HostAccessPromptSheet: View {
                 }
             }
 
-            Text(l10n.t(
-                "连接成功后将提示是否记住密码；若选择记住，后续将无感直连。",
-                "After connecting, you can choose to remember this password for seamless future connections."
-            ))
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            Toggle(l10n.t("记住此设备（更新或重启后依然无感直连）", "Remember this device (persists across host updates)"), isOn: $rememberDevice)
+                .toggleStyle(.checkbox)
+                .font(.caption)
 
             HStack {
                 Spacer()
@@ -125,7 +123,7 @@ struct HostAccessPromptSheet: View {
         errorMessage = nil
 
         Task {
-            let err = await store.verifyHostAccessPassword(pwd, for: request)
+            let err = await store.verifyHostAccessPassword(pwd, for: request, remember: rememberDevice)
             isVerifying = false
             if let err {
                 errorMessage = err

@@ -327,7 +327,7 @@ extension HostMonitor {
         )
     }
 
-    func verifyHostAccessPassword(_ password: String, for request: HostAccessAuthRequest) async -> String? {
+    func verifyHostAccessPassword(_ password: String, for request: HostAccessAuthRequest, remember: Bool = true) async -> String? {
         let meshToken = currentPeerFileAuthToken
         let clientId = accountSession.deviceId.isEmpty ? (Host.current().localizedName ?? "mac") : accountSession.deviceId
         let deviceName = accountSession.deviceName.isEmpty ? (Host.current().localizedName ?? "Mac") : accountSession.deviceName
@@ -342,15 +342,22 @@ extension HostMonitor {
             deviceName: deviceName,
             uniqueId: pub?.uniqueId ?? "",
             certPem: pub?.certPem ?? "",
-            remember: false
+            remember: remember
         )
         guard resp.ok, let token = resp.client_token, !token.isEmpty else {
             return resp.error ?? AppLocalization.shared.t("访问密码错误", "Invalid access password")
         }
 
+        if remember {
+            RememberedHostAuthStore.shared.save(token: token, forKeys: [request.displayName, request.address])
+        }
+
         pendingHostAccessRequest = nil
         switch request.action {
         case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen, let enableVirtualDisplay):
+            if remember, let alias = hostAlias {
+                RememberedHostAuthStore.shared.save(token: token, forKeys: [alias, address])
+            }
             // Give remote Sunshine a brief moment if it just reloaded its paired certificate list
             if resp.sunshine_paired == true {
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -366,14 +373,17 @@ extension HostMonitor {
                 enablePrivacyScreen: enablePrivacyScreen,
                 enableVirtualDisplay: enableVirtualDisplay,
                 peerClientToken: token,
-                isEphemeralAuth: true
+                isEphemeralAuth: !remember
             )
         case .fileTransfer(let host, let remoteIP):
+            if remember {
+                RememberedHostAuthStore.shared.save(token: token, forKeys: [host.alias, remoteIP])
+            }
             openAuthorizedFileTransfer(
                 for: host,
                 remoteIP: remoteIP,
                 peerClientToken: token,
-                isEphemeralAuth: true
+                isEphemeralAuth: !remember
             )
         }
         return nil

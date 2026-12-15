@@ -2289,6 +2289,7 @@ mod tests {
         let tok_srv = Arc::new(Mutex::new(tok.clone()));
         let hooks = PeerServerHooks {
             host_access: Arc::clone(&host_access),
+            state_dir: tmp.clone(),
             cert_authorizer: Some(Arc::new(|_, _, _| true)),
             cert_revoker: Some(Arc::new(|_| {})),
         };
@@ -2377,6 +2378,7 @@ mod tests {
         let tok_srv = Arc::new(Mutex::new(tok.clone()));
         let hooks = PeerServerHooks {
             host_access: Arc::clone(&host_access),
+            state_dir: tmp.clone(),
             cert_authorizer: Some(Arc::new(move |_, _, pem| {
                 pc.lock().unwrap().push(pem.to_string());
                 true
@@ -2414,6 +2416,7 @@ mod tests {
         let rc2 = Arc::clone(&revoked_certs);
         let hooks2 = PeerServerHooks {
             host_access: Arc::clone(&host_access2),
+            state_dir: tmp.clone(),
             cert_authorizer: Some(Arc::new(move |_, _, pem| {
                 pc2.lock().unwrap().push(pem.to_string());
                 true

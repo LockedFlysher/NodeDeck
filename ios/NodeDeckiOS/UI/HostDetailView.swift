@@ -25,6 +25,7 @@ struct HostDetailView: View {
     @State private var showingAddForward = false
     @State private var editingForward: SSHPortForwardConfig?
     @State private var isWakingRemote = false
+    @State private var showAdvancedStreamOptions = false
 
     private var probe: HostProbeSnapshot? {
         store.probes[host.id]
@@ -272,140 +273,123 @@ struct HostDetailView: View {
         }
     }
 
-    // MARK: - Hero Status & Quick Actions
+    // MARK: - Hero Status & Quick Actions (1:1 aligned with macOS HostDetailView)
 
     private var heroCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(AppTheme.avatarColor(for: host.alias).opacity(0.18))
-                        .frame(width: 54, height: 54)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(AppTheme.avatarColor(for: host.alias).opacity(0.16))
+                        .frame(width: 44, height: 44)
                     Image(systemName: AppTheme.platformSymbol(host.platform))
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(AppTheme.avatarColor(for: host.alias))
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
                         Text(host.alias)
                             .font(.title3.weight(.bold))
+                        if !host.platform.isEmpty {
+                            Text(host.platform.capitalized)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
                         statusBadge
                     }
-                    Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress):\(String(host.httpPort))")
-                        .font(.subheadline.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let rtt = probe?.probeRttMs ?? (meshPeer.flatMap { $0.latencyMs > 0 ? max(1, Int($0.latencyMs.rounded())) : nil }),
-                       let route = (probe?.routeTag.isEmpty == false ? probe?.routeTag : meshPeer?.shortBadge), !route.isEmpty {
-                        let transferTag: String = {
-                            if probe?.fileAgentReachable == true { return L("Mesh Files ✓", "文件直传 ✓") }
-                            return (probe?.sshReachable == true) ? "SSH ✓" : "SSH --"
-                        }()
-                        let sunTag: String = {
-                            if probe?.sunshineReachable == true {
-                                return isPaired ? L("Paired", "已配对") : L("Unpaired", "未配对")
-                            }
-                            if case .probing = probe?.state { return L("Probing…", "探测中…") }
-                            if isSunshineActive { return L("Ready", "已就绪") }
-                            return L("Desktop Stopped", "桌面服务未运行")
-                        }()
-                        Text("\(route) · \(rtt)ms · \(transferTag) · \(sunTag)")
-                            .font(.caption)
-                            .foregroundStyle(canConnectDesktop ? AppTheme.online : AppTheme.warning)
-                    } else if case .offline(let reason) = probe?.state {
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.offline)
+                    HStack(spacing: 6) {
+                        Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let rtt = probe?.probeRttMs ?? (meshPeer.flatMap { $0.latencyMs > 0 ? max(1, Int($0.latencyMs.rounded())) : nil }),
+                           let route = (probe?.routeTag.isEmpty == false ? probe?.routeTag : meshPeer?.shortBadge), !route.isEmpty {
+                            Text("· \(route) · \(rtt)ms")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(canConnectDesktop ? AppTheme.online : AppTheme.warning)
+                        }
                     }
                 }
-                Spacer()
+
+                Spacer(minLength: 8)
+
+                // Compact Desktop-Style Right Action Group (1:1 macOS)
+                if !isCurrentDevice && !isMobileTarget {
+                    HStack(spacing: 6) {
+                        if supportsSSH {
+                            Button {
+                                showingTerminal = true
+                            } label: {
+                                Label(L("Terminal", "打开终端"), systemImage: "terminal")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Button {
+                            if canConnectDesktop {
+                                store.startStream(for: host)
+                            } else {
+                                showingPairSheet = true
+                            }
+                        } label: {
+                            Label(
+                                canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair", "配对主机"),
+                                systemImage: canConnectDesktop ? "play.display" : "lock.shield"
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
+                        .controlSize(.small)
+                        .disabled(activeAddress.isEmpty || store.isPreparingStream)
+
+                        if supportsFileTransfer {
+                            Button {
+                                showingSFTP = true
+                            } label: {
+                                Label(L("Files", "文件传输"), systemImage: "folder")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        if host.source == .synced && store.account.isLoggedIn {
+                            Button {
+                                Task { await wakeHost() }
+                            } label: {
+                                if isWakingRemote {
+                                    ProgressView().scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "bolt.fill")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isWakingRemote)
+                        }
+                    }
+                }
             }
 
             if let prep = store.streamPrepStatus, store.isPreparingStream {
                 HStack(spacing: 8) {
-                    ProgressView().scaleEffect(0.85)
+                    ProgressView().scaleEffect(0.8)
                     Text(prep)
                         .font(.caption)
                         .foregroundStyle(AppTheme.accent)
                 }
             }
-
-            // Capability-Aware Primary Actions Row
-            if !isCurrentDevice && !isMobileTarget {
-                HStack(spacing: 8) {
-                    Button {
-                        if canConnectDesktop {
-                            store.startStream(for: host)
-                        } else {
-                            showingPairSheet = true
-                        }
-                    } label: {
-                        Label(
-                            canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair Host", "配对主机"),
-                            systemImage: canConnectDesktop ? "play.display" : "lock.shield"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
-                    .disabled(activeAddress.isEmpty || store.isPreparingStream)
-
-                    if supportsSSH {
-                        Button {
-                            showingTerminal = true
-                        } label: {
-                            Label(L("Terminal", "终端"), systemImage: "terminal")
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if supportsFileTransfer {
-                        Button {
-                            showingSFTP = true
-                        } label: {
-                            Label(L("Files", "文件"), systemImage: "folder")
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if supportsSSH {
-                        Button {
-                            showingProfileSheet = true
-                        } label: {
-                            Label(L("Encoder", "编码器"), systemImage: "cpu")
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if host.source == .synced && store.account.isLoggedIn {
-                        Button {
-                            Task { await wakeHost() }
-                        } label: {
-                            if isWakingRemote {
-                                ProgressView().padding(.vertical, 6)
-                            } else {
-                                Image(systemName: "bolt.fill")
-                                    .padding(.vertical, 6)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isWakingRemote)
-                    }
-                }
-            }
         }
-        .padding(16)
-        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+        .padding(14)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
     }
 
     private var statusBadge: some View {
@@ -791,39 +775,52 @@ struct HostDetailView: View {
             ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: host.refreshRate.fps)
             : host.customBitrateKbps
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label(L("Remote Desktop", "远程桌面"), systemImage: "sparkles.tv")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    showingProfileSheet = true
-                } label: {
-                    let curEnc = store.hostProfile(for: host).encoder.uppercased()
-                    Label(L("Encoder: \(curEnc)", "编码器: \(curEnc)"), systemImage: "cpu")
-                        .font(.caption.weight(.medium))
+        return VStack(alignment: .leading, spacing: 12) {
+            // Compact Header Row (1:1 macOS RemoteDesktopSectionView)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(AppTheme.accent.opacity(0.14))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "sparkles.tv")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(AppTheme.accent)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
 
-            HStack(spacing: 8) {
-                Button {
-                    store.startStream(for: host)
-                } label: {
-                    Label(L("Stream Desktop", "连接桌面"), systemImage: "play.display")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(host.alias)
+                            .font(.subheadline.weight(.semibold))
+                        Text(canConnectDesktop ? L("Paired", "已配对") : L("Unpaired", "未配对"))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((canConnectDesktop ? AppTheme.online : AppTheme.warning).opacity(0.14), in: Capsule())
+                            .foregroundStyle(canConnectDesktop ? AppTheme.online : AppTheme.warning)
+                    }
+                    Text("\(activeAddress):\(String(host.httpPort))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
-                .disabled(!canConnectDesktop || store.isPreparingStream)
+
+                Spacer()
+
+                if supportsSSH {
+                    Button {
+                        showingProfileSheet = true
+                    } label: {
+                        Label(L("Host Config", "主机配置"), systemImage: "slider.horizontal.3")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
 
                 Menu {
                     Button {
                         store.startStream(for: host, enablePrivacyScreen: true)
                     } label: {
-                        Label(L("Privacy Screen Mode", "隐私屏连接"), systemImage: "eye.slash")
+                        Label(L("Privacy Screen", "隐私屏连接"), systemImage: "eye.slash")
                     }
                     Button {
                         store.startStream(for: host, enablePrivacyScreen: true, enableVirtualDisplay: true)
@@ -831,18 +828,37 @@ struct HostDetailView: View {
                         Label(L("Isolated Virtual Display", "独立虚拟屏连接"), systemImage: "rectangle.on.rectangle.angled")
                     }
                 } label: {
-                    Label(L("Privacy", "隐私/虚拟屏"), systemImage: "eye.slash")
-                        .font(.subheadline.weight(.medium))
+                    Image(systemName: "eye.slash")
+                        .font(.caption)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(!canConnectDesktop || store.isPreparingStream)
+
+                Button {
+                    if canConnectDesktop {
+                        store.startStream(for: host)
+                    } else {
+                        showingPairSheet = true
+                    }
+                } label: {
+                    Label(canConnectDesktop ? L("Stream", "连接桌面") : L("Pair", "配对"), systemImage: canConnectDesktop ? "play.display" : "key.horizontal")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
+                .controlSize(.small)
+                .disabled(activeAddress.isEmpty || store.isPreparingStream)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L("Resolution", "分辨率"))
-                    .font(.caption.weight(.medium))
+            Divider()
+
+            // Single Compact Resolution / FPS / Bitrate Strip (1:1 macOS)
+            HStack(spacing: 10) {
+                Text(L("Res", "分辨率"))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                Picker(L("Resolution", "分辨率"), selection: Binding(
+                Picker("", selection: Binding(
                     get: { host.resolution },
                     set: { val in store.updateHost(id: host.id) { $0.resolution = val } }
                 )) {
@@ -851,13 +867,12 @@ struct HostDetailView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-            }
+                .frame(maxWidth: 250)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L("Refresh Rate", "刷新率"))
-                    .font(.caption.weight(.medium))
+                Text(L("FPS", "帧率"))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                Picker(L("FPS", "帧率"), selection: Binding(
+                Picker("", selection: Binding(
                     get: { host.refreshRate },
                     set: { val in store.updateHost(id: host.id) { $0.refreshRate = val } }
                 )) {
@@ -866,79 +881,78 @@ struct HostDetailView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-            }
+                .frame(maxWidth: 250)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L("Codec", "编码"))
-                    .font(.caption.weight(.medium))
+                Spacer()
+
+                Text("\(effectiveBitrate / 1000) Mbps")
+                    .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.secondary)
-                Picker(L("Codec", "编码"), selection: Binding(
-                    get: { host.codec },
-                    set: { val in store.updateHost(id: host.id) { $0.codec = val } }
-                )) {
-                    ForEach(StreamCodecPreference.allCases) { c in
-                        Text(c.rawValue).tag(c)
-                    }
-                }
-                .pickerStyle(.segmented)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
+            // Collapsible Advanced Stream & Touch Preferences (keeps main card clutter-free like macOS)
+            DisclosureGroup(isExpanded: $showAdvancedStreamOptions) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(L("Codec", "视频编码")).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { host.codec },
+                            set: { val in store.updateHost(id: host.id) { $0.codec = val } }
+                        )) {
+                            ForEach(StreamCodecPreference.allCases) { c in
+                                Text(c.rawValue).tag(c)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 240)
+                    }
+
                     Toggle(L("Auto Bitrate", "自动码率"), isOn: Binding(
                         get: { host.autoBitrate },
                         set: { val in store.updateHost(id: host.id) { $0.autoBitrate = val } }
                     ))
-                    .font(.subheadline)
-                    Spacer()
-                    Text("\(effectiveBitrate / 1000) Mbps")
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(AppTheme.accent)
-                }
-                if !host.autoBitrate {
-                    Slider(
-                        value: Binding(
-                            get: { Double(host.customBitrateKbps) / 1000.0 },
-                            set: { mbps in store.updateHost(id: host.id) { $0.customBitrateKbps = Int(mbps.rounded()) * 1000 } }
-                        ),
-                        in: 4...120,
-                        step: 2
-                    )
-                    .tint(AppTheme.accent)
-                }
+                    .font(.caption)
 
-                Toggle(isOn: Binding(
-                    get: { host.latencyFirst },
-                    set: { val in store.updateHost(id: host.id) { $0.latencyFirst = val } }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("Latency-First Auto Quality", "延迟优先 · 自动降画质防卡顿"))
-                            .font(.subheadline)
-                        Text(L("Automatically step down resolution, FPS & bitrate over congested or relay routes.", "在公网或中继波动时自动匹配码率与画质，优先保证跟手不卡死。"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    if !host.autoBitrate {
+                        Slider(
+                            value: Binding(
+                                get: { Double(host.customBitrateKbps) / 1000.0 },
+                                set: { mbps in store.updateHost(id: host.id) { $0.customBitrateKbps = Int(mbps.rounded()) * 1000 } }
+                            ),
+                            in: 4...120,
+                            step: 2
+                        )
+                        .tint(AppTheme.accent)
+                    }
+
+                    Toggle(L("Latency-First Auto Quality", "延迟优先 · 自动降画质防卡顿"), isOn: Binding(
+                        get: { host.latencyFirst },
+                        set: { val in store.updateHost(id: host.id) { $0.latencyFirst = val } }
+                    ))
+                    .font(.caption)
+
+                    HStack {
+                        Text(L("Touch Input", "触控模式")).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: $store.defaultInputMode) {
+                            Text(L("Trackpad", "触控板")).tag(StreamInputMode.trackpad)
+                            Text(L("Direct Touch", "直接点击")).tag(StreamInputMode.directTouch)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 220)
                     }
                 }
-                .padding(.top, 4)
-            }
-
-            Divider()
-
-            HStack {
-                Text(L("Default Touch Input", "默认触控模式"))
-                    .font(.subheadline)
-                Spacer()
-                Picker("", selection: $store.defaultInputMode) {
-                    Text(L("Trackpad", "触控板")).tag(StreamInputMode.trackpad)
-                    Text(L("Direct Touch", "直接点击")).tag(StreamInputMode.directTouch)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 240)
+                .padding(.top, 8)
+            } label: {
+                Text(L("Advanced Stream & Touch Options", "高级串流与触控偏好"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(16)
-        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
+        .padding(14)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
     }
 
     private var appsSectionCard: some View {

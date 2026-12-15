@@ -8,10 +8,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AuthorizedPeerClient {
+    #[serde(default, alias = "clientId")]
     pub client_id: String,
+    #[serde(default, alias = "deviceName")]
     pub device_name: String,
+    #[serde(default, alias = "clientToken")]
     pub client_token: String,
+    #[serde(default, alias = "certPem")]
     pub cert_pem: String,
+    #[serde(default, alias = "authorizedAt")]
     pub authorized_at: f64,
 }
 
@@ -25,6 +30,7 @@ pub enum HostAccessVerifyResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DiskPayload {
     password: String,
+    #[serde(default, alias = "authorizedClients")]
     authorized_clients: Vec<AuthorizedPeerClient>,
 }
 
@@ -43,23 +49,105 @@ pub struct HostAccessStore {
 }
 
 impl HostAccessStore {
-    pub fn load_or_create(file_path: PathBuf) -> Self {
-        if let Ok(raw) = fs::read_to_string(&file_path) {
-            if let Ok(decoded) = serde_json::from_str::<DiskPayload>(&raw) {
-                let pwd = decoded.password.trim().to_string();
-                if !pwd.is_empty() {
-                    return Self {
-                        file_path,
-                        inner: Mutex::new(StoreInner {
-                            password: pwd,
-                            authorized_clients: decoded.authorized_clients,
-                            ephemeral_clients: HashMap::new(),
-                            failed_attempts_by_ip: HashMap::new(),
-                        }),
-                    };
+    fn backup_path(file_path: &Path) -> PathBuf {
+        let mut os = file_path.as_os_str().to_os_string();
+        os.push(".bak");
+        PathBuf::from(os)
+    }
+
+    fn parse_payload_tolerant(raw: &str) -> Option<DiskPayload> {
+        if let Ok(decoded) = serde_json::from_str::<DiskPayload>(raw) {
+            let pwd = decoded.password.trim().to_string();
+            if !pwd.is_empty() {
+                return Some(DiskPayload {
+                    password: pwd,
+                    authorized_clients: decoded.authorized_clients,
+                });
+            }
+        }
+        // Loose JSON fallback: preserve user's existing password even if an older/newer version
+        // has partially incompatible client entries.
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let pwd = v.get("password").and_then(|p| p.as_str()).map(str::trim).unwrap_or("");
+        if pwd.is_empty() {
+            return None;
+        }
+        let mut clients = Vec::new();
+        let arr = v
+            .get("authorized_clients")
+            .or_else(|| v.get("authorizedClients"))
+            .and_then(|x| x.as_array());
+        if let Some(items) = arr {
+            for item in items {
+                if let Ok(c) = serde_json::from_value::<AuthorizedPeerClient>(item.clone()) {
+                    if !c.client_token.is_empty() {
+                        clients.push(c);
+                    }
                 }
             }
         }
+        Some(DiskPayload {
+            password: pwd.to_string(),
+            authorized_clients: clients,
+        })
+    }
+
+    fn read_with_retry(path: &Path) -> Option<String> {
+        for attempt in 0..4 {
+            match fs::read_to_string(path) {
+                Ok(raw) if !raw.trim().is_empty() => return Some(raw),
+                Ok(_) | Err(_) => {
+                    if !path.exists() {
+                        return None;
+                    }
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn load_or_create(file_path: PathBuf) -> Self {
+        let bak_path = Self::backup_path(&file_path);
+
+        // 1. Try primary file (with brief retry for Windows update/restart file-lock races).
+        if let Some(raw) = Self::read_with_retry(&file_path) {
+            if let Some(decoded) = Self::parse_payload_tolerant(&raw) {
+                // Ensure backup mirror exists on upgrade so future restarts can always recover.
+                if !bak_path.exists() {
+                    Self::persist_single(&bak_path, &decoded);
+                }
+                return Self {
+                    file_path,
+                    inner: Mutex::new(StoreInner {
+                        password: decoded.password,
+                        authorized_clients: decoded.authorized_clients,
+                        ephemeral_clients: HashMap::new(),
+                        failed_attempts_by_ip: HashMap::new(),
+                    }),
+                };
+            }
+        }
+
+        // 2. Fallback to mirror backup `.bak` if primary was truncated/interrupted mid-upgrade.
+        if let Some(raw) = Self::read_with_retry(&bak_path) {
+            if let Some(decoded) = Self::parse_payload_tolerant(&raw) {
+                Self::persist_single(&file_path, &decoded);
+                return Self {
+                    file_path,
+                    inner: Mutex::new(StoreInner {
+                        password: decoded.password,
+                        authorized_clients: decoded.authorized_clients,
+                        ephemeral_clients: HashMap::new(),
+                        failed_attempts_by_ip: HashMap::new(),
+                    }),
+                };
+            }
+        }
+
+        // 3. First-time initialization only (neither primary nor backup has a valid password).
         let generated = Self::generate_access_code();
         let payload = DiskPayload {
             password: generated.clone(),
@@ -102,10 +190,15 @@ impl HostAccessStore {
             .unwrap_or(0.0)
     }
 
-    fn persist(path: &Path, payload: &DiskPayload) {
+    fn persist_single(path: &Path, payload: &DiskPayload) {
         if let Ok(json) = serde_json::to_string_pretty(payload) {
             let _ = crate::platform::secure_write_file(path, json.as_bytes());
         }
+    }
+
+    fn persist(path: &Path, payload: &DiskPayload) {
+        Self::persist_single(path, payload);
+        Self::persist_single(&Self::backup_path(path), payload);
     }
 
     pub fn current_password(&self) -> String {
@@ -495,6 +588,46 @@ impl RememberedHostAuthStore {
     fn persist(&self, map: &HashMap<String, String>) {
         if let Ok(json) = serde_json::to_string_pretty(map) {
             let _ = crate::platform::secure_write_file(&self.file_path, json.as_bytes());
+            let mut bak = self.file_path.as_os_str().to_os_string();
+            bak.push(".bak");
+            let _ = crate::platform::secure_write_file(Path::new(&bak), json.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_access_survives_truncated_primary_via_backup_and_tolerant_schema() {
+        let dir = std::env::temp_dir().join(format!("nd-ha-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("host_access.json");
+
+        let s1 = HostAccessStore::load_or_create(file.clone());
+        let orig_pwd = s1.current_password();
+        let tok = s1.issue_client_token("dev-1", "iPad", "", true);
+        assert!(s1.is_authorized(&tok));
+
+        // Simulate interrupted upgrade truncating primary file: must recover from `.bak`!
+        fs::write(&file, "").unwrap();
+        let s2 = HostAccessStore::load_or_create(file.clone());
+        assert_eq!(s2.current_password(), orig_pwd);
+        assert!(s2.is_authorized(&tok));
+
+        // Simulate legacy camelCase / partial fields without backup
+        let _ = fs::remove_file(HostAccessStore::backup_path(&file));
+        fs::write(
+            &file,
+            r#"{"password":"KEEP-9999","authorizedClients":[{"clientId":"c1","clientToken":"tok-abc"}]}"#,
+        )
+        .unwrap();
+        let s3 = HostAccessStore::load_or_create(file.clone());
+        assert_eq!(s3.current_password(), "KEEP-9999");
+        assert!(s3.is_authorized("tok-abc"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

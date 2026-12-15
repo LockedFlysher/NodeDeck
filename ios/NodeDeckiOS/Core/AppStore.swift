@@ -213,7 +213,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func verifyHostAccessPassword(_ password: String, for request: HostAccessPromptRequest) async -> String? {
+    func verifyHostAccessPassword(_ password: String, for request: HostAccessPromptRequest, remember: Bool = true) async -> String? {
         let identity = try? SunshineClient.shared.getClientIdentitySummary()
         let clientId = account.deviceId.isEmpty ? UIDevice.current.name : account.deviceId
         let deviceName = account.deviceName.isEmpty ? UIDevice.current.name : account.deviceName
@@ -226,12 +226,22 @@ final class AppStore: ObservableObject {
             deviceName: deviceName,
             uniqueId: identity?.uniqueId ?? "",
             certPem: identity?.certPEM ?? "",
-            remember: false
+            remember: remember
         )
         guard resp.ok, let token = resp.clientToken, !token.isEmpty else {
             return resp.error ?? L("Invalid access password", "访问密码错误")
         }
-        saveEphemeralToken(token, for: request.host)
+        if remember {
+            rememberHostAuth(
+                for: request.host,
+                peerHost: request.peerHost,
+                peerPort: request.peerPort,
+                meshToken: request.meshToken,
+                clientToken: token
+            )
+        } else {
+            saveEphemeralToken(token, for: request.host)
+        }
         pendingHostAccessRequest = nil
         if resp.sunshinePaired {
             try? await Task.sleep(nanoseconds: 350_000_000)

@@ -256,44 +256,99 @@ struct IOSCoopRoomsSheet: View {
 
     @ViewBuilder
     private var collabSections: some View {
-        if let active = activeCollabRoom {
-            Section(L("Active Assistance Session", "进行中的临时远程协助")) {
-                Label("\(active.name.isEmpty ? active.roomCode : active.name) (\(active.roomCode))", systemImage: "link.circle.fill")
-                    .font(.headline)
-                Text(L("Host: \(active.ownerUsername) · Device: \(active.host?.deviceName ?? "-")", "发起人：\(active.ownerUsername) · 设备：\(active.host?.deviceName ?? "-")"))
-                    .font(.caption.monospaced())
+        Section {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("This Device", "本设备"))
+                        .font(.headline)
+                    Text(store.account.virtualIp.isEmpty ? UIDevice.current.name : "\(UIDevice.current.name) · \(store.account.virtualIp)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(L("Client Only", "仅协助控制端"))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Button(L("Disconnect & Revoke Control", "断开并收回控制权"), role: .destructive) {
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+            }
+            .padding(.vertical, 2)
+        }
+
+        if let active = activeCollabRoom {
+            Section(L("Active Assistance", "进行中的远程协助")) {
+                HStack(spacing: 10) {
+                    Circle().fill(.green).frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(active.ownerUsername) · \(active.host?.deviceName ?? active.roomCode)")
+                            .font(.subheadline.weight(.semibold))
+                        Text(active.roomCode)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                Button(L("Disconnect & Revoke", "断开并回收权限"), role: .destructive) {
                     Task { await doEndCollab(active.id) }
                 }
             }
         }
-        Section(L("Assist a Friend (No Account Needed)", "接受好友的远程协助邀请（免账号可用）")) {
-            TextField(L("Paste friend's invite message, link, or C- code", "粘贴好友发来的邀请消息、链接或 C- 开头协作口令"), text: $collabInput)
-                .font(.system(.caption, design: .monospaced))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+
+        Section {
+            HStack(spacing: 10) {
+                TextField(L("C-XXXXXXXX or invite link", "输入伙伴协助口令或粘贴邀请链接"), text: $collabInput)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .onSubmit {
+                        Task { await doInspectCollab() }
+                    }
+                Button {
+                    Task { await doInspectCollab() }
+                } label: {
+                    Text(L("Connect", "连接"))
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .controlSize(.small)
+                .disabled(collabInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+            }
             if !store.account.isLoggedIn {
                 TextField(L("Your Name", "你的称呼"), text: $collabGuestName)
             }
-            Button(L("Check Invite", "识别邀请")) {
-                Task { await doInspectCollab() }
-            }
-            .disabled(collabInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
 
             if let info = collabInspect {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("\(L("Host", "发起人")): \(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))", systemImage: "desktopcomputer")
-                        .font(.subheadline.weight(.semibold))
-                    Text("\(L("Code", "协作口令")): \(info.inviteCode) · \(info.status)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "desktopcomputer")
+                            .foregroundStyle(AppTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))")
+                                .font(.subheadline.weight(.semibold))
+                            Text(L("Code \(info.inviteCode) · Auto-revokes on disconnect", "口令 \(info.inviteCode) · 断开后权限立即收回"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button {
+                        Task { await doAcceptCollab(info) }
+                    } label: {
+                        Label(L("Connect Now", "立即连接"), systemImage: "play.display")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                    .disabled(isLoading)
                 }
-                Button(L("Accept & Connect", "接受邀请并建立临时连接")) {
-                    Task { await doAcceptCollab(info) }
-                }
-                .disabled(isLoading)
+                .padding(.vertical, 4)
             }
+        } header: {
+            Text(L("Connect to Partner Device", "远控伙伴设备"))
+        } footer: {
+            Text(L("No account required. Control permission is revoked immediately upon disconnect.", "无需登录账号即可协助好友，断开连接后临时权限立即收回。"))
         }
     }
 

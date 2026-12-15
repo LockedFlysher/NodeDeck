@@ -211,6 +211,7 @@ function sortedFilteredHosts() {
   return [...S.hosts].filter(h => {
     const p = S.probes[h.id];
     if (hostFilter === 'online' && !(p && p.online)) return false;
+    if (hostFilter === 'paired' && !(p && p.sunshine_paired)) return false;
     if (hostFilter === 'gpu' && !(p && p.metrics && p.metrics.gpus && p.metrics.gpus.length > 0)) return false;
     if (searchText) {
       const q = searchText.toLowerCase();
@@ -252,18 +253,19 @@ function renderSidebar() {
   document.getElementById('searchInput').placeholder = t('searchPlaceholder');
   document.getElementById('btnSearchClear').classList.toggle('show', !!searchText);
 
-  // Online & GPU counts
-  let onCnt = 0, gpuCnt = 0;
+  // Online, Paired & GPU counts
+  let onCnt = 0, pairedCnt = 0, gpuCnt = 0;
   S.hosts.forEach(h => {
     const p = S.probes[h.id];
     if (p?.online) onCnt++;
+    if (p?.sunshine_paired) pairedCnt++;
     if (p?.metrics?.gpus?.length > 0) gpuCnt++;
   });
   document.getElementById('onlineSummary').textContent = t('onlineCount')(onCnt, S.hosts.length);
   document.getElementById('sbOnlineDot').className = `dot ${onCnt > 0 ? 'on' : 'idle'}`;
 
-  // Filter counts (1:1 SidebarView.swift filterBar)
-  const counts = { all: S.hosts.length, online: onCnt, gpu: gpuCnt };
+  // Filter counts (1:1 macOS SidebarView & iPadOS HostListView)
+  const counts = { all: S.hosts.length, online: onCnt, paired: pairedCnt, gpu: gpuCnt };
   document.querySelectorAll('#filterSeg button').forEach(b => {
     const f = b.dataset.filter;
     b.textContent = `${t(f)} ${counts[f]}`;
@@ -397,8 +399,105 @@ function renderSidebar() {
       renderMain();
       if (!S.probes[selectedHostId]) probeSelected();
     };
+    el.oncontextmenu = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showHostContextMenu(ev, el.dataset.id);
+    };
   });
 }
+
+function hideHostContextMenu() {
+  document.getElementById('hostCtxMenu')?.remove();
+}
+
+function showHostContextMenu(ev, hostId) {
+  hideHostContextMenu();
+  const h = (S?.hosts || []).find(x => x.id === hostId);
+  if (!h) return;
+  const p = S.probes[h.id] || {};
+  const caps = getHostCaps(h, p);
+  const isZh = lang() === 'zh';
+  const addr = p.active_address || h.virtual_ip || h.hostname || h.lan_ip || '';
+  const sshCmd = h.ssh_user ? `ssh ${h.ssh_user}@${addr}${h.port && h.port !== 22 ? ' -p ' + h.port : ''}` : `ssh ${addr}`;
+  const isCloud = h.source === 'account' || !!(h.device_id && h.device_id.length > 0);
+
+  const items = [];
+  if (caps.isSelf) {
+    items.push({ label: isZh ? '本机与设置…' : 'Host & Settings…', fn: () => navigateView('settings', 'local-host') });
+  } else {
+    if (caps.supportsRemoteDesktop !== false) {
+      items.push({ label: isZh ? '连接远程桌面' : 'Connect Remote Desktop', fn: () => launchStreamNow(h.id) });
+    }
+    if (caps.supportsSSH) {
+      items.push({ label: isZh ? '在终端中打开' : 'Open in Terminal', fn: () => openTerminalNow(h.id) });
+    }
+    items.push({ label: isZh ? '文件传输' : 'File Transfer', fn: () => openFileTransferWindow(h.id) });
+    if (caps.supportsSSH) {
+      items.push({ label: isZh ? '在 VS Code 中打开…' : 'Open in VS Code…', fn: () => openVscodeNow(h.id) });
+    }
+    if (caps.supportsRemoteDesktop !== false) {
+      items.push({
+        label: isZh ? '配对码认证…' : 'Pair with Code…',
+        fn: () => openHostAccessPromptModal(h.id, () => probeSelected())
+      });
+    }
+    items.push({ label: isZh ? '唤醒主机' : 'Wake Host', fn: () => wakeHostNow(h.id) });
+    items.push({ sep: true });
+    items.push({ label: h.pinned ? (isZh ? '取消置顶' : 'Unpin Host') : (isZh ? '置顶显示' : 'Pin to Top'), fn: () => togglePinHost(h.id) });
+    items.push({ sep: true });
+    if (caps.supportsSSH) {
+      items.push({
+        label: isZh ? '复制 SSH 命令' : 'Copy SSH Command',
+        fn: () => { navigator.clipboard?.writeText(sshCmd).catch(()=>{}); showBanner((isZh ? '已复制 ' : 'Copied ') + sshCmd, 'info'); }
+      });
+    }
+    items.push({
+      label: isZh ? '复制主机地址' : 'Copy Host Address',
+      fn: () => { navigator.clipboard?.writeText(addr).catch(()=>{}); showBanner((isZh ? '已复制 ' : 'Copied ') + addr, 'info'); }
+    });
+    items.push({ sep: true });
+    items.push({ label: isZh ? '编辑设备…' : 'Edit Device…', fn: () => openHostEditor(h.id) });
+    items.push({
+      label: isCloud ? (isZh ? '删除设备（同步云端）' : 'Delete (Sync to Cloud)') : (isZh ? '删除设备…' : 'Delete Device…'),
+      danger: true,
+      fn: () => deleteHostNow(h.id)
+    });
+  }
+
+  const menu = document.createElement('div');
+  menu.id = 'hostCtxMenu';
+  menu.className = 'ctx-menu';
+  items.forEach(it => {
+    if (it.sep) {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      menu.appendChild(sep);
+      return;
+    }
+    const btn = document.createElement('button');
+    btn.className = 'ctx-item' + (it.danger ? ' danger' : '');
+    btn.textContent = it.label;
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      hideHostContextMenu();
+      it.fn();
+    };
+    menu.appendChild(btn);
+  });
+
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - rect.width - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - rect.height - 8));
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+}
+
+document.addEventListener('click', hideHostContextMenu);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') hideHostContextMenu(); });
+window.addEventListener('resize', hideHostContextMenu);
+window.addEventListener('scroll', hideHostContextMenu, true);
 
 function isLinuxHost() {
   return (S?.host_platform || '').toLowerCase() === 'linux';

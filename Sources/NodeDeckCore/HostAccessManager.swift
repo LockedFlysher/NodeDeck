@@ -53,16 +53,67 @@ public final class HostAccessManager: @unchecked Sendable {
     private let fileURL: URL
     private let lock: OSAllocatedUnfairLock<State>
 
+    private static func backupURL(for url: URL) -> URL {
+        URL(fileURLWithPath: url.path + ".bak")
+    }
+
+    private static func decodePayloadTolerant(from data: Data) -> DiskPayload? {
+        if let decoded = try? JSONDecoder().decode(DiskPayload.self, from: data),
+           !decoded.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return DiskPayload(
+                password: decoded.password.trimmingCharacters(in: .whitespacesAndNewlines),
+                authorizedClients: decoded.authorizedClients
+            )
+        }
+        // Tolerant JSON fallback so schema updates never regenerate or wipe the user's password
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rawPwd = obj["password"] as? String else {
+            return nil
+        }
+        let pwd = rawPwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pwd.isEmpty else { return nil }
+        let rawList = (obj["authorizedClients"] as? [[String: Any]])
+            ?? (obj["authorized_clients"] as? [[String: Any]])
+            ?? []
+        let clients: [AuthorizedPeerClient] = rawList.compactMap { item in
+            let tok = (item["clientToken"] as? String) ?? (item["client_token"] as? String) ?? ""
+            guard !tok.isEmpty else { return nil }
+            let cid = (item["clientId"] as? String) ?? (item["client_id"] as? String) ?? ""
+            let dname = (item["deviceName"] as? String) ?? (item["device_name"] as? String) ?? "NodeDeck Client"
+            let pem = (item["certPem"] as? String) ?? (item["cert_pem"] as? String) ?? ""
+            let ts = (item["authorizedAt"] as? Double) ?? (item["authorized_at"] as? Double) ?? Date().timeIntervalSince1970
+            return AuthorizedPeerClient(
+                clientId: cid,
+                deviceName: dname,
+                clientToken: tok,
+                certPem: pem,
+                authorizedAt: ts
+            )
+        }
+        return DiskPayload(password: pwd, authorizedClients: clients)
+    }
+
     public init(fileURL: URL? = nil) {
         let resolvedURL = fileURL ?? Self.defaultFileURL()
         self.fileURL = resolvedURL
+        let bakURL = Self.backupURL(for: resolvedURL)
+
         if let data = try? Data(contentsOf: resolvedURL),
-           let decoded = try? JSONDecoder().decode(DiskPayload.self, from: data),
-           !decoded.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           let decoded = Self.decodePayloadTolerant(from: data) {
             self.lock = OSAllocatedUnfairLock(initialState: State(
-                password: decoded.password.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: decoded.password,
                 authorizedClients: decoded.authorizedClients
             ))
+            if !FileManager.default.fileExists(atPath: bakURL.path) {
+                Self.persistSingle(decoded, to: bakURL)
+            }
+        } else if let data = try? Data(contentsOf: bakURL),
+                  let decoded = Self.decodePayloadTolerant(from: data) {
+            self.lock = OSAllocatedUnfairLock(initialState: State(
+                password: decoded.password,
+                authorizedClients: decoded.authorizedClients
+            ))
+            Self.persistSingle(decoded, to: resolvedURL)
         } else {
             let generated = Self.generateAccessCode()
             let initial = State(password: generated, authorizedClients: [])
@@ -94,7 +145,7 @@ public final class HostAccessManager: @unchecked Sendable {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func persist(_ payload: DiskPayload, to url: URL) {
+    private static func persistSingle(_ payload: DiskPayload, to url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -102,6 +153,11 @@ public final class HostAccessManager: @unchecked Sendable {
             try? data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+    }
+
+    private static func persist(_ payload: DiskPayload, to url: URL) {
+        persistSingle(payload, to: url)
+        persistSingle(payload, to: backupURL(for: url))
     }
 
     public var currentPassword: String {

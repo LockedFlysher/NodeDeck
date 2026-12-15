@@ -447,3 +447,47 @@ select option { background: var(--select-opt-bg); color: var(--text); }
   gap: 12px; color: var(--secondary); text-align: center; padding: 40px;
 }
 
+/* Unified Host Context Menu (aligned with macOS SidebarView & iPadOS HostListView) */
+.ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 192px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+  text-align: left;
+  transition: background .1s;
+}
+.ctx-item:hover {
+  background: var(--accent);
+  color: #fff;
+}
+.ctx-item.danger {
+  color: var(--err);
+}
+.ctx-item.danger:hover {
+  background: var(--err);
+  color: #fff;
+}
+.ctx-sep {
+  height: 1px;
+  background: var(--divider);
+  margin: 4px 6px;
+}
+

@@ -80,99 +80,152 @@ function getActiveCollabRoom() {
   return null;
 }
 
+let _assistMaskCode = false;
+
+function formatAssistCodeDisplay(code) {
+  const c = String(code || '').trim();
+  if (c.startsWith('C-') && c.length > 6) {
+    const body = c.slice(2);
+    const mid = Math.floor(body.length / 2);
+    return `C-${body.slice(0, mid)} ${body.slice(mid)}`;
+  }
+  return c;
+}
+
+async function assistToggleHost(checked) {
+  const active = getActiveCollabRoom();
+  if (checked) {
+    if (!active || active.my_role !== 'host') {
+      await collabSubmitCreate();
+    }
+  } else if (active && active.my_role === 'host') {
+    await collabEndNow(active.id);
+  }
+}
+
+async function assistRotateCode(roomId) {
+  await collabEndNow(roomId);
+  await collabSubmitCreate();
+}
+
 function renderRemoteAssistBody(loggedIn) {
   const el = document.getElementById('assistModalBody');
   if (!el) return;
   const isZh = lang() === 'zh';
   const activeCollab = getActiveCollabRoom();
+  const hostCollab = (activeCollab && activeCollab.my_role === 'host') ? activeCollab : null;
+  const assistCollab = (activeCollab && activeCollab.my_role !== 'host') ? activeCollab : null;
   const selfProf = getSelfProfileSummary();
+  const acct = S.account || {};
+  const deviceAddr = acct.virtual_ip || acct.device_name || (S.local_host?.hostname) || 'This PC';
+  const deviceLabel = acct.device_name || (S.local_host?.hostname) || 'This PC';
+  const who = selfProf.displayName || hostCollab?.owner_username || acct.username || '好友';
+  const shareText = hostCollab
+    ? ((_collabLastInvite && _collabLastInvite.invite_code === hostCollab.room_code)
+        ? _collabLastInvite.share_text
+        : (hostCollab.share_text || `嘿，我是 ${who}，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：${hostCollab.room_code}`))
+    : '';
+  const peer = hostCollab?.collab_peer;
 
-  let activeHtml = '';
-  if (activeCollab) {
-    const isHost = activeCollab.my_role === 'host';
-    const peer = activeCollab.collab_peer;
-    const who = selfProf.displayName || activeCollab.owner_username || '好友';
-    const shareText = (_collabLastInvite && _collabLastInvite.invite_code === activeCollab.room_code)
-      ? _collabLastInvite.share_text
-      : (activeCollab.share_text || `嘿，我是 ${who}，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：${activeCollab.room_code}`);
-    activeHtml = `
-      <div class="card card-pad" style="margin-bottom:14px;border-color:rgba(16,185,129,0.48);">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span style="color:#10b981;display:inline-flex;">${ICO.link}</span>
-            <strong style="font-size:14px;">${esc(activeCollab.name || (isZh ? '进行中的远程协助' : 'Active Assistance'))}</strong>
-            <span class="capsule compact online">${isHost ? (isZh ? '发起人' : 'Host') : (isZh ? '协作者' : 'Assistant')}</span>
-            <span class="capsule compact mono">${esc(activeCollab.room_code)}</span>
-          </div>
-          <button class="btn danger" onclick="runBtnAction(this, () => collabEndNow('${esc(activeCollab.id)}'))">${isZh ? '断开并结束' : 'End Session'}</button>
+  const thisDeviceHtml = `
+    <div class="card card-pad" style="padding:20px;margin-bottom:16px;max-width:760px;${hostCollab ? 'border-color:rgba(13,148,136,0.48);' : ''}">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:16px;">
+        <div>
+          <div style="font-size:16px;font-weight:700;">${isZh ? '本设备' : 'This Device'}</div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(deviceLabel)}</div>
         </div>
-        ${isHost ? `
-          <div style="background:rgba(128,128,128,0.07);padding:10px;border-radius:8px;margin-bottom:8px;">
-            <div style="font-size:12px;font-weight:600;margin-bottom:5px;">${isZh ? '发送下方邀请给好友' : 'Send this invite to your friend'}</div>
-            <div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;padding:8px 10px;background:var(--bg);border-radius:6px;border:1px solid var(--border);line-height:1.55;user-select:text;">${esc(shareText)}</div>
-            <div style="display:flex;gap:8px;margin-top:8px;">
-              <button class="btn prominent" onclick="coopCopy(${JSON.stringify(shareText)})">${ICO.copy} ${isZh ? '复制邀请' : 'Copy Invite'}</button>
-            </div>
-          </div>
-          <div style="font-size:12.5px;display:flex;align-items:center;gap:6px;">
-            ${peer
-              ? `<span class="dot on"></span> <strong>${isZh ? '已接入：' : 'Connected: '}</strong>${esc(peer.display_name || peer.device_name)} (${esc(peer.platform || '')})`
-              : `<span class="dot idle"></span> <span class="muted">${isZh ? '等待好友接入…' : 'Waiting for friend…'}</span>`}
-          </div>
-        ` : `
-          <div style="font-size:12.5px;margin-bottom:10px;">
-            <strong>${isZh ? '发起人：' : 'Host: '}</strong>${esc(activeCollab.owner_username)} · ${esc(activeCollab.host?.device_name || '')}
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn prominent" onclick="runBtnAction(this, () => collabLaunchStream())">${ICO.playDisplay} ${isZh ? '打开远程桌面' : 'Open Desktop'}</button>
-            <button class="btn danger" onclick="runBtnAction(this, () => collabEndNow('${esc(activeCollab.id)}'))">${isZh ? '断开' : 'Disconnect'}</button>
-          </div>
-        `}
-      </div>`;
-  }
-
-  const inspectCard = _collabInspectResult ? `
-    <div class="card card-pad" style="margin-top:10px;border-color:rgba(10,132,255,0.4);background:rgba(10,132,255,0.05);">
-      <div style="font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '协助邀请信息' : 'Assistance Invite'}</div>
-      <div style="font-size:12.5px;line-height:1.7;">
-        <div><strong>${isZh ? '发起人：' : 'Host: '}</strong>${esc(_collabInspectResult.info.inviter_username)}</div>
-        <div><strong>${isZh ? '设备：' : 'Device: '}</strong>${esc(_collabInspectResult.info.host_device_name)} (${esc(_collabInspectResult.info.host_platform)})</div>
-        <div><strong>${isZh ? '口令：' : 'Code: '}</strong><span class="mono">${esc(_collabInspectResult.info.invite_code)}</span></div>
+        ${loggedIn ? `
+          <label style="display:inline-flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;color:var(--text-sec);">
+            <span>${isZh ? '允许他人远程协助' : 'Allow Remote Assistance'}</span>
+            <input type="checkbox" ${hostCollab ? 'checked' : ''} onchange="assistToggleHost(this.checked)" style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;" />
+          </label>
+        ` : `<button class="btn sm" onclick="navigateView('settings', 'account')">${isZh ? '登录后可发起被协助' : 'Sign in to Host'}</button>`}
       </div>
-      ${!loggedIn ? `<div class="field" style="margin-top:8px;"><label>${isZh ? '你的称呼' : 'Your Name'}</label><input class="input" id="caGuestName" value="协作者" /></div>` : ''}
-      ${_collabInspectResult.info.has_password ? `<div class="field" style="margin-top:8px;"><label>${isZh ? '密码' : 'Password'}</label><input class="input" id="caPwd" type="password" /></div>` : ''}
-      <div id="caErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
-        <button class="btn" onclick="_collabInspectResult=null;renderRemoteAssistBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
-        <button class="btn prominent" onclick="runBtnAction(this, () => collabSubmitAcceptAndStream())">${ICO.playDisplay} ${isZh ? '接受并连接' : 'Accept & Connect'}</button>
+
+      <div style="display:grid;grid-template-columns:minmax(180px, 0.9fr) minmax(280px, 1.4fr);gap:24px;align-items:start;">
+        <div>
+          <div class="muted" style="font-size:12px;margin-bottom:6px;">${isZh ? '本设备标识' : 'Device Address'}</div>
+          <div class="mono" style="font-size:24px;font-weight:700;letter-spacing:0.5px;user-select:text;">${esc(deviceAddr)}</div>
+          <div class="muted" style="font-size:11.5px;margin-top:6px;">${isZh ? '独立加密临时通道' : 'Isolated temporary channel'}</div>
+        </div>
+        <div>
+          <div class="muted" style="font-size:12px;margin-bottom:6px;">${isZh ? '临时协助口令 · 断开后自动失效' : 'Temporary Code · Auto-revokes on disconnect'}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${hostCollab ? `
+              <span class="mono" style="font-size:24px;font-weight:700;color:var(--accent);letter-spacing:0.5px;user-select:text;">${esc(_assistMaskCode ? 'C-•••• ••••' : formatAssistCodeDisplay(hostCollab.room_code))}</span>
+              <button class="btn sm" title="${isZh ? '显示/隐藏' : 'Show/Hide'}" onclick="_assistMaskCode=!_assistMaskCode;renderRemoteAssistBody(${loggedIn})">${_assistMaskCode ? '显示' : '隐藏'}</button>
+              <button class="btn sm" title="${isZh ? '刷新口令' : 'Regenerate'}" onclick="runBtnAction(this, () => assistRotateCode('${esc(hostCollab.id)}'))">${ICO.refresh}</button>
+              <button class="btn prominent" style="margin-left:auto;" onclick="coopCopy(${JSON.stringify(shareText)})">${ICO.copy} ${isZh ? '复制并分享' : 'Copy & Share'}</button>
+            ` : `
+              <span class="mono muted" style="font-size:22px;font-weight:600;">${isZh ? '未开启' : 'Disabled'}</span>
+              ${loggedIn ? `<button class="btn" style="margin-left:auto;" onclick="runBtnAction(this, () => collabSubmitCreate())">${ICO.link} ${isZh ? '生成临时口令' : 'Generate Code'}</button>` : ''}
+            `}
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:6px;">
+            ${hostCollab
+              ? (isZh ? '将口令或邀请链接发给好友，对方免账号即可协助本机' : 'Share the code or link; friends can connect even without an account')
+              : (isZh ? '开启右上角开关后即刻生成一次性协助口令' : 'Enable the switch above to generate a one-time code')}
+          </div>
+          <div id="ccErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+        </div>
+      </div>
+
+      ${hostCollab ? `
+        <div style="margin-top:16px;padding:10px 12px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.28);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="font-size:12.5px;display:flex;align-items:center;gap:8px;">
+            ${peer
+              ? `<span class="dot on"></span><strong>${isZh ? '已接入：' : 'Connected: '}</strong>${esc(peer.display_name || peer.device_name)} (${esc(peer.platform || '')})`
+              : `<span class="dot idle"></span><span class="muted">${isZh ? '等待好友通过口令或链接接入…' : 'Waiting for partner to connect…'}</span>`}
+          </div>
+          <button class="btn sm danger" onclick="runBtnAction(this, () => collabEndNow('${esc(hostCollab.id)}'))">${isZh ? '断开并回收权限' : 'Disconnect & Revoke'}</button>
+        </div>
+      ` : ''}
+    </div>`;
+
+  const assistActiveStrip = assistCollab ? `
+    <div style="margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.32);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <div>
+        <div style="font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;"><span class="dot on"></span>${isZh ? '已连接到 ' : 'Connected to '}${esc(assistCollab.owner_username)} · ${esc(assistCollab.host?.device_name || assistCollab.room_code)}</div>
+        <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(assistCollab.room_code)}</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn prominent" onclick="runBtnAction(this, () => collabLaunchStream())">${ICO.playDisplay} ${isZh ? '打开远程桌面' : 'Open Desktop'}</button>
+        <button class="btn danger" onclick="runBtnAction(this, () => collabEndNow('${esc(assistCollab.id)}'))">${isZh ? '断开' : 'Disconnect'}</button>
       </div>
     </div>` : '';
 
-  el.innerHTML = activeHtml + `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;">
-      <div class="card card-pad">
-        <div style="font-weight:600;font-size:14px;margin-bottom:10px;display:flex;align-items:center;gap:6px;">${ICO.link} ${isZh ? '邀请好友协助我' : 'Request Assistance'}</div>
-        ${loggedIn ? `
-          <div class="field"><label>${isZh ? '备注（可选）' : 'Note (optional)'}</label><input class="input" id="ccTitle" placeholder="${isZh ? '例如：帮我看下报错' : 'e.g. Check an error'}" /></div>
-          <div class="field"><label>${isZh ? '附加密码（可选）' : 'Password (optional)'}</label><input class="input" id="ccPwd" type="password" placeholder="${isZh ? '留空则凭链接直接接入' : 'Optional'}" /></div>
-          <div id="ccErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
-          <button class="btn prominent" style="margin-top:10px;width:100%;" onclick="runBtnAction(this, () => collabSubmitCreate())">${ICO.link} ${isZh ? '生成邀请并复制' : 'Create & Copy Invite'}</button>
-        ` : `
-          <div class="muted" style="font-size:12.5px;margin-bottom:10px;">${isZh ? '发起协助需先登录账号。' : 'Sign in to host an assistance session.'}</div>
-          <button class="btn prominent" onclick="navigateView('settings', 'account')">${isZh ? '去登录' : 'Sign In'}</button>
-        `}
-      </div>
-      <div class="card card-pad">
-        <div style="font-weight:600;font-size:14px;margin-bottom:10px;display:flex;align-items:center;gap:6px;">${ICO.desktop} ${isZh ? '协助好友电脑' : 'Assist a Friend'}</div>
-        <div class="field">
-          <label>${isZh ? '邀请链接或协作口令' : 'Invite Link or Code'}</label>
-          <textarea class="input" id="caInput" rows="3" style="width:100%;font-size:12px;" placeholder="${isZh ? '粘贴邀请链接或 C- 开头的口令' : 'Paste invite link or C-XXXXXXXX'}">${esc(_collabPrefillInput)}</textarea>
+  const inspectCard = _collabInspectResult ? `
+    <div style="margin-top:12px;padding:12px 14px;border-radius:10px;border:1px solid rgba(13,148,136,0.34);background:rgba(13,148,136,0.07);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:600;font-size:13.5px;">${esc(_collabInspectResult.info.inviter_username)} · ${esc(_collabInspectResult.info.host_device_name)} (${esc(_collabInspectResult.info.host_platform)})</div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${isZh ? '口令' : 'Code'} <span class="mono">${esc(_collabInspectResult.info.invite_code)}</span> · ${isZh ? '断开后权限立即收回' : 'Auto-revokes on disconnect'}</div>
         </div>
-        <div id="caInspectErr" style="color:var(--err);font-size:12px;margin-top:4px;"></div>
-        <button class="btn prominent" style="margin-top:8px;width:100%;" onclick="runBtnAction(this, () => collabInspectInput())">${ICO.search} ${isZh ? '识别邀请' : 'Check Invite'}</button>
-        ${inspectCard}
+        <div style="display:flex;gap:8px;align-items:center;">
+          ${!loggedIn ? `<input class="input" id="caGuestName" value="协作者" style="width:110px;" placeholder="${isZh ? '你的称呼' : 'Name'}" />` : ''}
+          ${_collabInspectResult.info.has_password ? `<input class="input" id="caPwd" type="password" style="width:120px;" placeholder="${isZh ? '附加密码' : 'Password'}" />` : ''}
+          <button class="btn" onclick="_collabInspectResult=null;renderRemoteAssistBody(${loggedIn})">${isZh ? '取消' : 'Cancel'}</button>
+          <button class="btn prominent" onclick="runBtnAction(this, () => collabSubmitAcceptAndStream())">${ICO.playDisplay} ${isZh ? '立即连接' : 'Connect Now'}</button>
+        </div>
       </div>
+      <div id="caErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+    </div>` : '';
+
+  const partnerCardHtml = `
+    <div class="card card-pad" style="padding:20px;max-width:760px;">
+      <div style="font-size:16px;font-weight:700;margin-bottom:4px;">${isZh ? '远控伙伴设备' : 'Connect to Partner Device'}</div>
+      <div class="muted" style="font-size:12px;margin-bottom:14px;">${isZh ? '输入伙伴的协助口令或粘贴分享链接即可发起临时协助（免账号可用）' : 'Enter a partner temporary code or invite link (no account required)'}</div>
+      ${assistActiveStrip}
+      <div class="muted" style="font-size:12px;margin-bottom:6px;">${isZh ? '伙伴的协助口令或邀请链接' : 'Partner Code or Invite Link'}</div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <input class="input mono" id="caInput" style="flex:1;font-size:14px;" value="${esc(_collabPrefillInput)}" placeholder="${isZh ? '例如：C-XXXXXXXX 或粘贴完整邀请消息' : 'e.g. C-XXXXXXXX or paste invite link'}" onkeydown="if(event.key==='Enter')runBtnAction(document.getElementById('btnAssistConnect'), () => collabInspectInput())" />
+        <button class="btn prominent" id="btnAssistConnect" style="min-width:86px;justify-content:center;" onclick="runBtnAction(this, () => collabInspectInput())">${isZh ? '连接' : 'Connect'}</button>
+      </div>
+      <div id="caInspectErr" style="color:var(--err);font-size:12px;margin-top:6px;"></div>
+      ${inspectCard}
     </div>`;
+
+  el.innerHTML = thisDeviceHtml + partnerCardHtml;
 }
 
 function renderCoopRoomsBody(loggedIn) {

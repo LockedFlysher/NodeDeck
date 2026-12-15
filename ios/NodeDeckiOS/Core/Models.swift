@@ -288,6 +288,7 @@ struct StreamPerformanceStats: Equatable, Sendable {
 enum SidebarFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case online
+    case paired
     case gpu
 
     var id: String { rawValue }
@@ -297,6 +298,7 @@ enum SidebarFilter: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .all: return L("All", "全部")
         case .online: return L("Online", "在线")
+        case .paired: return L("Paired", "已配对")
         case .gpu: return "GPU"
         }
     }

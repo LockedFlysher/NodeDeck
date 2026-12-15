@@ -250,73 +250,89 @@ struct SidebarView: View {
                     store.openSSHInTerminal(for: host)
                 }
             }
-        }
+            Button(l10n.t("文件传输", "File Transfer")) {
+                store.selectedAlias = host.alias
+                store.activeDestination = .host
+                store.openFileTransfer(for: host)
+            }
 
-        let wsItems = store.vscodeItems(for: host)
-        if !wsItems.isEmpty {
-            Menu(l10n.t("VS Code 工作区", "VS Code Workspaces")) {
-                ForEach(wsItems) { item in
-                    let suffix = item.isOpenInWindow ? l10n.t(" (已打开)", " (Open)") : ""
-                    Button("\(item.name)\(suffix) — \(item.remotePath)") {
-                        store.openVSCodeWorkspace(item, for: host)
+            let wsItems = store.vscodeItems(for: host)
+            if !wsItems.isEmpty {
+                Menu(l10n.t("VS Code 工作区", "VS Code Workspaces")) {
+                    ForEach(wsItems) { item in
+                        let suffix = item.isOpenInWindow ? l10n.t(" (已打开)", " (Open)") : ""
+                        Button("\(item.name)\(suffix) — \(item.remotePath)") {
+                            store.openVSCodeWorkspace(item, for: host)
+                        }
+                    }
+                    Divider()
+                    Button(l10n.t("打开远程路径…", "Open Remote Path…")) {
+                        store.selectedAlias = host.alias
+                        store.presentOpenVSCodePath(for: host)
                     }
                 }
-                Divider()
-                Button(l10n.t("打开远程路径…", "Open Remote Path…")) {
+            } else if snap?.supportsSSH ?? true {
+                Button(l10n.t("在 VS Code 中打开…", "Open in VS Code…")) {
                     store.selectedAlias = host.alias
                     store.presentOpenVSCodePath(for: host)
                 }
             }
-        } else {
-            Button(l10n.t("在 VS Code 中打开…", "Open in VS Code…")) {
-                store.selectedAlias = host.alias
-                store.presentOpenVSCodePath(for: host)
+
+            if snap?.supportsRemoteDesktop ?? true {
+                Button(l10n.t("配对码认证…", "Pair with Code…")) {
+                    store.selectedAlias = host.alias
+                    store.activeDestination = .host
+                    store.presentPairSunshine(for: host)
+                }
             }
-        }
 
-        if let cfg = store.sunshineConfig(for: host) {
-            Button(l10n.t("连接远程桌面", "Stream Remote Desktop")) {
-                store.launchNativeMoonlightStream(hostAlias: host.alias, address: cfg.address, httpPort: cfg.httpPort)
+            Button(l10n.t("唤醒主机", "Wake Host")) {
+                Task {
+                    do {
+                        _ = try await store.activateDeviceViaAccount(for: host)
+                        store.showFeedback(.info, l10n.t("已发送唤醒指令给 \(host.alias)", "Wake signal sent to \(host.alias)"))
+                    } catch {
+                        store.showFeedback(.error, error.localizedDescription)
+                    }
+                }
             }
-        }
 
-        let mounted = store.mountItems(for: host).filter(\.isMounted)
-        if let firstMounted = mounted.first {
-            Button(l10n.t("在访达中打开 \(firstMounted.label)", "Open \(firstMounted.label) in Finder")) {
-                store.openMountInFinder(firstMounted)
+            let mounted = store.mountItems(for: host).filter(\.isMounted)
+            if let firstMounted = mounted.first {
+                Button(l10n.t("在访达中打开 \(firstMounted.label)", "Open \(firstMounted.label) in Finder")) {
+                    store.openMountInFinder(firstMounted)
+                }
             }
-        }
-        Button(l10n.t("挂载远端目录…", "Mount Directory…")) {
-            store.selectedAlias = host.alias
-            store.presentAddMount(for: host)
-        }
 
-        Divider()
+            Divider()
 
-        Button(store.isPinned(host.alias) ? l10n.t("取消置顶", "Unpin Host") : l10n.t("置顶显示", "Pin to Top")) {
-            store.togglePin(host.alias)
-        }
+            Button(store.isPinned(host.alias) ? l10n.t("取消置顶", "Unpin Host") : l10n.t("置顶显示", "Pin to Top")) {
+                store.togglePin(host.alias)
+            }
 
-        Divider()
+            Divider()
 
-        Button(l10n.t("复制 SSH 命令", "Copy SSH Command")) {
-            TerminalLauncher.copyCommand(for: host)
-            store.showFeedback(.info, l10n.t("已复制 \(host.terminalCommand)", "Copied \(host.terminalCommand)"))
-        }
+            if snap?.supportsSSH ?? true {
+                Button(l10n.t("复制 SSH 命令", "Copy SSH Command")) {
+                    TerminalLauncher.copyCommand(for: host)
+                    store.showFeedback(.info, l10n.t("已复制 \(host.terminalCommand)", "Copied \(host.terminalCommand)"))
+                }
+            }
 
-        Button(l10n.t("复制主机地址", "Copy Host Endpoint")) {
-            TerminalLauncher.copyText(host.endpoint)
-            store.showFeedback(.info, l10n.t("已复制 \(host.endpoint)", "Copied \(host.endpoint)"))
-        }
+            Button(l10n.t("复制主机地址", "Copy Host Address")) {
+                TerminalLauncher.copyText(host.endpoint)
+                store.showFeedback(.info, l10n.t("已复制 \(host.endpoint)", "Copied \(host.endpoint)"))
+            }
 
-        Divider()
+            Divider()
 
-        Button(l10n.t("编辑设备…", "Edit Device…")) {
-            store.presentEditHost(host)
-        }
+            Button(l10n.t("编辑设备…", "Edit Device…")) {
+                store.presentEditHost(host)
+            }
 
-        Button(l10n.t("删除设备…", "Delete Device…"), role: .destructive) {
-            store.requestDeleteHost(host)
+            Button(l10n.t("删除设备…", "Delete Device…"), role: .destructive) {
+                store.requestDeleteHost(host)
+            }
         }
     }
 

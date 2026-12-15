@@ -368,6 +368,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/hosts/authorize") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let password = body["password"].as_str().unwrap_or("");
+            let remember = body["remember"].as_bool().unwrap_or(true);
             let peer_ip = state
                 .resolved_peer_address(host_id)
                 .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
@@ -392,13 +393,17 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 &device_name,
                 &state.identity.unique_id,
                 &state.identity.cert_pem,
-                false,
+                remember,
             )
             .await;
             if res.ok && !res.client_token.is_empty() {
                 let keys = state.host_auth_keys(host_id, &peer_ip);
                 let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                state.remembered_auth.save_ephemeral(&res.client_token, &refs);
+                if remember {
+                    state.remembered_auth.save_remembered(&res.client_token, &refs);
+                } else {
+                    state.remembered_auth.save_ephemeral(&res.client_token, &refs);
+                }
                 if res.sunshine_paired {
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                 }

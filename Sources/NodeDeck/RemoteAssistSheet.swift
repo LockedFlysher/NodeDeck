@@ -13,12 +13,12 @@ struct RemoteAssistSheet: View {
     @State private var errorMsg: String?
     @State private var infoMsg: String?
 
-    @State private var collabNote = ""
     @State private var collabShareText = ""
     @State private var collabInviteInput = ""
     @State private var collabGuestName = "协作者"
     @State private var collabInspectInfo: CollabInspectResponse?
     @State private var collabInspectServerUrl = CoopRoomClient.defaultControlPlaneURL
+    @State private var maskCode = false
     @State private var pollTask: Task<Void, Never>?
 
     private var activeCollabRoom: CoopRoom? {
@@ -29,6 +29,29 @@ struct RemoteAssistSheet: View {
             return g
         }
         return nil
+    }
+
+    private var activeHostCollab: CoopRoom? {
+        guard let rm = activeCollabRoom, rm.myRole == "host" else { return nil }
+        return rm
+    }
+
+    private var activeAssistantCollab: CoopRoom? {
+        guard let rm = activeCollabRoom, rm.myRole != "host" else { return nil }
+        return rm
+    }
+
+    private var localDeviceDisplayId: String {
+        let vip = store.accountSession.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !vip.isEmpty { return vip }
+        let dn = store.accountSession.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dn.isEmpty { return dn }
+        return Host.current().localizedName ?? "Mac"
+    }
+
+    private var localDeviceLabel: String {
+        let dn = store.accountSession.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return dn.isEmpty ? (Host.current().localizedName ?? "Mac") : dn
     }
 
     var body: some View {
@@ -47,6 +70,7 @@ struct RemoteAssistSheet: View {
                             .foregroundStyle(.red)
                         Spacer()
                     }
+                    .frame(maxWidth: 760, alignment: .leading)
                 }
                 if let infoMsg {
                     HStack(spacing: 6) {
@@ -58,21 +82,19 @@ struct RemoteAssistSheet: View {
                             .foregroundStyle(.green)
                         Spacer()
                     }
+                    .frame(maxWidth: 760, alignment: .leading)
                 }
 
                 ScrollView {
-                    VStack(spacing: 14) {
-                        if let active = activeCollabRoom {
-                            activeCollabCard(active)
-                        }
-                        collabCreateCard
-                        collabAcceptCard
+                    VStack(spacing: 16) {
+                        thisDeviceCard
+                        partnerConnectCard
                     }
-                    .frame(maxWidth: 820, alignment: .leading)
-                    .padding(.bottom, 12)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(.bottom, 16)
                 }
             }
-            .padding(20)
+            .padding(24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
@@ -128,194 +150,293 @@ struct RemoteAssistSheet: View {
         .padding(.vertical, 14)
     }
 
-    private func activeCollabCard(_ rm: CoopRoom) -> some View {
-        let isHost = rm.myRole == "host"
-        let who = store.accountSession.effectiveDisplayName.isEmpty ? rm.ownerUsername : store.accountSession.effectiveDisplayName
-        let fallbackShare = "嘿，我是 \(who)，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：\(rm.roomCode)"
-        let shareStr = collabShareText.isEmpty ? fallbackShare : collabShareText
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "link.circle.fill")
-                    .foregroundStyle(.green)
-                Text(rm.name.isEmpty ? l10n.t("进行中的远程协助", "Active Assistance") : rm.name)
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text(isHost ? l10n.t("发起人", "Host") : l10n.t("协作者", "Assistant"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Capsule().fill(Color.green.opacity(0.14)))
-                Text(rm.roomCode)
-                    .font(.caption.monospaced().weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                AsyncActionButton(variant: .destructiveProminent, controlSize: .small, disabled: isLoading) {
-                    await performEndCollab(rm.id)
-                } label: {
-                    Label(l10n.t("断开并结束", "End Session"), systemImage: "xmark.circle.fill")
-                }
-            }
-
-            if isHost {
-                Text(shareStr)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
-
-                HStack(spacing: 8) {
-                    Button {
-                        copyText(shareStr)
-                    } label: {
-                        Label(l10n.t("复制邀请", "Copy Invite"), systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                    .controlSize(.small)
-
-                    Spacer()
-
-                    if let peer = rm.collabPeer {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.green).frame(width: 7, height: 7)
-                            Text(l10n.t("已接入：\(peer.displayName) (\(peer.deviceName))", "Connected: \(peer.displayName)"))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.green)
-                        }
-                    } else {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text(l10n.t("等待好友接入…", "Waiting for friend…"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            } else {
-                Text(l10n.t(
-                    "发起人：\(rm.ownerUsername) · \(rm.host?.deviceName ?? "-")",
-                    "Host: \(rm.ownerUsername) · \(rm.host?.deviceName ?? "-")"
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                BriefBusyButton(prominent: true, busyDurationMs: 1200) {
-                    launchActiveCollabStream(rm)
-                } label: {
-                    Label(l10n.t("打开远程桌面", "Open Desktop"), systemImage: "play.display")
-                }
-                .controlSize(.small)
-            }
+    private func formatAssistCode(_ code: String) -> String {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.count > 6, clean.hasPrefix("C-") {
+            let body = String(clean.dropFirst(2))
+            let mid = body.count / 2
+            let left = body.prefix(mid)
+            let right = body.suffix(body.count - mid)
+            return "C-\(left) \(right)"
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.green.opacity(0.05)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.green.opacity(0.38), lineWidth: 1))
+        return clean
     }
 
-    private var collabCreateCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(AppTheme.accent)
-                Text(l10n.t("邀请好友协助我", "Request Assistance"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                Spacer()
+    private var thisDeviceCard: some View {
+        let hostRm = activeHostCollab
+        let isHosting = hostRm != nil
+        let who = store.accountSession.effectiveDisplayName.isEmpty
+            ? (hostRm?.ownerUsername ?? store.accountSession.username)
+            : store.accountSession.effectiveDisplayName
+        let shareStr: String = {
+            if let rm = hostRm {
+                if !collabShareText.isEmpty { return collabShareText }
+                return "嘿，我是 \(who)，邀请你通过 NodeDeck 临时远程协助我的电脑。\n协作口令：\(rm.roomCode)"
             }
+            return ""
+        }()
 
-            if store.accountSession.isLoggedIn {
-                TextField(l10n.t("备注（可选）", "Note (optional)"), text: $collabNote)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: isLoading) {
+        let allowBinding = Binding<Bool>(
+            get: { isHosting },
+            set: { newVal in
+                guard !isLoading else { return }
+                Task {
+                    if newVal {
                         await performCreateCollab()
-                    } label: {
-                        Label(l10n.t("生成邀请并复制", "Create & Copy Invite"), systemImage: "link.badge.plus")
+                    } else if let rm = activeHostCollab {
+                        await performEndCollab(rm.id)
                     }
-                    Spacer()
                 }
-            } else {
-                HStack {
-                    Text(l10n.t("发起协助需先登录账号。", "Sign in to request assistance."))
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.t("本设备", "This Device"))
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(localDeviceLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(l10n.t("前往登录", "Sign In")) {
+                }
+                Spacer()
+                if store.accountSession.isLoggedIn {
+                    HStack(spacing: 8) {
+                        Text(l10n.t("允许他人远程协助", "Allow Remote Assistance"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Toggle("", isOn: allowBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(AppTheme.accent)
+                            .disabled(isLoading)
+                    }
+                } else {
+                    Button(l10n.t("登录后可发起被协助", "Sign in to Host")) {
                         store.activeDestination = .account
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
-    }
 
-    private var collabAcceptCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "arrow.down.forward.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(AppTheme.accent)
-                Text(l10n.t("协助好友电脑", "Assist a Friend"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                Spacer()
+            Divider()
+
+            HStack(alignment: .top, spacing: 28) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.t("本设备标识", "Device Address"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(localDeviceDisplayId)
+                        .font(.system(size: 24, weight: .bold, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text(l10n.t("独立加密临时通道", "Isolated temporary channel"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minWidth: 180, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.t("临时协助口令 · 断开后自动失效", "Temporary Code · Auto-revokes on disconnect"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        if let rm = hostRm {
+                            Text(maskCode ? "C-•••• ••••" : formatAssistCode(rm.roomCode))
+                                .font(.system(size: 24, weight: .bold, design: .monospaced))
+                                .foregroundStyle(AppTheme.accent)
+                                .textSelection(.enabled)
+
+                            Button {
+                                maskCode.toggle()
+                            } label: {
+                                Image(systemName: maskCode ? "eye" : "eye.slash")
+                                    .font(.system(size: 13))
+                            }
+                            .buttonStyle(.borderless)
+                            .help(l10n.t("显示/隐藏口令", "Show/Hide Code"))
+
+                            Button {
+                                Task {
+                                    await performEndCollab(rm.id)
+                                    await performCreateCollab()
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 13))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isLoading)
+                            .help(l10n.t("刷新临时口令", "Regenerate Code"))
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                copyText(shareStr)
+                            } label: {
+                                Label(l10n.t("复制并分享", "Copy & Share"), systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.accent)
+                            .controlSize(.regular)
+                        } else {
+                            Text(l10n.t("未开启", "Disabled"))
+                                .font(.system(size: 22, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                            Spacer(minLength: 8)
+                            if store.accountSession.isLoggedIn {
+                                AsyncActionButton(variant: .bordered, controlSize: .regular, disabled: isLoading) {
+                                    await performCreateCollab()
+                                } label: {
+                                    Label(l10n.t("生成临时口令", "Generate Code"), systemImage: "key.fill")
+                                }
+                            }
+                        }
+                    }
+
+                    Text(isHosting
+                         ? l10n.t("将口令或邀请链接发给好友，对方免账号即可协助本机", "Share the code or link; friends can connect even without an account")
+                         : l10n.t("开启右上角开关后即刻生成一次性协助口令", "Turn on the switch above to generate a one-time code"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            TextField(l10n.t("粘贴邀请链接或 C- 开头的口令", "Paste invite link or C-XXXXXXXX"), text: $collabInviteInput)
-                .textFieldStyle(.roundedBorder)
+            if let rm = hostRm {
+                HStack(spacing: 8) {
+                    if let peer = rm.collabPeer {
+                        Circle().fill(Color.green).frame(width: 8, height: 8)
+                        Text(l10n.t("已接入：\(peer.displayName) (\(peer.deviceName))", "Connected: \(peer.displayName) (\(peer.deviceName))"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                        Text(l10n.t("等待好友接入…", "Waiting for partner to connect…"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    AsyncActionButton(variant: .destructiveProminent, controlSize: .small, disabled: isLoading) {
+                        await performEndCollab(rm.id)
+                    } label: {
+                        Text(l10n.t("断开并回收权限", "Disconnect & Revoke"))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.green.opacity(0.07)))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.green.opacity(0.28), lineWidth: 1))
+            }
+        }
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(isHosting ? AppTheme.accent.opacity(0.45) : AppTheme.subtleBorder, lineWidth: 1))
+    }
 
-            HStack(spacing: 8) {
-                if !store.accountSession.isLoggedIn {
-                    TextField(l10n.t("你的称呼", "Your Name"), text: $collabGuestName)
+    private var partnerConnectCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(l10n.t("远控伙伴设备", "Connect to Partner Device"))
+                    .font(.system(size: 16, weight: .semibold))
+                Text(l10n.t("输入伙伴的协助口令或粘贴分享链接即可发起临时协助（免账号可用）", "Enter a partner's temporary code or invite link (no account required)"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let active = activeAssistantCollab {
+                HStack(spacing: 10) {
+                    Circle().fill(Color.green).frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.t("已连接到 \(active.ownerUsername) · \(active.host?.deviceName ?? active.roomCode)", "Connected to \(active.ownerUsername) · \(active.host?.deviceName ?? active.roomCode)"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(active.roomCode)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    BriefBusyButton(prominent: true, busyDurationMs: 1200) {
+                        launchActiveCollabStream(active)
+                    } label: {
+                        Label(l10n.t("打开远程桌面", "Open Desktop"), systemImage: "play.display")
+                    }
+                    .controlSize(.regular)
+                    AsyncActionButton(variant: .destructiveProminent, controlSize: .regular, disabled: isLoading) {
+                        await performEndCollab(active.id)
+                    } label: {
+                        Text(l10n.t("断开", "Disconnect"))
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.green.opacity(0.07)))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.green.opacity(0.32), lineWidth: 1))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(l10n.t("伙伴的协助口令或邀请链接", "Partner Code or Invite Link"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    TextField(l10n.t("例如：C-XXXXXXXX 或粘贴完整邀请消息", "e.g. C-XXXXXXXX or paste invite link"), text: $collabInviteInput)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 150)
+                        .font(.system(size: 14, design: .monospaced))
+                        .onSubmit {
+                            Task { await performInspectCollab() }
+                        }
+
+                    if !store.accountSession.isLoggedIn {
+                        TextField(l10n.t("称呼", "Name"), text: $collabGuestName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                    }
+
+                    AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: collabInviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading) {
+                        await performInspectCollab()
+                    } label: {
+                        Text(l10n.t("连接", "Connect"))
+                            .frame(minWidth: 54)
+                    }
                 }
-                AsyncActionButton(variant: .bordered, controlSize: .regular, disabled: collabInviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading) {
-                    await performInspectCollab()
-                } label: {
-                    Label(l10n.t("识别邀请", "Check Invite"), systemImage: "magnifyingglass")
-                }
-                Spacer()
             }
 
             if let info = collabInspectInfo {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "desktopcomputer")
-                            .foregroundStyle(AppTheme.accent)
+                HStack(spacing: 12) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.title3)
+                        .foregroundStyle(AppTheme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(l10n.t(
-                            "发起人：\(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))",
-                            "Host: \(info.inviterUsername) · \(info.hostDeviceName) (\(info.hostPlatform))"
+                            "\(info.inviterUsername) 的 \(info.hostDeviceName) (\(info.hostPlatform))",
+                            "\(info.inviterUsername)'s \(info.hostDeviceName) (\(info.hostPlatform))"
                         ))
-                        .font(.callout.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
+                        Text(l10n.t("口令 \(info.inviteCode) · 断开后权限立即收回", "Code \(info.inviteCode) · Auto-revokes on disconnect"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
-                        AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: isLoading) {
-                            await performAcceptCollabAndStream(info)
-                        } label: {
-                            Label(l10n.t("接受并连接", "Accept & Connect"), systemImage: "play.display")
-                        }
-                        Button(l10n.t("取消", "Cancel")) {
-                            collabInspectInfo = nil
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isLoading)
+                    Spacer()
+                    Button(l10n.t("取消", "Cancel")) {
+                        collabInspectInfo = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoading)
+
+                    AsyncActionButton(variant: .prominent, controlSize: .regular, disabled: isLoading) {
+                        await performAcceptCollabAndStream(info)
+                    } label: {
+                        Label(l10n.t("立即连接", "Connect Now"), systemImage: "play.display")
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(AppTheme.accent.opacity(0.08)))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AppTheme.accent.opacity(0.24), lineWidth: 1))
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AppTheme.accent.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AppTheme.accent.opacity(0.28), lineWidth: 1))
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 1))
     }
 
     // MARK: - Actions
@@ -388,7 +509,7 @@ struct RemoteAssistSheet: View {
             let res = try await CoopRoomClient.createCollab(
                 serverURL: url,
                 token: tok,
-                note: collabNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                note: "",
                 sunshineHttpPort: 47989
             )
             collabShareText = res.shareText

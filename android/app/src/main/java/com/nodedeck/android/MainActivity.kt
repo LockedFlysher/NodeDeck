@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,11 +20,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.LaunchedEffect
@@ -381,6 +384,7 @@ class MainActivity : ComponentActivity() {
 
                 pendingHostAccess?.let { req ->
                     var pwd by remember(req) { mutableStateOf("") }
+                    var rememberDevice by remember(req) { mutableStateOf(true) }
                     var verifying by remember(req) { mutableStateOf(false) }
                     var errText by remember(req) { mutableStateOf<String?>(null) }
                     AlertDialog(
@@ -413,16 +417,24 @@ class MainActivity : ComponentActivity() {
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = AppLocalization.t(
-                                        "连通后会提示是否记住密码；记住后下次无感直连。",
-                                        "After connecting, you can remember this password for seamless access.",
-                                        lang
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Checkbox(
+                                        checked = rememberDevice,
+                                        onCheckedChange = { rememberDevice = it }
+                                    )
+                                    Text(
+                                        text = AppLocalization.t(
+                                            "记住此设备（更新或重启后依然无感直连）",
+                                            "Remember this device (persists across updates)",
+                                            lang
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                         },
                         confirmButton = {
@@ -432,7 +444,7 @@ class MainActivity : ComponentActivity() {
                                     verifying = true
                                     errText = null
                                     uiScope.launch {
-                                        val err = viewModel.verifyHostAccessPassword(pwd.trim(), req)
+                                        val err = viewModel.verifyHostAccessPassword(pwd.trim(), req, rememberDevice)
                                         verifying = false
                                         if (err != null) errText = err
                                     }
