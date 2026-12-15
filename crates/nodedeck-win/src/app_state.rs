@@ -2081,11 +2081,33 @@ $out = @{{
 
         let prev = self.probes.lock().unwrap().get(host_id).cloned();
         let peers = self.mesh_peers.lock().unwrap().clone();
-        let matched_peer = match_peer_transport(
-            &peers,
-            &host.virtual_ip,
-            Some(host.alias.as_str()),
-        );
+        // Prevent a stale local SSH host (e.g. old 10.99.0.5) from falsely matching a live EasyTier
+        // peer whose virtual IP now belongs to a different cloud-synced device (e.g. newly enrolled iPad).
+        let ip_owned_by_other_cloud_device = {
+            let vip = host.virtual_ip.trim();
+            if vip.is_empty() {
+                false
+            } else {
+                let acct = self.account.lock().unwrap();
+                acct.as_ref().map(|a| {
+                    a.devices.iter().any(|d| {
+                        !d.virtual_ip.is_empty()
+                            && d.virtual_ip.eq_ignore_ascii_case(vip)
+                            && d.device_id != host.device_id
+                            && !d.device_name.eq_ignore_ascii_case(&host.alias)
+                    })
+                }).unwrap_or(false)
+            }
+        };
+        let matched_peer = if ip_owned_by_other_cloud_device {
+            None
+        } else {
+            match_peer_transport(
+                &peers,
+                &host.virtual_ip,
+                Some(host.alias.as_str()),
+            )
+        };
         let mesh_reachable = matched_peer.is_some();
 
         let mut active_addr = host.primary_address();

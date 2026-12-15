@@ -334,6 +334,11 @@ final class HostMonitor: ObservableObject {
         }
 
         return searched.sorted { lhs, rhs in
+            let lSnap = snapshots[lhs.alias]
+            let rSnap = snapshots[rhs.alias]
+            let lOnline = (lSnap?.isCurrentDevice == true) || (lSnap?.state == .online)
+            let rOnline = (rSnap?.isCurrentDevice == true) || (rSnap?.state == .online)
+            if lOnline != rOnline { return lOnline && !rOnline }
             let lPin = pinnedAliases.contains(lhs.alias)
             let rPin = pinnedAliases.contains(rhs.alias)
             if lPin != rPin { return lPin && !rPin }
@@ -651,9 +656,22 @@ final class HostMonitor: ObservableObject {
     }
 
     func meshTransport(for host: SSHHost) -> MeshPeerTransport? {
-        EmbeddedEasyTierManager.matchPeerTransport(
+        let acctDev = accountDevice(for: host)
+        // Prefer the cloud account's authoritative virtual IP when available so stale ~/.ssh/config
+        // IPs (re-assigned to another device such as a newly enrolled iPad) never resurrect a dead host.
+        let candidateAddr = (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !candidateAddr.isEmpty,
+           let owner = accountDevices.first(where: { !$0.virtualIp.isEmpty && $0.virtualIp.caseInsensitiveCompare(candidateAddr) == .orderedSame }) {
+            let matchesOwner = (acctDev != nil && owner.deviceId == acctDev!.deviceId)
+                || owner.deviceName.caseInsensitiveCompare(host.alias) == .orderedSame
+            if !matchesOwner {
+                return nil
+            }
+        }
+        return EmbeddedEasyTierManager.matchPeerTransport(
             peers: meshPeerTransports,
-            address: host.hostName,
+            address: candidateAddr,
             alias: host.alias
         )
     }

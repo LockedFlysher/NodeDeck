@@ -106,6 +106,15 @@
 .host-row.src-cloud.active { background: rgba(14,165,233,0.14); }
 .host-row.src-local { border-left: 3px solid #f59e0b; background: rgba(245,158,11,0.045); }
 .host-row.src-local.active { background: rgba(245,158,11,0.14); }
+.host-row.is-offline {
+  border-left-color: rgba(148,163,184,0.45);
+  background: rgba(148,163,184,0.04);
+  filter: saturate(0.25);
+  opacity: 0.58;
+}
+.host-row.is-offline:hover { opacity: 0.78; }
+.host-row.is-offline.active { opacity: 0.86; background: rgba(148,163,184,0.14); }
+.host-row.is-offline .host-row-alias { color: var(--secondary); }
 .src-badge-cloud { font-size:9px; padding:1px 5px; border-radius:999px; background:rgba(14,165,233,0.16); color:#0284c7; border:1px solid rgba(14,165,233,0.35); font-weight:600; flex-shrink:0; }
 [data-theme="dark"] .src-badge-cloud { color:#38bdf8; }
 .src-badge-local { font-size:9px; padding:1px 5px; border-radius:999px; background:rgba(245,158,11,0.16); color:#b45309; border:1px solid rgba(245,158,11,0.35); font-weight:600; flex-shrink:0; }

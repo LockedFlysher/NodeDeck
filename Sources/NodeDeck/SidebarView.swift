@@ -576,8 +576,15 @@ private struct HostRow: View {
     let mountedCount: Int
     let openVSCodeCount: Int
 
+    private var isOffline: Bool {
+        !snapshot.isCurrentDevice && snapshot.state != .online && snapshot.state != .checking
+    }
+
     private var sourceAccent: Color {
-        isCloud
+        if isOffline {
+            return Color.secondary.opacity(0.45)
+        }
+        return isCloud
             ? Color(red: 0.055, green: 0.647, blue: 0.914) // Sky Blue (#0ea5e9) for Cloud-synced devices
             : Color(red: 0.961, green: 0.620, blue: 0.043) // Warm Amber (#f59e0b) for Local SSH config devices
     }
@@ -595,6 +602,7 @@ private struct HostRow: View {
                     }
                     Text(snapshot.host.alias)
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isOffline ? .secondary : .primary)
                         .lineLimit(1)
                     if snapshot.isCurrentDevice {
                         Text(AppLocalization.shared.t("本设备", "This Device"))
@@ -721,6 +729,8 @@ private struct HostRow: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .stroke(isSelected ? sourceAccent.opacity(0.45) : sourceAccent.opacity(0.14), lineWidth: 1)
         )
+        .saturation(isOffline ? 0.25 : 1.0)
+        .opacity(isOffline ? (isSelected ? 0.85 : 0.58) : 1.0)
         .contentShape(Rectangle())
     }
 }

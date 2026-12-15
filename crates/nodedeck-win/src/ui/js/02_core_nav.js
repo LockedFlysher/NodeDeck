@@ -219,10 +219,10 @@ function sortedFilteredHosts() {
     }
     return true;
   }).sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    const ao = S.probes[a.id]?.online ? 1 : 0;
-    const bo = S.probes[b.id]?.online ? 1 : 0;
+    const ao = (getHostCaps(a, S.probes[a.id]).isSelf || S.probes[a.id]?.online) ? 1 : 0;
+    const bo = (getHostCaps(b, S.probes[b.id]).isSelf || S.probes[b.id]?.online) ? 1 : 0;
     if (ao !== bo) return bo - ao;
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return a.alias.localeCompare(b.alias);
   });
 }
@@ -358,7 +358,7 @@ function renderSidebar() {
     const srcBadge = isCloud
       ? `<span class="src-badge-cloud" style="display:inline-flex;align-items:center;gap:3px;"><span style="display:inline-flex;width:10px;height:10px;">${ICO.cloud}</span>${lang()==='zh' ? '云端' : 'Cloud'}</span>`
       : `<span class="src-badge-local" style="display:inline-flex;align-items:center;gap:3px;"><span style="display:inline-flex;width:10px;height:10px;">${ICO.terminal}</span>SSH</span>`;
-    return `<div class="host-row ${isCloud ? 'src-cloud' : 'src-local'} ${activeView === 'host' && h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
+    return `<div class="host-row ${isCloud ? 'src-cloud' : 'src-local'} ${!online ? 'is-offline' : ''} ${activeView === 'host' && h.id === selectedHostId ? 'active' : ''}" data-id="${esc(h.id)}">
       ${hostAvatarHtml(h, 'sm')}
       <div class="host-row-mid">
         <div class="host-row-top">

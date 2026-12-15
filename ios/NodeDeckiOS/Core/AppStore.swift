@@ -414,6 +414,9 @@ final class AppStore: ObservableObject {
 
     var sortedHosts: [HostRecord] {
         hosts.sorted { a, b in
+            let aOnline = isHostOnline(a)
+            let bOnline = isHostOnline(b)
+            if aOnline != bOnline { return aOnline && !bOnline }
             if a.isPinned != b.isPinned { return a.isPinned }
             return a.alias.localizedCaseInsensitiveCompare(b.alias) == .orderedAscending
         }

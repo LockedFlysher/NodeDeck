@@ -360,8 +360,17 @@ private struct HostRowView: View {
         host.source == .synced
     }
 
+    private var isOffline: Bool {
+        if isOnline { return false }
+        if case .probing = probe?.state { return false }
+        return true
+    }
+
     private var sourceAccent: Color {
-        isCloud
+        if isOffline {
+            return Color.secondary.opacity(0.45)
+        }
+        return isCloud
             ? Color(red: 0.055, green: 0.647, blue: 0.914) // Sky Blue (#0ea5e9) for Cloud devices
             : Color(red: 0.961, green: 0.620, blue: 0.043) // Warm Amber (#f59e0b) for Local SSH devices
     }
@@ -413,6 +422,7 @@ private struct HostRowView: View {
                     }
                     Text(host.alias)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isOffline ? .secondary : .primary)
                         .lineLimit(1)
                     if let gpus = probe?.metrics?.gpus, !gpus.isEmpty {
                         Text("\(gpus.count) GPU")
@@ -475,6 +485,8 @@ private struct HostRowView: View {
             }
         }
         .padding(.vertical, 3)
-        .listRowBackground(sourceAccent.opacity(0.055))
+        .saturation(isOffline ? 0.25 : 1.0)
+        .opacity(isOffline ? 0.60 : 1.0)
+        .listRowBackground(isOffline ? Color.secondary.opacity(0.035) : sourceAccent.opacity(0.055))
     }
 }

@@ -2,6 +2,7 @@ package com.nodedeck.android.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -156,7 +157,10 @@ fun HostListScreen(
                 host.user.lowercase().contains(q)
             matchesFilter && matchesQuery
         }.sortedWith(
-            compareByDescending<SSHHost> { pinnedAliases.contains(it.alias) }
+            compareByDescending<SSHHost> { host ->
+                viewModel.isSelfHost(host) || snapshots[host.id]?.state == HostConnectionState.ONLINE
+            }
+                .thenByDescending { pinnedAliases.contains(it.alias) }
                 .thenBy { it.alias.lowercase() }
         )
     }
@@ -809,8 +813,15 @@ private fun HostCard(
     onFiles: () -> Unit,
     onStream: (() -> Unit)?
 ) {
-    val sourceAccent = if (isCloud) Color(0xFF0EA5E9) else Color(0xFFF59E0B)
     val isOnline = isSelf || snapshot.state == HostConnectionState.ONLINE
+    val isOffline = !isOnline && snapshot.state != HostConnectionState.CHECKING
+    val sourceAccent = if (isOffline) {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    } else if (isCloud) {
+        Color(0xFF0EA5E9)
+    } else {
+        Color(0xFFF59E0B)
+    }
     val routeLabel: String
     val routeBg: Color
     val routeFg: Color
@@ -851,11 +862,12 @@ private fun HostCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (isOffline) 0.58f else 1f)
             .clip(RoundedCornerShape(15.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(15.dp),
-        color = sourceAccent.copy(alpha = 0.055f),
-        border = BorderStroke(1.1.dp, sourceAccent.copy(alpha = 0.42f))
+        color = if (isOffline) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f) else sourceAccent.copy(alpha = 0.055f),
+        border = BorderStroke(1.1.dp, sourceAccent.copy(alpha = if (isOffline) 0.28f else 0.42f))
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),

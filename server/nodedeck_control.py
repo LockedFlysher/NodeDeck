@@ -337,6 +337,25 @@ def allocate_virtual_ip(
         except ValueError:
             pass
 
+    # Prefer strictly fresh IPs above the current high-water mark so newly enrolled devices
+    # (e.g. a new iPad) do not immediately reuse a recently deleted/formatted device's IP
+    # and collide with stale ~/.ssh/config entries on other machines.
+    used_ints = []
+    for u in used:
+        try:
+            used_ints.append(int(ipaddress.IPv4Address(u)))
+        except ValueError:
+            pass
+    high_water = max(used_ints) if used_ints else int(net.network_address)
+
+    for host in net.hosts():
+        s = str(host)
+        if s == reserved_last or s in used:
+            continue
+        if int(host) > high_water:
+            return s
+
+    # Wrap around only when the upper range is exhausted
     for host in net.hosts():
         s = str(host)
         if s == reserved_last or s in used:
