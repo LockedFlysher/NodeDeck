@@ -57,6 +57,7 @@ struct ContentView: View {
                 emptyDetailView
             }
         }
+        .navigationSplitViewStyle(.balanced)
         .tint(AppTheme.accent)
         .sheet(item: activeSheetBinding) { sheet in
             switch sheet {
