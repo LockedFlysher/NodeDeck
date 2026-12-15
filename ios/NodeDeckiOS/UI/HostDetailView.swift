@@ -30,9 +30,13 @@ struct HostDetailView: View {
         store.probes[host.id]
     }
 
+    private var meshPeer: MeshPeerTransport? {
+        store.mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
+    }
+
     private var isReachable: Bool {
         if case .online = probe?.state { return true }
-        return false
+        return meshPeer != nil
     }
 
     private var isPaired: Bool {
@@ -45,11 +49,11 @@ struct HostDetailView: View {
     private var isSunshineActive: Bool {
         probe?.sunshineReachable == true
             || probe?.metrics?.sunshineRunning == true
-            || host.sunshineEnabled
+            || (isReachable && host.sunshineEnabled)
     }
 
     private var canConnectDesktop: Bool {
-        isPaired && isSunshineActive
+        isReachable && isPaired && isSunshineActive
     }
 
     private var activeAddress: String {
@@ -288,11 +292,12 @@ struct HostDetailView: View {
                             .font(.title3.weight(.bold))
                         statusBadge
                     }
-                    Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress):\(host.httpPort)")
+                    Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress):\(String(host.httpPort))")
                         .font(.subheadline.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if let rtt = probe?.probeRttMs, let route = probe?.routeTag, !route.isEmpty {
+                    if let rtt = probe?.probeRttMs ?? (meshPeer.flatMap { $0.latencyMs > 0 ? max(1, Int($0.latencyMs.rounded())) : nil }),
+                       let route = (probe?.routeTag.isEmpty == false ? probe?.routeTag : meshPeer?.shortBadge), !route.isEmpty {
                         let transferTag: String = {
                             if probe?.fileAgentReachable == true { return L("Mesh Files ✓", "文件直传 ✓") }
                             return (probe?.sshReachable == true) ? "SSH ✓" : "SSH --"
@@ -405,11 +410,13 @@ struct HostDetailView: View {
 
     private var statusBadge: some View {
         let (label, color): (String, Color) = {
+            if isReachable {
+                return (L("Online", "在线"), AppTheme.online)
+            }
             switch probe?.state {
-            case .online: return (L("Online", "在线"), AppTheme.online)
             case .probing: return (L("Probing", "探测中"), AppTheme.warning)
             case .offline: return (L("Offline", "离线"), AppTheme.offline)
-            default: return (host.controlPlaneOnline ? L("Cloud Online", "云端在线") : L("Idle", "未探测"), .secondary)
+            default: return (L("Offline", "离线"), AppTheme.offline)
             }
         }()
         return Text(label)

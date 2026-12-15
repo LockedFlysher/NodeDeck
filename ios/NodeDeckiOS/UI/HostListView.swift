@@ -101,7 +101,11 @@ struct HostListView: View {
             } else {
                 Section {
                     ForEach(filteredHosts) { host in
-                        HostRowView(host: host, probe: store.probes[host.id])
+                        HostRowView(
+                            host: host,
+                            probe: store.probes[host.id],
+                            meshPeer: store.mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
+                        )
                             .tag(host.id)
                             .contextMenu {
                                 Button {
@@ -176,7 +180,7 @@ struct HostListView: View {
                 }
             }
         }
-        .listStyle(.sidebar)
+        .listStyle(.insetGrouped)
         .searchable(text: $searchText, prompt: L("Search hosts or IPs", "搜索主机名或 IP"))
         .navigationTitle("NodeDeck")
         .toolbar {
@@ -348,6 +352,7 @@ struct HostListView: View {
 private struct HostRowView: View {
     let host: HostRecord
     let probe: HostProbeSnapshot?
+    let meshPeer: MeshPeerTransport?
 
     private var isCloud: Bool {
         host.source == .synced
@@ -359,13 +364,27 @@ private struct HostRowView: View {
             : Color(red: 0.961, green: 0.620, blue: 0.043) // Warm Amber (#f59e0b) for Local SSH devices
     }
 
+    private var isOnline: Bool {
+        if case .online = probe?.state { return true }
+        return meshPeer != nil
+    }
+
     private var statusColor: Color {
-        switch probe?.state {
-        case .online: return AppTheme.online
-        case .probing: return AppTheme.warning
-        case .offline: return host.controlPlaneOnline ? AppTheme.warning : AppTheme.offline
-        default: return host.controlPlaneOnline ? AppTheme.online.opacity(0.65) : .secondary.opacity(0.45)
-        }
+        if isOnline { return AppTheme.online }
+        if case .probing = probe?.state { return AppTheme.warning }
+        if case .offline = probe?.state { return AppTheme.offline }
+        return .secondary.opacity(0.45)
+    }
+
+    private var displayRouteTag: String? {
+        if let route = probe?.routeTag, !route.isEmpty { return route }
+        return meshPeer?.shortBadge
+    }
+
+    private var displayRttMs: Int? {
+        if let rtt = probe?.probeRttMs { return rtt }
+        if let lat = meshPeer?.latencyMs, lat > 0 { return max(1, Int(lat.rounded())) }
+        return nil
     }
 
     var body: some View {
@@ -409,7 +428,9 @@ private struct HostRowView: View {
                             .font(.system(size: 8))
                         Text(isCloud ? L("Cloud", "云端") : "SSH")
                             .font(.system(size: 9, weight: .semibold))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(sourceAccent.opacity(0.16), in: Capsule())
@@ -419,10 +440,13 @@ private struct HostRowView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .layoutPriority(1)
 
-                    if let route = probe?.routeTag, !route.isEmpty {
+                    if let route = displayRouteTag, !route.isEmpty {
                         Text(route)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(route.contains("LAN") || route == "Direct" ? AppTheme.info.opacity(0.16) : AppTheme.mesh.opacity(0.16), in: Capsule())
@@ -437,10 +461,14 @@ private struct HostRowView: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 9, height: 9)
-                if let rtt = probe?.probeRttMs {
+                if let rtt = displayRttMs {
                     Text("\(rtt)ms")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
+                } else if case .offline = probe?.state, meshPeer == nil {
+                    Text(L("Offline", "离线"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(AppTheme.offline.opacity(0.85))
                 }
             }
         }

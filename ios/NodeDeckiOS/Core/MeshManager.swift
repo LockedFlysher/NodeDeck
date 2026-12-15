@@ -107,7 +107,7 @@ final class MeshManager: ObservableObject {
         }
 
         let meshHosts = hosts
-            .filter { !$0.virtualIP.isEmpty }
+            .filter { $0.source == .synced && !$0.virtualIP.isEmpty }
             .sorted { $0.id < $1.id }
 
         // Assign deterministic local probe ports per synced host (HTTP, HTTPS, SSH, Peer File Agent 48025: 36000..36800)

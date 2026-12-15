@@ -277,26 +277,29 @@ final class AppStore: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Automatically re-probe hosts as soon as EasyTier peer routes come online
+        // Automatically re-probe hosts when EasyTier peer routes come online OR go offline
         mesh.$peers
             .receive(on: RunLoop.main)
             .sink { [weak self] peers in
                 guard let self else { return }
-                if peers.isEmpty {
-                    self.meshTriggeredHostIds.removeAll()
-                    return
-                }
                 let peerIPs = Set(peers.map(\.virtualIP).filter { !$0.isEmpty })
                 let peerNames = Set(peers.map { $0.hostname.lowercased() }.filter { !$0.isEmpty })
                 for host in self.hosts {
                     let matched = (!host.virtualIP.isEmpty && peerIPs.contains(host.virtualIP))
                         || peerNames.contains(host.alias.lowercased())
-                    guard matched else { continue }
                     let current = self.probes[host.id]
-                    let needsRefresh = current == nil
-                        || (current?.state != .probing && current?.sunshineReachable == false)
-                    if needsRefresh && self.meshTriggeredHostIds.insert(host.id).inserted {
-                        Task { await self.probeHost(host) }
+                    if matched {
+                        let needsRefresh = current == nil
+                            || (current?.state != .probing && current?.sunshineReachable == false)
+                        if needsRefresh && self.meshTriggeredHostIds.insert(host.id).inserted {
+                            Task { await self.probeHost(host) }
+                        }
+                    } else {
+                        self.meshTriggeredHostIds.remove(host.id)
+                        // Peer vanished from EasyTier mesh -> if it was marked online via Mesh, re-probe promptly
+                        if case .online = current?.state, current?.isMeshTunnel == true {
+                            Task { await self.probeHost(host, allowPortRediscovery: false) }
+                        }
                     }
                 }
             }
@@ -451,7 +454,7 @@ final class AppStore: ObservableObject {
         if mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias) != nil {
             return true
         }
-        return host.controlPlaneOnline
+        return false
     }
 
     func localSshPublicKey() -> String {
@@ -633,6 +636,7 @@ final class AppStore: ObservableObject {
         let lanSet = Set(host.lanIPs)
         let effectiveSshPort = host.sshPort > 0 ? host.sshPort : 22
         let meshEp = mesh.probeEndpoints[host.id]
+        let liveMeshPeerBeforeProbe = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
 
         for addr in host.candidateAddresses {
             if !host.virtualIP.isEmpty && addr == host.virtualIP {
@@ -648,7 +652,7 @@ final class AppStore: ObservableObject {
                     sshPort: effectiveSshPort,
                     fileAgentPort: PeerFileClient.defaultPort,
                     isMeshTunnel: false,
-                    routeHint: "Mesh VPN"
+                    routeHint: "Mesh"
                 ))
             } else {
                 let tag = (lanSet.contains(addr) || addr.hasPrefix("192.168.") || addr.hasPrefix("10.") || addr.hasPrefix("172."))
@@ -666,8 +670,10 @@ final class AppStore: ObservableObject {
             }
         }
 
-        if let ep = meshEp {
-            let peerBadge = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)?.shortBadge ?? "Mesh"
+        // Only probe the local 127.0.0.1 EasyTier port_forward when EasyTier actually has a live peer route!
+        // Otherwise probing 127.0.0.1 wastes 3-4s waiting on an unreachable forward for every offline host.
+        if let ep = meshEp, let mp = liveMeshPeerBeforeProbe {
+            let peerBadge = mp.shortBadge
             // Append Mesh tunnel AFTER direct LAN routes so LAN direct is always preferred when reachable
             routes.append(ProbeRoute(
                 address: "127.0.0.1",
@@ -681,8 +687,20 @@ final class AppStore: ObservableObject {
         }
 
         guard !routes.isEmpty else {
+            let reason: String
+            if meshEp != nil && liveMeshPeerBeforeProbe == nil {
+                if case .connecting = mesh.state {
+                    reason = L("EasyTier Mesh connecting…", "EasyTier 组网连接中…")
+                } else if case .error(let err) = mesh.state {
+                    reason = L("Mesh error: \(err)", "组网错误：\(err)")
+                } else {
+                    reason = L("Offline (not connected to Mesh)", "主机离线（组网未在线）")
+                }
+            } else {
+                reason = L("No host address configured", "未配置主机地址")
+            }
             probes[host.id] = HostProbeSnapshot(
-                state: .offline(L("No host address configured", "未配置主机地址")),
+                state: .offline(reason),
                 lastUpdated: Date()
             )
             return
@@ -917,11 +935,17 @@ final class AppStore: ObservableObject {
             return meshPeer?.shortBadge ?? previous?.routeTag ?? "Mesh"
         }()
 
-        let rttMs: Int? = sunshineHit?.rttMs
-            ?? fileAgentHit?.ping.rttMs
-            ?? sshHit?.rttMs
-            ?? meshPeer.flatMap { $0.latencyMs > 0 ? Int($0.latencyMs.rounded()) : nil }
-            ?? previous?.probeRttMs
+        // Prefer authentic EasyTier peer latency when connected over Mesh tunnel (avoids HTTP/TCP proxy overhead)
+        let rttMs: Int? = {
+            if isMesh, let mp = meshPeer, mp.latencyMs > 0 {
+                return max(1, Int(mp.latencyMs.rounded()))
+            }
+            return sunshineHit?.rttMs
+                ?? fileAgentHit?.ping.rttMs
+                ?? sshHit?.rttMs
+                ?? meshPeer.flatMap { $0.latencyMs > 0 ? max(1, Int($0.latencyMs.rounded())) : nil }
+                ?? previous?.probeRttMs
+        }()
 
         // Fetch Sunshine app list if paired (or account-enabled)
         var apps: [SunshineApp] = resolvedSunshineReachable ? (previous?.apps ?? []) : []

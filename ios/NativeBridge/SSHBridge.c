@@ -172,10 +172,38 @@ static int connect_with_timeout(const char *host, int32_t port, int32_t timeout_
 
 int32_t nd_ssh_tcp_probe(const char *host, int32_t port, int32_t timeout_ms) {
     if (!host || host[0] == '\0' || port <= 0) return -1;
+    int32_t budget = timeout_ms > 0 ? timeout_ms : 3000;
     uint64_t t0 = now_ms();
-    int sock = connect_with_timeout(host, port, timeout_ms > 0 ? timeout_ms : 3000);
+    int sock = connect_with_timeout(host, port, budget);
     if (sock < 0) return -2;
+
+    // Crucial for EasyTier No-TUN port_forward (`127.0.0.1:360xx`):
+    // The local forwarder ALWAYS accepts TCP connect() in ~1ms even when the remote host is
+    // powered off or does not run sshd! Verify a real remote "SSH-" protocol banner before
+    // reporting SSH reachable so offline hosts & Windows hosts without OpenSSH never false-positive.
+    char banner[16];
+    size_t got = 0;
+    int ok = 0;
+    while (got < 4) {
+        uint64_t elapsed = now_ms() - t0;
+        if ((int64_t)elapsed >= (int64_t)budget) break;
+        int remain = (int)((int64_t)budget - (int64_t)elapsed);
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, remain);
+        if (prc <= 0) break;
+        ssize_t n = recv(sock, banner + got, sizeof(banner) - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+        if (got >= 4) {
+            ok = (memcmp(banner, "SSH-", 4) == 0);
+            break;
+        }
+    }
     close(sock);
+    if (!ok) return -3;
     int64_t dt = (int64_t)(now_ms() - t0);
     return dt < 1 ? 1 : (int32_t)dt;
 }
