@@ -227,6 +227,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return null
     }
 
+    fun pairWithAccessPassword(
+        host: SSHHost,
+        address: String,
+        httpPort: Int,
+        password: String,
+        remember: Boolean,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val meshTok = currentPeerAuthToken()
+            if (meshTok.isBlank()) {
+                onResult(Result.failure(IllegalStateException("未登录组网账号，无法使用配对码通道")))
+                return@launch
+            }
+            val targetAddr = address.trim().ifBlank { host.hostName }
+            val acct = store.loadAccountSession()
+            val clientId = acct?.deviceId?.ifBlank { android.os.Build.MODEL } ?: android.os.Build.MODEL
+            val deviceName = acct?.deviceName?.ifBlank { android.os.Build.MODEL } ?: android.os.Build.MODEL
+            val (uid, certPem) = runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+            val resp = peerFileClient.authorize(
+                host = targetAddr,
+                authToken = meshTok,
+                password = password.trim(),
+                clientId = clientId,
+                deviceName = deviceName,
+                uniqueId = uid,
+                certPem = certPem,
+                remember = remember
+            )
+            val tok = resp.clientToken
+            if (!resp.ok || tok.isNullOrBlank()) {
+                onResult(Result.failure(IllegalStateException(resp.error.ifBlank { "配对码错误，或对方主机未开启配对服务（:48025）" })))
+                return@launch
+            }
+            val keys = hostAuthKeys(host, targetAddr)
+            if (remember) {
+                store.saveRememberedHostToken(tok, keys)
+            } else {
+                store.saveEphemeralHostToken(tok, keys)
+            }
+            val cfg = SunshineHostConfig(
+                hostAlias = host.alias,
+                address = targetAddr,
+                httpPort = httpPort,
+                httpsPort = (httpPort - 5).coerceAtLeast(1),
+                serverName = host.alias
+            )
+            upsertSunshineConfig(cfg)
+            if (resp.sunshinePaired) {
+                delay(550L)
+            }
+            refreshHost(host.id)
+            onResult(Result.success(Unit))
+        }
+    }
+
     private val _hosts = MutableStateFlow<List<SSHHost>>(emptyList())
     val hosts: StateFlow<List<SSHHost>> = _hosts.asStateFlow()
 

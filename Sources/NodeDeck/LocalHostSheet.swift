@@ -163,7 +163,7 @@ struct LocalHostSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "key.fill")
                             .foregroundStyle(AppTheme.accent)
-                        Text(l10n.t("本机访问密码", "Local Access Password"))
+                        Text(l10n.t("本机访问密码（配对码）", "Local Access Password (Pairing Code)"))
                             .font(.system(size: 13.5, weight: .semibold))
                         Spacer()
                         Text(l10n.t("已记住设备: \(authorizedCount)", "Trusted: \(authorizedCount)"))

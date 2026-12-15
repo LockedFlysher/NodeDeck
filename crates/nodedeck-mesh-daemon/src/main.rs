@@ -4,6 +4,8 @@
 //! `~/.config/nodedeck/account.json` sessions, automatic reload on `seed_uri` or LAN IP
 //! changes, SSH pubkey & Moonlight cert sync, and live EasyTier P2P/Relay transport inspection.
 
+mod headless_peer_auth;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
@@ -130,6 +132,8 @@ enum Commands {
     Logout,
     /// Print current session and live EasyTier peer transports (P2P UDP / UDP Relay / TCP Relay)
     Status,
+    /// Print this host's local Pairing Code (Access Password) for headless Linux servers
+    AccessPassword,
     /// Run persistent mesh daemon supervising easytier-core + control plane heartbeats
     Daemon,
 }
@@ -167,7 +171,7 @@ fn clear_guest_room(state_dir: &Path) {
     let _ = fs::remove_file(guest_room_file(state_dir));
 }
 
-fn load_session(state_dir: &Path) -> Option<AccountSession> {
+pub(crate) fn load_session(state_dir: &Path) -> Option<AccountSession> {
     let path = session_file(state_dir);
     let raw = fs::read_to_string(&path).ok()?;
     match AccountSession::parse_compat_json(&raw) {
@@ -887,6 +891,15 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::AccessPassword => {
+            let (user_dir, _) = headless_peer_auth::resolve_user_nodedeck_dir(&state_dir, "");
+            let access_file = user_dir.join("host_access.json");
+            let store = nodedeck_core::host_access::HostAccessStore::load_or_create(access_file.clone());
+            println!("Pairing Code (Local Access Password): {}", store.current_password());
+            println!("Trusted devices: {}", store.authorized_clients().len());
+            println!("File: {}", access_file.display());
+        }
+
         Commands::Daemon => {
             #[cfg(target_os = "windows")]
             install_windows_shutdown_guards();
@@ -912,6 +925,7 @@ async fn main() -> Result<()> {
             let toml_path = runtime_toml_file(&state_dir);
             let mut room_sup = RoomTunnelSupervisor::new();
             let mut collab_guard = CollabCertGuard::new();
+            let headless_peer = headless_peer_auth::HeadlessPeerHandle::start(state_dir.clone());
             collab_guard.scrub_stale_on_startup(&state_dir).await;
 
             loop {
@@ -930,6 +944,7 @@ async fn main() -> Result<()> {
                 }
                 let loaded = load_session(&state_dir).filter(|s| !s.token.is_empty());
                 let Some(mut sess) = loaded else {
+                    headless_peer.clear_session();
                     // Accountless Guest mode: even when not signed in, supervise any active
                     // guest_room.json (Co-op Game Room or Remote Collaboration session)!
                     collab_guard.clear(&state_dir).await;
@@ -951,6 +966,11 @@ async fn main() -> Result<()> {
                     continue;
                 };
 
+                headless_peer.update_session(
+                    &sess.mesh.network_name,
+                    &sess.mesh.network_secret,
+                    &sess.ssh_user,
+                );
                 let active_ips = discover_lan_ips(&sess.device.virtual_cidr);
                 let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
                 match cp

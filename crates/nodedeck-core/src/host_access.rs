@@ -112,6 +112,25 @@ impl HostAccessStore {
         self.inner.lock().unwrap().password.clone()
     }
 
+    /// Reloads `password` and `authorized_clients` from disk if another process
+    /// (e.g. CLI or desktop GUI) updated `host_access.json`, while preserving
+    /// in-memory ephemeral tokens and IP rate-limit counters.
+    pub fn sync_from_disk(&self) {
+        if let Ok(raw) = fs::read_to_string(&self.file_path) {
+            if let Ok(decoded) = serde_json::from_str::<DiskPayload>(&raw) {
+                let pwd = decoded.password.trim().to_string();
+                if !pwd.is_empty() {
+                    let mut st = self.inner.lock().unwrap();
+                    if st.password != pwd {
+                        st.password = pwd;
+                        st.ephemeral_clients.clear();
+                    }
+                    st.authorized_clients = decoded.authorized_clients;
+                }
+            }
+        }
+    }
+
     pub fn authorized_clients(&self) -> Vec<AuthorizedPeerClient> {
         self.inner.lock().unwrap().authorized_clients.clone()
     }

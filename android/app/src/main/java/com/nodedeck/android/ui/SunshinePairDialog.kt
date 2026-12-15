@@ -48,8 +48,10 @@ fun SunshinePairDialog(
 ) {
     val lang by AppLocalization.language.collectAsState()
     val accountSession by viewModel.accountSession.collectAsState()
-    // 0 = 1-Tap Account Activation (Mode A, zero SSH/sudo/PIN), 1 = Zero-PIN SSH, 2 = 4-digit PIN
-    var mode by remember { mutableIntStateOf(if (accountSession.isLoggedIn) 0 else 1) }
+    // 0 = Unified Host Pairing Code (Local Access Password via PeerFS :48025), 1 = SSH Fallback, 2 = 4-digit PIN
+    var mode by remember { mutableIntStateOf(0) }
+    var accessPassword by remember { mutableStateOf("") }
+    var rememberDevice by remember { mutableStateOf(true) }
     var address by remember { mutableStateOf(existingConfig?.address ?: host.hostName) }
     var httpPortText by remember { mutableStateOf((existingConfig?.httpPort ?: 47989).toString()) }
     var pin by remember { mutableStateOf(SunshineClient.generateRandomPin()) }
@@ -58,7 +60,7 @@ fun SunshinePairDialog(
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(AppLocalization.t("配对远程桌面主机", "Pair Remote Desktop Host", lang)) },
+        title = { Text(AppLocalization.t("配对 ${host.alias}", "Pair ${host.alias}", lang)) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -68,12 +70,12 @@ fun SunshinePairDialog(
                     FilterChip(
                         selected = mode == 0,
                         onClick = { if (!busy) { mode = 0; errorMsg = null } },
-                        label = { Text(AppLocalization.t("账号激活", "Account", lang), maxLines = 1, softWrap = false) }
+                        label = { Text(AppLocalization.t("配对码", "Pairing Code", lang), maxLines = 1, softWrap = false) }
                     )
                     FilterChip(
                         selected = mode == 1,
                         onClick = { if (!busy) { mode = 1; errorMsg = null } },
-                        label = { Text(AppLocalization.t("SSH 直配", "SSH", lang), maxLines = 1, softWrap = false) }
+                        label = { Text(AppLocalization.t("SSH 备用", "SSH", lang), maxLines = 1, softWrap = false) }
                     )
                     FilterChip(
                         selected = mode == 2,
@@ -85,22 +87,32 @@ fun SunshinePairDialog(
                 when (mode) {
                     0 -> {
                         Text(
-                            text = if (accountSession.isLoggedIn) {
-                                AppLocalization.t(
-                                    "使用已登录账号（${accountSession.username}）自动同步手机证书并远程激活 ${host.alias} 的被控服务，全程免 SSH、免 sudo、免输入系统密码。",
-                                    "Uses your signed-in NodeDeck account (${accountSession.username}) to push this phone's certificate and activate ${host.alias} automatically — no SSH, sudo, or PIN required.",
-                                    lang
-                                )
-                            } else {
-                                AppLocalization.t(
-                                    "当前未登录 NodeDeck 账号。请先在首页右上角登录同一账号，或切换到 SSH / PIN 备用配对方式。",
-                                    "Not signed in to a NodeDeck account. Sign in from the home screen first, or switch to SSH / PIN fallback.",
-                                    lang
-                                )
-                            },
+                            text = AppLocalization.t(
+                                "输入 ${host.alias}「本机被控设置」中的配对码（本机访问密码），验证后自动下发本机证书完成配对。",
+                                "Enter ${host.alias}'s Pairing Code (Local Access Password) to automatically authorize and pair this device.",
+                                lang
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        OutlinedTextField(
+                            value = accessPassword,
+                            onValueChange = { accessPassword = it },
+                            label = { Text(AppLocalization.t("配对码（例如 7K4M-9P2X）", "Pairing Code (e.g. 7K4M-9P2X)", lang)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = AppLocalization.t("记住此设备（下次无感直连）", "Remember this device", lang),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Switch(checked = rememberDevice, onCheckedChange = { rememberDevice = it })
+                        }
                     }
                     1 -> {
                         Text(
@@ -162,17 +174,17 @@ fun SunshinePairDialog(
         },
         confirmButton = {
             Button(
-                enabled = !busy && (mode != 0 || accountSession.isLoggedIn),
+                enabled = !busy && (mode != 0 || accessPassword.trim().isNotEmpty()),
                 onClick = {
                     val port = httpPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 47989
                     busy = true
                     errorMsg = null
                     when (mode) {
                         0 -> {
-                            viewModel.pairViaAccount(host) { res ->
+                            viewModel.pairWithAccessPassword(host, address.trim(), port, accessPassword, rememberDevice) { res ->
                                 busy = false
                                 res.onSuccess { onDismiss() }
-                                    .onFailure { errorMsg = it.message ?: "Account activation failed" }
+                                    .onFailure { errorMsg = it.message ?: "Pairing code verification failed" }
                             }
                         }
                         1 -> {
@@ -198,8 +210,8 @@ fun SunshinePairDialog(
                 }
                 Text(
                     when (mode) {
-                        0 -> AppLocalization.t("账号一键激活配对", "1-Tap Activate", lang)
-                        1 -> AppLocalization.t("一键 SSH 配对", "Pair via SSH", lang)
+                        0 -> AppLocalization.t("验证配对码并配对", "Verify & Pair", lang)
+                        1 -> AppLocalization.t("SSH 备用配对", "Pair via SSH", lang)
                         else -> AppLocalization.t("开始 PIN 配对", "Start PIN Pair", lang)
                     }
                 )

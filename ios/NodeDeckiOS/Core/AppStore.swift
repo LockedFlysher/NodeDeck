@@ -245,6 +245,56 @@ final class AppStore: ObservableObject {
         return nil
     }
 
+    /// Unified Zero-Trust Pairing: verifies the remote host's local Pairing Code (Access Password)
+    /// over PeerFS (:48025), injects this device's Moonlight X.509 certificate automatically,
+    /// reloads remote Sunshine, and optionally remembers this device for seamless future connections.
+    func pairWithAccessPassword(
+        _ password: String,
+        for host: HostRecord,
+        remember: Bool = true
+    ) async throws -> String {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "NodeDeck", code: 400, userInfo: [NSLocalizedDescriptionKey: L("Please enter the host pairing code.", "请输入对方主机的配对码（本机访问密码）。")])
+        }
+        guard let ep = resolvedPeerFileEndpoint(for: host) else {
+            throw NSError(domain: "NodeDeck", code: 503, userInfo: [NSLocalizedDescriptionKey: L("Peer channel (:48025) unavailable. Sign in to the same mesh account or use PIN/SSH fallback below.", "未检测到组网配对通道（:48025），请确认已登录同一账号且对方主机在线，或展开下方备用方式。")])
+        }
+
+        let identity = try? SunshineClient.shared.getClientIdentitySummary()
+        let clientId = account.deviceId.isEmpty ? UIDevice.current.name : account.deviceId
+        let deviceName = account.deviceName.isEmpty ? UIDevice.current.name : account.deviceName
+        let resp = await PeerFileClient.shared.authorize(
+            host: ep.host,
+            port: ep.port,
+            token: ep.token,
+            password: trimmed,
+            clientId: clientId,
+            deviceName: deviceName,
+            uniqueId: identity?.uniqueId ?? "",
+            certPem: identity?.certPEM ?? "",
+            remember: remember
+        )
+        guard resp.ok, let token = resp.clientToken, !token.isEmpty else {
+            let errText = resp.error ?? L("Invalid pairing code or host peer service (:48025) unreachable.", "配对码错误，或对方主机未开启配对服务（:48025）。")
+            throw NSError(domain: "NodeDeck", code: 401, userInfo: [NSLocalizedDescriptionKey: errText])
+        }
+
+        if remember {
+            rememberHostAuth(for: host, peerHost: ep.host, peerPort: ep.port, meshToken: ep.token, clientToken: token)
+        } else {
+            saveEphemeralToken(token, for: host)
+        }
+        updateHost(id: host.id) { record in
+            record.isPaired = true
+        }
+        if resp.sunshinePaired {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+        }
+        await probeHost(host)
+        return L("Paired with \(host.alias) successfully.", "配对成功！\(host.alias) 已完成证书授权并就绪。")
+    }
+
     init() {
         if let rawMode = UserDefaults.standard.string(forKey: "nodedeck.ios.inputMode"),
            let mode = StreamInputMode(rawValue: rawMode) {

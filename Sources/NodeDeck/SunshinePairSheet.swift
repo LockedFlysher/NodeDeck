@@ -11,11 +11,17 @@ struct SunshinePairSheet: View {
 
     @State private var address: String
     @State private var httpPortText: String
-    @State private var password: String = ""
-    @State private var isActivatingByAccount = false
-    @State private var isPairing = false
+    @State private var accessPassword: String = ""
+    @State private var rememberDevice: Bool = true
+    @State private var isPairingByCode: Bool = false
+
+    @State private var showFallbackMethods: Bool = false
+    @State private var sudoPassword: String = ""
+    @State private var isPairingSSH: Bool = false
+
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var didSucceed: Bool = false
 
     init(host: SSHHost, initialAddress: String? = nil, initialPort: Int? = nil) {
         self.host = host
@@ -29,137 +35,100 @@ struct SunshinePairSheet: View {
         return "https://\(address):\(port)/pin"
     }
 
+    private var isWindowsHost: Bool {
+        store.resolvedPlatform(for: host) == .windows
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(AppTheme.accent.opacity(0.16))
-                    Image(systemName: "sun.max.fill")
+                    Image(systemName: "key.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(AppTheme.accent)
                 }
                 .frame(width: 34, height: 34)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(l10n.t("配对并激活远程桌面主机", "Activate & Pair Remote Host"))
+                    Text(l10n.t("配对 \(host.alias)", "Pair \(host.alias)"))
                         .font(.headline)
                     Text(l10n.t(
-                        "优先使用 NodeDeck 同账号免密激活 \(host.alias)；未登录同账号时可使用下方 SSH 备用方式。",
-                        "Prefer 1-tap same-account activation for \(host.alias); fall back to SSH only if needed."
+                        "输入对方「本机被控设置」中的配对码（本机访问密码），验证后自动下发证书完成配对。",
+                        "Enter \(host.alias)'s Pairing Code (Local Access Password) to automatically authorize and pair."
                     ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if store.accountSession.isLoggedIn {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "person.badge.key.fill")
-                            .foregroundStyle(.green)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.t("账号一键激活配对（推荐 · 免 SSH / 免密码）", "1-Tap Account Activation (No SSH / No Password)"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                            Text(l10n.t(
-                                "使用当前账号（\(store.accountSession.username)）自动同步本机证书并唤起远端被控服务，全程无需 sudo 或系统密码。",
-                                "Uses your signed-in account (\(store.accountSession.username)) to sync certs and start remote host automatically."
-                            ))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Button {
-                        startAccountActivation()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isActivatingByAccount {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "bolt.shield.fill")
-                            }
-                            Text(
-                                isActivatingByAccount
-                                    ? l10n.t("正在通过账号激活远端被控…", "Activating via Account…")
-                                    : l10n.t("账号一键激活并配对 \(host.alias)", "Activate & Pair \(host.alias) via Account")
-                            )
-                            .fontWeight(.semibold)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .disabled(isActivatingByAccount || isPairing)
-                }
-                .padding(11)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.green.opacity(0.09))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.green.opacity(0.28), lineWidth: 1)
-                )
-            }
-
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .foregroundStyle(AppTheme.accent)
                     .font(.caption)
-                Text(l10n.t(
-                    "备用方式（SSH 免 PIN 配对）：仅当目标主机未登录同一 NodeDeck 账号时才需填写 SSH 密码；密码不落盘。",
-                    "Fallback (Zero-PIN SSH): Only needed if target host isn't signed in to the same NodeDeck account."
-                ))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(AppTheme.accent.opacity(0.08))
-            )
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.t("宿主机地址", "Host Address"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("192.168.1.10", text: $address)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.t("HTTP 端口", "HTTP Port"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("47989", text: $httpPortText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
-                }
-                .frame(width: 96)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(l10n.t("可选 Sudo 校验密码（留空则仅用当前 SSH 会话）", "Optional Sudo Password (leave empty to use SSH only)"))
-                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                SecureField(l10n.t("留空跳过 sudo 校验", "Leave blank to skip sudo check"), text: $password)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .onSubmit { startAutoPairing() }
+                }
             }
+
+            // Primary Unified Zero-Trust Pairing Flow
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.t("配对码（本机访问密码）", "Pairing Code (Local Access Password)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    SecureField(l10n.t("例如：7K4M-9P2X", "e.g. 7K4M-9P2X"), text: $accessPassword)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .onSubmit { startAccessCodePairing() }
+                }
+
+                Toggle(
+                    l10n.t("记住此设备（下次无感直连）", "Remember this device (seamless reconnect)"),
+                    isOn: $rememberDevice
+                )
+                .font(.caption)
+                .toggleStyle(.checkbox)
+
+                Button {
+                    startAccessCodePairing()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isPairingByCode {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "checkmark.shield.fill")
+                        }
+                        Text(
+                            isPairingByCode
+                                ? l10n.t("正在验证配对码并下发证书…", "Verifying & Pairing…")
+                                : l10n.t("验证配对码并配对 \(host.alias)", "Verify & Pair \(host.alias)")
+                        )
+                        .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    isBusy
+                        || accessPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(AppTheme.accent.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(AppTheme.accent.opacity(0.22), lineWidth: 1)
+            )
 
             if let statusMessage {
                 HStack(spacing: 8) {
-                    if isPairing || isActivatingByAccount {
+                    if isBusy {
                         ProgressView().controlSize(.small)
+                    } else if didSucceed {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     }
                     Text(statusMessage)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(didSucceed ? .green : .secondary)
                 }
             }
 
@@ -167,69 +136,121 @@ struct SunshinePairSheet: View {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.red)
-                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+
+            // Collapsed Fallback Methods
+            DisclosureGroup(
+                l10n.t("更多配对方式（第三方主机 / SSH 备用）", "Fallback Methods (WebUI PIN / SSH)"),
+                isExpanded: $showFallbackMethods
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(l10n.t("宿主机地址", "Host Address"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextField("10.99.0.1", text: $address)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(l10n.t("HTTP 端口", "HTTP Port"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextField("47989", text: $httpPortText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                        }
+                        .frame(width: 90)
+                    }
+
+                    if !isWindowsHost {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(l10n.t("SSH 注入配对（可选 sudo 密码，留空仅用 SSH）", "SSH Cert Injection (optional sudo password)"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                SecureField(l10n.t("留空跳过 sudo", "Optional sudo"), text: $sudoPassword)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                Button(isPairingSSH ? l10n.t("配对中…", "Pairing…") : l10n.t("SSH 注入配对", "SSH Pair")) {
+                                    startSSHPairing()
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(isBusy || address.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
+                        }
+                    }
+
+                    Button(l10n.t("打开宿主机 Sunshine PIN 网页台", "Open Sunshine PIN Web UI")) {
+                        if let url = URL(string: webUIURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption.weight(.medium))
 
             Divider()
 
             HStack {
-                Button(l10n.t("打开 Web 管理台", "Open Web UI")) {
-                    if let url = URL(string: webUIURL) {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-
                 Spacer()
-
-                Button(l10n.t("取消", "Cancel")) { dismiss() }
+                Button(l10n.t("关闭", "Close")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-
-                Button(isPairing ? l10n.t("正在 SSH 配对…", "Pairing…") : l10n.t("SSH 备用配对", "SSH Fallback Pair")) {
-                    startAutoPairing()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(
-                    isPairing || isActivatingByAccount ||
-                        address.trimmingCharacters(in: .whitespaces).isEmpty
-                )
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 460)
     }
 
-    private func startAccountActivation() {
-        isActivatingByAccount = true
+    private var isBusy: Bool {
+        isPairingByCode || isPairingSSH
+    }
+
+    private func startAccessCodePairing() {
+        let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(httpPortText.trimmingCharacters(in: .whitespaces)) ?? 47989
+        let code = accessPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, !trimmedAddr.isEmpty else { return }
+
+        isPairingByCode = true
         errorMessage = nil
-        statusMessage = l10n.t(
-            "正在下发账号激活指令并同步本机证书到 \(host.alias)（最多等待 15 秒）…",
-            "Sending account activation command & syncing client cert to \(host.alias)…"
-        )
+        statusMessage = l10n.t("正在向 \(host.alias) 验证配对码并下发证书…", "Verifying pairing code with \(host.alias)…")
 
         Task {
             do {
-                _ = try await store.activateDeviceViaAccount(for: host)
-                isActivatingByAccount = false
+                let msg = try await store.pairWithAccessPassword(
+                    code,
+                    for: host,
+                    address: trimmedAddr,
+                    httpPort: port,
+                    remember: rememberDevice
+                )
+                didSucceed = true
+                statusMessage = msg
+                isPairingByCode = false
+                try? await Task.sleep(nanoseconds: 650_000_000)
                 dismiss()
             } catch {
-                isActivatingByAccount = false
+                isPairingByCode = false
                 statusMessage = nil
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
     }
 
-    private func startAutoPairing() {
+    private func startSSHPairing() {
         let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int(httpPortText.trimmingCharacters(in: .whitespaces)) ?? 47989
-        isPairing = true
+        isPairingSSH = true
         errorMessage = nil
         statusMessage = l10n.t(
-            "正在通过 SSH 将本机证书直接写入 \(host.alias)（免 PIN）…",
+            "正在通过 SSH 将本机证书写入 \(host.alias)…",
             "Injecting local client cert into \(host.alias) via SSH…"
         )
 
@@ -239,13 +260,14 @@ struct SunshinePairSheet: View {
                     hostAlias: host.alias,
                     address: trimmedAddr,
                     httpPort: port,
-                    password: password
+                    password: sudoPassword
                 )
                 store.saveSunshineHostConfig(paired)
-                isPairing = false
+                didSucceed = true
+                isPairingSSH = false
                 dismiss()
             } catch {
-                isPairing = false
+                isPairingSSH = false
                 statusMessage = nil
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }

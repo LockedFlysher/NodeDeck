@@ -392,7 +392,7 @@ function renderRemoteTab(host, p, fwds, caps) {
       <div class="section-hdr">
         <div class="section-title-group">
           <span class="section-title">${t('remoteDesktop')}</span>
-          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : (lang()==='zh' ? '点击连接，首次输入对方访问密码即可自动配对' : 'Click Stream; first connect auto-pairs with host password')}</span>
+          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : (lang()==='zh' ? '点击连接，首次输入对方配对码（本机访问密码）即可自动配对' : 'Click Stream; first connect auto-pairs with host pairing code')}</span>
         </div>
         <div style="display:flex;gap:6px;">
           ${caps.platform === 'linux' && caps.supportsSSH ? `<button class="btn sm" onclick="openEncoderModal('${esc(host.id)}')">${ICO.sliders} ${t('hostSettings')}</button>` : ''}
@@ -628,14 +628,14 @@ function openHostAccessPromptModal(hostId, onAuthorized) {
   const isZh = lang() === 'zh';
   _pendingHostAuthCallback = onAuthorized;
   openModal(`
-    <div class="modal-hdr"><span>${isZh ? '输入主机访问密码' : 'Host Access Password'}</span><button onclick="closeModal()">×</button></div>
+    <div class="modal-hdr"><span>${isZh ? '输入配对码（主机访问密码）' : 'Host Pairing Code (Access Password)'}</span><button onclick="closeModal()">×</button></div>
     <div class="muted" style="font-size:12.5px;margin-bottom:12px;">
       ${isZh
-        ? `请输入 <b>${esc(name)}</b> 的本机访问密码（可在对方「本机与设置」中查看）。`
-        : `Enter the local access password for <b>${esc(name)}</b> (shown in Host & Settings).`}
+        ? `请输入 <b>${esc(name)}</b> 的本机访问密码 / 配对码（可在对方「本机与设置」中查看）。`
+        : `Enter the local pairing code / access password for <b>${esc(name)}</b> (shown in Host & Settings).`}
     </div>
     <div class="field">
-      <label>${isZh ? '访问密码' : 'Access Password'}</label>
+      <label>${isZh ? '配对码（访问密码）' : 'Pairing Code'}</label>
       <input class="input mono" id="hostAccessPwdInput" type="password" placeholder="${isZh ? '例如：7K4M-9P2X' : 'e.g. 7K4M-9P2X'}" onkeydown="if(event.key==='Enter')runBtnAction(document.getElementById('btnSubmitHostPwd'), () => submitHostAccessPwd('${esc(hostId)}'))" />
     </div>
     <div id="hostAccessErr" style="color:var(--critical);font-size:12px;min-height:16px;"></div>

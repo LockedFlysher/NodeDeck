@@ -112,7 +112,7 @@ function renderSettingsInlineView(pane) {
 
       <div class="card card-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
-          <div style="font-weight:600;font-size:14px;">${isZh ? '本机访问密码' : 'Local Access Password'}</div>
+          <div style="font-weight:600;font-size:14px;">${isZh ? '本机访问密码（配对码）' : 'Local Access Password (Pairing Code)'}</div>
           <span class="muted" id="lhAuthCount" style="font-size:11.5px;">${isZh ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`}</span>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '仅存于本机，远控与文件传输时验证。' : 'Stored locally; required before remote desktop or file transfer.'}</div>

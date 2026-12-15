@@ -106,6 +106,10 @@ struct HostListView: View {
                             probe: store.probes[host.id],
                             meshPeer: store.mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
                         )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                store.selectedHostId = host.id
+                            }
                             .tag(host.id)
                             .contextMenu {
                                 Button {

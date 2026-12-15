@@ -1134,7 +1134,7 @@ pub async fn peer_authorize_on_port(
             "cert_pem": cert_pem,
             "remember": remember,
         })),
-        5000,
+        12000,
     )
     .await
     {

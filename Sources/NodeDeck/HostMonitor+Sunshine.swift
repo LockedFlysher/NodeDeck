@@ -378,4 +378,65 @@ extension HostMonitor {
         }
         return nil
     }
+
+    /// Unified Zero-Trust Pairing: verifies target host's local Pairing Code (Access Password)
+    /// via PeerFS (:48025), automatically injects this Mac's Moonlight X.509 certificate,
+    /// reloads target Sunshine, and saves remembered authorization + SunshineHostConfig.
+    func pairWithAccessPassword(
+        _ password: String,
+        for host: SSHHost,
+        address: String,
+        httpPort: Int = 47989,
+        remember: Bool = true
+    ) async throws -> String {
+        let trimmedPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPwd.isEmpty else {
+            throw SunshineError.pairingFailed(AppLocalization.shared.t("请输入对方主机的配对码（本机访问密码）。", "Please enter the host pairing code."))
+        }
+        let meshToken = currentPeerFileAuthToken
+        guard !meshToken.isEmpty else {
+            throw SunshineError.pairingFailed(AppLocalization.shared.t("未登录组网账号，无法使用配对码通道，请先登录或展开下方备用方式。", "Not signed in to a mesh account; sign in or use fallback pairing below."))
+        }
+
+        let targetAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientId = accountSession.deviceId.isEmpty ? (Host.current().localizedName ?? "mac") : accountSession.deviceId
+        let deviceName = accountSession.deviceName.isEmpty ? (Host.current().localizedName ?? "Mac") : accountSession.deviceName
+        let pub = EmbeddedEasyTierManager.readPublicMoonlightIdentity() ?? SunshineClient.shared.ensurePublicIdentity()
+
+        let resp = await PeerFileTransferClient.authorize(
+            host: targetAddr,
+            authToken: meshToken,
+            password: trimmedPwd,
+            clientId: clientId,
+            deviceName: deviceName,
+            uniqueId: pub?.uniqueId ?? "",
+            certPem: pub?.certPem ?? "",
+            remember: remember
+        )
+        guard resp.ok, let token = resp.client_token, !token.isEmpty else {
+            throw SunshineError.pairingFailed(
+                resp.error ?? AppLocalization.shared.t(
+                    "配对码错误，或对方主机未开启配对服务（:48025）。",
+                    "Invalid pairing code, or host peer service (:48025) unreachable."
+                )
+            )
+        }
+
+        if remember {
+            RememberedHostAuthStore.shared.save(token: token, forKeys: [host.alias, targetAddr])
+        }
+        let cfg = SunshineHostConfig(
+            hostAlias: host.alias,
+            address: targetAddr,
+            httpPort: httpPort,
+            httpsPort: max(1, httpPort - 5),
+            serverName: host.alias
+        )
+        saveSunshineHostConfig(cfg)
+        if resp.sunshine_paired == true {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+        }
+        refresh(alias: host.alias)
+        return AppLocalization.shared.t("配对成功！\(host.alias) 已完成证书授权并就绪。", "Paired with \(host.alias) successfully.")
+    }
 }

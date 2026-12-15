@@ -198,7 +198,7 @@ class PeerFileClient {
                 .put("cert_pem", certPem)
                 .put("remember", remember)
                 .toString()
-            val conn = openConn("http://$host:$port/peer/v1/authorize", "POST", authToken, 4000, 6000)
+            val conn = openConn("http://$host:$port/peer/v1/authorize", "POST", authToken, 4000, 12000)
             try {
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 conn.doOutput = true

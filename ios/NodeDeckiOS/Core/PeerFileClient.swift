@@ -184,7 +184,7 @@ final class PeerFileClient: @unchecked Sendable {
                 url: url,
                 method: "POST",
                 token: token,
-                timeout: 6,
+                timeout: 12,
                 jsonBody: [
                     "password": password,
                     "client_id": clientId,

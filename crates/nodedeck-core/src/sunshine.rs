@@ -134,10 +134,10 @@ fn expand_home_path(p: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Resolves the active `file_state` JSON path from `host.conf` (checking `~/.config/nodedeck/host.conf`
-/// first, then `~/.config/nodedeck/host/host.conf`).
+/// Resolves the active `file_state` JSON path from `host.conf` (checking active
+/// `~/.config/nodedeck/host/host.conf` first, then legacy `~/.config/nodedeck/host.conf`).
 pub fn resolve_state_file_path(conf_dir: &Path) -> PathBuf {
-    for cand in [conf_dir.join("host.conf"), conf_dir.join("host").join("host.conf")] {
+    for cand in [conf_dir.join("host").join("host.conf"), conf_dir.join("host.conf")] {
         if cand.exists() {
             if let Ok(txt) = fs::read_to_string(&cand) {
                 let cfg = parse_host_conf(&txt);
@@ -148,6 +148,10 @@ pub fn resolve_state_file_path(conf_dir: &Path) -> PathBuf {
                 }
             }
         }
+    }
+    let nested = conf_dir.join("host").join("sunshine_state.json");
+    if nested.exists() {
+        return nested;
     }
     conf_dir.join("host_state.json")
 }
