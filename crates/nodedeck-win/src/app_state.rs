@@ -82,6 +82,8 @@ pub struct HostRecord {
     #[serde(default)]
     pub privacy_screen: bool,
     #[serde(default)]
+    pub virtual_display: bool,
+    #[serde(default)]
     pub recent_vscode_paths: Vec<String>,
 }
 
@@ -2343,10 +2345,46 @@ $out = @{{
             }
         }
 
-        // Optional privacy screen before launch
+        // Optional isolated virtual display before Sunshine launch (Zero-SSH PeerFS :48025)
+        let mut enabled_remote_virtual_display = false;
+        if host.virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
+            if let Ok(vd) = crate::peer_fs::peer_set_virtual_display(
+                &addr,
+                &gate_peer_tok,
+                &gate_client_tok,
+                true,
+                width,
+                height,
+                fps,
+            )
+            .await
+            {
+                if vd.virtual_display_active {
+                    enabled_remote_virtual_display = true;
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+            }
+        }
+
+        // Optional real privacy screen before launch (Zero-SSH PeerFS :48025 primary, SSH brightnessctl fallback)
         let ssh_target = host.ssh_target(Some(&addr));
-        if host.privacy_screen && !ssh_target.user.is_empty() {
-            let _ = ssh_ops::set_privacy_screen(&ssh_target, true).await;
+        let mut enabled_remote_privacy = false;
+        if host.privacy_screen {
+            if !gate_peer_tok.is_empty() && !addr.is_empty() {
+                if let Ok(st) = crate::peer_fs::peer_set_privacy_screen(
+                    &addr,
+                    &gate_peer_tok,
+                    &gate_client_tok,
+                    true,
+                )
+                .await
+                {
+                    enabled_remote_privacy = st.privacy_active;
+                }
+            }
+            if !enabled_remote_privacy && !ssh_target.user.is_empty() {
+                enabled_remote_privacy = ssh_ops::set_privacy_screen(&ssh_target, true).await;
+            }
         }
 
         let ui_lang = self.settings.lock().unwrap().language.clone();
@@ -2518,8 +2556,30 @@ $out = @{{
         }
 
         let Some((mut child, pid)) = verified_child else {
-            if host.privacy_screen && !ssh_target.user.is_empty() {
-                let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+            if enabled_remote_privacy {
+                if !gate_peer_tok.is_empty() && !addr.is_empty() {
+                    let _ = crate::peer_fs::peer_set_privacy_screen(
+                        &addr,
+                        &gate_peer_tok,
+                        &gate_client_tok,
+                        false,
+                    )
+                    .await;
+                } else if !ssh_target.user.is_empty() {
+                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+                }
+            }
+            if enabled_remote_virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
+                let _ = crate::peer_fs::peer_set_virtual_display(
+                    &addr,
+                    &gate_peer_tok,
+                    &gate_client_tok,
+                    false,
+                    width,
+                    height,
+                    fps,
+                )
+                .await;
             }
             bail!(
                 "{}",
@@ -2792,8 +2852,21 @@ $out = @{{
                     });
                 }
             }
-            if host_clone.privacy_screen && !ssh_target.user.is_empty() {
-                let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+            if enabled_remote_privacy {
+                let ptok = state_arc.current_peer_auth_token();
+                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+                if !ptok.is_empty() && !addr_clone.is_empty() {
+                    let _ = crate::peer_fs::peer_set_privacy_screen(&addr_clone, &ptok, &ctok, false).await;
+                } else if !ssh_target.user.is_empty() {
+                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+                }
+            }
+            if enabled_remote_virtual_display {
+                let ptok = state_arc.current_peer_auth_token();
+                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+                if !ptok.is_empty() && !addr_clone.is_empty() {
+                    let _ = crate::peer_fs::peer_set_virtual_display(&addr_clone, &ptok, &ctok, false, width, height, fps).await;
+                }
             }
         });
 
@@ -3212,6 +3285,7 @@ $out = @{{
 
     pub fn shutdown_all(&self) {
         self.mark_shutting_down();
+        crate::display_privacy::restore_all_on_exit(&self.state_dir);
         self.forwards_sup.stop_all();
         self.stop_mesh_daemon();
     }
@@ -3449,6 +3523,7 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
                 custom_bitrate_kbps: default_bitrate(),
                 clipboard_sync: true,
                 privacy_screen: false,
+                virtual_display: false,
                 recent_vscode_paths: Vec::new(),
             });
         }
@@ -3569,6 +3644,7 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 custom_bitrate_kbps: default_bitrate(),
                 clipboard_sync: true,
                 privacy_screen: false,
+                virtual_display: false,
                 recent_vscode_paths: Vec::new(),
             });
         }
@@ -4010,6 +4086,7 @@ mod tests {
                 custom_bitrate_kbps: 25000,
                 clipboard_sync: true,
                 privacy_screen: false,
+                virtual_display: false,
                 pinned: false,
                 platform: "linux".into(),
                 source: "account".into(),
@@ -4040,6 +4117,7 @@ mod tests {
                 custom_bitrate_kbps: 25000,
                 clipboard_sync: true,
                 privacy_screen: false,
+                virtual_display: false,
                 pinned: false,
                 platform: "macos".into(),
                 source: "account".into(),
@@ -4070,6 +4148,7 @@ mod tests {
                 custom_bitrate_kbps: 25000,
                 clipboard_sync: true,
                 privacy_screen: false,
+                virtual_display: false,
                 pinned: false,
                 platform: "linux".into(),
                 source: "ssh".into(),
@@ -4173,6 +4252,7 @@ mod tests {
             custom_bitrate_kbps: 25000,
             clipboard_sync: true,
             privacy_screen: false,
+            virtual_display: false,
             pinned: false,
             platform: "windows".into(),
             source: "account".into(),

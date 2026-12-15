@@ -767,6 +767,7 @@ struct ActiveStreamTarget: Identifiable, Sendable {
     let initialAdaptNotice: String?
     let routeLabel: String
     let enablePrivacyScreen: Bool
+    let enableVirtualDisplay: Bool
     let sshHost: String
     let sshPort: Int
     let sshUser: String

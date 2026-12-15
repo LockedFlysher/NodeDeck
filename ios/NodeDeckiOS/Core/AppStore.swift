@@ -5,7 +5,7 @@ import UIKit
 
 struct HostAccessPromptRequest: Identifiable {
     enum Action {
-        case stream(host: HostRecord, appTitle: String?, enablePrivacyScreen: Bool)
+        case stream(host: HostRecord, appTitle: String?, enablePrivacyScreen: Bool, enableVirtualDisplay: Bool)
         case fileBrowser(host: HostRecord, onAuthorized: @MainActor () -> Void)
     }
 
@@ -237,8 +237,8 @@ final class AppStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
         }
         switch request.action {
-        case .stream(let host, let appTitle, let enablePrivacyScreen):
-            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+        case .stream(let host, let appTitle, let enablePrivacyScreen, let enableVirtualDisplay):
+            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
         case .fileBrowser(_, let onAuthorized):
             onAuthorized()
         }
@@ -1287,13 +1287,13 @@ final class AppStore: ObservableObject {
 
     // MARK: - Stream Launch
 
-    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false) {
+    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false) {
         Task {
-            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
         }
     }
 
-    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false) async {
+    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false) async {
         guard !isPreparingStream else { return }
         let probe = probes[host.id]
 
@@ -1407,9 +1407,26 @@ final class AppStore: ObservableObject {
                     peerHost: peerEp.host,
                     peerPort: peerEp.port,
                     meshToken: peerEp.token,
-                    action: .stream(host: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen)
+                    action: .stream(host: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
                 )
                 return
+            }
+        }
+
+        var virtualDisplayActivated = false
+        if enableVirtualDisplay, let peerEp {
+            if let vd = try? await PeerFileClient.shared.setVirtualDisplay(
+                host: peerEp.host,
+                port: peerEp.port,
+                token: peerEp.token,
+                clientToken: clientTok,
+                enabled: true,
+                width: qualityProfile.width,
+                height: qualityProfile.height,
+                fps: qualityProfile.fps
+            ), vd.virtualDisplayActive {
+                virtualDisplayActivated = true
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
             }
         }
 
@@ -1430,6 +1447,7 @@ final class AppStore: ObservableObject {
             initialAdaptNotice: adaptNotice,
             routeLabel: routeLabel,
             enablePrivacyScreen: enablePrivacyScreen,
+            enableVirtualDisplay: virtualDisplayActivated,
             sshHost: sshConn.host,
             sshPort: sshConn.port,
             sshUser: sshConn.user,

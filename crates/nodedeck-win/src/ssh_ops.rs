@@ -914,9 +914,9 @@ print(json.dumps({{
 
 pub async fn set_privacy_screen(target: &SshTarget, enabled: bool) -> bool {
     let remote_cmd = if enabled {
-        "if command -v xset >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xset dpms force off 2>/dev/null || true; fi"
+        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
     } else {
-        "if command -v xset >/dev/null 2>&1; then DISPLAY=${DISPLAY:-:0} xset dpms force on 2>/dev/null || true; fi"
+        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
     };
     run_ssh_command(target, remote_cmd, None, 6)
         .await

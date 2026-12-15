@@ -322,6 +322,90 @@ class PeerFileClient {
         }
     }
 
+    data class DisplayPrivacyStatus(
+        val ok: Boolean,
+        val privacyActive: Boolean,
+        val privacyMethod: String,
+        val virtualDisplayActive: Boolean,
+        val virtualDisplaySupported: Boolean,
+        val message: String
+    )
+
+    suspend fun setPrivacyScreen(
+        host: String,
+        authToken: String,
+        enabled: Boolean,
+        port: Int = PORT,
+        timeoutMs: Int = 4500,
+        clientToken: String = ""
+    ): DisplayPrivacyStatus = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("enabled", enabled).toString()
+        val conn = openConn("http://$host:$port/peer/v1/privacy", "POST", authToken, timeoutMs, timeoutMs, clientToken)
+        try {
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.doOutput = true
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code !in 200..299) {
+                throwHttpFailure("Peer privacy control failed", code, raw)
+            }
+            val obj = JSONObject(raw)
+            DisplayPrivacyStatus(
+                ok = obj.optBoolean("ok", false),
+                privacyActive = obj.optBoolean("privacy_active", false),
+                privacyMethod = obj.optString("privacy_method", "none"),
+                virtualDisplayActive = obj.optBoolean("virtual_display_active", false),
+                virtualDisplaySupported = obj.optBoolean("virtual_display_supported", false),
+                message = obj.optString("message", obj.optString("error", ""))
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun setVirtualDisplay(
+        host: String,
+        authToken: String,
+        enabled: Boolean,
+        width: Int = 1920,
+        height: Int = 1200,
+        fps: Int = 60,
+        port: Int = PORT,
+        timeoutMs: Int = 12000,
+        clientToken: String = ""
+    ): DisplayPrivacyStatus = withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+            .put("enabled", enabled)
+            .put("width", width)
+            .put("height", height)
+            .put("fps", fps)
+            .put("hidpi", true)
+            .toString()
+        val conn = openConn("http://$host:$port/peer/v1/virtual-display", "POST", authToken, timeoutMs, timeoutMs, clientToken)
+        try {
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.doOutput = true
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code !in 200..299) {
+                throwHttpFailure("Peer virtual display control failed", code, raw)
+            }
+            val obj = JSONObject(raw)
+            DisplayPrivacyStatus(
+                ok = obj.optBoolean("ok", false),
+                privacyActive = obj.optBoolean("privacy_active", false),
+                privacyMethod = obj.optString("privacy_method", "none"),
+                virtualDisplayActive = obj.optBoolean("virtual_display_active", false),
+                virtualDisplaySupported = obj.optBoolean("virtual_display_supported", false),
+                message = obj.optString("message", obj.optString("error", ""))
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     suspend fun listDirectory(
         host: String,
         authToken: String,

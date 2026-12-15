@@ -1,4 +1,5 @@
 import AppKit
+import NodeDeckCore
 import SwiftUI
 
 @MainActor
@@ -190,6 +191,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         WindowCoordinator.shared.prepareForTermination()
+        DisplayPrivacyManager.shared.restoreAllOnTerminate()
         store.stop()
     }
 
@@ -209,6 +211,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler { [weak self] in
                 WindowCoordinator.shared.prepareForTermination()
+                DisplayPrivacyManager.shared.restoreAllOnTerminate()
                 self?.store.stop()
                 exit(0)
             }

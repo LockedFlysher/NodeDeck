@@ -471,6 +471,10 @@ function renderRemoteTab(host, p, fwds, caps) {
             <input type="checkbox" ${host.privacy_screen?'checked':''} onchange="updateHostPref('${esc(host.id)}',{privacy_screen:this.checked})" />
             <span>${t('privacyScreen')}</span>
           </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" ${host.virtual_display?'checked':''} onchange="updateHostPref('${esc(host.id)}',{virtual_display:this.checked})" />
+            <span>${t('virtualDisplay')}</span>
+          </label>
         </div>
 
         ${apps.length > 0 ? `<div class="rd-extra" style="gap:7px;">

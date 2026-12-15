@@ -14,6 +14,9 @@ struct LocalHostSheet: View {
     @State private var isEditingPassword = false
     @State private var draftPassword = ""
     @State private var passwordFeedback: String? = nil
+    @State private var displayStatus: DisplayPrivacyStatus = DisplayPrivacyManager.shared.currentStatus()
+    @State private var isTogglingVirtualDisplay = false
+    @State private var displayFeedback: String? = nil
 
     private var isRunning: Bool {
         store.localSunshineHostState == .running
@@ -83,6 +86,67 @@ struct LocalHostSheet: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .disabled(store.localSunshineHostState == .notInstalled)
+                }
+                .padding(14)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(AppTheme.subtleBorder, lineWidth: 1)
+                )
+
+                // Isolated Virtual Display Card (macOS native CGVirtualDisplay)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "rectangle.on.rectangle.angled")
+                                    .foregroundStyle(displayStatus.virtualDisplayActive ? AppTheme.accent : .secondary)
+                                Text(l10n.t("独立隔离虚拟显示器", "Isolated Virtual Display"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            Text(
+                                displayStatus.virtualDisplayActive
+                                    ? l10n.t("已启用 · \(displayStatus.virtualDisplayName) (ID \(displayStatus.virtualDisplayId))", "Active · \(displayStatus.virtualDisplayName) (ID \(displayStatus.virtualDisplayId))")
+                                    : l10n.t("零驱动创建独立虚拟屏，远控不干扰物理显示器", "Zero-driver macOS virtual monitor for isolated streaming")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if isTogglingVirtualDisplay {
+                            ProgressView().controlSize(.small)
+                        }
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { displayStatus.virtualDisplayActive },
+                                set: { enabled in
+                                    guard !isTogglingVirtualDisplay else { return }
+                                    isTogglingVirtualDisplay = true
+                                    displayFeedback = nil
+                                    Task.detached(priority: .userInitiated) {
+                                        let st = DisplayPrivacyManager.shared.setVirtualDisplay(enabled: enabled)
+                                        await MainActor.run {
+                                            displayStatus = st
+                                            displayFeedback = st.message.isEmpty ? nil : st.message
+                                            isTogglingVirtualDisplay = false
+                                        }
+                                    }
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .disabled(!displayStatus.virtualDisplaySupported || isTogglingVirtualDisplay)
+                    }
+                    if let fb = displayFeedback, !fb.isEmpty {
+                        Text(fb)
+                            .font(.caption2)
+                            .foregroundStyle(displayStatus.ok ? AppTheme.accent : .orange)
+                    }
                 }
                 .padding(14)
                 .background(

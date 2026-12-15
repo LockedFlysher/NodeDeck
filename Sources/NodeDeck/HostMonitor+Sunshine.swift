@@ -203,7 +203,8 @@ extension HostMonitor {
         width: Int? = nil,
         height: Int? = nil,
         fps: Int? = nil,
-        enablePrivacyScreen: Bool = false
+        enablePrivacyScreen: Bool = false,
+        enableVirtualDisplay: Bool = false
     ) {
         let resolvedWidth = width ?? streamResolution.width
         let resolvedHeight = height ?? streamResolution.height
@@ -236,6 +237,7 @@ extension HostMonitor {
                 height: resolvedHeight,
                 fps: resolvedFPS,
                 enablePrivacyScreen: enablePrivacyScreen,
+                enableVirtualDisplay: enableVirtualDisplay,
                 peerClientToken: savedToken,
                 isEphemeralAuth: false
             )
@@ -263,7 +265,8 @@ extension HostMonitor {
                         width: resolvedWidth,
                         height: resolvedHeight,
                         fps: resolvedFPS,
-                        enablePrivacyScreen: enablePrivacyScreen
+                        enablePrivacyScreen: enablePrivacyScreen,
+                        enableVirtualDisplay: enableVirtualDisplay
                     )
                 )
                 return
@@ -278,6 +281,7 @@ extension HostMonitor {
                 height: resolvedHeight,
                 fps: resolvedFPS,
                 enablePrivacyScreen: enablePrivacyScreen,
+                enableVirtualDisplay: enableVirtualDisplay,
                 peerClientToken: savedToken,
                 isEphemeralAuth: false
             )
@@ -293,6 +297,7 @@ extension HostMonitor {
         height: Int,
         fps: Int,
         enablePrivacyScreen: Bool,
+        enableVirtualDisplay: Bool = false,
         peerClientToken: String,
         isEphemeralAuth: Bool
     ) {
@@ -305,6 +310,7 @@ extension HostMonitor {
             height: height,
             fps: fps,
             enablePrivacyScreen: enablePrivacyScreen,
+            enableVirtualDisplay: enableVirtualDisplay,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
             onStreamConfigChanged: { [weak self] newWidth, newHeight, newFPS in
@@ -344,7 +350,7 @@ extension HostMonitor {
 
         pendingHostAccessRequest = nil
         switch request.action {
-        case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen):
+        case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen, let enableVirtualDisplay):
             // Give remote Sunshine a brief moment if it just reloaded its paired certificate list
             if resp.sunshine_paired == true {
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -358,6 +364,7 @@ extension HostMonitor {
                 height: height,
                 fps: fps,
                 enablePrivacyScreen: enablePrivacyScreen,
+                enableVirtualDisplay: enableVirtualDisplay,
                 peerClientToken: token,
                 isEphemeralAuth: true
             )

@@ -2,6 +2,7 @@
 
 mod app_state;
 mod crypto;
+mod display_privacy;
 mod peer_fs;
 mod server;
 mod ssh_ops;

@@ -292,6 +292,78 @@ final class PeerFileClient: @unchecked Sendable {
         return hash.isEmpty ? Self.clipboardHash(text) : hash
     }
 
+    struct DisplayPrivacyStatus {
+        let ok: Bool
+        let privacyActive: Bool
+        let privacyMethod: String
+        let virtualDisplayActive: Bool
+        let virtualDisplaySupported: Bool
+        let message: String
+    }
+
+    func setPrivacyScreen(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        clientToken: String = "",
+        enabled: Bool,
+        timeout: TimeInterval = 4.5
+    ) async throws -> DisplayPrivacyStatus {
+        let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/privacy")
+        let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: timeout, jsonBody: ["enabled": enabled])
+        let (data, resp) = try await quickSession.data(for: req)
+        try validateHTTP(resp, data: data)
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return DisplayPrivacyStatus(
+            ok: (json["ok"] as? Bool) ?? false,
+            privacyActive: (json["privacy_active"] as? Bool) ?? false,
+            privacyMethod: (json["privacy_method"] as? String) ?? "none",
+            virtualDisplayActive: (json["virtual_display_active"] as? Bool) ?? false,
+            virtualDisplaySupported: (json["virtual_display_supported"] as? Bool) ?? false,
+            message: (json["message"] as? String) ?? (json["error"] as? String) ?? ""
+        )
+    }
+
+    func setVirtualDisplay(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        clientToken: String = "",
+        enabled: Bool,
+        width: Int = 1920,
+        height: Int = 1200,
+        fps: Int = 60,
+        hiDPI: Bool = true,
+        timeout: TimeInterval = 12.0
+    ) async throws -> DisplayPrivacyStatus {
+        let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/virtual-display")
+        let req = try makeRequest(
+            url: url,
+            method: "POST",
+            token: token,
+            clientToken: clientToken,
+            timeout: timeout,
+            jsonBody: [
+                "enabled": enabled,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "hidpi": hiDPI
+            ]
+        )
+        let (data, resp) = try await quickSession.data(for: req)
+        try validateHTTP(resp, data: data)
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return DisplayPrivacyStatus(
+            ok: (json["ok"] as? Bool) ?? false,
+            privacyActive: (json["privacy_active"] as? Bool) ?? false,
+            privacyMethod: (json["privacy_method"] as? String) ?? "none",
+            virtualDisplayActive: (json["virtual_display_active"] as? Bool) ?? false,
+            virtualDisplaySupported: (json["virtual_display_supported"] as? Bool) ?? false,
+            message: (json["message"] as? String) ?? (json["error"] as? String) ?? ""
+        )
+    }
+
     func list(host: String, port: Int, token: String, clientToken: String = "", path: String) async throws -> PeerListResult {
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/list")
         let req = try makeRequest(url: url, method: "POST", token: token, clientToken: clientToken, timeout: 15, jsonBody: ["path": path])

@@ -467,6 +467,31 @@ public final class SunshineHostManager: @unchecked Sendable {
         return true
     }
 
+    /// Updates or removes `output_name = <id>` in `host.conf` so `nodedeck-host` binds to a specific
+    /// `CGDirectDisplayID` (such as NodeDeck's isolated `CGVirtualDisplay`) or falls back to the main display.
+    public func setOutputName(_ outputName: String?, restartIfRunning: Bool = true) throws {
+        let confURL = try Self.ensureDefaultConfig()
+        let raw = (try? String(contentsOf: confURL, encoding: .utf8)) ?? ""
+        var lines = raw
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("output_name") }
+        // Trim trailing blank lines cleanly
+        while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            lines.removeLast()
+        }
+        if let name = outputName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            lines.append("output_name = \(name)")
+        }
+        let updated = lines.joined(separator: "\n") + "\n"
+        try updated.write(to: confURL, atomically: true, encoding: .utf8)
+
+        if restartIfRunning && currentState() == .running {
+            stopHost()
+            usleep(350_000)
+            _ = try? startHost()
+        }
+    }
+
     public func stopHost() {
         Self.unloadLegacyLaunchAgentIfPresent()
         let proc = lock.withLock { () -> Process? in

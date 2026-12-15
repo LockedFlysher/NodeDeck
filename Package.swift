@@ -41,6 +41,16 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "CNodeDeckDisplay",
+            path: "Sources/CNodeDeckDisplay",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("Foundation")
+            ]
+        ),
+        .target(
             name: "CMoonlightCommon",
             path: "Sources/CMoonlightCommon",
             publicHeadersPath: "include",
@@ -78,7 +88,7 @@ let package = Package(
         ),
         .target(
             name: "NodeDeckCore",
-            dependencies: ["CMoonlightCommon", "nodedeck_ffiFFI"],
+            dependencies: ["CMoonlightCommon", "nodedeck_ffiFFI", "CNodeDeckDisplay"],
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),

@@ -122,6 +122,21 @@ struct RemoteDesktopSectionView: View {
                                 enablePrivacyScreen: true
                             )
                         }
+                        Button(l10n.t(
+                            "\(activeRes.label) @ \(activeRate.label) + 独立虚拟显示器",
+                            "Stream \(activeRes.label) @ \(activeRate.label) + Isolated Virtual Display"
+                        )) {
+                            store.launchNativeMoonlightStream(
+                                hostAlias: snapshot.host.alias,
+                                address: config.address,
+                                httpPort: config.httpPort,
+                                width: activeRes.width,
+                                height: activeRes.height,
+                                fps: activeRate.fps,
+                                enablePrivacyScreen: true,
+                                enableVirtualDisplay: true
+                            )
+                        }
                         Menu(l10n.t("刷新率串流", "Stream Refresh Rate")) {
                             ForEach(StreamRefreshRate.allCases) { rate in
                                 Button("\(activeRes.label) @ \(rate.label)") {

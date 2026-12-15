@@ -7,6 +7,43 @@ struct ContentView: View {
     @State private var showingAddHost = false
     @State private var showingAccountSheet = false
 
+    private enum ActiveSheet: String, Identifiable {
+        case userAgreement
+        case hostAccess
+        case account
+        case addHost
+        case coopRooms
+        case remoteAssist
+        var id: String { rawValue }
+    }
+
+    private var activeSheetBinding: Binding<ActiveSheet?> {
+        Binding<ActiveSheet?>(
+            get: {
+                if store.isShowingUserAgreement { return .userAgreement }
+                if store.pendingHostAccessRequest != nil { return .hostAccess }
+                if showingAccountSheet { return .account }
+                if showingAddHost { return .addHost }
+                if store.isShowingCoopRooms { return .coopRooms }
+                if store.isShowingRemoteAssist { return .remoteAssist }
+                return nil
+            },
+            set: { newVal in
+                guard newVal == nil else { return }
+                if store.isShowingUserAgreement && store.hasAcceptedUserAgreement {
+                    store.isShowingUserAgreement = false
+                }
+                if store.pendingHostAccessRequest != nil {
+                    store.pendingHostAccessRequest = nil
+                }
+                showingAccountSheet = false
+                showingAddHost = false
+                store.isShowingCoopRooms = false
+                store.isShowingRemoteAssist = false
+            }
+        )
+    }
+
     var body: some View {
         NavigationSplitView {
             HostListView(
@@ -21,27 +58,29 @@ struct ContentView: View {
             }
         }
         .tint(AppTheme.accent)
-        .sheet(isPresented: $showingAddHost) {
-            HostEditorSheet(existingHost: nil)
-        }
-        .sheet(isPresented: $showingAccountSheet) {
-            AccountSheet()
-        }
-        .sheet(isPresented: $store.isShowingUserAgreement) {
-            IOSUserAgreementSheet(requireAcceptance: !store.hasAcceptedUserAgreement)
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.isShowingCoopRooms) {
-            IOSCoopRoomsSheet(isAssistOnly: false)
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.isShowingRemoteAssist) {
-            IOSCoopRoomsSheet(isAssistOnly: true)
-                .environmentObject(store)
-        }
-        .sheet(item: $store.pendingHostAccessRequest) { req in
-            IOSHostAccessPromptSheet(request: req)
-                .environmentObject(store)
+        .sheet(item: activeSheetBinding) { sheet in
+            switch sheet {
+            case .userAgreement:
+                IOSUserAgreementSheet(requireAcceptance: !store.hasAcceptedUserAgreement)
+                    .environmentObject(store)
+            case .hostAccess:
+                if let req = store.pendingHostAccessRequest {
+                    IOSHostAccessPromptSheet(request: req)
+                        .environmentObject(store)
+                }
+            case .account:
+                AccountSheet()
+                    .environmentObject(store)
+            case .addHost:
+                HostEditorSheet(existingHost: nil)
+                    .environmentObject(store)
+            case .coopRooms:
+                IOSCoopRoomsSheet(isAssistOnly: false)
+                    .environmentObject(store)
+            case .remoteAssist:
+                IOSCoopRoomsSheet(isAssistOnly: true)
+                    .environmentObject(store)
+            }
         }
         .fullScreenCover(item: $store.activeStream) { target in
             StreamView(target: target) {

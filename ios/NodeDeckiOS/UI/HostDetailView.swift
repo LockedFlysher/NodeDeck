@@ -819,14 +819,23 @@ struct HostDetailView: View {
                 .tint(AppTheme.accent)
                 .disabled(!canConnectDesktop || store.isPreparingStream)
 
-                Button {
-                    store.startStream(for: host, enablePrivacyScreen: true)
+                Menu {
+                    Button {
+                        store.startStream(for: host, enablePrivacyScreen: true)
+                    } label: {
+                        Label(L("Privacy Screen Mode", "隐私屏连接"), systemImage: "eye.slash")
+                    }
+                    Button {
+                        store.startStream(for: host, enablePrivacyScreen: true, enableVirtualDisplay: true)
+                    } label: {
+                        Label(L("Isolated Virtual Display", "独立虚拟屏连接"), systemImage: "rectangle.on.rectangle.angled")
+                    }
                 } label: {
-                    Label(L("Privacy Mode", "隐私屏连接"), systemImage: "eye.slash")
+                    Label(L("Privacy", "隐私/虚拟屏"), systemImage: "eye.slash")
                         .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
-                .disabled(!canConnectDesktop || host.sshUser.isEmpty || store.isPreparingStream)
+                .disabled(!canConnectDesktop || store.isPreparingStream)
             }
 
             VStack(alignment: .leading, spacing: 6) {

@@ -262,6 +262,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     if let Some(v) = body["custom_bitrate_kbps"].as_u64() { h.custom_bitrate_kbps = v as u32; }
                     if let Some(v) = body["clipboard_sync"].as_bool() { h.clipboard_sync = v; }
                     if let Some(v) = body["privacy_screen"].as_bool() { h.privacy_screen = v; }
+                    if let Some(v) = body["virtual_display"].as_bool() { h.virtual_display = v; }
                 }
             }
             state.save_hosts();
@@ -1122,6 +1123,32 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let include_openssh = body["include_openssh"].as_bool().unwrap_or(false);
             let detail = state.activate_full_windows_capabilities(include_openssh).await?;
             Ok(json!({ "ok": true, "detail": detail, "state": state.snapshot() }))
+        }
+
+        ("GET", "/api/local_host/display_status") => {
+            let sd = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::current_status(&sd, true, "")).await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/local_host/virtual_display") => {
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let sd = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_virtual_display(&sd, enabled)).await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/host/privacy") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let addr = state.resolved_peer_address(host_id).unwrap_or_default();
+            let ptok = state.current_peer_auth_token();
+            let ctok = state.client_token_for_host(host_id, &addr);
+            if addr.is_empty() || ptok.is_empty() {
+                anyhow::bail!("主机未连接 PeerFS 通道，无法切换隐私屏");
+            }
+            let st = crate::peer_fs::peer_set_privacy_screen(&addr, &ptok, &ctok, enabled).await?;
+            Ok(serde_json::to_value(st)?)
         }
 
         // User / Guest Profile (Editable Nickname & Avatar)

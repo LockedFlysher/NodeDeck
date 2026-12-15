@@ -1208,11 +1208,8 @@ printf 'NODEDECK_END\n'
         keyPassphrase: String
     ) async -> Bool {
         let linuxCmd = enabled
-            ? "DISPLAY=:0 xset dpms force off 2>/dev/null || xset -display :0 dpms force off 2>/dev/null || true"
-            : "DISPLAY=:0 xset dpms force on 2>/dev/null || xset -display :0 dpms force on 2>/dev/null || true"
-        let winArg = enabled ? "2" : "-1"
-        let winCmd = "powershell -NoProfile -Command \"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class M { [DllImport(\\\"user32.dll\\\")] public static extern int SendMessage(int h, int m, int w, int l); }'; [M]::SendMessage(-1, 0x0112, 0xF170, \(winArg)) | Out-Null\""
-        let combined = "if [ \"$(uname -s 2>/dev/null)\" = \"Linux\" ]; then \(linuxCmd); else \(winCmd); fi"
+            ? "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
+            : "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
         let res = try? await exec(
             host: host,
             port: port,
@@ -1220,8 +1217,8 @@ printf 'NODEDECK_END\n'
             password: password,
             privateKeyName: privateKeyName,
             keyPassphrase: keyPassphrase,
-            command: combined,
-            timeoutSec: 8
+            command: linuxCmd,
+            timeoutSec: 6
         )
         return res?.exitCode == 0
     }

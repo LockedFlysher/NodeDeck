@@ -537,17 +537,34 @@ class StreamSession(
     }
 
     fun togglePrivacyScreen() {
-        val host = currentHost ?: return
         val next = !_privacyScreenEnabled.value
+        val addr = currentAddress
+        val token = currentPeerAuthToken()
+        val clientTok = currentPeerClientToken()
+        val host = currentHost
         scope.launch(Dispatchers.IO) {
-            val cmd = if (next) {
-                "DISPLAY=:0 xset dpms force off 2>/dev/null || true"
-            } else {
-                "DISPLAY=:0 xset dpms force on 2>/dev/null || true"
+            if (addr.isNotBlank() && token.isNotBlank()) {
+                val res = runCatching {
+                    peerFileClient.setPrivacyScreen(addr, token, next, clientToken = clientTok)
+                }.getOrNull()
+                if (res != null) {
+                    _privacyScreenEnabled.value = res.privacyActive
+                    if (res.message.isNotBlank()) {
+                        _clipboardStatus.value = res.message
+                    }
+                    return@launch
+                }
             }
-            val res = runCatching { sshManager.exec(host, allHosts, cmd, timeoutMs = 6_000) }.getOrNull()
-            if (res != null && res.exitCode == 0) {
-                _privacyScreenEnabled.value = next
+            if (host != null) {
+                val cmd = if (next) {
+                    "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
+                } else {
+                    "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
+                }
+                val res = runCatching { sshManager.exec(host, allHosts, cmd, timeoutMs = 6_000) }.getOrNull()
+                if (res != null && res.exitCode == 0) {
+                    _privacyScreenEnabled.value = next
+                }
             }
         }
     }
@@ -761,7 +778,8 @@ class StreamSession(
         unregisterClipListener()
         val launched = activeLaunch
         activeLaunch = null
-        val hostToRestore = if (_privacyScreenEnabled.value) currentHost else null
+        val restorePrivacy = _privacyScreenEnabled.value
+        val hostToRestore = if (restorePrivacy) currentHost else null
         _privacyScreenEnabled.value = false
         _showRememberPasswordPrompt.value = false
 
@@ -769,20 +787,26 @@ class StreamSession(
         val shouldRevoke = store.isEphemeralHostAuth(keys)
         val revokeAddr = currentAddress
         val revokeMeshTok = currentPeerAuthToken()
-        val revokeClientTok = if (shouldRevoke) store.getHostClientToken(keys) else ""
+        val revokeClientTok = store.getHostClientToken(keys)
         if (shouldRevoke) {
             store.clearHostTokens(keys)
         }
 
         scope.launch(Dispatchers.IO) {
             MoonlightNative.stopConnectionBlocking()
+            if (restorePrivacy) {
+                if (revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
+                    runCatching {
+                        peerFileClient.setPrivacyScreen(revokeAddr, revokeMeshTok, false, clientToken = revokeClientTok)
+                    }
+                } else if (hostToRestore != null) {
+                    runCatching {
+                        sshManager.exec(hostToRestore, allHosts, "brightnessctl -r >/dev/null 2>&1 || true", timeoutMs = 5_000)
+                    }
+                }
+            }
             if (shouldRevoke && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank() && revokeClientTok.isNotBlank()) {
                 runCatching { peerFileClient.revokeSelf(revokeAddr, revokeMeshTok, revokeClientTok) }
-            }
-            if (hostToRestore != null) {
-                runCatching {
-                    sshManager.exec(hostToRestore, allHosts, "DISPLAY=:0 xset dpms force on 2>/dev/null || true", timeoutMs = 5_000)
-                }
             }
             if (quitRemoteApp && launched != null) {
                 sunshineClient.cancelSession(launched.address, launched.httpsPort)

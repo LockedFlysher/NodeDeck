@@ -951,6 +951,7 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var adaptiveQualityNotice: String?
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
+    private var isVirtualDisplaySession: Bool = false
     private static let clipboardAutoSyncKey = "nodedeck.ios.clipboardAutoSync"
     @Published var clipboardAutoSync: Bool = {
         if UserDefaults.standard.object(forKey: "nodedeck.ios.clipboardAutoSync") == nil {
@@ -1021,7 +1022,7 @@ final class MoonlightStreamSession: ObservableObject {
     }
 
     var canTogglePrivacyScreen: Bool {
-        hasSSHClipboardFallback
+        hasPeerClipboardEndpoint || hasSSHClipboardFallback
     }
 
     init() {
@@ -1078,6 +1079,7 @@ final class MoonlightStreamSession: ObservableObject {
         peerClipboardToken = target.peerClipboardToken
         peerClientToken = target.peerClientToken
         isPrivacyScreenEnabled = false
+        isVirtualDisplaySession = target.enableVirtualDisplay
         hasInitializedRemoteClipboardBaseline = false
         lastSyncedHash = ""
         lastRemoteHash = ""
@@ -1100,7 +1102,7 @@ final class MoonlightStreamSession: ObservableObject {
             showAdaptiveNotice(notice)
         }
 
-        if target.enablePrivacyScreen && hasSSHClipboardFallback {
+        if target.enablePrivacyScreen && canTogglePrivacyScreen {
             Task { await setPrivacyScreen(enabled: true) }
         }
         updateClipboardAutoSyncTask()
@@ -1370,13 +1372,33 @@ final class MoonlightStreamSession: ObservableObject {
             foregroundObserver = nil
         }
 
-        if isPrivacyScreenEnabled && hasSSHClipboardFallback {
+        let restorePrivacy = isPrivacyScreenEnabled
+        let restoreVirtual = isVirtualDisplaySession
+        isPrivacyScreenEnabled = false
+        isVirtualDisplaySession = false
+
+        if restorePrivacy || restoreVirtual {
+            let pHost = peerClipboardHost, pPort = peerClipboardPort, pTok = peerClipboardToken, cTok = peerClientToken
+            let canPeer = hasPeerClipboardEndpoint
+            let canSSH = hasSSHClipboardFallback
             let h = sshHost, p = sshPort, u = sshUser, pw = sshPassword, k = sshPrivateKeyName, kp = sshKeyPassphrase
-            isPrivacyScreenEnabled = false
             Task.detached(priority: .utility) {
-                _ = await SSHClient.shared.setPrivacyScreen(
-                    enabled: false, host: h, port: p, username: u, password: pw, privateKeyName: k, keyPassphrase: kp
-                )
+                if restorePrivacy {
+                    if canPeer {
+                        _ = try? await PeerFileClient.shared.setPrivacyScreen(
+                            host: pHost, port: pPort, token: pTok, clientToken: cTok, enabled: false
+                        )
+                    } else if canSSH {
+                        _ = await SSHClient.shared.setPrivacyScreen(
+                            enabled: false, host: h, port: p, username: u, password: pw, privateKeyName: k, keyPassphrase: kp
+                        )
+                    }
+                }
+                if restoreVirtual && canPeer {
+                    _ = try? await PeerFileClient.shared.setVirtualDisplay(
+                        host: pHost, port: pPort, token: pTok, clientToken: cTok, enabled: false
+                    )
+                }
             }
         }
 
@@ -1475,9 +1497,30 @@ final class MoonlightStreamSession: ObservableObject {
     }
 
     func setPrivacyScreen(enabled: Bool) async {
-        guard hasSSHClipboardFallback, !isTogglingPrivacyScreen else { return }
+        guard canTogglePrivacyScreen, !isTogglingPrivacyScreen else { return }
         isTogglingPrivacyScreen = true
         defer { isTogglingPrivacyScreen = false }
+
+        if hasPeerClipboardEndpoint {
+            do {
+                let st = try await PeerFileClient.shared.setPrivacyScreen(
+                    host: peerClipboardHost,
+                    port: peerClipboardPort,
+                    token: peerClipboardToken,
+                    clientToken: peerClientToken,
+                    enabled: enabled
+                )
+                isPrivacyScreenEnabled = st.privacyActive
+                if !st.message.isEmpty {
+                    showAdaptiveNotice(st.message)
+                }
+                return
+            } catch {
+                showAdaptiveNotice(L("Privacy control failed: \(error.localizedDescription)", "隐私屏控制失败：\(error.localizedDescription)"))
+            }
+        }
+
+        guard hasSSHClipboardFallback else { return }
         let ok = await SSHClient.shared.setPrivacyScreen(
             enabled: enabled,
             host: sshHost,
@@ -1489,6 +1532,7 @@ final class MoonlightStreamSession: ObservableObject {
         )
         if ok {
             isPrivacyScreenEnabled = enabled
+            showAdaptiveNotice(enabled ? L("Privacy Screen On", "隐私屏已开启") : L("Privacy Screen Off", "隐私屏已关闭"))
         }
     }
 

@@ -637,6 +637,52 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 "bytes": text.utf8.count
             ])
 
+        case ("GET", "/peer/v1/display/status"):
+            let st = DisplayPrivacyManager.shared.currentStatus()
+            if let data = try? JSONEncoder().encode(st) {
+                Self.sendRawJSON(fd: fd, status: 200, reason: "OK", data: data)
+            } else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "message": "Failed to encode display status"])
+            }
+
+        case ("POST", "/peer/v1/privacy"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 64 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let enabled = obj["enabled"] as? Bool else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "message": "Invalid JSON body (missing enabled)"])
+                return
+            }
+            let st = DisplayPrivacyManager.shared.setPrivacyScreen(enabled: enabled)
+            if let data = try? JSONEncoder().encode(st) {
+                Self.sendRawJSON(fd: fd, status: 200, reason: "OK", data: data)
+            } else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "message": "Failed to encode privacy status"])
+            }
+
+        case ("POST", "/peer/v1/virtual-display"):
+            guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 64 * 1024)),
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let enabled = obj["enabled"] as? Bool else {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "message": "Invalid JSON body (missing enabled)"])
+                return
+            }
+            let width = (obj["width"] as? Int) ?? 1920
+            let height = (obj["height"] as? Int) ?? 1200
+            let fps = (obj["fps"] as? Int) ?? 60
+            let hiDPI = (obj["hidpi"] as? Bool) ?? true
+            let st = DisplayPrivacyManager.shared.setVirtualDisplay(
+                enabled: enabled,
+                width: width,
+                height: height,
+                fps: fps,
+                hiDPI: hiDPI
+            )
+            if let data = try? JSONEncoder().encode(st) {
+                Self.sendRawJSON(fd: fd, status: 200, reason: "OK", data: data)
+            } else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "message": "Failed to encode virtual display status"])
+            }
+
         case ("POST", "/peer/v1/list"):
             guard let body = Self.readExactBody(fd: fd, initial: initialBody, length: min(contentLength, 2 * 1024 * 1024)),
                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
@@ -888,9 +934,13 @@ public final class PeerFileTransferServer: @unchecked Sendable {
 
     private static func sendJSON(fd: Int32, status: Int, reason: String, payload: [String: Any]) {
         let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        sendRawJSON(fd: fd, status: status, reason: reason, data: body)
+    }
+
+    private static func sendRawJSON(fd: Int32, status: Int, reason: String, data: Data) {
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
         _ = writeAll(fd: fd, data: Data(header.utf8))
-        _ = writeAll(fd: fd, data: body)
+        _ = writeAll(fd: fd, data: data)
     }
 }
 
@@ -1250,6 +1300,73 @@ public enum PeerFileTransferClient {
             )
             let resp = try JSONDecoder().decode(PeerClipboardSetResponse.self, from: data)
             return resp.hash ?? PeerFileAgentProtocol.clipboardHash(text)
+        }.value
+    }
+
+    /// Queries remote host display list, privacy screen state, and virtual display capability over PeerFS.
+    public static func fetchDisplayStatus(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        timeoutMs: Int32 = 2500
+    ) async throws -> DisplayPrivacyStatus {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "GET", path: "/peer/v1/display/status", timeoutMs: timeoutMs
+            )
+            return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
+        }.value
+    }
+
+    /// Toggles remote host privacy screen over Zero-SSH TCP 48025.
+    public static func setPrivacyScreen(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        enabled: Bool,
+        timeoutMs: Int32 = 4000
+    ) async throws -> DisplayPrivacyStatus {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "POST", path: "/peer/v1/privacy",
+                body: ["enabled": enabled],
+                timeoutMs: timeoutMs
+            )
+            return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
+        }.value
+    }
+
+    /// Enables or disables an isolated virtual display on the remote host over Zero-SSH TCP 48025.
+    public static func setVirtualDisplay(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        enabled: Bool,
+        width: Int = 1920,
+        height: Int = 1200,
+        fps: Int = 60,
+        hiDPI: Bool = true,
+        timeoutMs: Int32 = 12000
+    ) async throws -> DisplayPrivacyStatus {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "POST", path: "/peer/v1/virtual-display",
+                body: [
+                    "enabled": enabled,
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                    "hidpi": hiDPI
+                ],
+                timeoutMs: timeoutMs
+            )
+            return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
         }.value
     }
 

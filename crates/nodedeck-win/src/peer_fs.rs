@@ -134,6 +134,7 @@ pub type CertRevokerFn = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone)]
 pub struct PeerServerHooks {
     pub host_access: Arc<HostAccessStore>,
+    pub state_dir: PathBuf,
     pub cert_authorizer: Option<CertAuthorizerFn>,
     pub cert_revoker: Option<CertRevokerFn>,
 }
@@ -180,6 +181,7 @@ impl PeerFileServerHandle {
         let rev_dir = state_dir.clone();
         let hooks = PeerServerHooks {
             host_access,
+            state_dir: state_dir.clone(),
             cert_authorizer: Some(Arc::new(move |unique_id: &str, device_name: &str, cert_pem: &str| {
                 let state_file = default_sunshine_state_path(&auth_dir);
                 let cert = ControlPlaneClientCert {
@@ -592,6 +594,51 @@ async fn handle_peer_conn(
                 )
                 .await?;
             }
+        }
+
+        ("GET", "/peer/v1/display/status") => {
+            let sd = hooks.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::current_status(&sd, true, ""))
+                .await?;
+            write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
+        }
+
+        ("POST", "/peer/v1/privacy") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(64 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let Some(enabled) = v["enabled"].as_bool() else {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "message": "Missing enabled field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            let sd = hooks.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_privacy_screen(&sd, enabled))
+                .await?;
+            write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
+        }
+
+        ("POST", "/peer/v1/virtual-display") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(64 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let Some(enabled) = v["enabled"].as_bool() else {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "message": "Missing enabled field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            let sd = hooks.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_virtual_display(&sd, enabled))
+                .await?;
+            write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
         }
 
         ("POST", "/peer/v1/list") => {
@@ -1235,6 +1282,74 @@ pub async fn peer_set_clipboard_on_port(
 
 pub async fn peer_set_clipboard(host: &str, auth_token: &str, client_token: &str, text: &str) -> Result<String> {
     peer_set_clipboard_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token, text).await
+}
+
+pub async fn peer_display_status(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        "GET",
+        "/peer/v1/display/status",
+        None,
+        2500,
+    )
+    .await?;
+    Ok(serde_json::from_value(v)?)
+}
+
+pub async fn peer_set_privacy_screen(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    enabled: bool,
+) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/privacy",
+        Some(json!({"enabled": enabled})),
+        4000,
+    )
+    .await?;
+    Ok(serde_json::from_value(v)?)
+}
+
+pub async fn peer_set_virtual_display(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    enabled: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/virtual-display",
+        Some(json!({
+            "enabled": enabled,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "hidpi": true
+        })),
+        12000,
+    )
+    .await?;
+    Ok(serde_json::from_value(v)?)
 }
 
 pub async fn peer_list_dir(
