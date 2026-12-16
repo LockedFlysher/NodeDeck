@@ -50,6 +50,11 @@ data class HostAccessPromptState(
     val onAuthorized: () -> Unit
 )
 
+data class StreamBusyPromptState(
+    val host: SSHHost,
+    val onTakeover: () -> Unit
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NodeDeckApp
     val store = app.store
@@ -127,6 +132,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingHostAccess = MutableStateFlow<HostAccessPromptState?>(null)
     val pendingHostAccess: StateFlow<HostAccessPromptState?> = _pendingHostAccess.asStateFlow()
+
+    private val _pendingStreamBusy = MutableStateFlow<StreamBusyPromptState?>(null)
+    val pendingStreamBusy: StateFlow<StreamBusyPromptState?> = _pendingStreamBusy.asStateFlow()
+
+    fun dismissStreamBusyPrompt() {
+        _pendingStreamBusy.value = null
+    }
+
+    fun confirmStreamBusyTakeover() {
+        val st = _pendingStreamBusy.value ?: return
+        _pendingStreamBusy.value = null
+        st.onTakeover()
+    }
+
+    fun checkHostStreamBusyOrLaunch(host: SSHHost, sunshine: SunshineHostConfig, onProceed: () -> Unit) {
+        viewModelScope.launch {
+            val liveInfo = withContext(Dispatchers.IO) {
+                runCatching { sunshineClient.fetchServerInfo(sunshine.address, sunshine.httpPort) }.getOrNull()
+            }
+            val cachedBusy = _snapshots.value[host.id]?.sunshineBusy == true
+            val isBusy = (liveInfo?.currentGame ?: 0) != 0 || (liveInfo == null && cachedBusy)
+            if (liveInfo != null) {
+                _snapshots.update { cur ->
+                    val snap = cur[host.id] ?: HostSnapshot(host = host)
+                    cur + (host.id to snap.copy(sunshineBusy = liveInfo.currentGame != 0))
+                }
+            }
+            if (isBusy) {
+                _pendingStreamBusy.value = StreamBusyPromptState(host = host, onTakeover = onProceed)
+            } else {
+                onProceed()
+            }
+        }
+    }
 
     fun currentPeerAuthToken(): String {
         val cfg = store.loadMeshConfig()
@@ -1046,14 +1085,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             Triple(null, 0.0, if (platform.contains("win")) "Windows SSH not enabled" else "SSH port ${host.port} unreachable")
         }
+        val startNs = System.nanoTime()
+        val serverInfo = if (probeAddr.isNotBlank()) {
+            runCatching { sunshineClient.fetchServerInfo(probeAddr, probePort) }.getOrNull()
+        } else null
+        val sunshineBusy = (serverInfo?.currentGame ?: 0) != 0
+
         val displayRtt = resolveBestLatencyMs(host, rtt)
         if (metrics != null) {
+            if (serverInfo != null && serverInfo.pairStatus && knownCfg == null) {
+                upsertSunshineConfig(
+                    SunshineHostConfig(
+                        hostAlias = host.alias,
+                        address = probeAddr,
+                        httpPort = probePort,
+                        httpsPort = serverInfo.httpsPort,
+                        serverName = serverInfo.hostname.ifBlank { host.alias },
+                        isPaired = true
+                    )
+                )
+            }
             return cur.copy(
                 host = host,
                 state = HostConnectionState.ONLINE,
                 metrics = metrics,
                 latencyMs = displayRtt,
                 fileAgentReachable = fileAgentReachable,
+                sunshineBusy = sunshineBusy,
                 peerHomeDirectory = peerHome,
                 errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()
@@ -1061,10 +1119,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Mode A fallback: Sunshine HTTP/HTTPS reachability (works without SSH)
-        val startNs = System.nanoTime()
-        val serverInfo = runCatching {
-            sunshineClient.fetchServerInfo(probeAddr, probePort)
-        }.getOrNull()
         if (serverInfo != null) {
             val probeMs = (System.nanoTime() - startNs) / 1_000_000.0
             val bestMs = resolveBestLatencyMs(host, probeMs)
@@ -1085,6 +1139,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 state = HostConnectionState.ONLINE,
                 latencyMs = bestMs,
                 fileAgentReachable = fileAgentReachable,
+                sunshineBusy = sunshineBusy,
                 peerHomeDirectory = peerHome,
                 errorMessage = null,
                 lastUpdatedMs = System.currentTimeMillis()

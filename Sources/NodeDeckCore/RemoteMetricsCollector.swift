@@ -268,6 +268,7 @@ public enum RemoteMetricsCollector {
             isReachable: isReachable,
             sshReachable: sshReachable,
             sunshineReachable: sunshineReachable,
+            sunshineBusy: (sunHit.info?.currentGame ?? 0) != 0,
             meshReachable: meshOnline,
             pingReachable: pingMs != nil,
             fileAgentReachable: fileAgentReachable,

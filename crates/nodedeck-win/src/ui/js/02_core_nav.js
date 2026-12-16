@@ -368,6 +368,7 @@ function renderSidebar() {
           <span class="host-row-alias">${esc(h.alias)}</span>
           ${srcBadge}
           ${caps.isSelf ? `<span class="capsule compact online" style="font-size:9px;padding:0 5px;">${lang()==='zh'?'本设备':'This Device'}</span>` : ''}
+          ${p?.sunshine_busy ? `<span class="capsule compact relay" style="font-size:9px;padding:0 5px;background:rgba(245,158,11,0.18);color:#d97706;" title="${lang()==='zh'?'该主机正在被远控中（同一主机仅允许单端控制）':'Host is currently in an active remote session'}">${lang()==='zh'?'控制中':'In Use'}</span>` : ''}
           <span class="dot ${online ? 'on' : (p ? 'off' : 'idle')}"></span>
         </div>
         <div class="host-row-bot">

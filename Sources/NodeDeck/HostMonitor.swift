@@ -96,6 +96,7 @@ final class HostMonitor: ObservableObject {
     @Published var meshPeerTransports: [MeshPeerTransport] = []
     @Published var isShowingAccountSheet = false
     @Published var pendingHostAccessRequest: HostAccessAuthRequest? = nil
+    @Published var pendingStreamConflictPrompt: StreamConflictPrompt? = nil
     let controlPlaneClient = ControlPlaneClient()
 
     // One-click GitHub Release Auto-Updater state
@@ -1332,6 +1333,13 @@ final class HostMonitor: ObservableObject {
         }
     }
 
+    func setHostSunshineBusy(_ alias: String, busy: Bool) {
+        if var snap = snapshots[alias] {
+            snap.sunshineBusy = busy
+            snapshots[alias] = snap
+        }
+    }
+
     private func apply(_ result: HostProbeResult, to snapshot: inout HostSnapshot) {
         let alias = snapshot.host.alias
         snapshot.isCurrentDevice = isCurrentDevice(snapshot.host)
@@ -1348,6 +1356,9 @@ final class HostMonitor: ObservableObject {
             consecutiveOfflineMisses[alias] = 0
             snapshot.state = .online
             snapshot.sunshineReachable = result.sunshineReachable
+            snapshot.sunshineBusy = snapshot.isCurrentDevice
+                ? (localSunshineHostState == .running && SunshineHostManager.shared.hasActiveStreamSession())
+                : result.sunshineBusy
             snapshot.meshReachable = result.meshReachable
             snapshot.pingReachable = result.pingReachable
             if let lat = result.latencyMilliseconds {

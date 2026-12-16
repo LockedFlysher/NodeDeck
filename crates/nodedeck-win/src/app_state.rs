@@ -176,6 +176,8 @@ pub struct HostProbeSnapshot {
     pub is_p2p: bool,
     pub latency_ms: Option<f64>,
     pub sunshine_reachable: bool,
+    #[serde(default)]
+    pub sunshine_busy: bool,
     pub sunshine_paired: bool,
     pub sunshine_pair_verified: bool,
     pub sunshine_apps: Vec<SunshineAppItem>,
@@ -362,6 +364,7 @@ pub fn apply_probe_hysteresis(
             counters.sunshine = counters.sunshine.saturating_add(1);
             if counters.sunshine < CAPABILITY_MISS_THRESHOLD {
                 candidate.sunshine_reachable = true;
+                candidate.sunshine_busy = p.sunshine_busy;
                 candidate.sunshine_paired = p.sunshine_paired;
                 candidate.sunshine_pair_verified = p.sunshine_pair_verified;
                 if candidate.sunshine_apps.is_empty() {
@@ -2055,6 +2058,17 @@ $out = @{{
             .unwrap_or(0);
 
         if self.is_self_host(&host) {
+            let local_st = self.inspect_local_host();
+            let local_busy = if local_st.running {
+                #[cfg(target_os = "windows")]
+                { nodedeck_core::platform::windows::has_active_stream_session(local_st.port) }
+                #[cfg(target_os = "linux")]
+                { nodedeck_core::platform::linux::has_active_stream_session(local_st.port) }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                { false }
+            } else {
+                false
+            };
             let snap = HostProbeSnapshot {
                 host_id: host_id.to_string(),
                 online: true,
@@ -2067,7 +2081,8 @@ $out = @{{
                 route_badge: "Local".to_string(),
                 is_p2p: true,
                 latency_ms: Some(0.1),
-                sunshine_reachable: self.inspect_local_host().running,
+                sunshine_reachable: local_st.running,
+                sunshine_busy: local_busy,
                 sunshine_paired: false,
                 sunshine_pair_verified: false,
                 sunshine_apps: Vec::new(),
@@ -2142,6 +2157,7 @@ $out = @{{
                 is_p2p,
                 latency_ms,
                 sunshine_reachable: false,
+                sunshine_busy: false,
                 sunshine_paired: false,
                 sunshine_pair_verified: false,
                 sunshine_apps: Vec::new(),
@@ -2271,6 +2287,7 @@ $out = @{{
             is_p2p,
             latency_ms,
             sunshine_reachable,
+            sunshine_busy: sun_info.as_ref().map(|si| si.current_game != 0).unwrap_or(false),
             sunshine_paired,
             sunshine_pair_verified,
             sunshine_apps,
@@ -2287,6 +2304,7 @@ $out = @{{
         self: &Arc<Self>,
         host_id: &str,
         app_title: Option<&str>,
+        force_takeover: bool,
     ) -> Result<String> {
         let host = self
             .hosts
@@ -2364,6 +2382,21 @@ $out = @{{
                 let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                 self.remembered_auth.remove_all(&refs);
                 bail!("HOST_AUTH_REQUIRED");
+            }
+        }
+
+        // Single-Controller Guard: check whether target host is already in an active remote session.
+        if !force_takeover && !addr.is_empty() {
+            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &addr, host.http_port, 2, false).await {
+                let busy = info.current_game != 0;
+                if let Ok(mut ps) = self.probes.lock() {
+                    if let Some(p) = ps.get_mut(&host.id) {
+                        p.sunshine_busy = busy;
+                    }
+                }
+                if busy {
+                    bail!("HOST_STREAM_BUSY");
+                }
             }
         }
 

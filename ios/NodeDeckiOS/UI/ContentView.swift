@@ -83,6 +83,33 @@ struct ContentView: View {
                     .environmentObject(store)
             }
         }
+        .alert(
+            L("\"\(store.pendingStreamBusyPrompt?.host.alias ?? "")\" Is Already in Use", "「\(store.pendingStreamBusyPrompt?.host.alias ?? "")」正在被远控中"),
+            isPresented: Binding(
+                get: { store.pendingStreamBusyPrompt != nil },
+                set: { if !$0 { store.pendingStreamBusyPrompt = nil } }
+            ),
+            presenting: store.pendingStreamBusyPrompt
+        ) { prompt in
+            Button(L("Take Over & Connect", "接管并连接"), role: .destructive) {
+                store.pendingStreamBusyPrompt = nil
+                store.startStream(
+                    for: prompt.host,
+                    appTitle: prompt.appTitle,
+                    enablePrivacyScreen: prompt.enablePrivacyScreen,
+                    enableVirtualDisplay: prompt.enableVirtualDisplay,
+                    forceTakeover: true
+                )
+            }
+            Button(L("Cancel", "取消"), role: .cancel) {
+                store.pendingStreamBusyPrompt = nil
+            }
+        } message: { prompt in
+            Text(L(
+                "\"\(prompt.host.alias)\" is currently controlled by another device. A single host cannot be controlled by two clients simultaneously (independent pairs like 1→2 and 3→4 run in parallel).\n\nContinuing will take over the session and disconnect the previous controller.",
+                "「\(prompt.host.alias)」当前已有其他设备正在远程控制。为保证键鼠焦点与桌面安全，同一主机不支持多人同时控制（不同设备间如 1→2、3→4 可并行互不干扰）。\n\n继续连接将接管当前会话并断开原控制端。"
+            ))
+        }
         .fullScreenCover(item: $store.activeStream) { target in
             StreamView(target: target) {
                 store.activeStream = nil

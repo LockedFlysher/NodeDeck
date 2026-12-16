@@ -145,6 +145,7 @@ data class HostSnapshot(
     val metrics: HostMetrics? = null,
     val latencyMs: Double? = null,
     val fileAgentReachable: Boolean = false,
+    val sunshineBusy: Boolean = false,
     val peerHomeDirectory: String? = null,
     val errorMessage: String? = null,
     val lastUpdatedMs: Long? = null

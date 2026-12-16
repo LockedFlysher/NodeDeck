@@ -590,6 +590,16 @@ private struct HostRowView: View {
                             .background(AppTheme.accent.opacity(0.16), in: Capsule())
                             .foregroundStyle(AppTheme.accent)
                     }
+                    if let info = probe?.serverInfo, info.currentGame != 0 {
+                        Text(L("In Use", "控制中"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(AppTheme.warning.opacity(0.18), in: Capsule())
+                            .foregroundStyle(AppTheme.warning)
+                    }
                 }
 
                 HStack(spacing: 4) {

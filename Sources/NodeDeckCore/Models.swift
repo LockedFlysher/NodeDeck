@@ -503,6 +503,7 @@ public struct HostSnapshot: Identifiable, Sendable {
     public var platform: DevicePlatform
     public var sshReachable: Bool
     public var sunshineReachable: Bool
+    public var sunshineBusy: Bool
     public var meshReachable: Bool
     public var pingReachable: Bool
     public var fileAgentReachable: Bool
@@ -547,6 +548,7 @@ public struct HostSnapshot: Identifiable, Sendable {
         platform: DevicePlatform = .unknown,
         sshReachable: Bool = false,
         sunshineReachable: Bool = false,
+        sunshineBusy: Bool = false,
         meshReachable: Bool = false,
         pingReachable: Bool = false,
         fileAgentReachable: Bool = false,
@@ -562,6 +564,7 @@ public struct HostSnapshot: Identifiable, Sendable {
         self.platform = platform
         self.sshReachable = sshReachable
         self.sunshineReachable = sunshineReachable
+        self.sunshineBusy = sunshineBusy
         self.meshReachable = meshReachable
         self.pingReachable = pingReachable
         self.fileAgentReachable = fileAgentReachable
@@ -576,6 +579,7 @@ public struct HostProbeResult: Sendable {
     public let isReachable: Bool
     public let sshReachable: Bool
     public let sunshineReachable: Bool
+    public let sunshineBusy: Bool
     public let meshReachable: Bool
     public let pingReachable: Bool
     public let fileAgentReachable: Bool
@@ -592,6 +596,7 @@ public struct HostProbeResult: Sendable {
         isReachable: Bool? = nil,
         sshReachable: Bool? = nil,
         sunshineReachable: Bool = false,
+        sunshineBusy: Bool = false,
         meshReachable: Bool = false,
         pingReachable: Bool = false,
         fileAgentReachable: Bool = false,
@@ -607,6 +612,7 @@ public struct HostProbeResult: Sendable {
         self.errorMessage = errorMessage
         self.sshReachable = sshOk
         self.sunshineReachable = sunshineReachable
+        self.sunshineBusy = sunshineBusy
         self.meshReachable = meshReachable
         self.pingReachable = pingReachable
         self.fileAgentReachable = fileAgentReachable

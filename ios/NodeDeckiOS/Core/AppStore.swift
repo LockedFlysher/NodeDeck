@@ -59,8 +59,17 @@ final class AppStore: ObservableObject {
         isShowingUserAgreement = false
     }
 
+    struct StreamBusyPrompt: Identifiable {
+        let id = UUID()
+        let host: HostRecord
+        let appTitle: String?
+        let enablePrivacyScreen: Bool
+        let enableVirtualDisplay: Bool
+    }
+
     @Published var activeStream: ActiveStreamTarget?
     @Published var pendingHostAccessRequest: HostAccessPromptRequest?
+    @Published var pendingStreamBusyPrompt: StreamBusyPrompt?
     @Published var isPreparingStream = false
     @Published var streamPrepStatus: String?
     @Published var updateState: AppUpdateState = .idle
@@ -1350,13 +1359,13 @@ final class AppStore: ObservableObject {
 
     // MARK: - Stream Launch
 
-    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false) {
+    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false, forceTakeover: Bool = false) {
         Task {
-            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
+            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay, forceTakeover: forceTakeover)
         }
     }
 
-    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false) async {
+    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false, forceTakeover: Bool = false) async {
         guard !isPreparingStream else { return }
         let probe = probes[host.id]
 
@@ -1471,6 +1480,32 @@ final class AppStore: ObservableObject {
                     peerPort: peerEp.port,
                     meshToken: peerEp.token,
                     action: .stream(host: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
+                )
+                return
+            }
+        }
+
+        // Single-Controller Guard: check live Sunshine state before interrupting another active controller.
+        if !forceTakeover {
+            let liveInfo = try? await SunshineClient.shared.fetchServerInfo(
+                address: chosenAddress,
+                httpPort: host.httpPort,
+                timeout: 2.0,
+                checkPairStatus: false
+            )
+            let isBusy = (liveInfo?.currentGame ?? 0) != 0
+                || (liveInfo == nil && (probes[host.id]?.serverInfo?.currentGame ?? 0) != 0)
+            if let liveInfo {
+                var snap = probes[host.id] ?? HostProbeSnapshot()
+                snap.serverInfo = liveInfo
+                probes[host.id] = snap
+            }
+            if isBusy {
+                pendingStreamBusyPrompt = StreamBusyPrompt(
+                    host: host,
+                    appTitle: appTitle,
+                    enablePrivacyScreen: enablePrivacyScreen,
+                    enableVirtualDisplay: enableVirtualDisplay
                 )
                 return
             }

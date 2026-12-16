@@ -316,6 +316,16 @@ struct HostDetailView: View {
                     }
                     statusBadge
                         .fixedSize(horizontal: true, vertical: false)
+                    if let info = probe?.serverInfo, info.currentGame != 0 {
+                        Text(L("In Use", "远控中"))
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(AppTheme.warning.opacity(0.18), in: Capsule())
+                            .foregroundStyle(AppTheme.warning)
+                    }
                 }
                 HStack(spacing: 6) {
                     Text("\(host.sshUser.isEmpty ? "" : "\(host.sshUser)@")\(activeAddress)")

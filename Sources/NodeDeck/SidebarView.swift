@@ -631,6 +631,23 @@ private struct HostRow: View {
                                     .fill(AppTheme.accent.opacity(0.16))
                             )
                     }
+                    if snapshot.sunshineBusy {
+                        HStack(spacing: 3) {
+                            Image(systemName: "play.display")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text(AppLocalization.shared.t("控制中", "In Use"))
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(AppTheme.warning)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(AppTheme.warning.opacity(0.16))
+                        )
+                        .help(AppLocalization.shared.t("该主机正在被远程控制（同一主机仅允许单端控制）", "Host is currently in an active Remote Desktop session"))
+                    }
                     StatusDot(state: snapshot.state, size: 6)
                     if mountedCount > 0 {
                         HStack(spacing: 2) {

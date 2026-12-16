@@ -272,7 +272,8 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         ("POST", "/api/stream/start") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let app_title = body["app_title"].as_str();
-            match state.start_stream(host_id, app_title).await {
+            let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
+            match state.start_stream(host_id, app_title, force_takeover).await {
                 Ok(msg) => {
                     let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
                     let keys = state.host_auth_keys(host_id, &peer_ip);
@@ -287,6 +288,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                             "ok": false,
                             "code": "HOST_AUTH_REQUIRED",
                             "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else if s.contains("HOST_STREAM_BUSY") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_STREAM_BUSY",
+                            "error": "该主机当前已有其他设备正在远程控制。同一主机不支持多人同时控制，继续连接将接管当前会话并断开原控制端。"
                         }))
                     } else {
                         Err(e)

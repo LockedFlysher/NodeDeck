@@ -1,6 +1,27 @@
 import Foundation
 import NodeDeckCore
 
+struct StreamConflictPrompt: Identifiable {
+    enum Kind {
+        case localSingleSession(activeHostName: String)
+        case remoteHostBusy
+    }
+    let id = UUID()
+    let kind: Kind
+    let targetDisplayName: String
+    let hostAlias: String?
+    let address: String
+    let httpPort: Int
+    let appTitle: String
+    let width: Int
+    let height: Int
+    let fps: Int
+    let enablePrivacyScreen: Bool
+    let enableVirtualDisplay: Bool
+    let peerClientToken: String
+    let isEphemeralAuth: Bool
+}
+
 extension HostMonitor {
     // MARK: - Native Sunshine / Moonlight Management
 
@@ -288,6 +309,24 @@ extension HostMonitor {
         }
     }
 
+    func confirmStreamConflictPrompt(_ prompt: StreamConflictPrompt) {
+        pendingStreamConflictPrompt = nil
+        openAuthorizedMoonlightStream(
+            hostAlias: prompt.hostAlias,
+            address: prompt.address,
+            httpPort: prompt.httpPort,
+            appTitle: prompt.appTitle,
+            width: prompt.width,
+            height: prompt.height,
+            fps: prompt.fps,
+            enablePrivacyScreen: prompt.enablePrivacyScreen,
+            enableVirtualDisplay: prompt.enableVirtualDisplay,
+            peerClientToken: prompt.peerClientToken,
+            isEphemeralAuth: prompt.isEphemeralAuth,
+            forceTakeover: true
+        )
+    }
+
     func openAuthorizedMoonlightStream(
         hostAlias: String?,
         address: String,
@@ -299,8 +338,80 @@ extension HostMonitor {
         enablePrivacyScreen: Bool,
         enableVirtualDisplay: Bool = false,
         peerClientToken: String,
-        isEphemeralAuth: Bool
+        isEphemeralAuth: Bool,
+        forceTakeover: Bool = false
     ) {
+        let targetName = hostAlias ?? address
+        if !forceTakeover {
+            // 1. Check macOS single-window client limit (moonlight-common-c single process session)
+            if let activeName = MoonlightStreamWindowController.shared.activeHostDisplayName,
+               let activeAddr = MoonlightStreamWindowController.shared.activeAddress,
+               activeAddr != address {
+                pendingStreamConflictPrompt = StreamConflictPrompt(
+                    kind: .localSingleSession(activeHostName: activeName),
+                    targetDisplayName: targetName,
+                    hostAlias: hostAlias,
+                    address: address,
+                    httpPort: httpPort,
+                    appTitle: appTitle,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    enablePrivacyScreen: enablePrivacyScreen,
+                    enableVirtualDisplay: enableVirtualDisplay,
+                    peerClientToken: peerClientToken,
+                    isEphemeralAuth: isEphemeralAuth
+                )
+                return
+            }
+
+            // 2. Live check whether target host is already in an active remote session (single-controller guard)
+            Task {
+                let liveInfo = try? await SunshineClient.shared.fetchServerInfo(address: address, httpPort: httpPort)
+                let cachedBusy = hostAlias.flatMap { self.snapshots[$0]?.sunshineBusy } ?? false
+                let isBusy = (liveInfo?.currentGame ?? 0) != 0 || (liveInfo == nil && cachedBusy)
+                if let alias = hostAlias, let liveInfo {
+                    self.setHostSunshineBusy(alias, busy: liveInfo.currentGame != 0)
+                }
+                if isBusy && MoonlightStreamWindowController.shared.activeAddress != address {
+                    self.pendingStreamConflictPrompt = StreamConflictPrompt(
+                        kind: .remoteHostBusy,
+                        targetDisplayName: targetName,
+                        hostAlias: hostAlias,
+                        address: address,
+                        httpPort: httpPort,
+                        appTitle: appTitle,
+                        width: width,
+                        height: height,
+                        fps: fps,
+                        enablePrivacyScreen: enablePrivacyScreen,
+                        enableVirtualDisplay: enableVirtualDisplay,
+                        peerClientToken: peerClientToken,
+                        isEphemeralAuth: isEphemeralAuth
+                    )
+                    return
+                }
+                self.openAuthorizedMoonlightStream(
+                    hostAlias: hostAlias,
+                    address: address,
+                    httpPort: httpPort,
+                    appTitle: appTitle,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    enablePrivacyScreen: enablePrivacyScreen,
+                    enableVirtualDisplay: enableVirtualDisplay,
+                    peerClientToken: peerClientToken,
+                    isEphemeralAuth: isEphemeralAuth,
+                    forceTakeover: true
+                )
+            }
+            return
+        }
+
+        if let alias = hostAlias {
+            setHostSunshineBusy(alias, busy: true)
+        }
         MoonlightStreamWindowController.shared.openStream(
             hostAlias: hostAlias,
             address: address,
@@ -322,6 +433,13 @@ extension HostMonitor {
                 if let rate = StreamRefreshRate(rawValue: newFPS),
                    rate != self.streamRefreshRate {
                     self.streamRefreshRate = rate
+                }
+            },
+            onSessionClosed: { [weak self] in
+                guard let self, let alias = hostAlias else { return }
+                Task { @MainActor in
+                    self.setHostSunshineBusy(alias, busy: false)
+                    self.refresh(alias: alias)
                 }
             }
         )

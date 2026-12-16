@@ -176,6 +176,13 @@ fun HostDetailScreen(
                                         contentColor = badgeColor
                                     )
                                 }
+                                if (snapshot.sunshineBusy) {
+                                    BadgeChip(
+                                        text = AppLocalization.t("远控中", "In Use", lang),
+                                        containerColor = NodeDeckColors.Warning.copy(alpha = 0.18f),
+                                        contentColor = NodeDeckColors.Warning
+                                    )
+                                }
                             }
                             Text(
                                 text = if (supportsSsh) host.loginTarget else host.hostName,

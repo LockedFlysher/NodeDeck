@@ -133,6 +133,7 @@ class MainActivity : ComponentActivity() {
                 val resolution by viewModel.streamResolution.collectAsState()
                 val refreshRate by viewModel.streamRefreshRate.collectAsState()
                 val pendingHostAccess by viewModel.pendingHostAccess.collectAsState()
+                val pendingStreamBusy by viewModel.pendingStreamBusy.collectAsState()
                 val hasAcceptedAgreement by viewModel.hasAcceptedUserAgreement.collectAsState()
                 val showUserAgreement by viewModel.showUserAgreement.collectAsState()
                 val showCoopRooms by viewModel.showCoopRooms.collectAsState()
@@ -169,17 +170,19 @@ class MainActivity : ComponentActivity() {
                             },
                             onQuickStream = { host, sunshine ->
                                 viewModel.checkHostAccessOrPrompt(host, sunshine.address) {
-                                    startActivity(
-                                        StreamActivity.createIntent(
-                                            context = this,
-                                            hostId = host.id,
-                                            address = sunshine.address,
-                                            httpPort = sunshine.httpPort,
-                                            width = resolution.width,
-                                            height = resolution.height,
-                                            fps = refreshRate.fps
+                                    viewModel.checkHostStreamBusyOrLaunch(host, sunshine) {
+                                        startActivity(
+                                            StreamActivity.createIntent(
+                                                context = this,
+                                                hostId = host.id,
+                                                address = sunshine.address,
+                                                httpPort = sunshine.httpPort,
+                                                width = resolution.width,
+                                                height = resolution.height,
+                                                fps = refreshRate.fps
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             },
                             onAddHost = {
@@ -218,17 +221,19 @@ class MainActivity : ComponentActivity() {
                             },
                             onLaunchStream = { host, sunshine, res, rate ->
                                 viewModel.checkHostAccessOrPrompt(host, sunshine.address) {
-                                    startActivity(
-                                        StreamActivity.createIntent(
-                                            context = this,
-                                            hostId = host.id,
-                                            address = sunshine.address,
-                                            httpPort = sunshine.httpPort,
-                                            width = res.width,
-                                            height = res.height,
-                                            fps = rate.fps
+                                    viewModel.checkHostStreamBusyOrLaunch(host, sunshine) {
+                                        startActivity(
+                                            StreamActivity.createIntent(
+                                                context = this,
+                                                hostId = host.id,
+                                                address = sunshine.address,
+                                                httpPort = sunshine.httpPort,
+                                                width = res.width,
+                                                height = res.height,
+                                                fps = rate.fps
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             },
                             onEditHost = { host ->
@@ -270,6 +275,46 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                pendingStreamBusy?.let { busyPrompt ->
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissStreamBusyPrompt() },
+                        title = {
+                            Text(
+                                AppLocalization.t(
+                                    "「${busyPrompt.host.alias}」正在被远控中",
+                                    "\"${busyPrompt.host.alias}\" Is Already in Use",
+                                    lang
+                                ),
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Text(
+                                AppLocalization.t(
+                                    "「${busyPrompt.host.alias}」当前已有其他设备正在远程控制。为保证键鼠焦点与桌面安全，同一主机不支持多人同时控制（不同设备间如 1→2、3→4 可并行互不干扰）。\n\n继续连接将接管当前会话并断开原控制端。",
+                                    "\"${busyPrompt.host.alias}\" is currently controlled by another device. A single host cannot be controlled by two clients simultaneously (independent pairs like 1→2 and 3→4 run in parallel).\n\nContinuing will take over the session and disconnect the previous controller.",
+                                    lang
+                                ),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { viewModel.confirmStreamBusyTakeover() }) {
+                                Text(
+                                    AppLocalization.t("接管并连接", "Take Over & Connect", lang),
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { viewModel.dismissStreamBusyPrompt() }) {
+                                Text(AppLocalization.t("取消", "Cancel", lang))
+                            }
+                        }
+                    )
                 }
 
                 if (showUserAgreement) {

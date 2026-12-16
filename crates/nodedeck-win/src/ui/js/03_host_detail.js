@@ -102,6 +102,9 @@ function renderMain() {
             ${!caps.isSelf && !caps.isMobile && p.sunshine_reachable
               ? `<span class="capsule ${p.sunshine_paired ? 'online' : 'relay'}">${p.sunshine_paired ? t('paired') : t('unpaired')}</span>`
               : ''}
+            ${p.sunshine_busy
+              ? `<span class="capsule relay" style="background:rgba(245,158,11,0.16);color:#d97706;border-color:rgba(245,158,11,0.35);" title="${lang()==='zh'?'该主机当前正在被其他设备控制，同一主机仅支持单端控制':'Host currently in remote session (single-controller limit)'}">${lang()==='zh'?'远控中':'In Remote Session'}</span>`
+              : ''}
           </div>
         </div>
       </div>
@@ -695,13 +698,32 @@ async function confirmRememberHostAuth(hostId) {
   }
 }
 
-async function launchStreamNow(hostId, appTitle = null) {
+function openStreamBusyModal(hostId, appTitle) {
+  const host = S?.hosts?.find(h => h.id === hostId);
+  const name = host?.alias || hostId;
+  const isZh = lang() === 'zh';
+  openModal(
+    isZh ? `「${name}」正在被远控中` : `"${name}" Is Already in Use`,
+    `<div style="font-size:13px;line-height:1.65;color:var(--text);">
+      <p style="margin:0 0 10px;">${isZh
+        ? `<strong>${esc(name)}</strong> 当前已有其他设备正在远程控制。为保证键鼠焦点与桌面安全，同一主机不支持多人同时控制（不同设备间如 1→2、3→4 可并行互不干扰）。`
+        : `<strong>${esc(name)}</strong> is currently controlled by another device. A single host cannot be controlled by two clients simultaneously (independent pairs like 1→2 and 3→4 run in parallel).`}</p>
+      <p style="margin:0;color:var(--secondary);font-size:12px;">${isZh
+        ? '继续连接将接管当前会话并断开原控制端。'
+        : 'Continuing will take over the session and disconnect the previous controller.'}</p>
+    </div>`,
+    `<button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+     <button class="btn danger" onclick="closeModal();launchStreamNow(${JSON.stringify(hostId)}, ${JSON.stringify(appTitle)}, true)">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>`
+  );
+}
+
+async function launchStreamNow(hostId, appTitle = null, forceTakeover = false) {
   if (busyActions['stream']) return;
   setBtnBusy('stream', true);
   renderMain();
   showBanner(lang() === 'zh' ? '正在启动远程桌面…' : 'Launching remote desktop…', 'info');
   try {
-    const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle });
+    const res = await api('/api/stream/start', { host_id: hostId, app_title: appTitle, force_takeover: !!forceTakeover });
     showBanner(res.message || (lang() === 'zh' ? '远程桌面已启动' : 'Remote desktop started'), 'ok');
     if (res.prompt_remember) {
       openRememberPasswordModal(hostId);
@@ -710,7 +732,13 @@ async function launchStreamNow(hostId, appTitle = null) {
     if (e.code === 'HOST_AUTH_REQUIRED') {
       setBtnBusy('stream', false);
       renderMain();
-      openHostAccessPromptModal(hostId, () => launchStreamNow(hostId, appTitle));
+      openHostAccessPromptModal(hostId, () => launchStreamNow(hostId, appTitle, forceTakeover));
+      return;
+    }
+    if (e.code === 'HOST_STREAM_BUSY') {
+      setBtnBusy('stream', false);
+      renderMain();
+      openStreamBusyModal(hostId, appTitle);
       return;
     }
     showBanner(e.message, 'err');

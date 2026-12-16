@@ -88,6 +88,52 @@ struct ContentView: View {
                 ))
             }
         }
+        .alert(
+            {
+                guard let p = store.pendingStreamConflictPrompt else { return "" }
+                switch p.kind {
+                case .localSingleSession(let activeName):
+                    return l10n.t("当前 Mac 正在远控「\(activeName)」", "Active Session on \"\(activeName)\"")
+                case .remoteHostBusy:
+                    return l10n.t("「\(p.targetDisplayName)」正在被远控中", "\"\(p.targetDisplayName)\" Is Already in Use")
+                }
+            }(),
+            isPresented: Binding(
+                get: { store.pendingStreamConflictPrompt != nil },
+                set: { if !$0 { store.pendingStreamConflictPrompt = nil } }
+            ),
+            presenting: store.pendingStreamConflictPrompt
+        ) { prompt in
+            switch prompt.kind {
+            case .localSingleSession:
+                Button(l10n.t("切换连接", "Switch Session")) {
+                    store.confirmStreamConflictPrompt(prompt)
+                }
+                Button(l10n.t("保留当前连接", "Keep Current"), role: .cancel) {
+                    store.pendingStreamConflictPrompt = nil
+                }
+            case .remoteHostBusy:
+                Button(l10n.t("接管并连接", "Take Over & Connect"), role: .destructive) {
+                    store.confirmStreamConflictPrompt(prompt)
+                }
+                Button(l10n.t("取消", "Cancel"), role: .cancel) {
+                    store.pendingStreamConflictPrompt = nil
+                }
+            }
+        } message: { prompt in
+            switch prompt.kind {
+            case .localSingleSession(let activeName):
+                Text(l10n.t(
+                    "macOS 端同一时间仅支持保持 1 个活跃远控窗口（不同设备间如 1→2、3→4 可并行互不干扰）。\n\n是否断开「\(activeName)」并切换到「\(prompt.targetDisplayName)」？",
+                    "NodeDeck on macOS supports 1 active Remote Desktop window at a time (independent pairs such as 1→2 and 3→4 run in parallel).\n\nDisconnect \"\(activeName)\" and switch to \"\(prompt.targetDisplayName)\"?"
+                ))
+            case .remoteHostBusy:
+                Text(l10n.t(
+                    "「\(prompt.targetDisplayName)」当前已有其他设备正在远程控制。为保证键鼠焦点与桌面安全，同一主机不支持多人同时控制。\n\n继续连接将接管当前会话并断开原控制端。",
+                    "\"\(prompt.targetDisplayName)\" is currently being controlled by another device. A single host cannot be controlled by two clients simultaneously.\n\nContinuing will take over the session and disconnect the previous controller."
+                ))
+            }
+        }
         .onAppear {
             store.start()
         }

@@ -336,6 +336,20 @@ struct HostDetailView: View {
 
                 FlowLayout(spacing: 8, lineSpacing: 6) {
                     StatusBadge(state: snapshot.state)
+                    if snapshot.sunshineBusy {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.display")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(l10n.t("远控中", "In Remote Session"))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(AppTheme.warning)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule(style: .continuous).fill(AppTheme.warning.opacity(0.15)))
+                        .overlay(Capsule(style: .continuous).stroke(AppTheme.warning.opacity(0.35), lineWidth: 1))
+                        .help(l10n.t("该主机正在被其他设备远程控制，同一主机仅支持单端控制", "Host is currently controlled by another device (single-controller limit)"))
+                    }
                     if let mesh = store.meshTransport(for: snapshot.host) {
                         meshTransportPill(mesh)
                     } else {

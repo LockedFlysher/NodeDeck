@@ -975,6 +975,13 @@ private fun HostCard(
                             sourceAccent
                         )
                         BadgeChip(routeLabel, routeBg, routeFg)
+                        if (snapshot.sunshineBusy) {
+                            BadgeChip(
+                                AppLocalization.t("控制中", "In Use", lang),
+                                NodeDeckColors.Warning.copy(alpha = 0.18f),
+                                NodeDeckColors.Warning
+                            )
+                        }
                         Text(
                             text = targetLine,
                             modifier = Modifier.weight(1f),

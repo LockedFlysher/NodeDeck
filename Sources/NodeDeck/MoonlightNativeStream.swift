@@ -2670,6 +2670,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var session: MoonlightStreamSession?
     private var onSessionClosed: (() -> Void)?
+    private(set) var activeHostDisplayName: String?
+    private(set) var activeAddress: String?
 
     func openStream(
         hostAlias: String? = nil,
@@ -2688,6 +2690,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     ) {
         closeCurrentWindow()
         self.onSessionClosed = onSessionClosed
+        self.activeHostDisplayName = hostAlias ?? address
+        self.activeAddress = address
 
         let newSession = MoonlightStreamSession()
         newSession.onStreamConfigChanged = onStreamConfigChanged
@@ -2740,6 +2744,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     func closeCurrentWindow() {
         let cb = onSessionClosed
         onSessionClosed = nil
+        activeHostDisplayName = nil
+        activeAddress = nil
         session?.stop(quitRemoteApp: false)
         session = nil
         window?.delegate = nil
@@ -2759,6 +2765,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         let cb = onSessionClosed
         onSessionClosed = nil
+        activeHostDisplayName = nil
+        activeAddress = nil
         session?.stop(quitRemoteApp: false)
         session = nil
         window = nil
