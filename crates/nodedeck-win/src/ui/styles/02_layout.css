@@ -247,11 +247,11 @@
 .btn:hover:not(:disabled) { background: var(--hover-btn); }
 .btn:active:not(:disabled) { transform: scale(0.96); filter: brightness(0.88); }
 .btn:disabled { opacity: 0.56; cursor: default; }
-.btn.prominent, .btn.primary {
+.btn.prominent {
   background: var(--accent); color: #fff; border-color: rgba(255,255,255,0.14);
   font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.22);
 }
-.btn.prominent:hover:not(:disabled), .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.prominent:hover:not(:disabled) { background: var(--accent-hover); }
 .btn.secondary { background: var(--btn-bg); color: var(--text); border-color: var(--btn-border); }
 .btn.secondary:hover:not(:disabled) { background: var(--hover-btn); }
 .btn.danger { background: rgba(199,59,64,0.18); color: #f28b8f; border-color: rgba(199,59,64,0.32); }
@@ -327,15 +327,6 @@
   background: rgba(255,255,255,0.10); color: var(--secondary);
 }
 .tab-pill.active .tab-badge { background: rgba(20,133,117,0.25); color: #3dd6be; }
-
-/* Feedback / Offline Banners */
-.banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 500;
-  background: rgba(41,158,94,0.11); border: 1px solid rgba(41,158,94,0.26); color: #7be3aa;
-}
-.banner.err { background: rgba(199,59,64,0.11); border-color: rgba(199,59,64,0.26); color: #f5979b; }
-.banner.info { background: rgba(46,107,179,0.12); border-color: rgba(46,107,179,0.28); color: #8ec1f7; }
 
 /* SectionTitle (1:1 Theme.swift line 292) */
 .section-block { display: flex; flex-direction: column; gap: 10px; }

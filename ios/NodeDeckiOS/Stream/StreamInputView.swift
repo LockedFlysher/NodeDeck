@@ -148,6 +148,8 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
     private var twoFingerInitialMid: CGPoint = .zero
     private var twoFingerLastMid: CGPoint = .zero
     private var twoFingerDidScroll: Bool = false
+    private var twoFingerScrollRemY: CGFloat = 0
+    private var twoFingerScrollRemX: CGFloat = 0
     private var suppressSingleUntilAllUp: Bool = false
 
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
@@ -724,6 +726,8 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
             twoFingerInitialMid = mid
             twoFingerLastMid = mid
             twoFingerDidScroll = false
+            twoFingerScrollRemY = 0
+            twoFingerScrollRemX = 0
         } else if count >= 3 {
             cancelPendingTouchTimers()
             tapThenDragArmed = false
@@ -745,13 +749,17 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
             if twoFingerDidScroll {
                 let dy = mid.y - twoFingerLastMid.y
                 let dx = mid.x - twoFingerLastMid.x
-                let vScroll = Int16(clamping: Int((dy * 3.5).rounded()))
-                let hScroll = Int16(clamping: Int((-dx * 3.5).rounded()))
-                if vScroll != 0 {
-                    LimelightLifecycle.shared.sendScroll(deltaY: vScroll)
+                twoFingerScrollRemY += dy * 3.5
+                twoFingerScrollRemX += -dx * 3.5
+                let vInt = Int(twoFingerScrollRemY.rounded(.towardZero))
+                let hInt = Int(twoFingerScrollRemX.rounded(.towardZero))
+                if vInt != 0 {
+                    twoFingerScrollRemY -= CGFloat(vInt)
+                    LimelightLifecycle.shared.sendScroll(deltaY: Int16(clamping: vInt))
                 }
-                if hScroll != 0 {
-                    LimelightLifecycle.shared.sendHorizontalScroll(deltaX: hScroll)
+                if hInt != 0 {
+                    twoFingerScrollRemX -= CGFloat(hInt)
+                    LimelightLifecycle.shared.sendHorizontalScroll(deltaX: Int16(clamping: hInt))
                 }
             }
             twoFingerLastMid = mid
@@ -773,6 +781,7 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
                 if tapThenDragArmed && !trackpadDraggingLeft {
                     tapThenDragArmed = false
                     trackpadDraggingLeft = true
+                    lightHaptic.impactOccurred()
                     LimelightLifecycle.shared.sendMouseButton(button: Int32(BUTTON_LEFT), pressed: true)
                 }
             }
@@ -833,10 +842,11 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
 
         if !cancelled {
             if maxDirectTouches == 2 && !twoFingerDidScroll && (now - twoFingerStartTime) < 0.34 {
-                // Clean 2-finger Right Click
+                // Clean 2-finger Right Click with tactile feedback
                 if inputMode == .directTouch {
                     sendAbsoluteCursor(at: twoFingerInitialMid)
                 }
+                lightHaptic.impactOccurred()
                 pulseMouseButton(Int32(BUTTON_RIGHT), duration: 0.036)
             } else if maxDirectTouches == 1 && !suppressSingleUntilAllUp {
                 if inputMode == .trackpad {

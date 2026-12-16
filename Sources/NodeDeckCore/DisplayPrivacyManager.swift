@@ -100,6 +100,8 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     private var privacyActive: Bool = false
     private var privacyMethod: String = "none"
     private var virtualDisplayName: String = ""
+    private var watchdogSawStream: Bool = false
+    private var watchdogIdleTicks: Int = 0
 
     private init() {}
 
@@ -193,6 +195,7 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
         let activeVirtualId = nd_vdisplay_current_id()
         let displays = listDisplays()
         var dimmedCount = 0
+        var undimmedExternalCount = 0
         var newlySaved: [UInt32: Float] = [:]
 
         for d in displays {
@@ -202,7 +205,11 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 newlySaved[did] = max(0.05, currentVal)
                 if nd_display_set_brightness(did, 0.0) == 0 {
                     dimmedCount += 1
+                } else {
+                    undimmedExternalCount += 1
                 }
+            } else {
+                undimmedExternalCount += 1
             }
         }
 
@@ -230,10 +237,17 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 }
                 privacyActive = true
                 privacyMethod = method
+                watchdogSawStream = false
+                watchdogIdleTicks = 0
             }
-            let msg = usedCurtain
-                ? "隐私屏已开启（隔离虚拟屏 + 物理显示器已黑屏）"
-                : "隐私屏已开启（已关闭本机物理背光，串流画面不受影响）"
+            let msg: String
+            if usedCurtain {
+                msg = "隐私屏已开启（隔离虚拟屏 + 物理显示器已黑屏）"
+            } else if undimmedExternalCount > 0 {
+                msg = "已关闭内屏背光，但有 \(undimmedExternalCount) 台外接显示器不支持硬件调暗（建议改用「独立虚拟显示器」彻底黑屏）"
+            } else {
+                msg = "隐私屏已开启（已关闭本机物理背光，串流画面不受影响）"
+            }
             return currentStatus(ok: true, message: msg)
         }
 
@@ -292,7 +306,11 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             return currentStatus(ok: false, message: "创建 macOS 独立虚拟显示器失败")
         }
 
-        lock.withLock { virtualDisplayName = name }
+        lock.withLock {
+            virtualDisplayName = name
+            watchdogSawStream = false
+            watchdogIdleTicks = 0
+        }
         // Wait briefly for WindowServer to publish the new display before Sunshine binds to it
         usleep(350_000)
         do {
@@ -301,7 +319,44 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             return currentStatus(ok: false, message: "虚拟显示器已创建 (ID \(did))，但更新主机配置失败: \(error.localizedDescription)")
         }
 
+        // Wait up to 4.5s for nodedeck-host to finish restarting and listen on port 47989
+        for _ in 0..<18 {
+            if SunshineHostManager.isLocalPortOpen(47989) {
+                break
+            }
+            usleep(250_000)
+        }
+
         return currentStatus(ok: true, message: "独立虚拟显示器已开启 (ID \(did), \(width)×\(height)@\(fps)Hz)，远程桌面已自动隔离至该屏")
+    }
+
+    /// Host-side safety watchdog: automatically restores physical brightness / curtain and
+    /// tears down isolated virtual display if the remote client crashes or disconnects abnormally.
+    public func watchdogTick(hasActiveStream: Bool) {
+        let shouldRestore: Bool = lock.withLock {
+            let active = privacyActive || nd_vdisplay_current_id() != 0
+            guard active else {
+                watchdogSawStream = false
+                watchdogIdleTicks = 0
+                return false
+            }
+            if hasActiveStream {
+                watchdogSawStream = true
+                watchdogIdleTicks = 0
+                return false
+            }
+            watchdogIdleTicks += 1
+            let threshold = watchdogSawStream ? 2 : 5
+            if watchdogIdleTicks >= threshold {
+                watchdogSawStream = false
+                watchdogIdleTicks = 0
+                return true
+            }
+            return false
+        }
+        if shouldRestore {
+            restoreAllOnTerminate()
+        }
     }
 
     /// Always restores physical brightness and removes virtual displays / curtains on app quit.

@@ -363,25 +363,26 @@ extension HostMonitor {
         // while Remote Desktop / File Transfer / Clipboard strictly require this host's local
         // Access Password via POST /peer/v1/authorize (TCP 48025).
         SunshineHostManager.shared.flushPendingReloadIfIdle()
-        // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture.
-        if SunshineHostManager.shared.currentState() == .running && SunshineHostManager.shared.hasActiveStreamSession() {
+        // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture,
+        // and run host-side privacy/virtual-display watchdog so abnormal client crashes never leave Mac stuck black.
+        let hasActiveLocalStream = SunshineHostManager.shared.currentState() == .running && SunshineHostManager.shared.hasActiveStreamSession()
+        if hasActiveLocalStream {
             SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
         }
+        DisplayPrivacyManager.shared.watchdogTick(hasActiveStream: hasActiveLocalStream)
 
-        // Execute remote account activation / cert-sync commands from same-account phone/PC (zero SSH, zero PIN)
+        // Execute remote wake/activation commands from same-account devices (zero auto-trust cert injection)
         if !response.pendingCommands.isEmpty && !token.isEmpty {
-            for cmd in response.pendingCommands where cmd.action == "activate_host" || cmd.action == "sync_certs" {
+            for cmd in response.pendingCommands where cmd.action == "activate_host" {
                 var hostReady = SunshineHostManager.shared.currentState() == .running
-                if cmd.action == "activate_host" {
-                    // Actively wake macOS display & prevent immediate sleep so ScreenCaptureKit/CoreGraphics can stream
-                    SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
-                    if !hostReady {
-                        _ = try? SunshineHostManager.shared.startHost()
-                    }
-                    // Wait until port 47989 is genuinely listening before ACKing done (covers VideoToolbox probe time)
-                    hostReady = await SunshineHostManager.shared.waitUntilListening(port: 47989, timeoutSeconds: 16.0)
-                    refreshLocalSunshineHostState()
+                // Actively wake macOS display & prevent immediate sleep so ScreenCaptureKit/CoreGraphics can stream
+                SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
+                if !hostReady {
+                    _ = try? SunshineHostManager.shared.startHost()
                 }
+                // Wait until port 47989 is genuinely listening before ACKing done (covers VideoToolbox probe time)
+                hostReady = await SunshineHostManager.shared.waitUntilListening(port: 47989, timeoutSeconds: 16.0)
+                refreshLocalSunshineHostState()
                 await controlPlaneClient.ackCommand(
                     serverUrl: session.serverUrl,
                     token: token,

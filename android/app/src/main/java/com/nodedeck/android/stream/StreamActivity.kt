@@ -52,37 +52,32 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
@@ -92,8 +87,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -115,18 +108,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -251,7 +240,9 @@ internal class ViewportTransformState {
         val localY = (screenY - containerH / 2f - panY) / zoomScale.coerceAtLeast(1f) + baseSurfaceH / 2f
         val nx = (localX / baseSurfaceW.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val ny = (localY / baseSurfaceH.coerceAtLeast(1f)).coerceIn(0f, 1f)
-        return (nx * videoW).roundToInt() to (ny * videoH).roundToInt()
+        val maxX = (videoW - 1).coerceAtLeast(0)
+        val maxY = (videoH - 1).coerceAtLeast(0)
+        return (nx * maxX).roundToInt().coerceIn(0, maxX) to (ny * maxY).roundToInt().coerceIn(0, maxY)
     }
 
     private fun clampPan() {
@@ -607,14 +598,17 @@ private class StreamTouchInputController(
                 scrollAccumX += panDx
                 val stepPx = 10f * density
                 if (abs(scrollAccumY) >= stepPx) {
-                    val units = ((scrollAccumY / stepPx) * 45f * scrollGain).roundToInt()
+                    val stepsY = (scrollAccumY / stepPx).toInt()
+                    val units = (stepsY * 45f * scrollGain).roundToInt()
                     if (units != 0) MoonlightNative.sendScroll(units)
-                    scrollAccumY = 0f
+                    scrollAccumY -= stepsY * stepPx
                 }
-                if (abs(scrollAccumX) >= stepPx * 1.4f) {
-                    val units = ((-scrollAccumX / stepPx) * 40f * scrollGain).roundToInt()
+                val stepPxX = stepPx * 1.4f
+                if (abs(scrollAccumX) >= stepPxX) {
+                    val stepsX = (scrollAccumX / stepPxX).toInt()
+                    val units = (-stepsX * 40f * scrollGain).roundToInt()
                     if (units != 0) MoonlightNative.sendHScroll(units)
-                    scrollAccumX = 0f
+                    scrollAccumX -= stepsX * stepPxX
                 }
             }
 
@@ -624,6 +618,13 @@ private class StreamTouchInputController(
         lastSpan = span
         lastMidX = midX
         lastMidY = midY
+    }
+
+    private fun pulseMouseButton(button: Int, durationMs: Long = 32L) {
+        MoonlightNative.sendMouseButton(pressed = true, button = button)
+        handler.postDelayed({
+            MoonlightNative.sendMouseButton(pressed = false, button = button)
+        }, durationMs)
     }
 
     override fun onTouch(v: View, event: MotionEvent): Boolean {
@@ -698,7 +699,11 @@ private class StreamTouchInputController(
                             hypot((event.x - startX).toDouble(), (event.y - startY).toDouble()) >= directCommitMovePx
                         ) {
                             handler.removeCallbacks(directDownCommitRunnable)
-                            commitDirectLeftDown(event.x, event.y)
+                            // Commit left-down at original touch-down point (startX, startY), then move to current point
+                            commitDirectLeftDown(startX, startY)
+                            val (videoW, videoH) = getVideoDims()
+                            val (rx, ry) = viewport.screenToVideo(event.x, event.y, videoW, videoH)
+                            MoonlightNative.sendMousePosition(rx, ry, videoW, videoH)
                         } else if (directLeftDownSent) {
                             val (videoW, videoH) = getVideoDims()
                             val (rx, ry) = viewport.screenToVideo(event.x, event.y, videoW, videoH)
@@ -733,24 +738,28 @@ private class StreamTouchInputController(
                         val (rx, ry) = viewport.screenToVideo(initialMidX, initialMidY, videoW, videoH)
                         MoonlightNative.sendMousePosition(rx, ry, videoW, videoH)
                     }
-                    MoonlightNative.sendMouseButton(pressed = true, button = MoonlightNative.BUTTON_RIGHT)
-                    MoonlightNative.sendMouseButton(pressed = false, button = MoonlightNative.BUTTON_RIGHT)
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    pulseMouseButton(MoonlightNative.BUTTON_RIGHT, durationMs = 36L)
                 } else if (!suppressSingleUntilUp && maxPointers == 1) {
                     if (touchpad) {
                         val duration = event.eventTime - downTimeMs
                         if (longPressDragging) {
                             MoonlightNative.sendMouseButton(pressed = false, button = MoonlightNative.BUTTON_LEFT)
                             longPressDragging = false
-                        } else if (isUp && !movedBeyondSlop && duration < 260L) {
-                            MoonlightNative.sendMouseButton(pressed = true, button = MoonlightNative.BUTTON_LEFT)
-                            MoonlightNative.sendMouseButton(pressed = false, button = MoonlightNative.BUTTON_LEFT)
+                        } else if (isUp && !movedBeyondSlop && duration < 280L) {
+                            pulseMouseButton(MoonlightNative.BUTTON_LEFT, durationMs = 30L)
                         }
                     } else {
                         if (directPendingDown && isUp) {
-                            commitDirectLeftDown(event.x, event.y)
-                            MoonlightNative.sendMouseButton(pressed = false, button = MoonlightNative.BUTTON_LEFT)
+                            val (videoW, videoH) = getVideoDims()
+                            val (rx, ry) = viewport.screenToVideo(event.x, event.y, videoW, videoH)
+                            MoonlightNative.sendMousePosition(rx, ry, videoW, videoH)
+                            pulseMouseButton(MoonlightNative.BUTTON_LEFT, durationMs = 30L)
                             directLeftDownSent = false
                         } else if (directLeftDownSent) {
+                            val (videoW, videoH) = getVideoDims()
+                            val (rx, ry) = viewport.screenToVideo(event.x, event.y, videoW, videoH)
+                            MoonlightNative.sendMousePosition(rx, ry, videoW, videoH)
                             MoonlightNative.sendMouseButton(pressed = false, button = MoonlightNative.BUTTON_LEFT)
                             directLeftDownSent = false
                         }
@@ -786,7 +795,6 @@ private fun StreamScreen(
     val targetHeight by session.targetHeight.collectAsState()
     val targetFps by session.targetFps.collectAsState()
     val title by session.streamTitle.collectAsState()
-    val showHud by session.showHud.collectAsState()
     val showRememberPasswordPrompt by session.showRememberPasswordPrompt.collectAsState()
     val meshSnapshot by MeshRuntimeController.snapshot.collectAsState()
     val peerLink = remember(meshSnapshot.peers, targetAddress, targetAlias) {
@@ -804,16 +812,11 @@ private fun StreamScreen(
             else -> "WAN Direct"
         }
     }
-    val routeBadgeColor = remember(peerLink, targetAddress) {
-        when {
-            peerLink == null -> Color(0xFF8FB4CE)
-            peerLink.isDirect -> NodeDeckColors.Online
-            peerLink.isTcpRelay -> NodeDeckColors.Offline
-            else -> NodeDeckColors.Warning
-        }
-    }
     val touchpadMode by session.touchpadMode.collectAsState()
     val privacyEnabled by session.privacyScreenEnabled.collectAsState()
+    val privacyStatus by session.privacyStatus.collectAsState()
+    val bitrateCapNotice by session.bitrateCapNotice.collectAsState()
+    val pendingFullBitrateKbps by session.pendingFullBitrateKbps.collectAsState()
     val clipboardAutoSync by session.clipboardAutoSync.collectAsState()
     val clipboardStatus by session.clipboardStatus.collectAsState()
     val audioMuted by session.audioMuted.collectAsState()
@@ -822,13 +825,21 @@ private fun StreamScreen(
     val displayStatus by session.displayStatus.collectAsState()
 
     var showSidebar by remember { mutableStateOf(false) }
+    var showQuitConfirm by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf(SidebarTab.CONTROL) }
     var showKeyboardDock by remember { mutableStateOf(false) }
     var showVirtualMouseButtons by remember { mutableStateOf(false) }
     var leftDragLocked by remember { mutableStateOf(false) }
     var fillCropMode by remember { mutableStateOf(false) }
-    var pointerSensitivity by remember { mutableFloatStateOf(1.4f) }
-    var scrollSensitivity by remember { mutableFloatStateOf(1.0f) }
+    var pointerSensitivity by remember { mutableFloatStateOf(session.getPointerSensitivity()) }
+    var scrollSensitivity by remember { mutableFloatStateOf(session.getScrollSensitivity()) }
+
+    LaunchedEffect(privacyStatus) {
+        if (privacyStatus != null) {
+            delay(4200L)
+            session.dismissPrivacyStatus()
+        }
+    }
     var orbInteractionTick by remember { mutableIntStateOf(0) }
     var orbIdleDocked by remember { mutableStateOf(false) }
     val viewport = remember { ViewportTransformState() }
@@ -1015,6 +1026,58 @@ private fun StreamScreen(
                     }
                 }
             )
+        }
+
+        // 2a. Stream quality adaptation / privacy status non-blocking top banner
+        val topBannerMsg = privacyStatus ?: bitrateCapNotice
+        AnimatedVisibility(
+            visible = state is StreamConnectionState.Streaming && topBannerMsg != null && !showRememberPasswordPrompt,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 14.dp, start = 16.dp, end = 16.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xEB141C24),
+                border = BorderStroke(1.dp, NodeDeckColors.Warning.copy(alpha = 0.55f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = topBannerMsg.orEmpty(),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (privacyStatus == null && pendingFullBitrateKbps != null) {
+                        TextButton(
+                            onClick = { session.overrideWithOriginalBitrate() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = AppLocalization.t("恢复原画 (${pendingFullBitrateKbps!! / 1000}M)", "Restore ${pendingFullBitrateKbps!! / 1000}M", lang),
+                                color = NodeDeckColors.AccentLight,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    IconButton(
+                        modifier = Modifier.size(22.dp),
+                        onClick = {
+                            if (privacyStatus != null) session.dismissPrivacyStatus()
+                            else session.dismissBitrateCapNotice()
+                        }
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color(0xFF9EB3C2), modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
         }
 
         // 2b. Post-connect "Remember Password?" floating card (only shown after first password-verified connection)
@@ -1493,7 +1556,7 @@ private fun StreamScreen(
                                             active = !audioMuted,
                                             onClick = { session.setAudioMuted(!audioMuted) }
                                         )
-                                        if (session.hasSshHost) {
+                                        if (session.canTogglePrivacy) {
                                             ControlTileButton(
                                                 modifier = Modifier.weight(1f),
                                                 icon = if (privacyEnabled) Icons.Default.VisibilityOff else Icons.Default.Visibility,
@@ -1501,6 +1564,8 @@ private fun StreamScreen(
                                                 active = privacyEnabled,
                                                 onClick = { session.togglePrivacyScreen() }
                                             )
+                                        }
+                                        if (session.hasSshHost) {
                                             ControlTileButton(
                                                 modifier = Modifier.weight(1f),
                                                 icon = Icons.Default.DesktopWindows,
@@ -1533,13 +1598,15 @@ private fun StreamScreen(
                                                     onSelectOrientation(next)
                                                 }
                                             )
-                                            ControlTileButton(
-                                                modifier = Modifier.weight(1f),
-                                                icon = Icons.Default.CenterFocusStrong,
-                                                label = AppLocalization.t("画面复位", "Reset Zoom", lang),
-                                                active = viewport.zoomScale > 1.02f,
-                                                onClick = { viewport.reset() }
-                                            )
+                                            if (!session.canTogglePrivacy) {
+                                                ControlTileButton(
+                                                    modifier = Modifier.weight(1f),
+                                                    icon = Icons.Default.CenterFocusStrong,
+                                                    label = AppLocalization.t("画面复位", "Reset Zoom", lang),
+                                                    active = viewport.zoomScale > 1.02f,
+                                                    onClick = { viewport.reset() }
+                                                )
+                                            }
                                         }
                                     }
 
@@ -1597,6 +1664,15 @@ private fun StreamScreen(
                                         KeyChip("⌘+W") { tapCombo(0x5B, MoonlightNative.MODIFIER_META, 0x57, extMod = true) }
                                         KeyChip("Ctrl+C") { tapCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
                                         KeyChip("Ctrl+V") { tapCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
+                                        KeyChip("Ctrl+Alt+Del") {
+                                            val mods = (MoonlightNative.MODIFIER_CTRL.toInt() or MoonlightNative.MODIFIER_ALT.toInt()).toByte()
+                                            MoonlightNative.sendVirtualKey(0xA2, true)
+                                            MoonlightNative.sendVirtualKey(0xA4, true)
+                                            MoonlightNative.sendVirtualKey(0x2E, true, extended = true, modifiers = mods)
+                                            MoonlightNative.sendVirtualKey(0x2E, false, extended = true, modifiers = mods)
+                                            MoonlightNative.sendVirtualKey(0xA4, false)
+                                            MoonlightNative.sendVirtualKey(0xA2, false)
+                                        }
                                         KeyChip("Esc") {
                                             MoonlightNative.sendVirtualKey(0x1B, true)
                                             MoonlightNative.sendVirtualKey(0x1B, false)
@@ -1835,7 +1911,10 @@ private fun StreamScreen(
                                         }
                                         Slider(
                                             value = pointerSensitivity,
-                                            onValueChange = { pointerSensitivity = it },
+                                            onValueChange = {
+                                                pointerSensitivity = it
+                                                session.setPointerSensitivity(it)
+                                            },
                                             valueRange = 0.6f..2.5f,
                                             colors = SliderDefaults.colors(
                                                 thumbColor = NodeDeckColors.AccentLight,
@@ -1863,7 +1942,10 @@ private fun StreamScreen(
                                         }
                                         Slider(
                                             value = scrollSensitivity,
-                                            onValueChange = { scrollSensitivity = it },
+                                            onValueChange = {
+                                                scrollSensitivity = it
+                                                session.setScrollSensitivity(it)
+                                            },
                                             valueRange = 0.5f..2.5f,
                                             colors = SliderDefaults.colors(
                                                 thumbColor = NodeDeckColors.AccentLight,
@@ -1966,7 +2048,7 @@ private fun StreamScreen(
                                 modifier = Modifier.weight(0.9f),
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = NodeDeckColors.Offline),
-                                onClick = { onDisconnect(true) }
+                                onClick = { showQuitConfirm = true }
                             ) {
                                 Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(3.dp))
@@ -1976,6 +2058,37 @@ private fun StreamScreen(
                     }
                 }
             }
+        }
+
+        if (showQuitConfirm) {
+            AlertDialog(
+                onDismissRequest = { showQuitConfirm = false },
+                title = { Text(AppLocalization.t("确认结束远端应用？", "Quit Remote App?", lang)) },
+                text = {
+                    Text(
+                        AppLocalization.t(
+                            "将向被控主机发送结束会话指令，未保存的工作可能丢失。若只想离开画面请点「断开」。",
+                            "This terminates the remote Sunshine session. Use Disconnect to keep the remote desktop running.",
+                            lang
+                        )
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showQuitConfirm = false
+                            onDisconnect(true)
+                        }
+                    ) {
+                        Text(AppLocalization.t("结束并断开", "Quit & Disconnect", lang), color = NodeDeckColors.Offline)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showQuitConfirm = false }) {
+                        Text(AppLocalization.t("取消", "Cancel", lang))
+                    }
+                }
+            )
         }
     }
 }
@@ -2202,6 +2315,16 @@ private fun asciiCharToVk(ch: Char): Int? = when (ch) {
     in 'a'..'z' -> ch.uppercaseChar().code
     in 'A'..'Z' -> ch.code
     in '0'..'9' -> ch.code
+    '!' -> '1'.code
+    '@' -> '2'.code
+    '#' -> '3'.code
+    '$' -> '4'.code
+    '%' -> '5'.code
+    '^' -> '6'.code
+    '&' -> '7'.code
+    '*' -> '8'.code
+    '(' -> '9'.code
+    ')' -> '0'.code
     ' ' -> 0x20
     '-', '_' -> 0xBD
     '=', '+' -> 0xBB
@@ -2260,7 +2383,7 @@ private fun KeyboardAccessoryDock(
     }
 
     fun sendDirectText(raw: String) {
-        val hasStickyMod = ctrlSticky || altSticky || winSticky
+        val hasStickyMod = ctrlSticky || altSticky || shiftSticky || winSticky
         if (hasStickyMod && raw.length == 1) {
             val vk = asciiCharToVk(raw[0])
             if (vk != null) {
@@ -2268,21 +2391,40 @@ private fun KeyboardAccessoryDock(
                 return
             }
         }
-        val buf = StringBuilder()
-        for (ch in raw) {
-            if (ch == '\n' || ch == '\r') {
-                if (buf.isNotEmpty()) {
-                    MoonlightNative.sendUtf8Text(buf.toString())
-                    buf.setLength(0)
-                }
-                sendTapVk(0x0D)
-            } else {
-                buf.append(ch)
+        val nonAsciiBuf = StringBuilder()
+        fun flushNonAscii() {
+            if (nonAsciiBuf.isNotEmpty()) {
+                MoonlightNative.sendUtf8Text(nonAsciiBuf.toString())
+                nonAsciiBuf.setLength(0)
             }
         }
-        if (buf.isNotEmpty()) {
-            MoonlightNative.sendUtf8Text(buf.toString())
+        for (ch in raw) {
+            if (ch == '\n' || ch == '\r') {
+                flushNonAscii()
+                sendTapVk(0x0D)
+            } else if (ch.code in 0x20..0x7E) {
+                // Route printable ASCII via Win32 VK keystrokes (avoiding Linux Sunshine Ctrl+Shift+U bugs)
+                val vk = asciiCharToVk(ch)
+                if (vk != null) {
+                    flushNonAscii()
+                    val needsShift = ch in 'A'..'Z' || ch in "!@#$%^&*()_+{}|:\"<>?~"
+                    if (needsShift) {
+                        MoonlightNative.sendVirtualKey(0xA0, true)
+                        MoonlightNative.sendVirtualKey(vk, true, modifiers = MoonlightNative.MODIFIER_SHIFT)
+                        MoonlightNative.sendVirtualKey(vk, false, modifiers = MoonlightNative.MODIFIER_SHIFT)
+                        MoonlightNative.sendVirtualKey(0xA0, false)
+                    } else {
+                        MoonlightNative.sendVirtualKey(vk, true)
+                        MoonlightNative.sendVirtualKey(vk, false)
+                    }
+                } else {
+                    nonAsciiBuf.append(ch)
+                }
+            } else {
+                nonAsciiBuf.append(ch)
+            }
         }
+        flushNonAscii()
     }
 
     fun sendCombo(modVk: Int, modFlag: Byte, keyVk: Int, extMod: Boolean = false) {

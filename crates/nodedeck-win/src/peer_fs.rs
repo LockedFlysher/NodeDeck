@@ -979,8 +979,6 @@ pub struct PeerPingStatus {
     pub reachable: bool,
     pub auth_required: bool,
     pub authorized: bool,
-    pub platform: String,
-    pub hostname: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1095,8 +1093,6 @@ pub async fn peer_ping_status_on_port(
             reachable: true,
             auth_required: v["auth_required"].as_bool().unwrap_or(false),
             authorized: v["authorized"].as_bool().unwrap_or(false),
-            platform: v["platform"].as_str().unwrap_or("").to_string(),
-            hostname: v["hostname"].as_str().unwrap_or("").to_string(),
         },
         Err(_) => PeerPingStatus::default(),
     }
@@ -1286,25 +1282,6 @@ pub async fn peer_set_clipboard_on_port(
 
 pub async fn peer_set_clipboard(host: &str, auth_token: &str, client_token: &str, text: &str) -> Result<String> {
     peer_set_clipboard_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token, text).await
-}
-
-pub async fn peer_display_status(
-    host: &str,
-    auth_token: &str,
-    client_token: &str,
-) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
-    let v = peer_json_request(
-        host,
-        PEER_FILE_AGENT_PORT,
-        auth_token,
-        client_token,
-        "GET",
-        "/peer/v1/display/status",
-        None,
-        2500,
-    )
-    .await?;
-    Ok(serde_json::from_value(v)?)
 }
 
 pub async fn peer_set_privacy_screen(

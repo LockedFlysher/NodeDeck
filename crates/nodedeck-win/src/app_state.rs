@@ -151,7 +151,7 @@ impl HostRecord {
             "720p" => (1280, 720),
             "1440p" => (2560, 1440),
             "4k" => (3840, 2160),
-            "native" => (2560, 1440),
+            "native" => crate::display_privacy::detect_primary_monitor_dims(),
             _ => (1920, 1080),
         }
     }
@@ -1061,7 +1061,6 @@ impl AppState {
         self.save_account();
         self.save_hosts();
         self.refresh_peer_file_server_auth();
-        self.sync_local_host_certs_from_account(&sess);
         self.ensure_mesh_daemon_running();
         Ok(())
     }
@@ -1163,17 +1162,25 @@ impl AppState {
         self.save_account();
         self.save_hosts();
         self.refresh_peer_file_server_auth();
-        self.sync_local_host_certs_from_account(&updated);
         self.refresh_mesh_peers();
 
-        // Keep local display awake while an active remote stream is running so monitor power-off doesn't stall capture.
+        // Keep local display awake while an active remote stream is running so monitor power-off doesn't stall capture,
+        // and run host-side privacy/virtual-display watchdog so abnormal client disconnects never leave host stuck black.
         #[cfg(target_os = "windows")]
-        if lh.running && nodedeck_core::platform::windows::has_active_stream_session(lh.port) {
-            nodedeck_core::platform::windows::pulse_keep_display_awake();
+        {
+            let active = lh.running && nodedeck_core::platform::windows::has_active_stream_session(lh.port);
+            if active {
+                nodedeck_core::platform::windows::pulse_keep_display_awake();
+            }
+            crate::display_privacy::watchdog_tick(&self.state_dir, active);
         }
         #[cfg(target_os = "linux")]
-        if lh.running && nodedeck_core::platform::linux::has_active_stream_session(lh.port) {
-            nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+        {
+            let active = lh.running && nodedeck_core::platform::linux::has_active_stream_session(lh.port);
+            if active {
+                nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+            }
+            crate::display_privacy::watchdog_tick(&self.state_dir, active);
         }
 
         // Execute pending remote `activate_host` / `sync_certs` directly in the interactive GUI session
@@ -1786,9 +1793,6 @@ $out = @{{
             port: Some(if port > 0 { port } else { 47989 }),
         };
         write_host_conf(&self.state_dir, &conf_path, &patch)?;
-        if let Some(acct) = self.account.lock().unwrap().clone() {
-            self.sync_local_host_certs_from_account(&acct);
-        }
         if restart_if_running && self.inspect_local_host().running {
             self.start_local_host(true)?;
         }
@@ -1805,9 +1809,6 @@ $out = @{{
         };
         let conf_path = self.state_dir.join("host.conf");
         write_host_conf(&self.state_dir, &conf_path, &HostConfPatch::default())?;
-        if let Some(acct) = self.account.lock().unwrap().clone() {
-            self.sync_local_host_certs_from_account(&acct);
-        }
 
         #[cfg(not(target_os = "windows"))]
         {
@@ -1936,13 +1937,6 @@ $out = @{{
         }
         std::thread::sleep(Duration::from_millis(250));
         self.inspect_local_host()
-    }
-
-    fn sync_local_host_certs_from_account(&self, _acct: &AccountSession) {
-        // Zero-Trust LAN Security:
-        // Never blindly auto-merge all same-account client_certs into local Sunshine host_state.json.
-        // Remote clients are paired individually ONLY after verifying this host's local Access Password
-        // via POST /peer/v1/authorize (TCP 48025).
     }
 
     // ---- Self-Device Detection & Capability-Aware Host Probe ----
@@ -2336,14 +2330,16 @@ $out = @{{
 
         let (width, height) = host.resolution_dims();
         let fps = host.fps.max(30);
-        let mut bitrate = if host.auto_bitrate {
+        let base_bitrate = if host.auto_bitrate {
             recommended_bitrate_kbps(width, height, fps)
         } else {
             host.custom_bitrate_kbps.clamp(2_000, 100_000)
         };
+        let mut bitrate = base_bitrate;
+        let mut bitrate_cap_note: Option<String> = None;
         if host.auto_bitrate {
             let lower_badge = route_badge.to_lowercase();
-            let mesh_match = if addr.starts_with("10.99.") {
+            let mesh_match = if addr.starts_with("10.99.") || addr.starts_with("10.100.") {
                 let peers = self.mesh_peers.lock().unwrap().clone();
                 match_peer_transport(&peers, &addr, Some(&host.alias)).cloned()
             } else {
@@ -2353,14 +2349,33 @@ $out = @{{
                 let lat = mp.latency_ms.unwrap_or(0.0);
                 let loss = mp.loss_rate_pct.unwrap_or(0.0);
                 if !mp.is_p2p {
-                    bitrate = bitrate.min(if mp.is_tcp_relay() { 5_000 } else { 8_000 });
+                    let cap = if mp.is_tcp_relay() { 5_000 } else { 8_000 };
+                    if bitrate > cap {
+                        bitrate = cap;
+                        bitrate_cap_note = Some(format!(
+                            "{} · 已自动适配 {} Mbps（取消勾选「自动码率」可锁定原画）",
+                            if mp.is_tcp_relay() { "TCP Relay" } else { "UDP Relay" },
+                            cap / 1000
+                        ));
+                    }
                 } else if loss >= 5.0 || lat >= 80.0 {
-                    bitrate = bitrate.min(8_000);
-                } else if lat >= 22.0 {
-                    bitrate = bitrate.min(12_000);
+                    if bitrate > 8_000 {
+                        bitrate = 8_000;
+                        bitrate_cap_note = Some(format!(
+                            "网络波动 (RTT {:.0}ms / 丢包 {:.1}%) · 已自动适配 8 Mbps",
+                            lat, loss
+                        ));
+                    }
+                } else if lat >= 22.0 && bitrate > 12_000 {
+                    bitrate = 12_000;
+                    bitrate_cap_note = Some(format!(
+                        "WAN P2P (RTT {:.0}ms) · 已自动适配 12 Mbps",
+                        lat
+                    ));
                 }
-            } else if lower_badge.contains("relay") {
-                bitrate = bitrate.min(8_000);
+            } else if lower_badge.contains("relay") && bitrate > 8_000 {
+                bitrate = 8_000;
+                bitrate_cap_note = Some("Relay 中继链路 · 已自动适配 8 Mbps（取消勾选「自动码率」可锁定原画）".to_string());
             }
         }
 
@@ -2402,8 +2417,9 @@ $out = @{{
 
         // Optional isolated virtual display before Sunshine launch (Zero-SSH PeerFS :48025)
         let mut enabled_remote_virtual_display = false;
+        let mut launch_warnings: Vec<String> = Vec::new();
         if host.virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
-            if let Ok(vd) = crate::peer_fs::peer_set_virtual_display(
+            match crate::peer_fs::peer_set_virtual_display(
                 &addr,
                 &gate_peer_tok,
                 &gate_client_tok,
@@ -2414,9 +2430,20 @@ $out = @{{
             )
             .await
             {
-                if vd.virtual_display_active {
+                Ok(vd) if vd.virtual_display_active => {
                     enabled_remote_virtual_display = true;
                     tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+                Ok(vd) => {
+                    let msg = if vd.message.trim().is_empty() {
+                        "远端未启用独立虚拟显示器".to_string()
+                    } else {
+                        vd.message
+                    };
+                    launch_warnings.push(format!("虚拟屏未生效：{}", msg));
+                }
+                Err(e) => {
+                    launch_warnings.push(format!("虚拟屏请求失败：{}", e));
                 }
             }
         }
@@ -2425,8 +2452,9 @@ $out = @{{
         let ssh_target = host.ssh_target(Some(&addr));
         let mut enabled_remote_privacy = false;
         if host.privacy_screen {
+            let mut peer_privacy_err: Option<String> = None;
             if !gate_peer_tok.is_empty() && !addr.is_empty() {
-                if let Ok(st) = crate::peer_fs::peer_set_privacy_screen(
+                match crate::peer_fs::peer_set_privacy_screen(
                     &addr,
                     &gate_peer_tok,
                     &gate_client_tok,
@@ -2434,11 +2462,25 @@ $out = @{{
                 )
                 .await
                 {
-                    enabled_remote_privacy = st.privacy_active;
+                    Ok(st) => {
+                        enabled_remote_privacy = st.privacy_active;
+                        if !st.ok || !st.privacy_active {
+                            peer_privacy_err = Some(st.message);
+                        }
+                    }
+                    Err(e) => {
+                        peer_privacy_err = Some(e.to_string());
+                    }
                 }
             }
             if !enabled_remote_privacy && !ssh_target.user.is_empty() {
                 enabled_remote_privacy = ssh_ops::set_privacy_screen(&ssh_target, true).await;
+            }
+            if !enabled_remote_privacy {
+                let reason = peer_privacy_err
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "远端被控未支持或未响应隐私屏请求".to_string());
+                launch_warnings.push(format!("隐私屏未生效：{}", reason));
             }
         }
 
@@ -2854,8 +2896,26 @@ $out = @{{
             if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
                 *state_arc.active_stream_pid.lock().unwrap() = None;
             }
+            // IMPORTANT: Restore remote privacy screen & virtual display BEFORE revoking one-time ("仅本次")
+            // ephemeral auth token, otherwise PeerFS :48025 returns 401/403 and leaves the host stuck black!
+            if enabled_remote_privacy {
+                let ptok = state_arc.current_peer_auth_token();
+                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+                if !ptok.is_empty() && !addr_clone.is_empty() {
+                    let _ = crate::peer_fs::peer_set_privacy_screen(&addr_clone, &ptok, &ctok, false).await;
+                } else if !ssh_target.user.is_empty() {
+                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
+                }
+            }
+            if enabled_remote_virtual_display {
+                let ptok = state_arc.current_peer_auth_token();
+                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+                if !ptok.is_empty() && !addr_clone.is_empty() {
+                    let _ = crate::peer_fs::peer_set_virtual_display(&addr_clone, &ptok, &ctok, false, width, height, fps).await;
+                }
+            }
             // If this session used a one-time ("仅本次") password auth and was NOT remembered,
-            // immediately revoke the ephemeral token & its Sunshine certificate on the remote host!
+            // now revoke the ephemeral token & its Sunshine certificate on the remote host.
             let keys = state_arc.host_auth_keys(&host_clone.id, &addr_clone);
             let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
             if state_arc.remembered_auth.is_ephemeral_only(&key_refs) {
@@ -2907,25 +2967,16 @@ $out = @{{
                     });
                 }
             }
-            if enabled_remote_privacy {
-                let ptok = state_arc.current_peer_auth_token();
-                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                if !ptok.is_empty() && !addr_clone.is_empty() {
-                    let _ = crate::peer_fs::peer_set_privacy_screen(&addr_clone, &ptok, &ctok, false).await;
-                } else if !ssh_target.user.is_empty() {
-                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
-                }
-            }
-            if enabled_remote_virtual_display {
-                let ptok = state_arc.current_peer_auth_token();
-                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                if !ptok.is_empty() && !addr_clone.is_empty() {
-                    let _ = crate::peer_fs::peer_set_virtual_display(&addr_clone, &ptok, &ctok, false, width, height, fps).await;
-                }
-            }
         });
 
-        Ok(format!("已连接 {}（{}x{} @ {}Hz · 画面已出帧）", host.alias, width, height, fps))
+        let mut summary = format!("已连接 {}（{}x{} @ {}Hz · 画面已出帧）", host.alias, width, height, fps);
+        if let Some(note) = bitrate_cap_note {
+            summary.push_str(&format!(" · {}", note));
+        }
+        if !launch_warnings.is_empty() {
+            summary.push_str(&format!(" · 注意：{}", launch_warnings.join("；")));
+        }
+        Ok(summary)
     }
 
     // ---- v3.0.0 Deep Links, Accountless Guest Rooms & Cross-User Remote Collaboration ----
@@ -4075,14 +4126,15 @@ mod tests {
         assert!(html.contains("EasyTier"), "must credit EasyTier");
         assert!(html.contains("GPL-3.0"), "must include GPL-3.0 license attribution");
         assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
-        assert!(html.contains("openCoopRoomsModal"), "must include cross-user co-op rooms UI");
+        assert!(html.contains("renderCoopRoomsBody"), "must include cross-user co-op rooms UI");
         assert!(html.contains("/api/rooms/create"), "must wire room creation API");
         assert!(html.contains("/api/rooms/guest-join"), "must wire accountless guest room join API");
         assert!(html.contains("/api/collab/create"), "must wire collab invite creation API");
         assert!(html.contains("/api/collab/accept"), "must wire collab invite accept API");
         assert!(html.contains("/api/collab/end"), "must wire collab disconnect & revocation API");
         assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
-        assert!(html.contains("openRemoteAssistModal"), "must separate remote assistance into its own modal");
+        assert!(html.contains("renderRemoteAssistBody"), "must separate remote assistance into its own view");
+        assert!(html.contains("openStreamBusyModal") && html.contains("接管并连接"), "must include single-controller takeover confirmation modal");
         assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
         assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
         // Performance & dead-UI regression guards (v3.2.1):

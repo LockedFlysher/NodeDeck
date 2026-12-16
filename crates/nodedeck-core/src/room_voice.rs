@@ -181,24 +181,6 @@ impl RoomVoiceEngine {
         self.inner.allowed_peers.lock().unwrap().clear();
     }
 
-    pub fn send_frames_and_poll(
-        &self,
-        peer_ips: &[String],
-        display_name: &str,
-        speaking: bool,
-        level: u8,
-        frames_b64: &[String],
-    ) -> (Vec<VoiceRxFrame>, VoiceStatusSnapshot) {
-        self.send_frames_and_poll_codec(
-            peer_ips,
-            display_name,
-            speaking,
-            level,
-            VOICE_CODEC_ULAW_16K,
-            frames_b64,
-        )
-    }
-
     pub fn send_frames_and_poll_codec(
         &self,
         peer_ips: &[String],

@@ -409,60 +409,6 @@ final class ControlPlaneClient: Sendable {
         return try await postJSON(serverUrl: serverUrl, path: "/api/v1/devices/heartbeat", payload: payload, token: token)
     }
 
-    func registerClientCert(
-        serverUrl: String,
-        token: String,
-        deviceName: String,
-        uniqueId: String,
-        certPem: String
-    ) async throws {
-        let base = serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(base)/api/v1/certs/register") else {
-            throw ControlPlaneError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = [
-            "device_name": deviceName,
-            "unique_id": uniqueId,
-            "cert_pem": certPem
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
-        }
-    }
-
-    func registerSshPublicKey(
-        serverUrl: String,
-        token: String,
-        deviceName: String,
-        publicKey: String
-    ) async throws {
-        let base = serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(base)/api/v1/ssh-keys/register") else {
-            throw ControlPlaneError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = [
-            "device_name": deviceName,
-            "public_key": publicKey
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
-        }
-    }
-
     func activateDevice(
         serverUrl: String,
         token: String,

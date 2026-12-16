@@ -26,14 +26,13 @@ pub use mesh::{
     TransportKind, ROOM_EASYTIER_RPC_PORTAL, ROOM_VOICE_UDP_PORT,
 };
 pub use models::*;
-pub use ssh::{parse_remote_metrics, parse_ssh_config, upsert_ssh_host, RemoteMetrics, SshHost};
+pub use ssh::{parse_ssh_config, upsert_ssh_host, SshHost};
 pub use stream_math::{recommended_bitrate_kbps, StreamRefreshRate, StreamResolutionPreset};
 pub use sunshine::{
     approve_collab_pin_if_pending, ensure_sunshine_api_creds, parse_host_conf,
-    parse_server_info_xml, remove_client_cert_from_state, resolve_state_file_path,
-    revoke_collab_clients_live, sync_client_certs_to_state, unpair_all_clients_live,
-    unpair_client_by_uuid_live, write_host_conf, COLLAB_CLIENT_NAME_PREFIX, HostConfPatch,
-    SunshineServerInfo,
+    remove_client_cert_from_state, resolve_state_file_path, revoke_collab_clients_live,
+    sync_client_certs_to_state, unpair_all_clients_live, write_host_conf,
+    COLLAB_CLIENT_NAME_PREFIX, HostConfPatch,
 };
 pub use wol::{
     build_magic_packet, discover_local_mac_addresses, lookup_arp_mac_for_ips, normalize_mac_list,

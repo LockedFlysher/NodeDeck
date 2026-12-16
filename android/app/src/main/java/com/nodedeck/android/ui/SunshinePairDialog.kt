@@ -47,7 +47,6 @@ fun SunshinePairDialog(
     onDismiss: () -> Unit
 ) {
     val lang by AppLocalization.language.collectAsState()
-    val accountSession by viewModel.accountSession.collectAsState()
     // 0 = Unified Host Pairing Code (Local Access Password via PeerFS :48025), 1 = SSH Fallback, 2 = 4-digit PIN
     var mode by remember { mutableIntStateOf(0) }
     var accessPassword by remember { mutableStateOf("") }

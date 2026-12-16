@@ -46,10 +46,10 @@ fun ArchitectureGuideDialog(onDismiss: () -> Unit) {
                     )
                 )
                 GuideBlock(
-                    title = AppLocalization.t("3. 私钥不出本地，账号仅同步公钥", "3. Private Keys Stay Local", lang),
+                    title = AppLocalization.t("3. 零信任配对码授权，私钥不出本地", "3. Zero-Trust Pairing Codes, Local Keys Only", lang),
                     body = AppLocalization.t(
-                        "SSH 私钥与 Moonlight RSA-2048 客户端私钥始终留在手机应用私有沙箱内绝不上传；控制面仅同步公开证书/SSH 公钥用于同账号设备免 PIN 一键配对。",
-                        "SSH private keys and your Moonlight RSA-2048 private key never leave app-private storage; the control plane only exchanges public certificates/keys for zero-PIN same-account pairing.",
+                        "SSH 私钥与 Moonlight RSA-2048 客户端私钥始终留在手机应用私有沙箱内绝不上传；首次远控任意主机均需输入对方本机配对码验证，支持按设备记住或随时一键撤销。",
+                        "SSH private keys and your Moonlight RSA-2048 private key never leave app-private storage; remote control always requires verifying each host's local Pairing Code, with optional remember and instant revoke.",
                         lang
                     )
                 )

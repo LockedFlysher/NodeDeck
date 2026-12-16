@@ -41,12 +41,12 @@ final class AppStore: ObservableObject {
     @Published var isShowingCoopRooms: Bool = false
     @Published var isShowingRemoteAssist: Bool = false
     @Published var pendingDeepLinkURL: String? = nil
-    var activeCollabCloseHandler: (() -> Void)? = nil
 
     func handleIncomingDeepLink(_ url: URL) {
         let s = url.absoluteString
+        guard let parsed = parseIOSInvite(s) else { return }
         pendingDeepLinkURL = s
-        if s.lowercased().contains("collab") || s.uppercased().contains("C-") {
+        if parsed.kind == "collab" {
             isShowingRemoteAssist = true
         } else {
             isShowingCoopRooms = true
@@ -102,8 +102,6 @@ final class AppStore: ObservableObject {
     private var autoRefreshTask: Task<Void, Never>?
     private var feedbackDismissTask: Task<Void, Never>?
     private var updateDownloadTask: Task<Void, Never>?
-    private var certRegisteredForToken: String?
-    private var sshKeyRegisteredForToken: String?
     private var meshTriggeredHostIds = Set<String>()
     private var inFlightProbeIds = Set<String>()
     private var consecutiveOfflineMisses: [String: Int] = [:]
@@ -1104,17 +1102,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Pairing (macOS 1:1 Parity: Account 1-Tap Activation + Zero-PIN SSH Injection)
-
-    func pairViaAccountActivation(for host: HostRecord) async throws -> String {
-        guard account.isLoggedIn else {
-            throw ControlPlaneError.serverError(L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
-        }
-        await uploadClientCertIfNeeded(force: true)
-        await uploadSshPublicKeyIfNeeded(force: true)
-        let msg = try await activateRemoteHost(host)
-        return msg
-    }
+    // MARK: - Pairing
 
     func pairViaSSH(
         for host: HostRecord,
@@ -1434,7 +1422,7 @@ final class AppStore: ObservableObject {
             : host.customBitrateKbps
 
         let liveMeshPeer = useMeshTunnel ? mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias) : nil
-        let latencyFirstActive = host.latencyFirst || host.autoBitrate
+        let latencyFirstActive = host.latencyFirst
         let qualityProfile = StreamQualityMath.latencyFirstProfile(
             requestedWidth: dims.width,
             requestedHeight: dims.height,
@@ -1513,18 +1501,26 @@ final class AppStore: ObservableObject {
 
         var virtualDisplayActivated = false
         if enableVirtualDisplay, let peerEp {
-            if let vd = try? await PeerFileClient.shared.setVirtualDisplay(
-                host: peerEp.host,
-                port: peerEp.port,
-                token: peerEp.token,
-                clientToken: clientTok,
-                enabled: true,
-                width: qualityProfile.width,
-                height: qualityProfile.height,
-                fps: qualityProfile.fps
-            ), vd.virtualDisplayActive {
-                virtualDisplayActivated = true
-                try? await Task.sleep(nanoseconds: 1_100_000_000)
+            do {
+                let vd = try await PeerFileClient.shared.setVirtualDisplay(
+                    host: peerEp.host,
+                    port: peerEp.port,
+                    token: peerEp.token,
+                    clientToken: clientTok,
+                    enabled: true,
+                    width: qualityProfile.width,
+                    height: qualityProfile.height,
+                    fps: qualityProfile.fps
+                )
+                if vd.virtualDisplayActive {
+                    virtualDisplayActivated = true
+                    try? await Task.sleep(nanoseconds: 1_100_000_000)
+                } else {
+                    let msg = vd.message.isEmpty ? L("Remote host could not enable virtual display.", "远端未能开启独立虚拟显示器") : vd.message
+                    showFeedback(msg, isError: true)
+                }
+            } catch {
+                showFeedback(L("Virtual display error: \(error.localizedDescription)", "虚拟显示器请求失败：\(error.localizedDescription)"), isError: true)
             }
         }
 
@@ -1624,8 +1620,6 @@ final class AppStore: ObservableObject {
             deviceName: devName
         )
         applyControlPlaneResponse(resp, serverUrl: serverUrl, fallbackToken: resp.token ?? "")
-        await uploadClientCertIfNeeded(force: true)
-        await uploadSshPublicKeyIfNeeded(force: true)
         await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         await mesh.refreshLivePeers()
@@ -1648,8 +1642,6 @@ final class AppStore: ObservableObject {
             deviceName: devName
         )
         applyControlPlaneResponse(resp, serverUrl: serverUrl, fallbackToken: resp.token ?? "")
-        await uploadClientCertIfNeeded(force: true)
-        await uploadSshPublicKeyIfNeeded(force: true)
         await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         await mesh.refreshLivePeers()
@@ -1676,8 +1668,6 @@ final class AppStore: ObservableObject {
             // Guard against concurrent logout or account switch while heartbeat was in flight
             guard account.token == expectedToken else { return }
             applyControlPlaneResponse(resp, serverUrl: account.serverUrl, fallbackToken: expectedToken)
-            await uploadClientCertIfNeeded(force: false)
-            await uploadSshPublicKeyIfNeeded(force: false)
             await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
             if !silent {
                 accountStatusMessage = L("Synced \(resp.devices.count) devices", "已同步 \(resp.devices.count) 台设备")
@@ -1704,8 +1694,6 @@ final class AppStore: ObservableObject {
         let token = account.token
         account = AccountSession(serverUrl: serverUrl)
         accountDevices = []
-        certRegisteredForToken = nil
-        sshKeyRegisteredForToken = nil
         accountStatusMessage = nil
         accountErrorMessage = nil
         saveAccount()
@@ -1782,41 +1770,6 @@ final class AppStore: ObservableObject {
         return wolSent > 0
             ? L("WoL & wake signal sent (waiting for host to resume).", "已广播 WoL 魔术包并下发唤醒指令，等待主机恢复。")
             : L("Activation command sent.", "已下发远程唤醒指令。")
-    }
-
-    private func uploadClientCertIfNeeded(force: Bool) async {
-        guard account.isLoggedIn else { return }
-        if !force && certRegisteredForToken == account.token { return }
-        do {
-            let (certPEM, uniqueId) = try SunshineClient.shared.getClientIdentitySummary()
-            try await controlPlane.registerClientCert(
-                serverUrl: account.serverUrl,
-                token: account.token,
-                deviceName: localDeviceName(),
-                uniqueId: uniqueId,
-                certPem: certPEM
-            )
-            certRegisteredForToken = account.token
-        } catch {
-            // Retry on next heartbeat
-        }
-    }
-
-    private func uploadSshPublicKeyIfNeeded(force: Bool) async {
-        guard account.isLoggedIn else { return }
-        if !force && sshKeyRegisteredForToken == account.token { return }
-        do {
-            let (_, _, pubKey) = try SSHClient.shared.ensureKeyPair(deviceName: localDeviceName())
-            try await controlPlane.registerSshPublicKey(
-                serverUrl: account.serverUrl,
-                token: account.token,
-                deviceName: localDeviceName(),
-                publicKey: pubKey
-            )
-            sshKeyRegisteredForToken = account.token
-        } catch {
-            // Retry on next heartbeat
-        }
     }
 
     private func applyControlPlaneResponse(_ resp: ControlPlaneStateResponse, serverUrl: String, fallbackToken: String) {

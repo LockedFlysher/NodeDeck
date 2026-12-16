@@ -11,7 +11,6 @@ struct PortForwardSheet: View {
     @State private var localPortText: String = "8888"
     @State private var remoteHost: String = "127.0.0.1"
     @State private var remotePortText: String = "8888"
-    @State private var autoStart: Bool = false
 
     private var isValid: Bool {
         guard let lp = Int(localPortText), (1024...65535).contains(lp),
@@ -49,7 +48,6 @@ struct PortForwardSheet: View {
                             .multilineTextAlignment(.trailing)
                             .font(.body.monospaced())
                     }
-                    Toggle(L("Auto-start", "自动启动"), isOn: $autoStart)
                 }
 
                 Section {
@@ -85,7 +83,7 @@ struct PortForwardSheet: View {
                             localPort: lp,
                             remoteHost: cleanRemote.isEmpty ? "127.0.0.1" : cleanRemote,
                             remotePort: rp,
-                            autoStart: autoStart
+                            autoStart: existing?.autoStart ?? false
                         )
                         store.upsertPortForward(cfg)
                         dismiss()
@@ -99,7 +97,6 @@ struct PortForwardSheet: View {
                     localPortText = String(e.localPort)
                     remoteHost = e.remoteHost
                     remotePortText = String(e.remotePort)
-                    autoStart = e.autoStart
                 }
             }
         }

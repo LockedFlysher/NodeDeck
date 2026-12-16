@@ -550,6 +550,7 @@ class MainActivity : ComponentActivity() {
                         pendingDeepLink = pendingDeepLink,
                         onConsumeDeepLink = { viewModel.consumePendingDeepLink() },
                         getClientIdentity = { viewModel.getPublicIdentityForCollab() },
+                        onProfileUpdated = { name, av -> viewModel.updateAccountProfileLocal(name, av) },
                         onDismiss = { viewModel.closeCoopRooms() }
                     )
                 }
@@ -561,6 +562,7 @@ class MainActivity : ComponentActivity() {
                         pendingDeepLink = pendingDeepLink,
                         onConsumeDeepLink = { viewModel.consumePendingDeepLink() },
                         getClientIdentity = { viewModel.getPublicIdentityForCollab() },
+                        onProfileUpdated = { name, av -> viewModel.updateAccountProfileLocal(name, av) },
                         onDismiss = { viewModel.closeRemoteAssist() }
                     )
                 }
@@ -570,6 +572,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        viewModel.reloadStreamPreferences()
         ensureAlwaysOnMeshRunning()
     }
 }

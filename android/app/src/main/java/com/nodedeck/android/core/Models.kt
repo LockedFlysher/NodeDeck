@@ -243,6 +243,7 @@ data class LinuxHostProfile(
 )
 
 enum class StreamResolutionPreset(val label: String, val width: Int, val height: Int) {
+    HD_720("720p", 1280, 720),
     HD_1080("1080p", 1920, 1080),
     QHD_1440("1440p", 2560, 1440),
     UHD_4K("4K", 3840, 2160);

@@ -429,32 +429,6 @@ public final class ControlPlaneClient: Sendable {
         }
     }
 
-    public func registerSshPublicKey(
-        serverUrl: String,
-        token: String,
-        deviceName: String,
-        publicKey: String
-    ) async throws {
-        let base = serverUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(base)/api/v1/ssh-keys/register") else {
-            throw ControlPlaneError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = [
-            "device_name": deviceName,
-            "public_key": publicKey
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
-        }
-    }
-
     public func activateDevice(
         serverUrl: String,
         token: String,
@@ -726,75 +700,6 @@ public enum EmbeddedEasyTierManager {
         return runtimeTomlURL
     }
 
-    public static func ensureLocalSshPublicKey() -> String? {
-        let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
-        try? FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshDir.path)
-
-        for cand in ["id_ed25519.pub", "id_rsa.pub"] {
-            let p = sshDir.appendingPathComponent(cand)
-            if let txt = try? String(contentsOf: p, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-               txt.hasPrefix("ssh-ed25519 ") || txt.hasPrefix("ssh-rsa ") || txt.hasPrefix("ecdsa-sha2-") {
-                return txt
-            }
-        }
-        let keyURL = sshDir.appendingPathComponent("id_ed25519")
-        let pubURL = sshDir.appendingPathComponent("id_ed25519.pub")
-        if !FileManager.default.fileExists(atPath: keyURL.path) {
-            let host = Host.current().localizedName ?? "mac"
-            _ = ProcessRunner.run(
-                executable: "/usr/bin/ssh-keygen",
-                arguments: ["-t", "ed25519", "-N", "", "-f", keyURL.path, "-C", "nodedeck@\(host)", "-q"],
-                timeout: 10
-            )
-        }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-        return try? String(contentsOf: pubURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    @discardableResult
-    public static func syncAccountSshPublicKeys(_ keys: [ControlPlaneSshKey]) -> Int {
-        guard !keys.isEmpty else { return 0 }
-        let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
-        try? FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshDir.path)
-
-        let authURL = sshDir.appendingPathComponent("authorized_keys")
-        var lines = (try? String(contentsOf: authURL, encoding: .utf8))?
-            .components(separatedBy: .newlines)
-            .filter { !$0.isEmpty } ?? []
-        var existingBlobs = Set<String>()
-        for ln in lines {
-            let parts = ln.split(separator: " ", omittingEmptySubsequences: true)
-            if parts.count >= 2 {
-                existingBlobs.insert("\(parts[0]) \(parts[1])")
-            }
-        }
-
-        var added = 0
-        for item in keys {
-            let pub = item.publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !pub.isEmpty, !pub.contains("\n"), !pub.contains("\r") else { continue }
-            let parts = pub.split(separator: " ", omittingEmptySubsequences: true)
-            guard parts.count >= 2,
-                  parts[0].hasPrefix("ssh-ed25519") || parts[0].hasPrefix("ssh-rsa") || parts[0].hasPrefix("ecdsa-sha2-") else {
-                continue
-            }
-            let blob = "\(parts[0]) \(parts[1])"
-            guard !existingBlobs.contains(blob) else { continue }
-            let safeName = item.deviceName.replacingOccurrences(of: " ", with: "_")
-            lines.append("\(blob) nodedeck-\(safeName)")
-            existingBlobs.insert(blob)
-            added += 1
-        }
-        if added > 0 {
-            let out = lines.joined(separator: "\n") + "\n"
-            try? out.write(to: authURL, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authURL.path)
-        }
-        return added
-    }
-
     public static func readPublicMoonlightIdentity() -> (uniqueId: String, certPem: String)? {
         let mlDir = appSupportDir.appendingPathComponent("moonlight", isDirectory: true)
         let uidURL = mlDir.appendingPathComponent("uniqueid.txt")
@@ -962,9 +867,10 @@ public enum EmbeddedEasyTierManager {
 
     /// Queries local EasyTier daemon via `easytier-cli -o json peer` + `route` to resolve
     /// the real transport mode (P2P UDP / P2P TCP / UDP Relay / TCP Relay) for every mesh peer.
-    public static func fetchLivePeerTransports() -> [MeshPeerTransport] {
+    public static func fetchLivePeerTransports(rpcPortal: String? = nil) -> [MeshPeerTransport] {
         guard let cli = resolveEasyTierCliBinary() else { return [] }
-        guard let peerData = runQuickCli(cli, args: ["-o", "json", "peer"]),
+        let portalArgs: [String] = rpcPortal.map { ["-p", $0] } ?? []
+        guard let peerData = runQuickCli(cli, args: portalArgs + ["-o", "json", "peer"]),
               let peerArr = (try? JSONSerialization.jsonObject(with: peerData)) as? [[String: Any]] else {
             return []
         }
@@ -988,7 +894,7 @@ public enum EmbeddedEasyTierManager {
 
         var nextHopByIp: [String: String] = [:]
         var nextHopByHost: [String: String] = [:]
-        if let routeData = runQuickCli(cli, args: ["-o", "json", "route"]),
+        if let routeData = runQuickCli(cli, args: portalArgs + ["-o", "json", "route"]),
            let routeArr = (try? JSONSerialization.jsonObject(with: routeData)) as? [[String: Any]] {
             for r in routeArr {
                 let ip = (r["ipv4"] as? String ?? "").components(separatedBy: "/").first ?? ""
@@ -1078,27 +984,9 @@ public enum EmbeddedEasyTierManager {
     }
 
     private static func runQuickCli(_ bin: String, args: [String]) -> Data? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: bin)
-        proc.arguments = args
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-        let deadline = Date().addingTimeInterval(1.5)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if proc.isRunning {
-            proc.terminate()
-            return nil
-        }
-        guard proc.terminationStatus == 0 else { return nil }
-        return outPipe.fileHandleForReading.readDataToEndOfFile()
+        let res = ProcessRunner.run(executable: bin, arguments: args, timeout: 1.5)
+        guard res.status == 0, !res.stdout.isEmpty else { return nil }
+        return Data(res.stdout.utf8)
     }
 }
 

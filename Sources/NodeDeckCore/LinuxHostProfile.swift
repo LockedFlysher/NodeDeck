@@ -169,7 +169,6 @@ public enum LinuxHostProfileManager {
         for cand in [
             "/opt/nodedeck/host/bin/nodedeck-host",
             os.path.join(home, ".local/share/nodedeck/host/bin/nodedeck-host"),
-            "/opt/foundation-sunshine/bin/sunshine",
             "/usr/bin/sunshine",
         ]:
             if os.path.isfile(cand) and os.access(cand, os.X_OK):

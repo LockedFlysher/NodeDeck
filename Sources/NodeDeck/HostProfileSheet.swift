@@ -74,6 +74,7 @@ struct HostProfileSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Picker("", selection: $profile.encoder) {
+                            Text(l10n.t("自动 (Auto)", "Auto")).tag("auto")
                             Text("NVENC (NVIDIA)").tag("nvenc")
                             Text("VAAPI (Intel/AMD)").tag("vaapi")
                             Text("Software (CPU)").tag("software")
@@ -118,9 +119,6 @@ struct HostProfileSheet: View {
                     .font(.caption)
 
                 Toggle(l10n.t("启用远端剪贴板同步 (clipboard_sync)", "Enable remote clipboard sync"), isOn: $profile.clipboardSync)
-                    .font(.caption)
-
-                Toggle(l10n.t("启动时自动检测配置变更并同步到远端 Host", "Auto-reconcile config diff to remote host on startup"), isOn: $profile.autoReconcileOnStart)
                     .font(.caption)
             }
 

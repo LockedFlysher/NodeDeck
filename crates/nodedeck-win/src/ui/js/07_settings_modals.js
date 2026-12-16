@@ -61,12 +61,6 @@ async function acceptUserAgreementNow() {
   }
 }
 
-function openAccountModal() {
-  navigateView('settings', 'account');
-}
-function openLocalHostModal() {
-  navigateView('settings', 'host');
-}
 function openSettingsModal() {
   navigateView('settings', 'general');
 }

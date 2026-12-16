@@ -744,7 +744,8 @@ final class NodeDeckCoreTests: XCTestCase {
 
         XCTAssertEqual(StreamResolutionPreset(width: 2560, height: 1440), .qhd1440)
         XCTAssertEqual(StreamResolutionPreset.qhd1440.modeString(fps: 144), "2560x1440x144")
-        XCTAssertNil(StreamResolutionPreset(width: 1280, height: 720))
+        XCTAssertEqual(StreamResolutionPreset(width: 1280, height: 720), .hd720)
+        XCTAssertNil(StreamResolutionPreset(width: 800, height: 600))
 
         let b1080_60 = StreamQualityMath.recommendedBitrateKbps(width: 1920, height: 1080, fps: 60)
         let b1080_120 = StreamQualityMath.recommendedBitrateKbps(width: 1920, height: 1080, fps: 120)

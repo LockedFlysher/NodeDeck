@@ -166,12 +166,26 @@ def start_backend(deeplink: str | None = None) -> tuple[subprocess.Popen, str]:
     return proc, url
 
 
+def read_ui_token() -> str:
+    try:
+        token_file = CONF_DIR / "ui-token.txt"
+        if token_file.is_file():
+            return token_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def run_browser_fallback(proc: subprocess.Popen, url: str, start_silent: bool = False) -> int:
     if start_silent:
         try:
             while proc.poll() is None:
                 try:
-                    with urllib.request.urlopen(f"{url}api/window/poll", timeout=0.6) as resp:
+                    req = urllib.request.Request(
+                        f"{url}api/window/poll",
+                        headers={"X-NodeDeck-UI-Token": read_ui_token()},
+                    )
+                    with urllib.request.urlopen(req, timeout=0.6) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
                         if data.get("quit"):
                             return 0
@@ -460,13 +474,15 @@ def run_webkit_window(proc: subprocess.Popen, url: str, start_silent: bool = Fal
             status_icon.set_visible(True)
             status_icon.connect("activate", lambda _ic: _show_main_window())
 
+            popup_menu_ref = [None]
+
             def _on_popup(icon, button, activate_time):
                 menu = _build_tray_menu()
-                tray_refs.append(menu)
+                popup_menu_ref[0] = menu
                 menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time)
 
             status_icon.connect("popup-menu", _on_popup)
-            tray_refs.append(status_icon)
+            tray_refs.append((status_icon, popup_menu_ref))
         except Exception:
             pass
 
@@ -517,7 +533,11 @@ def run_webkit_window(proc: subprocess.Popen, url: str, start_silent: bool = Fal
                 GLib.idle_add(_quit_app)
                 break
             try:
-                with urllib.request.urlopen(poll_url, timeout=0.6) as resp:
+                req = urllib.request.Request(
+                    poll_url,
+                    headers={"X-NodeDeck-UI-Token": read_ui_token()},
+                )
+                with urllib.request.urlopen(req, timeout=0.6) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
                         if data.get("quit"):

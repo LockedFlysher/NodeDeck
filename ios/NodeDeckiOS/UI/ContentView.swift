@@ -113,10 +113,6 @@ struct ContentView: View {
         .fullScreenCover(item: $store.activeStream) { target in
             StreamView(target: target) {
                 store.activeStream = nil
-                store.revokeEphemeralHostAuth(for: target.host)
-                let cb = store.activeCollabCloseHandler
-                store.activeCollabCloseHandler = nil
-                cb?()
             }
             .environmentObject(store)
         }

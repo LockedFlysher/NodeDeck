@@ -1,6 +1,7 @@
 import Foundation
 
 public enum StreamResolutionPreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case hd720 = "720p"
     case hd1080 = "1080p"
     case qhd1440 = "1440p"
     case uhd4k = "4K"
@@ -9,6 +10,7 @@ public enum StreamResolutionPreset: String, CaseIterable, Identifiable, Codable,
 
     public var width: Int {
         switch self {
+        case .hd720: return 1280
         case .hd1080: return 1920
         case .qhd1440: return 2560
         case .uhd4k: return 3840
@@ -17,6 +19,7 @@ public enum StreamResolutionPreset: String, CaseIterable, Identifiable, Codable,
 
     public var height: Int {
         switch self {
+        case .hd720: return 720
         case .hd1080: return 1080
         case .qhd1440: return 1440
         case .uhd4k: return 2160
@@ -27,6 +30,7 @@ public enum StreamResolutionPreset: String, CaseIterable, Identifiable, Codable,
 
     public init?(width: Int, height: Int) {
         switch (width, height) {
+        case (1280, 720): self = .hd720
         case (1920, 1080): self = .hd1080
         case (2560, 1440): self = .qhd1440
         case (3840, 2160): self = .uhd4k

@@ -6,8 +6,6 @@ let activeTab = 'overview'; // overview | remote | ops
 let hostFilter = 'all';
 let searchText = '';
 let slurmFilter = 'idle';
-let bannerState = null;
-let sftpState = { hostId: null, cwd: '~', entries: [], loading: false };
 
 async function runBtnAction(btnOrEvt, fn, busyText = null) {
   let el = null;
@@ -164,10 +162,20 @@ function meterBarHtml(frac, baseHex) {
 }
 
 function recommendedMbps(res, fps) {
-  const dims = { '720p':[1280,720], '1080p':[1920,1080], '1440p':[2560,1440], '4k':[3840,2160], 'native':[2560,1440] }[res] || [1920,1080];
-  const px = dims[0] * dims[1];
-  const scale = (px / (1920 * 1080)) * (fps / 60);
-  return Math.max(8, Math.min(100, Math.round(20 * Math.pow(scale, 0.72))));
+  let dims = { '720p':[1280,720], '1080p':[1920,1080], '1440p':[2560,1440], '4k':[3840,2160] }[res];
+  if (!dims && res === 'native') {
+    const dpr = window.devicePixelRatio || 1;
+    const sw = Math.min(3840, Math.max(1280, Math.round((window.screen?.width || 1920) * dpr)));
+    const sh = Math.min(2160, Math.max(720, Math.round((window.screen?.height || 1080) * dpr)));
+    dims = [sw, sh];
+  }
+  if (!dims) dims = [1920, 1080];
+  // Match nodedeck_core::stream_math::recommended_bitrate_kbps exactly (2 Mbps steps, 4..120 Mbps)
+  const pxScale = (dims[0] * dims[1]) / (1920 * 1080);
+  const fpsScale = Math.max(fps || 60, 30) / 60;
+  const rawKbps = 20000 * Math.pow(pxScale, 0.72) * Math.pow(fpsScale, 0.75);
+  const roundedMbps = Math.round(rawKbps / 2000) * 2;
+  return Math.max(4, Math.min(120, roundedMbps));
 }
 
 async function api(path, payload = null) {
@@ -388,7 +396,6 @@ function renderSidebar() {
       activeView = 'host';
       if (_coopPollTimer) { clearInterval(_coopPollTimer); _coopPollTimer = null; }
       selectedHostId = el.dataset.id;
-      sftpState = { hostId: selectedHostId, cwd: '~', entries: [], loading: false };
       const hObj = S.hosts.find(x => x.id === selectedHostId);
       const pObj = S.probes[selectedHostId] || {};
       if (hObj) {
@@ -420,12 +427,13 @@ function showHostContextMenu(ev, hostId) {
   const caps = getHostCaps(h, p);
   const isZh = lang() === 'zh';
   const addr = p.active_address || h.virtual_ip || h.hostname || h.lan_ip || '';
-  const sshCmd = h.ssh_user ? `ssh ${h.ssh_user}@${addr}${h.port && h.port !== 22 ? ' -p ' + h.port : ''}` : `ssh ${addr}`;
+  const sshPort = h.ssh_port || 22;
+  const sshCmd = h.ssh_user ? `ssh ${h.ssh_user}@${addr}${sshPort !== 22 ? ' -p ' + sshPort : ''}` : `ssh ${addr}`;
   const isCloud = h.source === 'account' || !!(h.device_id && h.device_id.length > 0);
 
   const items = [];
   if (caps.isSelf) {
-    items.push({ label: isZh ? '本机与设置…' : 'Host & Settings…', fn: () => navigateView('settings', 'local-host') });
+    items.push({ label: isZh ? '本机与设置…' : 'Host & Settings…', fn: () => navigateView('settings', 'host') });
   } else {
     if (caps.supportsRemoteDesktop !== false) {
       items.push({ label: isZh ? '连接远程桌面' : 'Connect Remote Desktop', fn: () => launchStreamNow(h.id) });
@@ -433,7 +441,9 @@ function showHostContextMenu(ev, hostId) {
     if (caps.supportsSSH) {
       items.push({ label: isZh ? '在终端中打开' : 'Open in Terminal', fn: () => openTerminalNow(h.id) });
     }
-    items.push({ label: isZh ? '文件传输' : 'File Transfer', fn: () => openFileTransferWindow(h.id) });
+    if (caps.supportsFiles !== false && !caps.isMobile) {
+      items.push({ label: isZh ? '文件传输' : 'File Transfer', fn: () => openFileTransferWindow(h.id) });
+    }
     if (caps.supportsSSH) {
       items.push({ label: isZh ? '在 VS Code 中打开…' : 'Open in VS Code…', fn: () => openVscodeNow(h.id) });
     }
@@ -443,7 +453,9 @@ function showHostContextMenu(ev, hostId) {
         fn: () => openHostAccessPromptModal(h.id, () => probeSelected())
       });
     }
-    items.push({ label: isZh ? '唤醒主机' : 'Wake Host', fn: () => wakeHostNow(h.id) });
+    if (!caps.isMobile) {
+      items.push({ label: isZh ? '唤醒主机' : 'Wake Host', fn: () => wakeHostNow(h.id) });
+    }
     items.push({ sep: true });
     items.push({ label: h.pinned ? (isZh ? '取消置顶' : 'Unpin Host') : (isZh ? '置顶显示' : 'Pin to Top'), fn: () => togglePinHost(h.id) });
     items.push({ sep: true });

@@ -67,7 +67,6 @@ final class HostMonitor: ObservableObject {
     @Published var sunshineHostConfigs: [SunshineHostConfig] = []
     @Published var localSunshineHostState: SunshineHostState = .notInstalled
     @Published var localHostPermissions: LocalHostPermissionStatus = LocalHostPermissionStatus()
-    @Published var isShowingLocalHostSheet = false
     @Published var isShowingSunshinePairSheet = false
     @Published var sunshinePairTargetHost: SSHHost?
 
@@ -75,7 +74,6 @@ final class HostMonitor: ObservableObject {
     @Published var hostProfiles: [LinuxHostProfile] = []
     @Published var isShowingHostProfileSheet = false
     @Published var editingHostProfileTarget: SSHHost?
-    var reconciledHostDigests: [String: String] = [:]
 
     // VS Code Remote-SSH workspaces state
     @Published private(set) var vscodeRawEntries: [VSCodeRawEntry] = []
@@ -88,13 +86,11 @@ final class HostMonitor: ObservableObject {
     @Published var editingHostDraft: SSHHostDraft?
     @Published var editingHostTarget: SSHHost?
     @Published var hostPendingDeletion: SSHHost?
-    @Published var isShowingArchitectureGuide = false
 
     // Unified Account & Built-in Mesh state
     @Published var accountSession: AccountSession = AccountSession()
     @Published var accountDevices: [ControlPlaneDevice] = []
     @Published var meshPeerTransports: [MeshPeerTransport] = []
-    @Published var isShowingAccountSheet = false
     @Published var pendingHostAccessRequest: HostAccessAuthRequest? = nil
     @Published var pendingStreamConflictPrompt: StreamConflictPrompt? = nil
     let controlPlaneClient = ControlPlaneClient()
@@ -102,8 +98,6 @@ final class HostMonitor: ObservableObject {
     // One-click GitHub Release Auto-Updater state
     @Published var updateState: AppUpdateState = .idle
     @Published var isShowingUpdateSheet = false
-    @Published var isShowingCoopRoomsSheet = false
-    @Published var isShowingRemoteAssistSheet = false
     @Published var activeCoopRoomName: String?
     @Published var activeRemoteAssistName: String?
     @Published var pendingDeepLinkInvite: ParsedNodeDeckInvite?

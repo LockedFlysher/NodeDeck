@@ -573,13 +573,6 @@ function renderWorkspaceTab(host, p) {
     </div>`;
 }
 
-function formatBytes(n) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1048576) return `${(n/1024).toFixed(1)} KB`;
-  if (n < 1073741824) return `${(n/1048576).toFixed(1)} MB`;
-  return `${(n/1073741824).toFixed(2)} GB`;
-}
-
 // ---- Actions ----
 function switchTab(tab) {
   activeTab = tab;
@@ -702,19 +695,21 @@ function openStreamBusyModal(hostId, appTitle) {
   const host = S?.hosts?.find(h => h.id === hostId);
   const name = host?.alias || hostId;
   const isZh = lang() === 'zh';
-  openModal(
-    isZh ? `「${name}」正在被远控中` : `"${name}" Is Already in Use`,
-    `<div style="font-size:13px;line-height:1.65;color:var(--text);">
+  openModal(`
+    <div class="modal-hdr"><span>${isZh ? `「${esc(name)}」正在被远控中` : `"${esc(name)}" Is Already in Use`}</span><button onclick="closeModal()">×</button></div>
+    <div style="font-size:13px;line-height:1.65;color:var(--text);margin-bottom:14px;">
       <p style="margin:0 0 10px;">${isZh
         ? `<strong>${esc(name)}</strong> 当前已有其他设备正在远程控制。为保证键鼠焦点与桌面安全，同一主机不支持多人同时控制（不同设备间如 1→2、3→4 可并行互不干扰）。`
         : `<strong>${esc(name)}</strong> is currently controlled by another device. A single host cannot be controlled by two clients simultaneously (independent pairs like 1→2 and 3→4 run in parallel).`}</p>
       <p style="margin:0;color:var(--secondary);font-size:12px;">${isZh
         ? '继续连接将接管当前会话并断开原控制端。'
         : 'Continuing will take over the session and disconnect the previous controller.'}</p>
-    </div>`,
-    `<button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
-     <button class="btn danger" onclick="closeModal();launchStreamNow(${JSON.stringify(hostId)}, ${JSON.stringify(appTitle)}, true)">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>`
-  );
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
+      <button class="btn danger" onclick="closeModal();launchStreamNow(${JSON.stringify(hostId)}, ${JSON.stringify(appTitle)}, true)">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>
+    </div>
+  `);
 }
 
 async function launchStreamNow(hostId, appTitle = null, forceTakeover = false) {
@@ -780,55 +775,5 @@ async function toggleForward(id) {
 async function deleteForward(id) {
   await api('/api/forwards/delete', { id });
   renderMain();
-}
-async function loadSftp(hostId, path) {
-  sftpState = { hostId, cwd: path, entries: [], loading: true };
-  renderMain();
-  try {
-    const res = await api('/api/sftp/list', { host_id: hostId, path });
-    sftpState = { hostId, cwd: res.cwd, entries: res.entries, loading: false };
-    renderMain();
-    if (res.prompt_remember) openRememberPasswordModal(hostId);
-  } catch (e) {
-    sftpState.loading = false;
-    if (e.code === 'HOST_AUTH_REQUIRED') {
-      openHostAccessPromptModal(hostId, () => loadSftp(hostId, path));
-      return;
-    }
-    showBanner(e.message, 'err');
-  }
-}
-function sftpGoUp(hostId) {
-  const cur = sftpState.cwd || '/';
-  const parent = cur.replace(/\/+$/, '').split('/').slice(0, -1).join('/') || '/';
-  loadSftp(hostId, parent);
-}
-async function sftpMkdirPrompt(hostId) {
-  const name = prompt(t('mkdir'));
-  if (!name) return;
-  const full = sftpState.cwd.endsWith('/') ? sftpState.cwd + name : sftpState.cwd + '/' + name;
-  try { await api('/api/sftp/mkdir', { host_id: hostId, path: full }); loadSftp(hostId, sftpState.cwd); }
-  catch (e) { showBanner(e.message, 'err'); }
-}
-async function sftpDelete(hostId, path) {
-  if (!confirm(`Delete ${path}?`)) return;
-  try { await api('/api/sftp/delete', { host_id: hostId, path }); loadSftp(hostId, sftpState.cwd); }
-  catch (e) { showBanner(e.message, 'err'); }
-}
-async function sftpDownload(hostId, path) {
-  try { const res = await api('/api/sftp/download', { host_id: hostId, path }); showBanner(`Saved: ${res.local_path}`); }
-  catch (e) { showBanner(e.message, 'err'); }
-}
-async function sftpUploadFile(hostId, file) {
-  if (!file) return;
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  try {
-    const res = await api('/api/sftp/upload', { host_id: hostId, dir: sftpState.cwd, filename: file.name, data_base64: btoa(bin) });
-    showBanner(`Uploaded: ${res.remote_path}`);
-    loadSftp(hostId, sftpState.cwd);
-  } catch (e) { showBanner(e.message, 'err'); }
 }
 

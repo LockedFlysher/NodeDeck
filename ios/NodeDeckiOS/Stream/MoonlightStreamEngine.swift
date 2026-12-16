@@ -836,9 +836,11 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         }
 
         renderLock.lock()
+        let mutedNow = self.audioMuted
         self.opusDecoder = decoder
         self.audioEngine = engine
         self.audioPlayerNode = player
+        player.volume = mutedNow ? 0.0 : 1.0
         self.audioChannels = channels
         self.audioSampleRate = sampleRate
         self.audioSamplesPerFrame = samplesPerFrame
@@ -846,6 +848,16 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         renderLock.unlock()
 
         return 0
+    }
+
+    private var audioMuted: Bool = false
+
+    func setAudioMuted(_ muted: Bool) {
+        renderLock.lock()
+        self.audioMuted = muted
+        let player = self.audioPlayerNode
+        renderLock.unlock()
+        player?.volume = muted ? 0.0 : 1.0
     }
 
     func handleAudioDecodeAndPlay(_ sampleData: UnsafeMutablePointer<CChar>?, length: Int32) {
@@ -942,12 +954,33 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var targetFPS: Int = 60
     @Published var targetBitrateKbps: Int = 20_000
     @Published var targetCodec: StreamCodecPreference = .auto
+    struct PendingQualityDowngrade: Equatable {
+        let reason: String
+        let width: Int
+        let height: Int
+        let fps: Int
+        let bitrateKbps: Int
+        let shortLabel: String
+    }
+
     @Published var inputMode: StreamInputMode = .trackpad
-    @Published var isMuted: Bool = false
+    @Published var isMuted: Bool = false {
+        didSet {
+            pipeline.setAudioMuted(isMuted)
+        }
+    }
     @Published var swapCmdToCtrl: Bool = true
     @Published var relativeMouseEnabled: Bool = false
     @Published var showPerformanceHUD: Bool = false
     @Published var autoQualityAdaptEnabled: Bool = true
+    private static let autoDowngradeNoPromptKey = "nodedeck.ios.autoDowngradeWithoutAsking"
+    @Published var autoDowngradeWithoutAsking: Bool = UserDefaults.standard.bool(forKey: "nodedeck.ios.autoDowngradeWithoutAsking") {
+        didSet {
+            UserDefaults.standard.set(autoDowngradeWithoutAsking, forKey: Self.autoDowngradeNoPromptKey)
+        }
+    }
+    @Published var pendingQualityDowngrade: PendingQualityDowngrade? = nil
+    private var downgradePromptSuppressedUntil: CFTimeInterval = 0
     @Published var adaptiveQualityNotice: String?
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
@@ -1287,27 +1320,69 @@ final class MoonlightStreamSession: ObservableObject {
                     self.consecutiveHighRttSeconds = 0
                     self.consecutiveLowFpsSeconds = 0
                     self.consecutiveNoFrameSeconds = 0
-                    self.showAdaptiveNotice(
-                        L(
-                            "Latency-first (\(reason)): adapted to \(next.shortLabel)",
-                            "延迟优先（\(reason)）：自动降画质为 \(next.shortLabel)"
+
+                    if self.autoDowngradeWithoutAsking {
+                        self.showAdaptiveNotice(
+                            L(
+                                "Latency-first (\(reason)): adapted to \(next.shortLabel)",
+                                "延迟优先（\(reason)）：自动降画质为 \(next.shortLabel)"
+                            )
                         )
-                    )
-                    self.start(
-                        hostAlias: self.currentHostAlias,
-                        address: self.currentAddress,
-                        httpPort: self.currentHTTPPort,
-                        preferredAppTitle: self.currentAppTitle,
-                        width: next.width,
-                        height: next.height,
-                        fps: next.fps,
-                        bitrateKbps: next.bitrateKbps,
-                        codec: self.targetCodec
-                    )
-                    break
+                        self.start(
+                            hostAlias: self.currentHostAlias,
+                            address: self.currentAddress,
+                            httpPort: self.currentHTTPPort,
+                            preferredAppTitle: self.currentAppTitle,
+                            width: next.width,
+                            height: next.height,
+                            fps: next.fps,
+                            bitrateKbps: next.bitrateKbps,
+                            codec: self.targetCodec
+                        )
+                        break
+                    } else if now >= self.downgradePromptSuppressedUntil && self.pendingQualityDowngrade == nil {
+                        self.pendingQualityDowngrade = PendingQualityDowngrade(
+                            reason: reason,
+                            width: next.width,
+                            height: next.height,
+                            fps: next.fps,
+                            bitrateKbps: next.bitrateKbps,
+                            shortLabel: next.shortLabel
+                        )
+                    }
                 }
             }
         }
+    }
+
+    func acceptPendingDowngrade(alwaysAuto: Bool = false) {
+        guard let pending = pendingQualityDowngrade else { return }
+        pendingQualityDowngrade = nil
+        if alwaysAuto {
+            autoDowngradeWithoutAsking = true
+        }
+        showAdaptiveNotice(
+            L(
+                "Adapted to \(pending.shortLabel)",
+                "已降级画质为 \(pending.shortLabel)"
+            )
+        )
+        start(
+            hostAlias: currentHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: pending.width,
+            height: pending.height,
+            fps: pending.fps,
+            bitrateKbps: pending.bitrateKbps,
+            codec: targetCodec
+        )
+    }
+
+    func declinePendingDowngrade() {
+        pendingQualityDowngrade = nil
+        downgradePromptSuppressedUntil = CACurrentMediaTime() + 90.0
     }
 
     func reconnect() {
@@ -1356,9 +1431,10 @@ final class MoonlightStreamSession: ObservableObject {
         )
     }
 
-    func stop(quitRemoteApp: Bool) {
+    func stop(quitRemoteApp: Bool, afterRestore: (@Sendable () -> Void)? = nil) {
         guard !isStopping else { return }
         isStopping = true
+        pendingQualityDowngrade = nil
         _ = LimelightLifecycle.shared.nextGeneration()
         LimelightLifecycle.shared.interruptAndDisableInput()
         launchTask?.cancel()
@@ -1399,7 +1475,10 @@ final class MoonlightStreamSession: ObservableObject {
                         host: pHost, port: pPort, token: pTok, clientToken: cTok, enabled: false
                     )
                 }
+                afterRestore?()
             }
+        } else {
+            afterRestore?()
         }
 
         let launched = activeLaunchSession

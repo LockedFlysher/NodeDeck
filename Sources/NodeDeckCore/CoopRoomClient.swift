@@ -787,59 +787,7 @@ public enum CoopRoomClient {
     }
 
     public static func fetchLiveRoomPeerTransports() -> [MeshPeerTransport] {
-        let candidates = [
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/easytier-cli").path,
-            "/Applications/NodeDeck.app/Contents/Helpers/easytier-cli",
-            "/usr/local/bin/easytier-cli",
-            "/opt/homebrew/bin/easytier-cli",
-        ]
-        guard let cli = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return []
-        }
-        func run(_ args: [String]) -> Data? {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: cli)
-            proc.arguments = args
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.nullDevice
-            do { try proc.run() } catch { return nil }
-            let deadline = Date().addingTimeInterval(1.2)
-            while proc.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-            if proc.isRunning { proc.terminate(); return nil }
-            guard proc.terminationStatus == 0 else { return nil }
-            return pipe.fileHandleForReading.readDataToEndOfFile()
-        }
-        guard let peerData = run(["-p", roomRpcPortal, "-o", "json", "peer"]),
-              let peerArr = (try? JSONSerialization.jsonObject(with: peerData)) as? [[String: Any]] else {
-            return []
-        }
-        var results: [MeshPeerTransport] = []
-        for item in peerArr {
-            let cost = (item["cost"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if cost.caseInsensitiveCompare("Local") == .orderedSame { continue }
-            let ip = (item["ipv4"] as? String ?? "").components(separatedBy: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let hostname = (item["hostname"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if ip.isEmpty && hostname.isEmpty { continue }
-            let isP2P = cost.lowercased() == "p2p"
-            let proto = (item["tunnel_proto"] as? String ?? "").lowercased()
-            let latMs: Double? = {
-                if let s = item["lat_ms"] as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                if let n = item["lat_ms"] as? Double { return n }
-                return nil
-            }()
-            results.append(MeshPeerTransport(
-                ipv4: ip,
-                hostname: hostname,
-                isP2P: isP2P,
-                hopCount: isP2P ? 1 : 2,
-                tunnelProto: proto == "-" ? "" : proto,
-                relayVia: "",
-                latencyMs: latMs,
-                lossRatePct: nil
-            ))
-        }
-        return results
+        EmbeddedEasyTierManager.fetchLivePeerTransports(rpcPortal: roomRpcPortal)
     }
 
     private static func request<T: Decodable>(

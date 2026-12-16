@@ -113,11 +113,10 @@ static int g_measured_fps = 0;
 static double g_measured_mbps = 0.0;
 static uint32_t g_measured_rtt = 0;
 
-static bool g_hud_expanded = false;
 static bool g_menu_open = false;
 static bool g_hud_dirty = true;
 static int g_mouse_px = -1, g_mouse_py = -1;
-static bool g_suppress_mouse_up = false;
+static unsigned int g_suppress_mouse_up_mask = 0;
 
 /* Edge-docked draggable floating orb + desktop button press state */
 typedef enum {
@@ -125,7 +124,6 @@ typedef enum {
     HUD_BTN_PILL,
     HUD_BTN_ORB,
     HUD_BTN_CLOSE,
-    HUD_BTN_PIN_HUD,
     HUD_BTN_FS,
     HUD_BTN_MOUSE,
     HUD_BTN_CAPS_IME,
@@ -151,7 +149,6 @@ static SDL_Rect g_orb_rect = {0, 0, 0, 0};
 static SDL_Rect g_orb_hit_rect = {0, 0, 0, 0};
 static SDL_Rect g_panel_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_close_rect = {0, 0, 0, 0};
-static SDL_Rect g_btn_hud_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_fs_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_mouse_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_caps_ime_rect = {0, 0, 0, 0};
@@ -372,7 +369,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     st.video_w = g_video_w;
     st.video_h = g_video_h;
     st.measured_rtt = g_measured_rtt;
-    st.hud_expanded = g_hud_expanded;
+    st.hud_expanded = false;
     st.menu_open = g_menu_open;
     st.orb_docked_right = g_orb_docked_right;
     st.orb_y_ratio = g_orb_y_ratio;
@@ -397,7 +394,6 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
         g_orb_hit_rect = lay.orb_hit_rect;
         g_panel_rect = lay.panel_rect;
         g_btn_close_rect = lay.btn_close_rect;
-        g_btn_hud_rect = lay.btn_hud_rect;
         g_btn_fs_rect = lay.btn_fs_rect;
         g_btn_mouse_rect = lay.btn_mouse_rect;
         g_btn_caps_ime_rect = lay.btn_caps_ime_rect;
@@ -579,7 +575,6 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     hud_draw_text(g_renderer, cx1, cy_in + ((int)(18 * sc) - text_h) / 2, "Telemetry", ts, white);
 
     int sw_w = (int)(32 * sc), sw_h = (int)(18 * sc);
-    g_btn_hud_rect = (SDL_Rect){0, 0, 0, 0};
 
     int row1_y = cy_in + (int)(24 * sc);
     int row2_y = row1_y + (int)(26 * sc);
@@ -741,7 +736,6 @@ static HudBtnId hit_test_hud(int px, int py) {
     if (hud_pt_in_rect(px, py, g_orb_rect) || hud_pt_in_rect(px, py, g_orb_hit_rect)) return HUD_BTN_ORB;
     if (g_menu_open && hud_pt_in_rect(px, py, g_panel_rect)) {
         if (hud_pt_in_rect(px, py, g_btn_close_rect))    return HUD_BTN_CLOSE;
-        if (hud_pt_in_rect(px, py, g_btn_hud_rect))      return HUD_BTN_PIN_HUD;
         if (hud_pt_in_rect(px, py, g_btn_fs_rect))       return HUD_BTN_FS;
         if (hud_pt_in_rect(px, py, g_btn_mouse_rect))    return HUD_BTN_MOUSE;
         if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) return HUD_BTN_CAPS_IME;
@@ -857,20 +851,10 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
 
     switch (active) {
         case HUD_BTN_PILL:
-            g_hud_expanded = !g_hud_expanded;
+            g_hud_toast_until = 0;
             break;
         case HUD_BTN_CLOSE:
             g_menu_open = false;
-            break;
-        case HUD_BTN_PIN_HUD:
-            g_hud_expanded = !g_hud_expanded;
-#ifdef _WIN32
-            show_hud_toast(g_lang_zh
-                ? (g_hud_expanded ? "已展开性能监测浮窗" : "已收起性能监测浮窗")
-                : (g_hud_expanded ? "HUD Pinned" : "HUD Compact"));
-#else
-            show_hud_toast(g_hud_expanded ? "HUD Pinned" : "HUD Compact");
-#endif
             break;
         case HUD_BTN_FS:
             g_menu_open = false;
@@ -1532,6 +1516,22 @@ static void send_absolute_mouse(int mx, int my) {
 static void set_relative_mouse(bool enabled) {
     g_relative_mouse = enabled;
     SDL_SetRelativeMouseMode(enabled ? SDL_TRUE : SDL_FALSE);
+    if (enabled) {
+        g_menu_open = false;
+        g_orb_dragging = false;
+#ifdef _WIN32
+        show_hud_toast(g_lang_zh ? "相对鼠标已锁定 · Ctrl+Alt+Shift+M 退出" : "Rel Mouse Locked · Ctrl+Alt+Shift+M to exit");
+#else
+        show_hud_toast("Rel Mouse Locked · Ctrl+Alt+Shift+M to exit");
+#endif
+    } else {
+#ifdef _WIN32
+        show_hud_toast(g_lang_zh ? "已恢复绝对鼠标模式" : "Abs Mouse Restored");
+#else
+        show_hud_toast("Abs Mouse Restored");
+#endif
+    }
+    g_hud_dirty = true;
     raise_all_keys();
 }
 
@@ -1800,13 +1800,14 @@ int main(int argc, char **argv) {
                     }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                unsigned int btn_bit = (ev.button.button < 16) ? (1u << ev.button.button) : 0u;
                 if (ev.type == SDL_MOUSEBUTTONDOWN) {
                     if (handle_hud_mouse_down(ev.button.x, ev.button.y, ev.button.button)) {
-                        g_suppress_mouse_up = true;
+                        g_suppress_mouse_up_mask |= btn_bit;
                         continue;
                     }
-                } else if (g_suppress_mouse_up) {
-                    g_suppress_mouse_up = false;
+                } else if (g_suppress_mouse_up_mask & btn_bit) {
+                    g_suppress_mouse_up_mask &= ~btn_bit;
                     handle_hud_mouse_up(ev.button.x, ev.button.y, ev.button.button);
                     continue;
                 }
@@ -1861,7 +1862,6 @@ int main(int argc, char **argv) {
                         continue;
                     }
                     if (combo && ev.key.keysym.scancode == SDL_SCANCODE_S) {
-                        g_hud_expanded = !g_hud_expanded;
                         g_show_stats_title = !g_show_stats_title;
                         g_hud_dirty = true;
                         if (!g_show_stats_title) {

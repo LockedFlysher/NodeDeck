@@ -16,6 +16,7 @@ import com.nodedeck.android.core.StreamRefreshRate
 import com.nodedeck.android.core.StreamResolutionPreset
 import com.nodedeck.android.core.SunshineClient
 import com.nodedeck.android.core.SunshineLaunchSession
+import com.nodedeck.android.mesh.MeshRuntimeController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,14 +75,20 @@ class StreamSession(
     private val _streamTitle = MutableStateFlow("")
     val streamTitle: StateFlow<String> = _streamTitle.asStateFlow()
 
-    private val _showHud = MutableStateFlow(false)
-    val showHud: StateFlow<Boolean> = _showHud.asStateFlow()
-
     private val _touchpadMode = MutableStateFlow(store.getTouchpadMode())
     val touchpadMode: StateFlow<Boolean> = _touchpadMode.asStateFlow()
 
     private val _privacyScreenEnabled = MutableStateFlow(false)
     val privacyScreenEnabled: StateFlow<Boolean> = _privacyScreenEnabled.asStateFlow()
+
+    private val _privacyStatus = MutableStateFlow<String?>(null)
+    val privacyStatus: StateFlow<String?> = _privacyStatus.asStateFlow()
+
+    private val _bitrateCapNotice = MutableStateFlow<String?>(null)
+    val bitrateCapNotice: StateFlow<String?> = _bitrateCapNotice.asStateFlow()
+
+    private val _pendingFullBitrateKbps = MutableStateFlow<Int?>(null)
+    val pendingFullBitrateKbps: StateFlow<Int?> = _pendingFullBitrateKbps.asStateFlow()
 
     private val _clipboardAutoSync = MutableStateFlow(store.getClipboardAutoSync())
     val clipboardAutoSync: StateFlow<Boolean> = _clipboardAutoSync.asStateFlow()
@@ -166,8 +173,41 @@ class StreamSession(
     }
 
     val hasSshHost: Boolean get() = currentHost != null
+    val canTogglePrivacy: Boolean
+        get() = (currentAddress.isNotBlank() && currentPeerAuthToken().isNotBlank()) || currentHost != null
     val canSyncClipboard: Boolean
         get() = (currentAddress.isNotBlank() && currentPeerAuthToken().isNotBlank()) || currentHost != null
+
+    fun getPointerSensitivity(): Float = store.getPointerSensitivity()
+    fun setPointerSensitivity(value: Float) = store.setPointerSensitivity(value)
+    fun getScrollSensitivity(): Float = store.getScrollSensitivity()
+    fun setScrollSensitivity(value: Float) = store.setScrollSensitivity(value)
+
+    fun dismissBitrateCapNotice() {
+        _bitrateCapNotice.value = null
+        _pendingFullBitrateKbps.value = null
+    }
+
+    fun dismissPrivacyStatus() {
+        _privacyStatus.value = null
+    }
+
+    fun overrideWithOriginalBitrate() {
+        val full = _pendingFullBitrateKbps.value ?: return
+        if (currentAddress.isBlank()) return
+        _bitrateCapNotice.value = null
+        _pendingFullBitrateKbps.value = null
+        start(
+            host = currentHost,
+            hosts = allHosts,
+            address = currentAddress,
+            httpPort = currentHttpPort,
+            width = _targetWidth.value,
+            height = _targetHeight.value,
+            fps = _targetFps.value,
+            bitrateOverrideKbps = full
+        )
+    }
 
     fun setClipboardAutoSync(enabled: Boolean) {
         _clipboardAutoSync.value = enabled
@@ -187,10 +227,6 @@ class StreamSession(
         videoDecoder.attachSurface(surface)
     }
 
-    fun setShowHud(show: Boolean) {
-        _showHud.value = show
-    }
-
     fun setTouchpadMode(enabled: Boolean) {
         _touchpadMode.value = enabled
         store.setTouchpadMode(enabled)
@@ -208,7 +244,8 @@ class StreamSession(
         httpPort: Int,
         width: Int = store.getStreamResolution().width,
         height: Int = store.getStreamResolution().height,
-        fps: Int = store.getStreamRefreshRate().fps
+        fps: Int = store.getStreamRefreshRate().fps,
+        bitrateOverrideKbps: Int? = null
     ) {
         launchJob?.cancel()
         val gen = MoonlightNative.nextGeneration()
@@ -226,9 +263,49 @@ class StreamSession(
         StreamResolutionPreset.fromDimensions(width, height)?.let { store.setStreamResolution(it) }
         store.setStreamRefreshRate(StreamRefreshRate.fromFps(fps))
 
-        val bitrateKbps = StreamQualityMath.recommendedBitrateKbps(width, height, fps)
+        val baseBitrateKbps = StreamQualityMath.recommendedBitrateKbps(width, height, fps)
+        var bitrateKbps = bitrateOverrideKbps ?: baseBitrateKbps
+        var capNotice: String? = null
+        if (bitrateOverrideKbps == null && (address.startsWith("10.99.") || address.startsWith("10.100."))) {
+            val peer = MeshRuntimeController.snapshot.value.peers.firstOrNull {
+                it.virtualIpv4.equals(address, ignoreCase = true) ||
+                    (host?.alias?.isNotBlank() == true && it.hostname.equals(host.alias, ignoreCase = true))
+            }
+            if (peer != null) {
+                val lat = peer.latencyMs
+                val lossPct = if (peer.lossRate <= 1.0f) peer.lossRate * 100.0 else peer.lossRate.toDouble()
+                if (!peer.isDirect) {
+                    val cap = if (peer.isTcpRelay) 5_000 else 8_000
+                    if (bitrateKbps > cap) {
+                        bitrateKbps = cap
+                        capNotice = if (peer.isTcpRelay) {
+                            AppLocalization.t("TCP Relay · 已自动适配 5 Mbps 防卡顿", "TCP Relay · Adapted to 5 Mbps")
+                        } else {
+                            AppLocalization.t("UDP Relay · 已自动适配 8 Mbps 防卡顿", "UDP Relay · Adapted to 8 Mbps")
+                        }
+                    }
+                } else if (lossPct >= 5.0 || lat >= 80.0) {
+                    if (bitrateKbps > 8_000) {
+                        bitrateKbps = 8_000
+                        capNotice = AppLocalization.t(
+                            "网络波动 (RTT ${lat.toInt()}ms) · 已自动适配 8 Mbps",
+                            "High RTT (${lat.toInt()}ms) · Adapted to 8 Mbps"
+                        )
+                    }
+                } else if (lat >= 22.0 && bitrateKbps > 12_000) {
+                    bitrateKbps = 12_000
+                    capNotice = AppLocalization.t(
+                        "WAN P2P (RTT ${lat.toInt()}ms) · 已自动适配 12 Mbps",
+                        "WAN P2P (${lat.toInt()}ms) · Adapted to 12 Mbps"
+                    )
+                }
+            }
+        }
+        _bitrateCapNotice.value = capNotice
+        _pendingFullBitrateKbps.value = if (capNotice != null) baseBitrateKbps else null
+
         _state.value = StreamConnectionState.Connecting("Negotiating with $address:$httpPort…")
-        if (host != null && _remoteDisplays.value.isEmpty()) {
+        if (host != null && host.user.isNotBlank() && _remoteDisplays.value.isEmpty()) {
             loadRemoteDisplays()
         }
 
@@ -543,19 +620,23 @@ class StreamSession(
         val clientTok = currentPeerClientToken()
         val host = currentHost
         scope.launch(Dispatchers.IO) {
+            var peerError: String? = null
             if (addr.isNotBlank() && token.isNotBlank()) {
                 val res = runCatching {
                     peerFileClient.setPrivacyScreen(addr, token, next, clientToken = clientTok)
-                }.getOrNull()
-                if (res != null) {
-                    _privacyScreenEnabled.value = res.privacyActive
-                    if (res.message.isNotBlank()) {
-                        _clipboardStatus.value = res.message
+                }
+                res.onSuccess { st ->
+                    _privacyScreenEnabled.value = st.privacyActive
+                    _privacyStatus.value = st.message.ifBlank {
+                        if (st.privacyActive) AppLocalization.t("隐私屏已开启", "Privacy Screen On")
+                        else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
                     }
                     return@launch
+                }.onFailure { err ->
+                    peerError = err.message
                 }
             }
-            if (host != null) {
+            if (host != null && host.user.isNotBlank()) {
                 val cmd = if (next) {
                     "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
                 } else {
@@ -564,8 +645,13 @@ class StreamSession(
                 val res = runCatching { sshManager.exec(host, allHosts, cmd, timeoutMs = 6_000) }.getOrNull()
                 if (res != null && res.exitCode == 0) {
                     _privacyScreenEnabled.value = next
+                    _privacyStatus.value = if (next) AppLocalization.t("隐私屏已开启（SSH 背光）", "Privacy Screen On (SSH)")
+                    else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
+                    return@launch
                 }
             }
+            _privacyStatus.value = peerError?.takeIf { it.isNotBlank() }
+                ?: AppLocalization.t("远端暂不支持隐私屏控制或通道未就绪", "Remote host privacy screen unavailable")
         }
     }
 

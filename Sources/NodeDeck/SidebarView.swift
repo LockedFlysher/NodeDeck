@@ -250,10 +250,16 @@ struct SidebarView: View {
                     store.openSSHInTerminal(for: host)
                 }
             }
-            Button(l10n.t("文件传输", "File Transfer")) {
-                store.selectedAlias = host.alias
-                store.activeDestination = .host
-                store.openFileTransfer(for: host)
+            let isMobile = {
+                let p = store.resolvedPlatform(for: host)
+                return p == .ios || p == .android
+            }()
+            if (snap?.supportsFileTransfer ?? true) && !isMobile {
+                Button(l10n.t("文件传输", "File Transfer")) {
+                    store.selectedAlias = host.alias
+                    store.activeDestination = .host
+                    store.openFileTransfer(for: host)
+                }
             }
 
             let wsItems = store.vscodeItems(for: host)
@@ -286,13 +292,15 @@ struct SidebarView: View {
                 }
             }
 
-            Button(l10n.t("唤醒主机", "Wake Host")) {
-                Task {
-                    do {
-                        _ = try await store.activateDeviceViaAccount(for: host)
-                        store.showFeedback(.info, l10n.t("已发送唤醒指令给 \(host.alias)", "Wake signal sent to \(host.alias)"))
-                    } catch {
-                        store.showFeedback(.error, error.localizedDescription)
+            if !isMobile {
+                Button(l10n.t("唤醒主机", "Wake Host")) {
+                    Task {
+                        do {
+                            _ = try await store.activateDeviceViaAccount(for: host)
+                            store.showFeedback(.info, l10n.t("已发送唤醒指令给 \(host.alias)", "Wake signal sent to \(host.alias)"))
+                        } catch {
+                            store.showFeedback(.error, error.localizedDescription)
+                        }
                     }
                 }
             }

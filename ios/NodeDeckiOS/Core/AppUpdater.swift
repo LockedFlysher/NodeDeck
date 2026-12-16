@@ -109,11 +109,6 @@ enum AppUpdaterCore {
         return s
     }
 
-    static func parseVersionComponents(_ raw: String) -> [Int] {
-        let core = normalizeVersion(raw).split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
-        return core.split(separator: ".").map { Int($0) ?? 0 }
-    }
-
     static func isNewerVersion(_ candidate: String, than current: String) -> Bool {
         ffiIsNewerVersion(candidate: candidate, current: current)
     }

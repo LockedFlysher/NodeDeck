@@ -159,18 +159,7 @@ async function saveProfileInline() {
   }
 }
 
-// G.711 μ-law encode/decode (16kHz mono wideband voice, matches macOS RoomVoiceManager 1:1!)
-function linearToUlaw(sample) {
-  let s = Math.max(-32768, Math.min(32767, sample | 0));
-  const sign = (s < 0) ? 0x80 : 0;
-  if (s < 0) s = -s;
-  if (s > 32635) s = 32635;
-  s += 0x84;
-  let exp = 7;
-  for (let mask = 0x4000; (s & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
-  const mant = (s >> (exp + 3)) & 0x0f;
-  return (~(sign | (exp << 4) | mant)) & 0xff;
-}
+// G.711 μ-law decode for legacy v1 peer packets (16kHz mono)
 function ulawToLinear(u) {
   u = (~u) & 0xff;
   const sign = u & 0x80;

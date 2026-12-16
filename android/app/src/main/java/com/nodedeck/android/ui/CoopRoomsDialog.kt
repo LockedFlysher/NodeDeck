@@ -277,6 +277,7 @@ fun CoopRoomsDialog(
     pendingDeepLink: String? = null,
     onConsumeDeepLink: () -> String? = { null },
     getClientIdentity: suspend () -> Pair<String, String> = { "" to "" },
+    onProfileUpdated: (String, String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -307,10 +308,6 @@ fun CoopRoomsDialog(
     var collabGuestName by remember { mutableStateOf("协作者") }
     var collabInspect by remember { mutableStateOf<CollabInspectInfo?>(null) }
     var collabServer by remember { mutableStateOf(DEFAULT_CONTROL_PLANE_URL) }
-
-    var addPortNum by remember { mutableStateOf("") }
-    var addPortProto by remember { mutableStateOf("tcp") }
-    var addPortLbl by remember { mutableStateOf("") }
 
     fun saveGuest(tok: String, srv: String) {
         guestToken = tok
@@ -541,6 +538,9 @@ fun CoopRoomsDialog(
                                                 }
                                             }
                                             res.onSuccess {
+                                                if (isLoggedIn) {
+                                                    onProfileUpdated(nickDraft.trim(), avatarDraft.trim())
+                                                }
                                                 editingProfile = false
                                                 infoMsg = AppLocalization.t("昵称与头像已同步。", "Profile synced.", lang)
                                                 reload()
@@ -819,7 +819,7 @@ fun CoopRoomsDialog(
                     else -> {
                         if (visibleGameRooms.isEmpty()) {
                             Text(
-                                AppLocalization.t("暂无联机房间，可点击「加入」免账号进入好友房间，或切到「协作」接受临时远程协助。", "No rooms yet.", lang),
+                                AppLocalization.t("暂无联机房间，可点击「创建」建房或「加入」免账号进入好友房间。", "No rooms yet. Tap Create to host or Join to enter a friend's room.", lang),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -881,6 +881,9 @@ fun CoopRoomsDialog(
                                             }
                                         }
                                         if (canManage && accountSession != null) {
+                                            var addPortNum by remember(rm.id) { mutableStateOf("") }
+                                            var addPortProto by remember(rm.id) { mutableStateOf("tcp") }
+                                            var addPortLbl by remember(rm.id) { mutableStateOf("") }
                                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 OutlinedTextField(value = addPortNum, onValueChange = { addPortNum = it }, singleLine = true, placeholder = { Text("Port") }, modifier = Modifier.weight(1f))
                                                 OutlinedTextField(value = addPortProto, onValueChange = { addPortProto = it }, singleLine = true, placeholder = { Text("tcp/udp") }, modifier = Modifier.weight(0.9f))

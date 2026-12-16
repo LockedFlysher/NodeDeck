@@ -29,9 +29,9 @@ struct IOSCoopRoomsSheet: View {
     @State private var collabInspect: IOSCollabInspectResp? = nil
     @State private var collabServerUrl = "https://lockedflysher.duckdns.org:8443/nodedeck-api"
 
-    @State private var newPortText = ""
-    @State private var newPortProto = "tcp"
-    @State private var newPortLabel = ""
+    @State private var newPortTexts: [String: String] = [:]
+    @State private var newPortProtos: [String: String] = [:]
+    @State private var newPortLabels: [String: String] = [:]
 
     @State private var editingProfile = false
     @State private var profileDisplayName = ""
@@ -200,7 +200,7 @@ struct IOSCoopRoomsSheet: View {
                     }
                 } else if visibleGameRooms.isEmpty {
                     Section {
-                        Text(L("No co-op rooms yet. Join with a friend's room code or switch to Collab.", "暂无联机房间，可点击上方「加入」免账号进入好友房间，或切到「协作」接受临时远程协助。"))
+                        Text(L("No co-op rooms yet. Tap Create to host or Join to enter a friend's room by code.", "暂无联机房间，可点击上方「创建房间」或「加入房间」免账号进入好友房间。"))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -354,14 +354,31 @@ struct IOSCoopRoomsSheet: View {
 
     private func consumeDeepLinkIfNeeded() {
         guard let raw = store.pendingDeepLinkURL else { return }
-        store.pendingDeepLinkURL = nil
-        guard let parsed = parseIOSInvite(raw) else { return }
+        guard let parsed = parseIOSInvite(raw) else {
+            store.pendingDeepLinkURL = nil
+            return
+        }
         if parsed.kind == "collab" {
-            mode = 1
+            if !isAssistOnly {
+                dismiss()
+                DispatchQueue.main.async {
+                    store.isShowingRemoteAssist = true
+                }
+                return
+            }
+            store.pendingDeepLinkURL = nil
             collabInput = raw
             collabServerUrl = parsed.server
             Task { await doInspectCollab() }
         } else {
+            if isAssistOnly {
+                dismiss()
+                DispatchQueue.main.async {
+                    store.isShowingCoopRooms = true
+                }
+                return
+            }
+            store.pendingDeepLinkURL = nil
             mode = 3
             joinCode = parsed.code
         }
@@ -435,12 +452,24 @@ struct IOSCoopRoomsSheet: View {
             }
 
             if canManage {
+                let portBinding = Binding<String>(
+                    get: { newPortTexts[rm.id] ?? "" },
+                    set: { newPortTexts[rm.id] = $0 }
+                )
+                let protoBinding = Binding<String>(
+                    get: { newPortProtos[rm.id] ?? "tcp" },
+                    set: { newPortProtos[rm.id] = $0 }
+                )
+                let labelBinding = Binding<String>(
+                    get: { newPortLabels[rm.id] ?? "" },
+                    set: { newPortLabels[rm.id] = $0 }
+                )
                 HStack(spacing: 6) {
-                    TextField(L("Port", "端口"), text: $newPortText).keyboardType(.numberPad).frame(width: 72)
-                    Picker("", selection: $newPortProto) {
+                    TextField(L("Port", "端口"), text: portBinding).keyboardType(.numberPad).frame(width: 72)
+                    Picker("", selection: protoBinding) {
                         Text("TCP").tag("tcp"); Text("UDP").tag("udp"); Text("Both").tag("both")
                     }.labelsHidden().frame(width: 74)
-                    TextField(L("Label", "备注"), text: $newPortLabel)
+                    TextField(L("Label", "备注"), text: labelBinding)
                     Button("+") { Task { await addPort(rm) } }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
@@ -700,12 +729,15 @@ struct IOSCoopRoomsSheet: View {
     }
 
     private func addPort(_ rm: IOSCoopRoom) async {
-        guard let p = Int(newPortText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(p) else { return }
+        let portStr = (newPortTexts[rm.id] ?? "").trimmingCharacters(in: .whitespaces)
+        guard let p = Int(portStr), (1...65535).contains(p) else { return }
+        let proto = newPortProtos[rm.id] ?? "tcp"
+        let lbl = (newPortLabels[rm.id] ?? "").trimmingCharacters(in: .whitespaces)
         var list = rm.exposedPorts.map { ["port": $0.port, "protocol": $0.protocolName, "label": $0.label] as [String: Any] }
-        list.append(["port": p, "protocol": newPortProto, "label": newPortLabel.trimmingCharacters(in: .whitespaces)])
+        list.append(["port": p, "protocol": proto, "label": lbl])
         do {
             _ = try await apiReq("POST", "/api/v1/rooms/\(rm.id)/ports", body: ["exposed_ports": list])
-            newPortText = ""; newPortLabel = ""
+            newPortTexts[rm.id] = ""; newPortLabels[rm.id] = ""
             await refresh()
         } catch { errorMsg = error.localizedDescription }
     }

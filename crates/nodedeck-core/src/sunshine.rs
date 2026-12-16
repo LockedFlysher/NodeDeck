@@ -14,18 +14,6 @@ pub struct HostConfPatch {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SunshineServerInfo {
-    pub hostname: String,
-    pub app_version: String,
-    pub gfe_version: String,
-    pub https_port: u16,
-    pub external_port: u16,
-    pub codec_support: String,
-    pub current_game: String,
-    pub state: String,
-}
-
 /// Parses Sunshine/nodedeck-host `key = value` configuration files.
 pub fn parse_host_conf(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -291,33 +279,6 @@ pub fn remove_client_cert_from_state(state_path: &Path, cert_pem: &str) -> std::
     Ok(changed)
 }
 
-/// Lightweight tag extractor for Sunshine `/serverinfo` XML responses (avoids heavy XML deps).
-pub fn parse_server_info_xml(xml: &str) -> SunshineServerInfo {
-    SunshineServerInfo {
-        hostname: extract_xml_tag(xml, "hostname").unwrap_or_default(),
-        app_version: extract_xml_tag(xml, "appversion").unwrap_or_else(|| "7.1.431.0".to_string()),
-        gfe_version: extract_xml_tag(xml, "GfeVersion").unwrap_or_else(|| "3.23.0.74".to_string()),
-        https_port: extract_xml_tag(xml, "HttpsPort")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(47984),
-        external_port: extract_xml_tag(xml, "ExternalPort")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(47989),
-        codec_support: extract_xml_tag(xml, "ServerCodecModeSupport")
-            .unwrap_or_else(|| "0".to_string()),
-        current_game: extract_xml_tag(xml, "currentgame").unwrap_or_else(|| "0".to_string()),
-        state: extract_xml_tag(xml, "state").unwrap_or_default(),
-    }
-}
-
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
-}
-
 /// Prefix used for all ephemeral cross-user collaboration clients paired via Sunshine's live API.
 pub const COLLAB_CLIENT_NAME_PREFIX: &str = "NodeDeck-Collab:";
 
@@ -574,38 +535,6 @@ pub async fn revoke_collab_clients_live(state_dir: &Path, api_port: u16) -> Opti
     Some(removed)
 }
 
-/// Zero-restart live revocation of a single paired client by UUID via Sunshine's official Web API
-/// (`POST /api/apps/close` + `POST /api/clients/unpair`). Returns `Some(true)` if unpaired live,
-/// or `None` if Sunshine Web API is unavailable/unauthenticated (caller should fall back to `host_state.json`).
-pub async fn unpair_client_by_uuid_live(state_dir: &Path, api_port: u16, uuid: &str) -> Option<bool> {
-    let target = uuid.trim();
-    if target.is_empty() {
-        return Some(false);
-    }
-    let (user, pass) = ensure_sunshine_api_creds(state_dir, api_port).await?;
-    let client = local_sunshine_https_client()?;
-    let close_url = format!("https://127.0.0.1:{api_port}/api/apps/close");
-    let _ = client
-        .post(&close_url)
-        .basic_auth(&user, Some(&pass))
-        .json(&serde_json::json!({}))
-        .send()
-        .await;
-    let unpair_url = format!("https://127.0.0.1:{api_port}/api/clients/unpair");
-    let resp = client
-        .post(&unpair_url)
-        .basic_auth(&user, Some(&pass))
-        .json(&serde_json::json!({ "uuid": target }))
-        .send()
-        .await
-        .ok()?;
-    if resp.status().is_success() {
-        Some(true)
-    } else {
-        None
-    }
-}
-
 /// Zero-restart live revocation of ALL paired clients via Sunshine's official Web API
 /// (`POST /api/apps/close` + `POST /api/clients/unpair-all`). Used when rotating host access password
 /// or revoking all trusted devices.
@@ -667,15 +596,6 @@ mod tests {
         assert!(!parsed["file_state"].starts_with("/bin/bash/"));
         assert!(parsed["file_state"].ends_with("host_state.json"));
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn parses_sunshine_serverinfo_xml() {
-        let xml = r#"<root status_code="200"><hostname>mechrevo</hostname><appversion>7.1.431.-1</appversion><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><currentgame>0</currentgame></root>"#;
-        let info = parse_server_info_xml(xml);
-        assert_eq!(info.hostname, "mechrevo");
-        assert_eq!(info.https_port, 47984);
-        assert_eq!(info.external_port, 47989);
     }
 
     #[test]

@@ -35,6 +35,7 @@ public final class SunshineHostManager: @unchecked Sendable {
 
     private let lock = NSLock()
     private var managedProcess: Process?
+    private var caffeinateProcess: Process?
     private var pendingCertReloadAfterStream = false
     private var deferredReloadWatcherActive = false
     private var lastHostStartedAt: Date? = nil
@@ -121,7 +122,7 @@ public final class SunshineHostManager: @unchecked Sendable {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
-    private static func isLocalPortOpen(_ port: UInt16) -> Bool {
+    public static func isLocalPortOpen(_ port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -264,7 +265,7 @@ public final class SunshineHostManager: @unchecked Sendable {
     }
 
     /// Wakes the macOS display (promoting Dark Wake to Full Wake) and keeps system/display/disk awake briefly.
-    /// Called when handling remote `activate_host` wake signals or during active remote streams.
+    /// Replaces any prior tracked caffeinate process so periodic calls never accumulate child processes.
     public func wakeDisplayAndPreventSleep(seconds: Int = 30) {
         let clamped = max(3, min(seconds, 120))
         let proc = Process()
@@ -273,6 +274,14 @@ public final class SunshineHostManager: @unchecked Sendable {
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+        let previous: Process? = lock.withLock {
+            let prev = caffeinateProcess
+            caffeinateProcess = proc
+            return prev
+        }
+        if let previous, previous.isRunning {
+            previous.terminate()
+        }
         try? proc.run()
     }
 

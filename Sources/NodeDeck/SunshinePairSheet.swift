@@ -16,8 +16,6 @@ struct SunshinePairSheet: View {
     @State private var isPairingByCode: Bool = false
 
     @State private var showFallbackMethods: Bool = false
-    @State private var sudoPassword: String = ""
-    @State private var isPairingSSH: Bool = false
 
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -33,10 +31,6 @@ struct SunshinePairSheet: View {
     private var webUIURL: String {
         let port = (Int(httpPortText) ?? 47989) + 1
         return "https://\(address):\(port)/pin"
-    }
-
-    private var isWindowsHost: Bool {
-        store.resolvedPlatform(for: host) == .windows
     }
 
     var body: some View {
@@ -141,7 +135,7 @@ struct SunshinePairSheet: View {
 
             // Collapsed Fallback Methods
             DisclosureGroup(
-                l10n.t("更多配对方式（第三方主机 / SSH 备用）", "Fallback Methods (WebUI PIN / SSH)"),
+                l10n.t("高级设置（自定义地址 / 第三方 Sunshine PIN 网页）", "Advanced (Custom Address / Sunshine Web PIN)"),
                 isExpanded: $showFallbackMethods
             ) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -164,24 +158,6 @@ struct SunshinePairSheet: View {
                                 .font(.system(size: 12, design: .monospaced))
                         }
                         .frame(width: 90)
-                    }
-
-                    if !isWindowsHost {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(l10n.t("SSH 注入配对（可选 sudo 密码，留空仅用 SSH）", "SSH Cert Injection (optional sudo password)"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                SecureField(l10n.t("留空跳过 sudo", "Optional sudo"), text: $sudoPassword)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                Button(isPairingSSH ? l10n.t("配对中…", "Pairing…") : l10n.t("SSH 注入配对", "SSH Pair")) {
-                                    startSSHPairing()
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(isBusy || address.trimmingCharacters(in: .whitespaces).isEmpty)
-                            }
-                        }
                     }
 
                     Button(l10n.t("打开宿主机 Sunshine PIN 网页台", "Open Sunshine PIN Web UI")) {
@@ -209,7 +185,7 @@ struct SunshinePairSheet: View {
     }
 
     private var isBusy: Bool {
-        isPairingByCode || isPairingSSH
+        isPairingByCode
     }
 
     private func startAccessCodePairing() {
@@ -238,36 +214,6 @@ struct SunshinePairSheet: View {
                 dismiss()
             } catch {
                 isPairingByCode = false
-                statusMessage = nil
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
-        }
-    }
-
-    private func startSSHPairing() {
-        let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = Int(httpPortText.trimmingCharacters(in: .whitespaces)) ?? 47989
-        isPairingSSH = true
-        errorMessage = nil
-        statusMessage = l10n.t(
-            "正在通过 SSH 将本机证书写入 \(host.alias)…",
-            "Injecting local client cert into \(host.alias) via SSH…"
-        )
-
-        Task {
-            do {
-                let paired = try await SunshineClient.shared.pairViaSudoerSSH(
-                    hostAlias: host.alias,
-                    address: trimmedAddr,
-                    httpPort: port,
-                    password: sudoPassword
-                )
-                store.saveSunshineHostConfig(paired)
-                didSucceed = true
-                isPairingSSH = false
-                dismiss()
-            } catch {
-                isPairingSSH = false
                 statusMessage = nil
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }

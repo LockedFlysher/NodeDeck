@@ -1431,23 +1431,6 @@ public enum PeerFileTransferClient {
         }.value
     }
 
-    /// Queries remote host display list, privacy screen state, and virtual display capability over PeerFS.
-    public static func fetchDisplayStatus(
-        host: String,
-        port: Int = PeerFileAgentProtocol.defaultPort,
-        authToken: String,
-        clientToken: String = "",
-        timeoutMs: Int32 = 2500
-    ) async throws -> DisplayPrivacyStatus {
-        try await Task.detached(priority: .userInitiated) {
-            let data = try jsonRequest(
-                host: host, port: port, authToken: authToken, clientToken: clientToken,
-                method: "GET", path: "/peer/v1/display/status", timeoutMs: timeoutMs
-            )
-            return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
-        }.value
-    }
-
     /// Toggles remote host privacy screen over Zero-SSH TCP 48025.
     public static func setPrivacyScreen(
         host: String,

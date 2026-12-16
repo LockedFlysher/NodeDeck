@@ -176,7 +176,6 @@ extension HostMonitor {
 
         do {
             let outcome = try await LinuxHostProfileManager.reconcile(profile: profile, host: host, force: force)
-            reconciledHostDigests[host.alias.lowercased()] = profile.configDigest
             switch outcome {
             case .upToDate:
                 showFeedback(.info, "\(host.alias) 远端配置已是最新，无需重启。")
@@ -191,28 +190,6 @@ extension HostMonitor {
             return nil
         } catch {
             return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-    }
-
-    func reconcileHostProfileIfNeeded(for host: SSHHost) async {
-        guard let profile = hostProfiles.first(where: {
-            $0.hostAlias.caseInsensitiveCompare(host.alias) == .orderedSame && $0.autoReconcileOnStart
-        }) else {
-            return
-        }
-        let key = host.alias.lowercased()
-        if reconciledHostDigests[key] == profile.configDigest {
-            return
-        }
-        reconciledHostDigests[key] = profile.configDigest
-        if let outcome = try? await LinuxHostProfileManager.reconcile(profile: profile, host: host, force: false),
-           case .updated(let restarted) = outcome {
-            showFeedback(
-                .info,
-                restarted
-                    ? "检测到配置变更，已自动更新并重启 \(host.alias) 的 nodedeck-host。"
-                    : "检测到配置变更，已自动更新 \(host.alias) 的 host.conf。"
-            )
         }
     }
 

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +7,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::app_state::{AppState, HostRecord};
 use crate::ssh_ops::{self, PortForwardRule, RemoteEncoderProfile};
-use crate::sunshine;
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
 
@@ -350,28 +348,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             }
         }
 
-        ("POST", "/api/hosts/access-check") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
-            let peer_tok = state.current_peer_auth_token();
-            let client_tok = state.client_token_for_host(host_id, &peer_ip);
-            let st = crate::peer_fs::peer_ping_status(&peer_ip, &peer_tok, &client_tok).await;
-            if st.reachable && st.auth_required && !st.authorized && !client_tok.is_empty() {
-                let keys = state.host_auth_keys(host_id, &peer_ip);
-                let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                state.remembered_auth.remove_all(&refs);
-            }
-            let keys = state.host_auth_keys(host_id, &peer_ip);
-            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-            Ok(json!({
-                "ok": true,
-                "reachable": st.reachable,
-                "auth_required": st.auth_required,
-                "authorized": st.authorized,
-                "ephemeral": state.remembered_auth.is_ephemeral_only(&refs),
-            }))
-        }
-
         ("POST", "/api/hosts/authorize") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let password = body["password"].as_str().unwrap_or("");
@@ -452,78 +428,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 }
             }
             Ok(json!({ "ok": true }))
-        }
-
-        ("POST", "/api/pair/ssh") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let ssh_user = body["ssh_user"].as_str().unwrap_or("").trim().to_string();
-            let ssh_password = body["ssh_password"].as_str().unwrap_or("").to_string();
-            let remember_pw = body["remember_password"].as_bool().unwrap_or(true);
-            {
-                let mut hs = state.hosts.lock().unwrap();
-                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
-                    if !ssh_user.is_empty() { h.ssh_user = ssh_user.clone(); }
-                    if remember_pw && !ssh_password.is_empty() { h.ssh_password = ssh_password.clone(); }
-                }
-            }
-            state.save_hosts();
-            let mut target = state.resolved_ssh_target(host_id)?;
-            if !ssh_user.is_empty() { target.user = ssh_user; }
-            if !ssh_password.is_empty() { target.password = ssh_password; }
-
-            let cname = hostname::get()
-                .ok()
-                .and_then(|s| s.into_string().ok())
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "windows") {
-                        "NodeDeck-Windows".into()
-                    } else {
-                        "NodeDeck-Linux".into()
-                    }
-                });
-            let (port, state_path) = ssh_ops::pair_pinless_via_ssh(
-                &target,
-                &state.identity.cert_pem,
-                &state.identity.unique_id,
-                &cname,
-            )
-            .await?;
-            if port > 0 {
-                let mut hs = state.hosts.lock().unwrap();
-                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
-                    h.http_port = port;
-                    h.https_port = port.saturating_sub(5).max(1);
-                }
-                drop(hs);
-                state.save_hosts();
-            }
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let _ = state.probe_host(host_id).await;
-            Ok(json!({ "ok": true, "port": port, "state_path": state_path, "state": state.snapshot() }))
-        }
-
-        ("POST", "/api/pair/pin") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let pin = body["pin"].as_str().unwrap_or("").trim();
-            let host = state
-                .hosts
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|h| h.id == host_id)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
-            let addr = state
-                .probes
-                .lock()
-                .unwrap()
-                .get(host_id)
-                .map(|p| p.active_address.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| host.primary_address());
-            let name = sunshine::pair_with_pin(&state.identity, &addr, host.http_port, pin).await?;
-            let _ = state.probe_host(host_id).await;
-            Ok(json!({ "ok": true, "hostname": name, "state": state.snapshot() }))
         }
 
         ("POST", "/api/encoder/read") => {
@@ -1137,32 +1041,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "detail": detail, "state": state.snapshot() }))
         }
 
-        ("GET", "/api/local_host/display_status") => {
-            let sd = state.state_dir.clone();
-            let st = tokio::task::spawn_blocking(move || crate::display_privacy::current_status(&sd, true, "")).await?;
-            Ok(serde_json::to_value(st)?)
-        }
-
-        ("POST", "/api/local_host/virtual_display") => {
-            let enabled = body["enabled"].as_bool().unwrap_or(false);
-            let sd = state.state_dir.clone();
-            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_virtual_display(&sd, enabled)).await?;
-            Ok(serde_json::to_value(st)?)
-        }
-
-        ("POST", "/api/host/privacy") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let enabled = body["enabled"].as_bool().unwrap_or(false);
-            let addr = state.resolved_peer_address(host_id).unwrap_or_default();
-            let ptok = state.current_peer_auth_token();
-            let ctok = state.client_token_for_host(host_id, &addr);
-            if addr.is_empty() || ptok.is_empty() {
-                anyhow::bail!("主机未连接 PeerFS 通道，无法切换隐私屏");
-            }
-            let st = crate::peer_fs::peer_set_privacy_screen(&addr, &ptok, &ctok, enabled).await?;
-            Ok(serde_json::to_value(st)?)
-        }
-
         // User / Guest Profile (Editable Nickname & Avatar)
         ("POST", "/api/account/profile") => {
             let (server_url, token) = {
@@ -1218,10 +1096,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/rooms/voice/stop") => {
             state.room_voice.stop();
-            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
-        }
-
-        ("GET", "/api/rooms/voice/status") => {
             Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
         }
 
@@ -1452,24 +1326,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "tasks": state.transfers.list_tasks() }))
         }
 
-        ("POST", "/api/transfer/upload") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let local_path = body["local_path"].as_str().unwrap_or("");
-            let remote_dir = body["remote_dir"].as_str().unwrap_or("~");
-            let target = state.resolved_ssh_target(host_id)?;
-            let remote_full = ssh_ops::sftp_transfer_upload(&target, local_path, remote_dir).await?;
-            Ok(json!({ "ok": true, "remote_path": remote_full }))
-        }
-
-        ("POST", "/api/transfer/download") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let remote_path = body["remote_path"].as_str().unwrap_or("");
-            let local_dir = body["local_dir"].as_str().unwrap_or("~");
-            let target = state.resolved_ssh_target(host_id)?;
-            let local_dst = ssh_ops::sftp_transfer_download(&target, remote_path, local_dir).await?;
-            Ok(json!({ "ok": true, "local_path": local_dst.to_string_lossy() }))
-        }
-
         ("POST", "/api/sftp/list") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("~");
@@ -1575,25 +1431,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let target = state.resolved_ssh_target(host_id)?;
             ssh_ops::sftp_delete(&target, remote_path).await?;
             Ok(json!({ "ok": true }))
-        }
-
-        ("POST", "/api/sftp/download") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let remote_path = body["path"].as_str().unwrap_or("");
-            let target = state.resolved_ssh_target(host_id)?;
-            let local_dst = ssh_ops::sftp_download_to_downloads(&target, remote_path).await?;
-            Ok(json!({ "ok": true, "local_path": local_dst.to_string_lossy() }))
-        }
-
-        ("POST", "/api/sftp/upload") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let remote_dir = body["dir"].as_str().unwrap_or("~");
-            let filename = body["filename"].as_str().unwrap_or("upload.bin");
-            let data_b64 = body["data_base64"].as_str().unwrap_or("");
-            let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64)?;
-            let target = state.resolved_ssh_target(host_id)?;
-            let remote_full = ssh_ops::sftp_upload_bytes(&target, remote_dir, filename, &bytes).await?;
-            Ok(json!({ "ok": true, "remote_path": remote_full }))
         }
 
         ("POST", "/api/update/check") => {

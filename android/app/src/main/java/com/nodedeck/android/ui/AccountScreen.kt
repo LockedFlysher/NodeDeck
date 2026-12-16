@@ -265,8 +265,8 @@ fun AccountScreen(
 
                             Text(
                                 text = AppLocalization.t(
-                                    "每个账号拥有独立的加密私有组网密钥与固定虚拟 IP，登录即自动同步名下计算节点与远程桌面证书，无需手动配置 EasyTier。",
-                                    "Each account gets an isolated private EasyTier mesh, sticky virtual IP, automatic node discovery, and Moonlight cert pairing.",
+                                    "每个账号拥有独立的加密私有组网密钥与固定虚拟 IP，登录即自动发现名下计算节点（首次远控需输入对方本机配对码授权）。",
+                                    "Each account gets an isolated private EasyTier mesh, sticky virtual IP, and automatic node discovery (first-time remote control requires the host's local Pairing Code).",
                                     lang
                                 ),
                                 style = MaterialTheme.typography.bodySmall,

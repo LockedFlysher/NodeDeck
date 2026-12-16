@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -12,29 +11,6 @@ pub struct SshHost {
     pub port: u16,
     pub identity_file: String,
     pub proxy_jump: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct GpuMetric {
-    pub name: String,
-    pub utilization_pct: f64,
-    pub memory_used_mb: f64,
-    pub memory_total_mb: f64,
-    pub temperature_c: f64,
-    pub power_watts: f64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct RemoteMetrics {
-    pub os: String,
-    pub kernel: String,
-    pub cpu_cores: u32,
-    pub cpu_pct: f64,
-    pub mem_used_mb: f64,
-    pub mem_total_mb: f64,
-    pub disk_pct: f64,
-    pub rtt_ms: Option<u32>,
-    pub gpus: Vec<GpuMetric>,
 }
 
 /// Parses OpenSSH `~/.ssh/config` into structured `SshHost` entries, skipping wildcard patterns.
@@ -139,41 +115,6 @@ pub fn upsert_ssh_host(config_path: &Path, host: &SshHost) -> std::io::Result<bo
     Ok(true)
 }
 
-/// Parses NodeDeck's canonical key-value remote probe output into `RemoteMetrics`.
-pub fn parse_remote_metrics(raw: &str) -> RemoteMetrics {
-    let mut kv: HashMap<String, String> = HashMap::new();
-    let mut gpus: Vec<GpuMetric> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("GPU=") {
-            let cols: Vec<&str> = rest.split(',').map(str::trim).collect();
-            if cols.len() >= 5 {
-                gpus.push(GpuMetric {
-                    name: cols[0].to_string(),
-                    utilization_pct: cols[1].parse().unwrap_or(0.0),
-                    memory_used_mb: cols[2].parse().unwrap_or(0.0),
-                    memory_total_mb: cols[3].parse().unwrap_or(0.0),
-                    temperature_c: cols[4].parse().unwrap_or(0.0),
-                    power_watts: cols.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-                });
-            }
-        } else if let Some((k, v)) = trimmed.split_once('=') {
-            kv.insert(k.trim().to_uppercase(), v.trim().to_string());
-        }
-    }
-    RemoteMetrics {
-        os: kv.get("OS").cloned().unwrap_or_default(),
-        kernel: kv.get("KERNEL").cloned().unwrap_or_default(),
-        cpu_cores: kv.get("CORES").and_then(|s| s.parse().ok()).unwrap_or(0),
-        cpu_pct: kv.get("CPU_PCT").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        mem_used_mb: kv.get("MEM_USED_MB").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        mem_total_mb: kv.get("MEM_TOTAL_MB").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        disk_pct: kv.get("DISK_PCT").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        rtt_ms: kv.get("RTT_MS").and_then(|s| s.parse().ok()),
-        gpus,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,16 +130,5 @@ Host 5090 workstation-5090\n  HostName 10.99.0.1\n  User sunnypea\n  Port 22\n";
         assert_eq!(hosts[0].alternate_aliases, vec!["workstation-5090"]);
         assert_eq!(hosts[0].hostname, "10.99.0.1");
         assert_eq!(hosts[0].user, "sunnypea");
-    }
-
-    #[test]
-    fn parses_multi_gpu_metrics() {
-        let raw = "\
-OS=Ubuntu 26.04\nKERNEL=7.0.0\nCORES=20\nCPU_PCT=12.5\nMEM_USED_MB=4096\nMEM_TOTAL_MB=16384\n\
-GPU=NVIDIA GeForce RTX 3080 Ti Laptop GPU, 42, 2048, 16384, 61, 85.2\n";
-        let m = parse_remote_metrics(raw);
-        assert_eq!(m.cpu_cores, 20);
-        assert_eq!(m.gpus.len(), 1);
-        assert_eq!(m.gpus[0].temperature_c, 61.0);
     }
 }

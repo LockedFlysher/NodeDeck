@@ -31,14 +31,6 @@ function updateCoopSidebarBadge(rooms, guestRoom) {
   }
 }
 
-async function openCoopRoomsModal(initialTab = 'rooms') {
-  navigateView('rooms', initialTab);
-}
-
-async function openRemoteAssistModal() {
-  navigateView('assist');
-}
-
 async function refreshCoopRoomsModal(silent = false) {
   try {
     const r = await api('/api/rooms');

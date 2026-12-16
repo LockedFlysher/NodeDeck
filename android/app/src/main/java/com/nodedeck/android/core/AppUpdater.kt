@@ -82,11 +82,6 @@ object AppUpdater {
         return raw.trim().removePrefix("v").removePrefix("V")
     }
 
-    fun parseVersionComponents(raw: String): List<Long> {
-        val core = normalizeVersion(raw).substringBefore('-')
-        return core.split('.').filter { it.isNotEmpty() }.map { it.toLongOrNull() ?: 0L }
-    }
-
     fun isNewerVersion(candidate: String, current: String): Boolean =
         uniffi.nodedeck_ffi.ffiIsNewerVersion(candidate, current)
 

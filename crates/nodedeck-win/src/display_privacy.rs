@@ -25,6 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,13 +54,14 @@ pub struct DisplayPrivacyStatus {
     pub message: String,
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[derive(Default)]
 struct RuntimeState {
     privacy_active: bool,
     privacy_method: String,
-    virtual_display_active: bool,
-    virtual_display_id: String,
-    virtual_display_name: String,
+    virtual_display_pinned: bool,
+    watchdog_saw_stream: bool,
+    watchdog_idle_ticks: u32,
     #[cfg(target_os = "linux")]
     saved_sysfs_backlight: Vec<(String, String)>,
     #[cfg(target_os = "linux")]
@@ -68,11 +70,13 @@ struct RuntimeState {
     saved_ddc_vcp10: Option<u32>,
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn state() -> &'static Mutex<RuntimeState> {
     static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> std::io::Result<()> {
     let conf_path = state_dir.join("host.conf");
     let existing = std::fs::read_to_string(&conf_path).unwrap_or_default();
@@ -98,6 +102,7 @@ fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> 
     std::fs::write(&conf_path, out)
 }
 
+#[cfg(target_os = "windows")]
 fn read_configured_output_name(state_dir: &Path) -> Option<String> {
     let conf_path = state_dir.join("host.conf");
     let raw = std::fs::read_to_string(conf_path).ok()?;
@@ -115,6 +120,7 @@ fn read_configured_output_name(state_dir: &Path) -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn restart_sunshine_host(state_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -815,11 +821,6 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
         let privacy_active = win_impl::is_overlay_active();
         let mut g = state().lock().unwrap();
         g.privacy_active = privacy_active;
-        g.virtual_display_active = virtual_active;
-        if let Some(vd) = virtual_disp {
-            g.virtual_display_id = vd.id.clone();
-            g.virtual_display_name = vd.name.clone();
-        }
         return DisplayPrivacyStatus {
             ok,
             os: "windows".to_string(),
@@ -915,6 +916,9 @@ pub fn set_virtual_display(state_dir: &Path, enabled: bool) -> DisplayPrivacySta
     #[cfg(target_os = "windows")]
     {
         if !enabled {
+            if let Ok(mut g) = state().lock() {
+                g.virtual_display_pinned = false;
+            }
             let _ = update_host_conf_output_name(state_dir, None);
             restart_sunshine_host(state_dir);
             return current_status(state_dir, true, "已切回默认主显示器");
@@ -929,6 +933,11 @@ pub fn set_virtual_display(state_dir: &Path, enabled: bool) -> DisplayPrivacySta
         };
         if let Err(e) = update_host_conf_output_name(state_dir, Some(&vd.id)) {
             return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
+        }
+        if let Ok(mut g) = state().lock() {
+            g.virtual_display_pinned = true;
+            g.watchdog_saw_stream = false;
+            g.watchdog_idle_ticks = 0;
         }
         restart_sunshine_host(state_dir);
         return current_status(
@@ -963,6 +972,92 @@ pub fn set_virtual_display(state_dir: &Path, enabled: bool) -> DisplayPrivacySta
     }
 }
 
+/// Host-side safety watchdog: if Privacy Screen or Virtual Display was enabled by a remote client
+/// and that client crashes or disconnects abnormally, automatically restore physical displays
+/// once Sunshine has no active streaming session for consecutive heartbeat ticks.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let (should_restore_privacy, should_restore_vd) = {
+            let mut g = state().lock().unwrap();
+            let active = g.privacy_active || g.virtual_display_pinned;
+            if !active {
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
+                return;
+            }
+            if has_active_stream {
+                g.watchdog_saw_stream = true;
+                g.watchdog_idle_ticks = 0;
+                return;
+            }
+            g.watchdog_idle_ticks = g.watchdog_idle_ticks.saturating_add(1);
+            // Restore after 2 idle ticks (~16-24s) once a stream was seen, or after 5 ticks (~50s) if stream never attached.
+            let threshold = if g.watchdog_saw_stream { 2 } else { 5 };
+            if g.watchdog_idle_ticks >= threshold {
+                let p = g.privacy_active;
+                let v = g.virtual_display_pinned;
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
+                (p, v)
+            } else {
+                (false, false)
+            }
+        };
+        if should_restore_privacy {
+            let _ = set_privacy_screen(state_dir, false);
+        }
+        if should_restore_vd {
+            let _ = set_virtual_display(state_dir, false);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (state_dir, has_active_stream);
+    }
+}
+
+/// Detects the primary local monitor's real pixel dimensions (aligned to 16, clamped to sane streaming range)
+/// so `"native"` resolution reflects the real screen instead of a hardcoded 2560x1440 placeholder.
+pub fn detect_primary_monitor_dims() -> (u32, u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let displays = win_impl::enumerate_displays();
+        if let Some(d) = displays.iter().find(|x| x.is_primary && x.width > 0 && x.height > 0)
+            .or_else(|| displays.iter().find(|x| x.width > 0 && x.height > 0))
+        {
+            let w = (d.width as u32).clamp(1280, 3840) & !15;
+            let h = (d.height as u32).clamp(720, 2160) & !15;
+            return (w.max(1280), h.max(720));
+        }
+        return (1920, 1080);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let displays = linux_impl::list_displays();
+        if let Some(d) = displays.iter().find(|x| x.is_primary && x.width > 0 && x.height > 0)
+            .or_else(|| displays.iter().find(|x| x.width > 0 && x.height > 0))
+        {
+            let w = (d.width as u32).clamp(1280, 3840) & !15;
+            let h = (d.height as u32).clamp(720, 2160) & !15;
+            return (w.max(1280), h.max(720));
+        }
+        return (1920, 1080);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        (1920, 1080)
+    }
+}
+
 pub fn restore_all_on_exit(state_dir: &Path) {
     let _ = set_privacy_screen(state_dir, false);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let was_vd = state().lock().map(|g| g.virtual_display_pinned).unwrap_or(false);
+        if was_vd {
+            let _ = set_virtual_display(state_dir, false);
+        }
+    }
 }

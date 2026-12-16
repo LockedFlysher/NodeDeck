@@ -29,10 +29,12 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -121,12 +124,13 @@ fun HostDetailScreen(
     val supportsSsh = !isSelf && !isMobile && (!isWindows || snapshot.metrics != null)
     val supportsFiles = !isSelf && !isMobile && (supportsSsh || snapshot.fileAgentReachable)
 
+    val pinnedAliases by viewModel.pinnedAliases.collectAsState()
+    val isPinned = pinnedAliases.contains(host.alias.lowercase())
     var selectedTab by remember(host.id) { mutableIntStateOf(if (isWindows && !supportsSsh) 1 else 0) }
     var showPairDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showAddForwardDialog by remember { mutableStateOf(false) }
-    var isAccountActivating by remember { mutableStateOf(false) }
-    var accountActivateError by remember { mutableStateOf<String?>(null) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -195,12 +199,28 @@ fun HostDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { viewModel.togglePinned(host.alias) }) {
+                        Icon(
+                            Icons.Default.PushPin,
+                            contentDescription = "Pin",
+                            tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { onEditHost(host) }) {
                         Icon(
                             Icons.Default.Edit,
                             contentDescription = "Edit",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    if (!isSelf) {
+                        IconButton(onClick = { showDeleteConfirm = true }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Delete",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
             )
@@ -266,10 +286,6 @@ fun HostDetailScreen(
                 1 -> RemoteAndNetworkTab(
                     host = host,
                     sunshine = sunshine,
-                    accountLoggedIn = accountSession.isLoggedIn,
-                    accountUsername = accountSession.username,
-                    isAccountActivating = isAccountActivating,
-                    accountActivateError = accountActivateError,
                     resolution = resolution,
                     refreshRate = refreshRate,
                     forwards = hostForwards,
@@ -278,14 +294,6 @@ fun HostDetailScreen(
                     onSelectResolution = { viewModel.setStreamResolution(it) },
                     onSelectRefreshRate = { viewModel.setStreamRefreshRate(it) },
                     onLaunchStream = { cfg -> onLaunchStream(host, cfg, resolution, refreshRate) },
-                    onQuickAccountActivate = {
-                        isAccountActivating = true
-                        accountActivateError = null
-                        viewModel.pairViaAccount(host) { res ->
-                            isAccountActivating = false
-                            res.onFailure { accountActivateError = it.message ?: "Account activation failed" }
-                        }
-                    },
                     onOpenPair = { showPairDialog = true },
                     onUnpair = { viewModel.removeSunshineConfig(host.alias) },
                     onOpenProfile = { showProfileDialog = true },
@@ -301,13 +309,42 @@ fun HostDetailScreen(
                     onOpenTerminal = { onOpenTerminal(host) },
                     onOpenSftp = { path -> onOpenSftp(host, path) },
                     onEditHost = { onEditHost(host) },
-                    onDeleteHost = {
-                        viewModel.deleteHost(host.id)
-                        onBack()
-                    }
+                    onDeleteHost = { showDeleteConfirm = true }
                 )
             }
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text(AppLocalization.t("确认删除设备", "Confirm Delete Host", lang)) },
+            text = {
+                Text(
+                    AppLocalization.t(
+                        "确定删除「${host.alias}」吗？若为云端设备将同步从账号设备列表中移除。",
+                        "Remove \"${host.alias}\"? Cloud-synced devices will also be removed from your account.",
+                        lang
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        viewModel.deleteHost(host.id)
+                        onBack()
+                    }
+                ) {
+                    Text(AppLocalization.t("确认删除", "Delete", lang), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text(AppLocalization.t("取消", "Cancel", lang))
+                }
+            }
+        )
     }
 
     if (showPairDialog) {
@@ -661,10 +698,6 @@ private fun GpuRow(gpu: GPUInfo) {
 private fun RemoteAndNetworkTab(
     host: SSHHost,
     sunshine: SunshineHostConfig?,
-    accountLoggedIn: Boolean,
-    accountUsername: String,
-    isAccountActivating: Boolean,
-    accountActivateError: String?,
     resolution: StreamResolutionPreset,
     refreshRate: StreamRefreshRate,
     forwards: List<SSHPortForwardConfig>,
@@ -673,7 +706,6 @@ private fun RemoteAndNetworkTab(
     onSelectResolution: (StreamResolutionPreset) -> Unit,
     onSelectRefreshRate: (StreamRefreshRate) -> Unit,
     onLaunchStream: (SunshineHostConfig) -> Unit,
-    onQuickAccountActivate: () -> Unit,
     onOpenPair: () -> Unit,
     onUnpair: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -790,93 +822,27 @@ private fun RemoteAndNetworkTab(
                         }
                     }
                 } else {
-                    if (accountLoggedIn) {
-                        Button(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !isAccountActivating,
-                            onClick = onQuickAccountActivate
-                        ) {
-                            if (isAccountActivating) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(AppLocalization.t("正在激活远控并同步证书…", "Activating host & syncing cert…", lang))
-                            } else {
-                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    AppLocalization.t(
-                                        "账号一键激活远控（免 SSH / 免密码）",
-                                        "1-Tap Account Activate (No SSH / No Password)",
-                                        lang
-                                    ),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Text(
-                            text = AppLocalization.t(
-                                "使用当前账号（$accountUsername）直接下发手机证书并唤起电脑端被控服务。",
-                                "Uses signed-in account ($accountUsername) to sync this phone's cert and start remote host automatically.",
-                                lang
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        accountActivateError?.let { err ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(modifier = Modifier.weight(1f), onClick = onOpenPair) {
+                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
+                                AppLocalization.t("配对码配对", "Pair with Code", lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                enabled = !isAccountActivating,
-                                onClick = onOpenPair
-                            ) {
-                                Text(
-                                    AppLocalization.t("更多配对方式", "More Options", lang),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                enabled = !isAccountActivating,
-                                onClick = onOpenProfile
-                            ) {
-                                Text(
-                                    AppLocalization.t("多用户配置", "Host Profile", lang),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(modifier = Modifier.weight(1f), onClick = onOpenPair) {
-                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(AppLocalization.t("配对远程桌面", "Pair Remote Host", lang))
-                            }
-                            OutlinedButton(onClick = onOpenProfile) {
-                                Text(AppLocalization.t("多用户配置", "Host Profile", lang))
-                            }
+                        OutlinedButton(onClick = onOpenProfile) {
+                            Text(
+                                AppLocalization.t("多用户配置", "Host Profile", lang),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

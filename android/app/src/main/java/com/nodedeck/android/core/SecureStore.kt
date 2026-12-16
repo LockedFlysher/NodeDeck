@@ -112,6 +112,18 @@ class SecureStore(context: Context) {
         prefs.edit().putBoolean("stream_clipboard_auto_sync", enabled).apply()
     }
 
+    fun getPointerSensitivity(): Float = prefs.getFloat("stream_pointer_sensitivity", 1.4f).coerceIn(0.6f, 2.5f)
+
+    fun setPointerSensitivity(value: Float) {
+        prefs.edit().putFloat("stream_pointer_sensitivity", value.coerceIn(0.6f, 2.5f)).apply()
+    }
+
+    fun getScrollSensitivity(): Float = prefs.getFloat("stream_scroll_sensitivity", 1.0f).coerceIn(0.5f, 2.5f)
+
+    fun setScrollSensitivity(value: Float) {
+        prefs.edit().putFloat("stream_scroll_sensitivity", value.coerceIn(0.5f, 2.5f)).apply()
+    }
+
     fun isMeshAlwaysOn(): Boolean = prefs.getBoolean("mesh_always_on", true)
 
     fun setMeshAlwaysOn(enabled: Boolean) {

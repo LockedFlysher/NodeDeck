@@ -14,10 +14,17 @@ struct StreamView: View {
     @State private var showRememberPasswordBanner = false
     @State private var hasHandledRememberPrompt = false
 
-    // Edge-docked draggable floating orb state (aligned with macOS)
-    @State private var dockedRight = true
-    @State private var orbYRatio: CGFloat = 0.28
+    // Edge-docked draggable floating orb state (aligned with macOS, persisted)
+    @State private var dockedRight: Bool = {
+        if UserDefaults.standard.object(forKey: "nodedeck.ios.streamOrbDockedRight") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "nodedeck.ios.streamOrbDockedRight")
+    }()
+    @State private var orbYRatio: CGFloat = {
+        let v = UserDefaults.standard.double(forKey: "nodedeck.ios.streamOrbYRatio")
+        return (v >= 0.08 && v <= 0.92) ? CGFloat(v) : 0.28
+    }()
     @State private var dragOffset: CGSize = .zero
+    @State private var didDragOrb = false
     private let orbSize: CGFloat = 46
 
     var body: some View {
@@ -106,6 +113,50 @@ struct StreamView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                         }
 
+                        if let pending = session.pendingQualityDowngrade {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "waveform.path.ecg")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(AppTheme.warning)
+                                    Text(L(
+                                        "Network issue (\(pending.reason)): lower to \(pending.shortLabel)?",
+                                        "网络波动（\(pending.reason)）：建议降为 \(pending.shortLabel)？"
+                                    ))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                }
+                                HStack(spacing: 8) {
+                                    Button(L("Downgrade", "降级")) {
+                                        session.acceptPendingDowngrade(alwaysAuto: false)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(AppTheme.accent)
+                                    .controlSize(.small)
+
+                                    Button(L("Keep Original", "保持原画")) {
+                                        session.declinePendingDowngrade()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button(L("Auto Next Time", "以后自动")) {
+                                        session.acceptPendingDowngrade(alwaysAuto: true)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial.opacity(0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.22), lineWidth: 0.8))
+                            .padding(.top, 10)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
                         if let notice = session.adaptiveQualityNotice {
                             HStack(spacing: 6) {
                                 Image(systemName: "bolt.horizontal.circle.fill")
@@ -150,30 +201,52 @@ struct StreamView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            session.stop(quitRemoteApp: false)
+            let hostForRevoke = target.host
+            session.stop(quitRemoteApp: false) {
+                Task { @MainActor in
+                    store.revokeEphemeralHostAuth(for: hostForRevoke)
+                }
+            }
         }
         .onChange(of: session.swapCmdToCtrl) { _, newVal in
             store.swapCmdToCtrl = newVal
+        }
+        .onChange(of: session.inputMode) { _, newVal in
+            store.defaultInputMode = newVal
+        }
+        .onChange(of: session.autoQualityAdaptEnabled) { _, newVal in
+            store.updateHost(id: target.host.id) { $0.latencyFirst = newVal }
         }
         .onChange(of: session.state) { _, newState in
             if newState == .streaming && target.isEphemeralAuth && !hasHandledRememberPrompt && !target.peerClientToken.isEmpty {
                 showRememberPasswordBanner = true
             }
         }
-        .confirmationDialog(
+        .alert(
             L("End Stream Session", "结束串流"),
-            isPresented: $showDisconnectConfirm,
-            titleVisibility: .visible
+            isPresented: $showDisconnectConfirm
         ) {
             Button(L("Disconnect", "仅断开")) {
-                session.stop(quitRemoteApp: false)
+                let hostForRevoke = target.host
+                session.stop(quitRemoteApp: false) {
+                    Task { @MainActor in
+                        store.revokeEphemeralHostAuth(for: hostForRevoke)
+                    }
+                }
                 onDismiss()
             }
             Button(L("Disconnect & Quit App", "断开并结束远端应用"), role: .destructive) {
-                session.stop(quitRemoteApp: true)
+                let hostForRevoke = target.host
+                session.stop(quitRemoteApp: true) {
+                    Task { @MainActor in
+                        store.revokeEphemeralHostAuth(for: hostForRevoke)
+                    }
+                }
                 onDismiss()
             }
             Button(L("Cancel", "取消"), role: .cancel) {}
+        } message: {
+            Text(L("Disconnect keeps the remote desktop running; Disconnect & Quit App closes the remote Sunshine session.", "「仅断开」会保持远端桌面运行；「断开并结束远端应用」会关闭远端当前会话。"))
         }
     }
 
@@ -226,6 +299,10 @@ struct StreamView: View {
             : (isExpanded ? (orbSize / 2 + 12) : 10)
 
         let orb = Button {
+            if didDragOrb {
+                didDragOrb = false
+                return
+            }
             isPanelOpen.toggle()
         } label: {
             ZStack {
@@ -248,17 +325,25 @@ struct StreamView: View {
         }
         .buttonStyle(.plain)
         .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
+            DragGesture(minimumDistance: 8, coordinateSpace: .global)
                 .onChanged { value in
+                    didDragOrb = true
                     dragOffset = value.translation
                 }
                 .onEnded { value in
                     let finalX = baseX + value.translation.width
                     let finalY = clampedY
+                    let newDockedRight = finalX >= size.width / 2
+                    let newYRatio = min(max(0.08, finalY / max(1, size.height)), 0.92)
+                    UserDefaults.standard.set(newDockedRight, forKey: "nodedeck.ios.streamOrbDockedRight")
+                    UserDefaults.standard.set(Double(newYRatio), forKey: "nodedeck.ios.streamOrbYRatio")
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                        dockedRight = finalX >= size.width / 2
-                        orbYRatio = min(max(0.08, finalY / max(1, size.height)), 0.92)
+                        dockedRight = newDockedRight
+                        orbYRatio = newYRatio
                         dragOffset = .zero
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        didDragOrb = false
                     }
                 }
         )
@@ -351,6 +436,16 @@ struct StreamView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(showShortcutBar ? AppTheme.accent : Color.secondary.opacity(0.35))
 
+                    Button {
+                        session.isMuted.toggle()
+                    } label: {
+                        Image(systemName: session.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 22)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(session.isMuted ? AppTheme.warning : Color.secondary.opacity(0.35))
+
                     if session.canTogglePrivacyScreen {
                         Button {
                             session.togglePrivacyScreen()
@@ -368,8 +463,13 @@ struct StreamView: View {
                     }
                 }
 
-                Toggle(L("Latency-First Auto Quality", "延迟优先 · 自动降画质防卡死"), isOn: $session.autoQualityAdaptEnabled)
+                Toggle(L("Latency-First Quality Monitor", "延迟优先 · 卡顿检测提醒"), isOn: $session.autoQualityAdaptEnabled)
                     .font(.caption)
+
+                if session.autoQualityAdaptEnabled {
+                    Toggle(L("Auto-Downgrade Without Asking", "自动降画质免询问"), isOn: $session.autoDowngradeWithoutAsking)
+                        .font(.caption)
+                }
 
                 Toggle(L("Map ⌘ Command to Linux Ctrl", "⌘ 键映射为 Linux Ctrl"), isOn: $session.swapCmdToCtrl)
                     .font(.caption)
@@ -405,11 +505,12 @@ struct StreamView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             ForEach(StreamResolutionPreset.allCases) { preset in
                                 let dims = preset.dimensions
                                 let active = session.targetWidth == dims.width && session.targetHeight == dims.height
                                 Button(preset.rawValue) {
+                                    store.updateHost(id: target.host.id) { $0.resolution = preset }
                                     session.switchResolution(preset)
                                 }
                                 .buttonStyle(.bordered)
@@ -423,10 +524,11 @@ struct StreamView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             ForEach(StreamRefreshRate.allCases) { rate in
                                 let active = session.targetFPS == rate.fps
                                 Button(rate.label) {
+                                    store.updateHost(id: target.host.id) { $0.refreshRate = rate }
                                     session.switchRefreshRate(rate)
                                 }
                                 .buttonStyle(.bordered)
@@ -456,7 +558,10 @@ struct StreamView: View {
 
                     Button(L("Disconnect", "断开")) {
                         isPanelOpen = false
-                        showDisconnectConfirm = true
+                        // Wait for UIKit popover dismissal before presenting the alert to avoid presentation collisions on iPadOS.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            showDisconnectConfirm = true
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -465,7 +570,7 @@ struct StreamView: View {
             }
             .padding(14)
         }
-        .frame(width: 330, height: 520)
+        .frame(width: 356, height: 530)
     }
 
     private func statCell(_ label: String, _ value: String) -> some View {

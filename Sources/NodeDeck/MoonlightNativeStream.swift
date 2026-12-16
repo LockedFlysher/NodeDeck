@@ -195,6 +195,7 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
     private var opusDecoder: NDOpusDecoder?
     private var audioEngine: AVAudioEngine?
     private var audioPlayerNode: AVAudioPlayerNode?
+    private var audioMuted: Bool = false
     private var audioChannels: Int = 2
     private var audioSampleRate: Int = 48000
     private var audioSamplesPerFrame: Int = 240
@@ -605,9 +606,11 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         }
 
         renderLock.lock()
+        let mutedNow = self.audioMuted
         self.opusDecoder = decoder
         self.audioEngine = engine
         self.audioPlayerNode = player
+        player.volume = mutedNow ? 0.0 : 1.0
         self.audioChannels = channels
         self.audioSampleRate = sampleRate
         self.audioSamplesPerFrame = samplesPerFrame
@@ -615,6 +618,14 @@ private final class MoonlightMediaPipeline: @unchecked Sendable {
         renderLock.unlock()
 
         return 0
+    }
+
+    func setAudioMuted(_ muted: Bool) {
+        renderLock.lock()
+        self.audioMuted = muted
+        let player = self.audioPlayerNode
+        renderLock.unlock()
+        player?.volume = muted ? 0.0 : 1.0
     }
 
     func handleAudioDecodeAndPlay(_ sampleData: UnsafeMutablePointer<CChar>?, length: Int32) {
@@ -705,8 +716,21 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var isTogglingPrivacyScreen: Bool = false
     @Published var privacyStatusMessage: String? = nil
     @Published var isVirtualDisplaySession: Bool = false
-    @Published var swapCmdToCtrl: Bool = false
+    private static let swapCmdToCtrlKey = "nodedeck.swapCmdToCtrl"
+    @Published var swapCmdToCtrl: Bool = UserDefaults.standard.bool(forKey: "nodedeck.swapCmdToCtrl") {
+        didSet {
+            UserDefaults.standard.set(swapCmdToCtrl, forKey: Self.swapCmdToCtrlKey)
+        }
+    }
     @Published var relativeMouseEnabled: Bool = false
+    @Published var isAudioMuted: Bool = false {
+        didSet {
+            pipeline.setAudioMuted(isAudioMuted)
+        }
+    }
+    @Published var streamNoticeMessage: String? = nil
+    @Published var pendingFullBitrateKbps: Int? = nil
+    private var streamNoticeDismissTask: Task<Void, Never>?
     private static let clipboardAutoSyncKey = "nodedeck.clipboardAutoSync"
 
     @Published var clipboardAutoSync: Bool = {
@@ -926,15 +950,16 @@ final class MoonlightStreamSession: ObservableObject {
             do {
                 if enableVirtualDisplay && self.hasPeerClipboardEndpoint {
                     self.state = .connecting("Activating isolated virtual display on \(hostAlias ?? address)…")
-                    if let vd = try? await PeerFileTransferClient.setVirtualDisplay(
-                        host: address,
-                        authToken: self.peerAuthToken,
-                        clientToken: self.peerClientToken,
-                        enabled: true,
-                        width: width,
-                        height: height,
-                        fps: fps
-                    ) {
+                    do {
+                        let vd = try await PeerFileTransferClient.setVirtualDisplay(
+                            host: address,
+                            authToken: self.peerAuthToken,
+                            clientToken: self.peerClientToken,
+                            enabled: true,
+                            width: width,
+                            height: height,
+                            fps: fps
+                        )
                         self.isVirtualDisplaySession = vd.virtualDisplayActive
                         if !vd.message.isEmpty {
                             self.privacyStatusMessage = vd.message
@@ -942,7 +967,14 @@ final class MoonlightStreamSession: ObservableObject {
                         if vd.virtualDisplayActive {
                             // Wait briefly for host Sunshine process to rebind to the isolated virtual display
                             try? await Task.sleep(nanoseconds: 1_100_000_000)
+                        } else {
+                            let reason = vd.message.isEmpty ? "远端未启用独立虚拟显示器" : vd.message
+                            self.showStreamNotice(reason, autoDismissSeconds: 6.0)
                         }
+                    } catch {
+                        let msg = "虚拟显示器请求失败：\(error.localizedDescription)"
+                        self.privacyStatusMessage = msg
+                        self.showStreamNotice(msg, autoDismissSeconds: 6.0)
                     }
                     guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
                 }
@@ -962,9 +994,12 @@ final class MoonlightStreamSession: ObservableObject {
                 self.state = .connecting("Starting native Moonlight stream (\(width)×\(height) @ \(fps)Hz)…")
 
                 var effectiveBitrateKbps = resolvedBitrateKbps
-                if bitrateKbps == nil && address.hasPrefix("10.99.") {
+                var capReasonText: String? = nil
+                if bitrateKbps == nil && (address.hasPrefix("10.99.") || address.hasPrefix("10.100.")) {
                     let meshNow = await Task.detached(priority: .userInitiated) {
-                        let peers = EmbeddedEasyTierManager.fetchLivePeerTransports()
+                        let peers = address.hasPrefix("10.100.")
+                            ? CoopRoomClient.fetchLiveRoomPeerTransports()
+                            : EmbeddedEasyTierManager.fetchLivePeerTransports()
                         return EmbeddedEasyTierManager.matchPeerTransport(peers: peers, address: address, alias: hostAlias)
                     }.value
                     if let meshNow {
@@ -972,14 +1007,28 @@ final class MoonlightStreamSession: ObservableObject {
                         let lat = meshNow.latencyMs ?? 0
                         let loss = meshNow.lossRatePct ?? 0
                         if !meshNow.isP2P {
-                            effectiveBitrateKbps = min(effectiveBitrateKbps, meshNow.isTcpRelay ? 5_000 : 8_000)
+                            let cap = meshNow.isTcpRelay ? 5_000 : 8_000
+                            if effectiveBitrateKbps > cap {
+                                effectiveBitrateKbps = cap
+                                capReasonText = "\(meshNow.isTcpRelay ? "TCP Relay" : "UDP Relay") · 已自动适配 \(cap / 1000) Mbps"
+                            }
                         } else if loss >= 5.0 || lat >= 80.0 {
-                            effectiveBitrateKbps = min(effectiveBitrateKbps, 8_000)
-                        } else if lat >= 22.0 {
+                            if effectiveBitrateKbps > 8_000 {
+                                effectiveBitrateKbps = 8_000
+                                capReasonText = String(format: "网络波动 (RTT %.0fms / 丢包 %.1f%%) · 已自动适配 8 Mbps", lat, loss)
+                            }
+                        } else if lat >= 22.0 && effectiveBitrateKbps > 12_000 {
                             // Cross-ISP WAN P2P broadband uplink headroom cap (prevents 30+ Mbps bufferbloat)
-                            effectiveBitrateKbps = min(effectiveBitrateKbps, 12_000)
+                            effectiveBitrateKbps = 12_000
+                            capReasonText = String(format: "WAN P2P (RTT %.0fms) · 已自动适配 12 Mbps", lat)
                         }
                     }
+                }
+                if let capReasonText {
+                    self.pendingFullBitrateKbps = resolvedBitrateKbps
+                    self.showStreamNotice(capReasonText, autoDismissSeconds: 8.0)
+                } else {
+                    self.pendingFullBitrateKbps = nil
                 }
 
                 let started = try await startLimelightConnection(
@@ -1002,10 +1051,66 @@ final class MoonlightStreamSession: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                // Clean up virtual display if launch failed after enabling it so host is never left stuck!
+                if self.isVirtualDisplaySession && self.hasPeerClipboardEndpoint {
+                    self.isVirtualDisplaySession = false
+                    let h = address, tok = self.peerAuthToken, ctok = self.peerClientToken
+                    Task.detached(priority: .utility) {
+                        _ = try? await PeerFileTransferClient.setVirtualDisplay(host: h, authToken: tok, clientToken: ctok, enabled: false)
+                    }
+                }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.state = .disconnected(msg)
             }
         }
+    }
+
+    func showStreamNotice(_ message: String, autoDismissSeconds: Double = 5.0) {
+        streamNoticeDismissTask?.cancel()
+        streamNoticeMessage = message
+        streamNoticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(autoDismissSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.streamNoticeMessage = nil
+            self?.pendingFullBitrateKbps = nil
+        }
+    }
+
+    func overrideWithOriginalBitrate() {
+        guard let fullKbps = pendingFullBitrateKbps, !currentAddress.isEmpty else { return }
+        pendingFullBitrateKbps = nil
+        streamNoticeMessage = nil
+        start(
+            hostAlias: sshHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: targetWidth,
+            height: targetHeight,
+            fps: targetFPS,
+            bitrateKbps: fullKbps,
+            enablePrivacyScreen: isPrivacyScreenEnabled,
+            enableVirtualDisplay: isVirtualDisplaySession,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth
+        )
+    }
+
+    func reconnectCurrent() {
+        guard !currentAddress.isEmpty else { return }
+        start(
+            hostAlias: sshHostAlias,
+            address: currentAddress,
+            httpPort: currentHTTPPort,
+            preferredAppTitle: currentAppTitle,
+            width: targetWidth,
+            height: targetHeight,
+            fps: targetFPS,
+            enablePrivacyScreen: isPrivacyScreenEnabled,
+            enableVirtualDisplay: isVirtualDisplaySession,
+            peerClientToken: peerClientToken,
+            isEphemeralAuth: isEphemeralAuth
+        )
     }
 
     func restartWithResolution(width: Int, height: Int, fps: Int) {
@@ -2240,9 +2345,17 @@ private struct MoonlightStreamContentView: View {
 
     @State private var isMenuOpen = false
     @State private var isHoveringOrb = false
-    @State private var dockedRight = true
-    @State private var orbYRatio: CGFloat = 0.28
+    @State private var dockedRight: Bool = {
+        if UserDefaults.standard.object(forKey: "nodedeck.streamOrbDockedRight") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "nodedeck.streamOrbDockedRight")
+    }()
+    @State private var orbYRatio: CGFloat = {
+        let v = UserDefaults.standard.double(forKey: "nodedeck.streamOrbYRatio")
+        return (v >= 0.08 && v <= 0.92) ? CGFloat(v) : 0.28
+    }()
     @State private var dragOffset: CGSize = .zero
+    @State private var didDragOrb = false
+    @State private var showQuitAppConfirm = false
 
     private let orbSize: CGFloat = 44
 
@@ -2287,11 +2400,60 @@ private struct MoonlightStreamContentView: View {
                             .foregroundStyle(.white.opacity(0.85))
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 440)
-                        Button(L("关闭窗口", "Close Window"), action: onClose)
+                        HStack(spacing: 10) {
+                            Button(L("重新连接", "Reconnect")) {
+                                session.reconnectCurrent()
+                            }
                             .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.accent)
+
+                            Button(L("关闭窗口", "Close Window"), action: onClose)
+                                .buttonStyle(.bordered)
+                        }
                     }
                     .padding(24)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                // Stream notice / bitrate adaptation consent banner (non-blocking)
+                if let notice = session.streamNoticeMessage, !notice.isEmpty, session.state == .streaming {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.orange)
+                            Text(notice)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                            if let fullKbps = session.pendingFullBitrateKbps {
+                                Button(l10n.t("恢复原画 (\(fullKbps / 1000)M)", "Restore \(fullKbps / 1000)M")) {
+                                    session.overrideWithOriginalBitrate()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(AppTheme.accent)
+                                .controlSize(.small)
+                            }
+                            Button {
+                                session.streamNoticeMessage = nil
+                                session.pendingFullBitrateKbps = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.4), radius: 10, y: 3)
+                        .padding(.top, session.showRememberPasswordPrompt ? 86 : 16)
+                        .preferredColorScheme(.dark)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .animation(.easeOut(duration: 0.2), value: session.streamNoticeMessage)
                 }
 
                 // Post-connect "Remember Password" prompt (only shown after first password-verified connect)
@@ -2360,6 +2522,10 @@ private struct MoonlightStreamContentView: View {
         // so the gesture/hover hit area is strictly limited to the 44×44 orb and NEVER blocks
         // mouse clicks on the underlying remote desktop canvas!
         let orbControl = Button {
+            if didDragOrb {
+                didDragOrb = false
+                return
+            }
             isMenuOpen.toggle()
         } label: {
             ZStack {
@@ -2390,17 +2556,25 @@ private struct MoonlightStreamContentView: View {
             }
         }
         .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
+            DragGesture(minimumDistance: 8, coordinateSpace: .global)
                 .onChanged { value in
+                    didDragOrb = true
                     dragOffset = value.translation
                 }
                 .onEnded { value in
                     let finalX = baseX + value.translation.width
                     let finalY = clampedY
+                    let newDockedRight = finalX >= size.width / 2
+                    let newYRatio = min(max(0.08, finalY / max(1, size.height)), 0.92)
+                    UserDefaults.standard.set(newDockedRight, forKey: "nodedeck.streamOrbDockedRight")
+                    UserDefaults.standard.set(Double(newYRatio), forKey: "nodedeck.streamOrbYRatio")
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                        dockedRight = finalX >= size.width / 2
-                        orbYRatio = min(max(0.08, finalY / max(1, size.height)), 0.92)
+                        dockedRight = newDockedRight
+                        orbYRatio = newYRatio
                         dragOffset = .zero
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        didDragOrb = false
                     }
                 }
         )
@@ -2477,6 +2651,17 @@ private struct MoonlightStreamContentView: View {
                 .tint(session.isPrivacyScreenEnabled ? .orange : Color.white.opacity(0.18))
                 .controlSize(.small)
                 .disabled(session.state != .streaming || session.isTogglingPrivacyScreen)
+
+                Button {
+                    session.isAudioMuted.toggle()
+                } label: {
+                    Image(systemName: session.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .frame(width: 22)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(session.isAudioMuted ? .orange : Color.white.opacity(0.18))
+                .controlSize(.small)
+                .help(session.isAudioMuted ? l10n.t("取消静音", "Unmute Audio") : l10n.t("静音", "Mute Audio"))
 
                 Button {
                     onToggleFullscreen()
@@ -2567,11 +2752,19 @@ private struct MoonlightStreamContentView: View {
                 .disabled(session.state != .streaming)
 
                 Button(l10n.t("结束远端应用", "Quit App")) {
-                    session.stop(quitRemoteApp: true)
-                    onClose()
+                    showQuitAppConfirm = true
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .alert(l10n.t("确认结束远端应用？", "Quit Remote App?"), isPresented: $showQuitAppConfirm) {
+                    Button(l10n.t("结束并断开", "Quit & Disconnect"), role: .destructive) {
+                        session.stop(quitRemoteApp: true)
+                        onClose()
+                    }
+                    Button(l10n.t("取消", "Cancel"), role: .cancel) {}
+                } message: {
+                    Text(l10n.t("将向被控主机发送结束会话指令，未保存的工作可能丢失。若只想退出窗口请点「断开」。", "This terminates the remote Sunshine session. Use Disconnect to keep the remote desktop running."))
+                }
 
                 Spacer()
 

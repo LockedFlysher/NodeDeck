@@ -11,6 +11,7 @@ struct HostListView: View {
     @State private var showingKeysAndImport = false
     @State private var showingGuide = false
     @State private var showingUpdateSheet = false
+    @State private var pendingDeleteHost: HostRecord? = nil
 
     private var filteredHosts: [HostRecord] {
         let base = store.sortedHosts
@@ -215,30 +216,40 @@ struct HostListView: View {
                                 }
                                 .tag(host.id)
                                 .contextMenu {
-                                    Button {
-                                        store.selectedHostId = host.id
-                                        store.startStream(for: host)
-                                    } label: {
-                                        Label(L("Connect Remote Desktop", "连接远程桌面"), systemImage: "play.display")
+                                    let isSelf = (!store.account.deviceId.isEmpty && host.id == store.account.deviceId)
+                                        || (!store.account.virtualIp.isEmpty && !host.virtualIP.isEmpty && host.virtualIP.caseInsensitiveCompare(store.account.virtualIp) == .orderedSame)
+                                    let pLow = host.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    let isMobile = (pLow == "ios" || pLow == "android" || pLow == "ipad")
+                                    if !isSelf && !isMobile {
+                                        Button {
+                                            store.selectedHostId = host.id
+                                            store.startStream(for: host)
+                                        } label: {
+                                            Label(L("Connect Remote Desktop", "连接远程桌面"), systemImage: "play.display")
+                                        }
+                                        if host.source == .synced {
+                                            Button {
+                                                store.selectedHostId = host.id
+                                                Task { _ = try? await store.activateRemoteHost(host) }
+                                            } label: {
+                                                Label(L("Wake Host", "唤醒主机"), systemImage: "bolt.fill")
+                                            }
+                                        }
+                                        Divider()
                                     }
-                                    Button {
-                                        store.selectedHostId = host.id
-                                        Task { _ = try? await store.activateRemoteHost(host) }
-                                    } label: {
-                                        Label(L("Wake Host", "唤醒主机"), systemImage: "bolt.fill")
-                                    }
-                                    Divider()
                                     Button {
                                         store.togglePin(id: host.id)
                                     } label: {
                                         Label(host.isPinned ? L("Unpin", "取消置顶") : L("Pin to Top", "置顶显示"), systemImage: host.isPinned ? "pin.slash" : "pin")
                                     }
                                     Divider()
-                                    Button {
-                                        UIPasteboard.general.string = host.sshCommandString
-                                        store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
-                                    } label: {
-                                        Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
+                                    if !isSelf && !isMobile {
+                                        Button {
+                                            UIPasteboard.general.string = host.sshCommandString
+                                            store.showFeedback(L("Copied \(host.sshCommandString)", "已复制 \(host.sshCommandString)"))
+                                        } label: {
+                                            Label(L("Copy SSH Command", "复制 SSH 命令"), systemImage: "doc.on.doc")
+                                        }
                                     }
                                     Button {
                                         UIPasteboard.general.string = host.primaryDisplayAddress
@@ -246,16 +257,18 @@ struct HostListView: View {
                                     } label: {
                                         Label(L("Copy Host Address", "复制主机地址"), systemImage: "network")
                                     }
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        store.deleteHost(id: host.id)
-                                    } label: {
-                                        Label(
-                                            host.source == .synced
-                                                ? L("Delete (Sync to Cloud)", "删除设备（同步云端）")
-                                                : L("Delete Host", "删除本地主机"),
-                                            systemImage: "trash"
-                                        )
+                                    if !isSelf {
+                                        Divider()
+                                        Button(role: .destructive) {
+                                            pendingDeleteHost = host
+                                        } label: {
+                                            Label(
+                                                host.source == .synced
+                                                    ? L("Delete (Sync to Cloud)", "删除设备（同步云端）")
+                                                    : L("Delete Host", "删除本地主机"),
+                                                systemImage: "trash"
+                                            )
+                                        }
                                     }
                                 }
                                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -271,7 +284,7 @@ struct HostListView: View {
                                 }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button(role: .destructive) {
-                                        store.deleteHost(id: host.id)
+                                        pendingDeleteHost = host
                                     } label: {
                                         Label(
                                             host.source == .synced ? L("Delete Cloud", "删云端") : L("Delete", "删除"),
@@ -284,6 +297,26 @@ struct HostListView: View {
                 }
             }
             .listStyle(.plain)
+            .alert(
+                L("Confirm Delete Host", "确认删除设备"),
+                isPresented: Binding(
+                    get: { pendingDeleteHost != nil },
+                    set: { if !$0 { pendingDeleteHost = nil } }
+                ),
+                presenting: pendingDeleteHost
+            ) { host in
+                Button(L("Delete", "确认删除"), role: .destructive) {
+                    store.deleteHost(id: host.id)
+                    pendingDeleteHost = nil
+                }
+                Button(L("Cancel", "取消"), role: .cancel) {
+                    pendingDeleteHost = nil
+                }
+            } message: { host in
+                Text(host.source == .synced
+                     ? L("Remove \"\(host.alias)\" from this device and your cloud account?", "确定删除「\(host.alias)」并同步从云端设备列表中移除吗？")
+                     : L("Remove local host \"\(host.alias)\"?", "确定删除本地主机「\(host.alias)」吗？"))
+            }
 
             // Bottom Primary Navigation Bar (1:1 macOS SidebarView & Windows/Linux desktop!)
             Divider()
@@ -419,59 +452,6 @@ struct HostListView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var accountHeaderButton: some View {
-        Button {
-            showingAccountSheet = true
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(store.account.isLoggedIn ? AppTheme.accent : Color.secondary.opacity(0.2))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: store.account.isLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(store.account.isLoggedIn ? .white : .secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    if store.account.isLoggedIn {
-                        HStack(spacing: 6) {
-                            Text(store.account.username)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            meshMiniPill
-                        }
-                        Text(store.account.virtualIp.isEmpty ? L("Controller", "主控端") : "Mesh \(store.account.virtualIp)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(L("Account", "账号"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text(L("Sign in to sync hosts & mesh", "登录同步主机与组网"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                if store.isSyncingAccount {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

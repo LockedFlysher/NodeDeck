@@ -19,13 +19,12 @@ enum {
     WBTN_PILL = 1,
     WBTN_ORB = 2,
     WBTN_CLOSE = 3,
-    WBTN_PIN_HUD = 4,
-    WBTN_FS = 5,
-    WBTN_MOUSE = 6,
-    WBTN_CAPS_IME = 7,
-    WBTN_CAD = 8,
-    WBTN_SUPER = 9,
-    WBTN_DISC = 10
+    WBTN_FS = 4,
+    WBTN_MOUSE = 5,
+    WBTN_CAPS_IME = 6,
+    WBTN_CAD = 7,
+    WBTN_SUPER = 8,
+    WBTN_DISC = 9
 };
 
 struct WBuf {
@@ -294,7 +293,6 @@ void nd_win_hud_render(
         bool relay_warn = (st->route_kind == 3 || st->route_kind == 4);
 
         Font *f_pill   = make_font(L"Cascadia Code", L"Consolas", 11.5f * sc, FontStyleBold);
-        Font *f_pill_m = make_font(L"Cascadia Code", L"Consolas", 11.5f * sc, FontStyleRegular);
         Font *f_title  = make_font(L"Microsoft YaHei UI", L"Segoe UI", 13.5f * sc, FontStyleBold);
         Font *f_body   = make_font(L"Microsoft YaHei UI", L"Segoe UI", 12.0f * sc, FontStyleRegular);
         Font *f_btn    = make_font(L"Microsoft YaHei UI", L"Segoe UI", 12.0f * sc, FontStyleBold);
@@ -601,7 +599,6 @@ void nd_win_hud_render(
         }
 
         delete f_pill;
-        delete f_pill_m;
         delete f_title;
         delete f_body;
         delete f_btn;

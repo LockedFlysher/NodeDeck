@@ -94,14 +94,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleIncomingDeepLink(url: String?) {
         val trimmed = url?.trim().orEmpty()
-        if (trimmed.isNotEmpty() && (trimmed.startsWith("nodedeck://", ignoreCase = true) || trimmed.contains("/collab/") || trimmed.contains("/room/") || trimmed.contains("[nodedeck]["))) {
-            _pendingDeepLink.value = trimmed
-            if (trimmed.lowercase().contains("collab") || trimmed.uppercase().contains("C-")) {
-                _showRemoteAssist.value = true
-            } else {
-                _showCoopRooms.value = true
-            }
+        if (trimmed.isEmpty()) return
+        val parsed = uniffi.nodedeck_ffi.ffiParseNodedeckInviteLink(
+            trimmed,
+            _accountSession.value.serverUrl.ifBlank { ControlPlaneClient.DEFAULT_SERVER_URL }
+        ) ?: return
+        _pendingDeepLink.value = trimmed
+        if (parsed.kind == "collab") {
+            _showRemoteAssist.value = true
+        } else {
+            _showCoopRooms.value = true
         }
+    }
+
+    fun updateAccountProfileLocal(displayName: String, avatar: String) {
+        val current = _accountSession.value
+        if (!current.isLoggedIn) return
+        val updated = current.copy(displayName = displayName, avatar = avatar)
+        _accountSession.value = updated
+        store.saveAccountSession(updated)
     }
 
     fun consumePendingDeepLink(): String? {
@@ -358,6 +369,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _streamRefreshRate = MutableStateFlow(store.getStreamRefreshRate())
     val streamRefreshRate: StateFlow<StreamRefreshRate> = _streamRefreshRate.asStateFlow()
+
+    fun reloadStreamPreferences() {
+        _streamResolution.value = store.getStreamResolution()
+        _streamRefreshRate.value = store.getStreamRefreshRate()
+    }
 
     private val _refreshIntervalSec = MutableStateFlow(store.getRefreshIntervalSec())
 
@@ -695,33 +711,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Upload this phone's public Moonlight client cert AND local SSH public key so all user's hosts auto-trust it
-        if (token.isNotBlank()) {
-            val devName = session.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() }
-            runCatching {
-                val (uid, certPem) = withContext(Dispatchers.IO) { sunshineClient.getPublicIdentity() }
-                controlPlaneClient.registerClientCert(
-                    serverUrl = session.serverUrl,
-                    token = token,
-                    deviceName = devName,
-                    uniqueId = uid,
-                    certPem = certPem
-                )
-            }
-            runCatching {
-                val sshPub = withContext(Dispatchers.IO) { sshManager.ensureLocalSshPublicKey("nodedeck-$devName") }
-                if (!sshPub.isNullOrBlank()) {
-                    controlPlaneClient.registerSshPublicKey(
-                        serverUrl = session.serverUrl,
-                        token = token,
-                        deviceName = devName,
-                        publicKey = sshPub
-                    )
-                }
-            }
-        }
-
-        // Auto-sync host devices from this account into SSH host list + Sunshine remote desktop configs
+        // Auto-sync host devices from this account into host list + Sunshine remote desktop configs
+        // (Zero-Trust: never auto-upload certs/SSH keys to bypass per-host pairing codes).
         mergeAccountHostDevices(resp.devices, selfDeviceId = session.deviceId)
         startAccountHeartbeatLoop()
     }
@@ -1346,128 +1337,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = _sunshineConfigs.value.filterNot { it.hostAlias.equals(hostAlias, ignoreCase = true) }
         _sunshineConfigs.value = next
         store.saveSunshineHosts(next)
-    }
-
-    fun pairViaAccount(
-        host: SSHHost,
-        onResult: (Result<SunshineHostConfig>) -> Unit
-    ) {
-        viewModelScope.launch {
-            val res = runCatching {
-                val sess = _accountSession.value
-                if (!sess.isLoggedIn) {
-                    throw IllegalStateException(
-                        AppLocalization.t(
-                            "请先登录 NodeDeck 账号后再使用账号一键激活。",
-                            "Please sign in to your NodeDeck account first."
-                        )
-                    )
-                }
-
-                // 1. Always ensure this phone's Moonlight client cert is registered in the control plane
-                val devName = sess.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() }
-                val (uid, certPem) = withContext(Dispatchers.IO) { sunshineClient.getPublicIdentity() }
-                controlPlaneClient.registerClientCert(
-                    serverUrl = sess.serverUrl,
-                    token = sess.token,
-                    deviceName = devName,
-                    uniqueId = uid,
-                    certPem = certPem
-                )
-
-                // 2. Broadcast LAN Wake-on-LAN magic packets (for S3/Modern-Standby hosts on the same LAN)
-                val matchedDev = _accountDevices.value.firstOrNull {
-                    it.virtualIp.equals(host.hostName, ignoreCase = true) ||
-                        it.deviceName.equals(host.alias, ignoreCase = true)
-                }
-                val wolMacs = matchedDev?.macAddresses.orEmpty()
-                val wolLanIps = matchedDev?.lanIps.orEmpty()
-                if (wolMacs.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        WakeOnLan.sendMagicPackets(wolMacs, wolLanIps)
-                    }
-                }
-
-                // 3. Dispatch activate_host command to target PC under the same account (zero SSH, zero sudo, zero PIN)
-                val act = controlPlaneClient.activateDevice(
-                    serverUrl = sess.serverUrl,
-                    token = sess.token,
-                    targetDeviceId = matchedDev?.deviceId.orEmpty(),
-                    targetIp = host.hostName,
-                    targetName = host.alias,
-                    action = "activate_host"
-                )
-
-                val addr = act.targetDevice.virtualIp.ifBlank { host.hostName }
-                var httpPort = if (act.targetDevice.sunshineHttpPort > 0) act.targetDevice.sunshineHttpPort else 47989
-                var httpsPort = if (act.targetDevice.sunshineHttpsPort > 0) act.targetDevice.sunshineHttpsPort else (httpPort - 5).coerceAtLeast(1)
-                var completed = false
-
-                // 4. Wait up to 24 seconds for the target PC to resume from sleep/display-off, wake display & start host
-                for (attempt in 0 until 24) {
-                    delay(1_000L)
-                    if (attempt == 2 && wolMacs.isNotEmpty()) {
-                        withContext(Dispatchers.IO) {
-                            WakeOnLan.sendMagicPackets(wolMacs, wolLanIps)
-                        }
-                    }
-                    val st = runCatching {
-                        controlPlaneClient.getCommandStatus(sess.serverUrl, sess.token, act.commandId)
-                    }.getOrNull()
-                    if (st != null) {
-                        when (st.status) {
-                            "done" -> {
-                                st.result.sunshineHttpPort?.takeIf { it > 0 }?.let { httpPort = it }
-                                st.result.sunshineHttpsPort?.takeIf { it > 0 }?.let { httpsPort = it }
-                                completed = true
-                                break
-                            }
-                            "failed" -> {
-                                throw IllegalStateException(
-                                    st.result.error?.takeIf { it.isNotBlank() }
-                                        ?: AppLocalization.t("目标设备执行远控激活失败", "Target device failed to activate remote host")
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 4. Fallback verification: if command timed out, check if Sunshine is already directly reachable & paired
-                if (!completed) {
-                    val info = runCatching { sunshineClient.fetchServerInfo(addr, httpPort) }.getOrNull()
-                    if (info != null && info.pairStatus) {
-                        httpsPort = info.httpsPort
-                    } else {
-                        throw IllegalStateException(
-                            AppLocalization.t(
-                                "已发送激活指令，但目标设备 16 秒内未响应。请确认电脑端 NodeDeck 已打开并登录同一账号（${sess.username}）。",
-                                "Activation command sent, but target device did not respond within 16s. Ensure NodeDeck is running and signed in to ${sess.username} on that PC."
-                            )
-                        )
-                    }
-                }
-
-                val cfg = SunshineHostConfig(
-                    hostAlias = host.alias,
-                    address = addr,
-                    httpPort = httpPort,
-                    httpsPort = httpsPort,
-                    serverName = act.targetDevice.deviceName.ifBlank { host.alias },
-                    isPaired = true
-                )
-                upsertSunshineConfig(cfg)
-                refreshHost(host.id)
-                syncAccountState()
-                postFeedback(
-                    AppLocalization.t(
-                        "账号一键激活配对成功 (${cfg.address}:${cfg.httpPort})",
-                        "Account 1-tap activation succeeded (${cfg.address}:${cfg.httpPort})"
-                    )
-                )
-                cfg
-            }
-            onResult(res)
-        }
     }
 
     fun pairZeroPinViaSsh(
