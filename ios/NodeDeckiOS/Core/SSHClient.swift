@@ -405,7 +405,12 @@ if [ -r /proc/stat ]; then
   cpu_idle_2=$(( ${4:-0} + ${5:-0} ))
   printf 'CPU_USAGE=%s\n' "$(awk -v t1="$cpu_total_1" -v i1="$cpu_idle_1" -v t2="$cpu_total_2" -v i2="$cpu_idle_2" 'BEGIN { dt=t2-t1; di=i2-i1; if (dt > 0) printf "%.1f", 100*(dt-di)/dt; else printf "0.0" }')"
 else
-  printf 'CPU_USAGE=%s\n' "$(ps -A -o %cpu 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s}')"
+  cpu_u=$(top -l 1 -n 0 2>/dev/null | awk -F'[:%, ]+' '/CPU usage/ {printf "%.1f", $3 + $5; exit}')
+  if [ -z "$cpu_u" ]; then
+    ncpu=$(sysctl -n hw.ncpu 2>/dev/null || printf 1)
+    cpu_u=$(ps -A -o %cpu 2>/dev/null | awk -v n="${ncpu:-1}" '{s+=$1} END {v=(n>0?s/n:s); if(v>100) v=100; printf "%.1f", v}')
+  fi
+  printf 'CPU_USAGE=%s\n' "${cpu_u:-0.0}"
 fi
 if [ -r /proc/loadavg ]; then
   set -- $(cat /proc/loadavg 2>/dev/null)
@@ -417,9 +422,9 @@ fi
 if [ -r /proc/uptime ]; then
   printf 'UPTIME_SECONDS=%s\n' "$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)"
 elif command -v sysctl >/dev/null 2>&1; then
-  boot_s=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')
+  boot_s=$(sysctl -n kern.boottime 2>/dev/null | awk -F'[=, ]+' '{for(i=1;i<=NF;i++) if($i=="sec") {print $(i+1); exit}}')
   now_s=$(date +%s 2>/dev/null)
-  [ -n "$boot_s" ] && [ -n "$now_s" ] && printf 'UPTIME_SECONDS=%s\n' "$((now_s - boot_s))"
+  [ "${boot_s:-0}" -gt 1000000000 ] && [ "${now_s:-0}" -gt "$boot_s" ] && printf 'UPTIME_SECONDS=%s\n' "$((now_s - boot_s))"
 fi
 if [ -r /proc/meminfo ]; then
   mem_total_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
@@ -440,7 +445,11 @@ elif command -v sysctl >/dev/null 2>&1; then
     printf 'MEM_AVAILABLE=%s\n' "$(( free_p * pg_sz ))"
   fi
 fi
-df -Pk / 2>/dev/null | awk 'NR==2 {printf "DISK_TOTAL=%d\nDISK_USED=%d\nDISK_AVAILABLE=%d\n", $2*1024, $3*1024, $4*1024}'
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  df -Pk / 2>/dev/null | awk 'NR==2 {t=$2*1024; a=$4*1024; u=(t>=a ? t-a : $3*1024); printf "DISK_TOTAL=%d\nDISK_USED=%d\nDISK_AVAILABLE=%d\n", t, u, a}'
+else
+  df -Pk / 2>/dev/null | awk 'NR==2 {printf "DISK_TOTAL=%d\nDISK_USED=%d\nDISK_AVAILABLE=%d\n", $2*1024, $3*1024, $4*1024}'
+fi
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r gpu_line; do
     [ -n "$gpu_line" ] && printf 'GPU=%s, active\n' "$gpu_line"

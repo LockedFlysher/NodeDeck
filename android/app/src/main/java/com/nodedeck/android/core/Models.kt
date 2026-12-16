@@ -281,7 +281,7 @@ object StreamQualityMath {
 }
 
 enum class HostFilter {
-    ALL, ONLINE, GPU
+    ALL, ONLINE, PAIRED, GPU
 }
 
 object DisplayFormat {

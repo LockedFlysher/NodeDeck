@@ -35,11 +35,14 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PushPin
@@ -52,7 +55,10 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -131,6 +137,7 @@ fun HostListScreen(
     val meshSnapshot by viewModel.meshSnapshot.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(feedback) {
@@ -140,14 +147,26 @@ fun HostListScreen(
         }
     }
 
-    val onlineCount = snapshots.values.count { it.state == HostConnectionState.ONLINE }
+    val isHostPaired: (SSHHost) -> Boolean = remember(sunshineConfigs) {
+        { host ->
+            sunshineConfigs.any {
+                it.isPaired && (
+                    it.hostAlias.equals(host.alias, ignoreCase = true) ||
+                        it.address.equals(host.hostName, ignoreCase = true)
+                    )
+            }
+        }
+    }
+    val onlineCount = hosts.count { viewModel.isSelfHost(it) || snapshots[it.id]?.state == HostConnectionState.ONLINE }
+    val pairedCount = hosts.count { isHostPaired(it) }
     val gpuCount = snapshots.values.count { it.metrics?.gpus?.isNotEmpty() == true }
-    val filteredHosts = remember(hosts, snapshots, pinnedAliases, filter, searchQuery) {
+    val filteredHosts = remember(hosts, snapshots, sunshineConfigs, pinnedAliases, filter, searchQuery) {
         hosts.filter { host ->
             val snap = snapshots[host.id]
             val matchesFilter = when (filter) {
                 HostFilter.ALL -> true
-                HostFilter.ONLINE -> snap?.state == HostConnectionState.ONLINE
+                HostFilter.ONLINE -> viewModel.isSelfHost(host) || snap?.state == HostConnectionState.ONLINE
+                HostFilter.PAIRED -> isHostPaired(host)
                 HostFilter.GPU -> (snap?.metrics?.gpus?.isNotEmpty() == true)
             }
             val q = searchQuery.trim().lowercase()
@@ -196,7 +215,7 @@ fun HostListScreen(
                         Column {
                             Text(
                                 text = "NodeDeck",
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
@@ -212,8 +231,8 @@ fun HostListScreen(
                                         .background(if (onlineCount > 0) NodeDeckColors.Online else MaterialTheme.colorScheme.outline)
                                 )
                                 Text(
-                                    text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线 · 实时监测", "online · live", lang)}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线", "online", lang)}",
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     softWrap = false,
@@ -224,108 +243,27 @@ fun HostListScreen(
                     }
                 },
                 actions = {
-                    val langBadge = when (lang) {
-                        AppLanguage.SYSTEM -> "Auto"
-                        AppLanguage.ZH_HANS -> "中"
-                        AppLanguage.EN -> "EN"
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { viewModel.cycleLanguage() }
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = langBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                    IconButton(onClick = onCycleTheme, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = when (themeMode) {
-                                AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
-                                AppThemeMode.LIGHT -> Icons.Default.LightMode
-                                AppThemeMode.DARK -> Icons.Default.DarkMode
-                            },
-                            contentDescription = "Appearance",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            showUpdateDialog = true
-                            if (updateState.availableInfo == null && !updateState.isBusy) {
-                                viewModel.checkForUpdates(userInitiated = true)
-                            }
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.SystemUpdateAlt,
-                                contentDescription = "Check for Updates",
-                                tint = if (updateState.availableInfo != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            if (updateState.availableInfo != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(NodeDeckColors.Online)
-                                )
-                            }
-                        }
-                    }
-                    IconButton(onClick = { viewModel.openCoopRooms() }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { viewModel.openCoopRooms() }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             imageVector = Icons.Default.Groups,
                             contentDescription = "Co-op Rooms",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(onClick = { viewModel.openRemoteAssist() }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { viewModel.openRemoteAssist() }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             imageVector = Icons.Default.ScreenShare,
                             contentDescription = "Remote Assistance",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(onClick = { viewModel.openUserAgreement() }, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            Icons.Default.Description,
-                            contentDescription = "Terms & Open-Source Credits",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(onClick = onOpenGuide, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            Icons.Default.Shield,
-                            contentDescription = "Architecture & Security",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     Surface(
                         shape = RoundedCornerShape(9.dp),
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
-                            .padding(end = 12.dp, start = 2.dp)
+                            .padding(horizontal = 2.dp)
                             .size(30.dp)
                             .clip(RoundedCornerShape(9.dp))
                             .clickable(onClick = onAddHost)
@@ -336,6 +274,122 @@ fun HostListScreen(
                                 contentDescription = "Add Host",
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Box(modifier = Modifier.padding(end = 6.dp)) {
+                        IconButton(onClick = { showOverflowMenu = true }, modifier = Modifier.size(36.dp)) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "More",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                if (updateState.availableInfo != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(NodeDeckColors.Online)
+                                    )
+                                }
+                            }
+                        }
+                        val langName = when (lang) {
+                            AppLanguage.SYSTEM -> AppLocalization.t("语言：跟随系统", "Language: Auto", lang)
+                            AppLanguage.ZH_HANS -> "语言：中文"
+                            AppLanguage.EN -> "Language: English"
+                        }
+                        val themeName = when (themeMode) {
+                            AppThemeMode.SYSTEM -> AppLocalization.t("外观：跟随系统", "Theme: System", lang)
+                            AppThemeMode.LIGHT -> AppLocalization.t("外观：浅色", "Theme: Light", lang)
+                            AppThemeMode.DARK -> AppLocalization.t("外观：深色", "Theme: Dark", lang)
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (updateState.availableInfo != null) {
+                                            AppLocalization.t(
+                                                "检查更新 (v${updateState.availableInfo?.latestVersion} 可用)",
+                                                "Update Available (v${updateState.availableInfo?.latestVersion})",
+                                                lang
+                                            )
+                                        } else {
+                                            AppLocalization.t("检查更新", "Check for Updates", lang)
+                                        }
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.SystemUpdateAlt,
+                                        contentDescription = null,
+                                        tint = if (updateState.availableInfo != null) NodeDeckColors.Online else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showUpdateDialog = true
+                                    if (updateState.availableInfo == null && !updateState.isBusy) {
+                                        viewModel.checkForUpdates(userInitiated = true)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(AppLocalization.t("导入 SSH 配置", "Import SSH Config", lang)) },
+                                leadingIcon = { Icon(Icons.Default.FileDownload, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onImportSshConfig()
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(langName) },
+                                leadingIcon = { Icon(Icons.Default.Language, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    viewModel.cycleLanguage()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(themeName) },
+                                leadingIcon = {
+                                    Icon(
+                                        when (themeMode) {
+                                            AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                                            AppThemeMode.LIGHT -> Icons.Default.LightMode
+                                            AppThemeMode.DARK -> Icons.Default.DarkMode
+                                        },
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onCycleTheme()
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(AppLocalization.t("架构与安全说明", "Architecture & Security", lang)) },
+                                leadingIcon = { Icon(Icons.Default.Shield, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenGuide()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(AppLocalization.t("用户须知与开源致谢", "Terms & Open-Source Credits", lang)) },
+                                leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    viewModel.openUserAgreement()
+                                }
                             )
                         }
                     }
@@ -378,66 +432,44 @@ fun HostListScreen(
                 placeholder = AppLocalization.t("搜索节点别名、IP 或用户名…", "Search alias, IP, or user…", lang)
             )
 
-            // 3. Precision Segmented Filter Row + Compact Import Button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // 3. Precision 4-Pill Segmented Filter Row (1:1 macOS / Windows / iPadOS)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
             ) {
-                Surface(
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(34.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                        .fillMaxSize()
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        SegmentFilterItem(
-                            modifier = Modifier.weight(1f),
-                            label = "${AppLocalization.t("全部", "All", lang)} ${hosts.size}",
-                            selected = filter == HostFilter.ALL,
-                            onClick = { viewModel.setFilter(HostFilter.ALL) }
-                        )
-                        SegmentFilterItem(
-                            modifier = Modifier.weight(1f),
-                            label = "${AppLocalization.t("在线", "Online", lang)} $onlineCount",
-                            selected = filter == HostFilter.ONLINE,
-                            onClick = { viewModel.setFilter(HostFilter.ONLINE) }
-                        )
-                        SegmentFilterItem(
-                            modifier = Modifier.weight(1f),
-                            label = if (gpuCount > 0) "GPU $gpuCount" else "GPU",
-                            selected = filter == HostFilter.GPU,
-                            onClick = { viewModel.setFilter(HostFilter.GPU) }
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onImportSshConfig)
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 11.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = AppLocalization.t("导入", "Import", lang),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
+                    SegmentFilterItem(
+                        modifier = Modifier.weight(1f),
+                        label = "${AppLocalization.t("全部", "All", lang)} ${hosts.size}",
+                        selected = filter == HostFilter.ALL,
+                        onClick = { viewModel.setFilter(HostFilter.ALL) }
+                    )
+                    SegmentFilterItem(
+                        modifier = Modifier.weight(1f),
+                        label = "${AppLocalization.t("在线", "Online", lang)} $onlineCount",
+                        selected = filter == HostFilter.ONLINE,
+                        onClick = { viewModel.setFilter(HostFilter.ONLINE) }
+                    )
+                    SegmentFilterItem(
+                        modifier = Modifier.weight(1f),
+                        label = "${AppLocalization.t("已配对", "Paired", lang)} $pairedCount",
+                        selected = filter == HostFilter.PAIRED,
+                        onClick = { viewModel.setFilter(HostFilter.PAIRED) }
+                    )
+                    SegmentFilterItem(
+                        modifier = Modifier.weight(1f),
+                        label = if (gpuCount > 0) "GPU $gpuCount" else "GPU",
+                        selected = filter == HostFilter.GPU,
+                        onClick = { viewModel.setFilter(HostFilter.GPU) }
+                    )
                 }
             }
 
@@ -873,7 +905,7 @@ private fun HostCard(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header Row: Platform Avatar + Alias/Badges + RTT/Pin
+            // Header Row: Platform Avatar + 2-Line Alias/Metadata + Right RTT/Pin
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -884,57 +916,45 @@ private fun HostCard(
                     hasGpu = snapshot.metrics?.gpus?.isNotEmpty() == true
                 )
                 Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    // Line 1: Full-width alias + latency + pin
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
                             text = host.alias,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        BadgeChip(
-                            if (isCloud) AppLocalization.t("云端", "Cloud", lang) else "SSH",
-                            sourceAccent.copy(alpha = 0.16f),
-                            sourceAccent
-                        )
-                        BadgeChip(routeLabel, routeBg, routeFg)
                         if (isSelf) {
                             BadgeChip(
                                 AppLocalization.t("本设备", "This Device", lang),
                                 MaterialTheme.colorScheme.primaryContainer,
                                 MaterialTheme.colorScheme.onPrimaryContainer
                             )
-                        }
-                    }
-                    Text(
-                        text = targetLine,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (isOnline && !isSelf && snapshot.latencyMs != null) {
+                        } else if (isOnline && snapshot.latencyMs != null) {
                             Text(
                                 text = DisplayFormat.latency(snapshot.latencyMs),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NodeDeckColors.Online,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
                             )
-                        } else if (!isSelf && snapshot.state == HostConnectionState.OFFLINE) {
+                        } else if (snapshot.state == HostConnectionState.OFFLINE) {
                             Text(
                                 text = AppLocalization.t("离线", "Offline", lang),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = NodeDeckColors.Offline
+                                color = NodeDeckColors.Offline,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
-                        IconButton(onClick = onTogglePin, modifier = Modifier.size(28.dp)) {
+                        IconButton(onClick = onTogglePin, modifier = Modifier.size(26.dp)) {
                             Icon(
                                 imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                                 contentDescription = "Pin",
@@ -942,6 +962,27 @@ private fun HostCard(
                                 modifier = Modifier.size(15.dp)
                             )
                         }
+                    }
+                    // Line 2: Source chip + Route chip + Login target / IP (matches macOS & iPadOS row rhythm)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        BadgeChip(
+                            if (isCloud) AppLocalization.t("云端", "Cloud", lang) else "SSH",
+                            sourceAccent.copy(alpha = 0.16f),
+                            sourceAccent
+                        )
+                        BadgeChip(routeLabel, routeBg, routeFg)
+                        Text(
+                            text = targetLine,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

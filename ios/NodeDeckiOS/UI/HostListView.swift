@@ -555,22 +555,22 @@ private struct HostRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 9) {
             RoundedRectangle(cornerRadius: 2, style: .continuous)
                 .fill(sourceAccent)
-                .frame(width: 3, height: 34)
+                .frame(width: 3, height: 32)
 
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(sourceAccent.opacity(0.14))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 32, height: 32)
                 Image(systemName: AppTheme.platformSymbol(host.platform))
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(sourceAccent)
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     if host.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10))
@@ -583,6 +583,8 @@ private struct HostRowView: View {
                     if let gpus = probe?.metrics?.gpus, !gpus.isEmpty {
                         Text("\(gpus.count) GPU")
                             .font(.system(size: 9, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(AppTheme.accent.opacity(0.16), in: Capsule())
@@ -590,32 +592,33 @@ private struct HostRowView: View {
                     }
                 }
 
-                HStack(spacing: 5) {
-                    HStack(spacing: 3) {
+                HStack(spacing: 4) {
+                    HStack(spacing: 2) {
                         Image(systemName: isCloud ? "cloud.fill" : "terminal.fill")
-                            .font(.system(size: 8))
+                            .font(.system(size: 7.5))
                         Text(isCloud ? L("Cloud", "云端") : "SSH")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 8.5, weight: .semibold))
                             .lineLimit(1)
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
                     .background(sourceAccent.opacity(0.16), in: Capsule())
                     .foregroundStyle(sourceAccent)
 
                     Text(probe?.isMeshTunnel == true ? (host.virtualIP.isEmpty ? host.primaryDisplayAddress : host.virtualIP) : (probe?.activeAddress ?? host.primaryDisplayAddress))
-                        .font(.caption.monospaced())
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                         .layoutPriority(1)
 
                     if let route = displayRouteTag, !route.isEmpty {
                         Text(route)
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 8.5, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(route.contains("LAN") || route == "Direct" ? AppTheme.info.opacity(0.16) : AppTheme.mesh.opacity(0.16), in: Capsule())
                             .foregroundStyle(route.contains("LAN") || route == "Direct" ? AppTheme.info : AppTheme.mesh)
@@ -623,20 +626,22 @@ private struct HostRowView: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             VStack(alignment: .trailing, spacing: 3) {
                 Circle()
                     .fill(statusColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
                 if let rtt = displayRttMs {
                     Text("\(rtt)ms")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 } else if case .offline = probe?.state, meshPeer == nil {
                     Text(L("Offline", "离线"))
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(AppTheme.offline.opacity(0.85))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
