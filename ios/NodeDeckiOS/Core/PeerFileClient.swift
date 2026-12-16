@@ -60,6 +60,8 @@ enum PeerFileError: LocalizedError {
     case invalidEndpoint
     case unauthorized
     case hostAuthRequired
+    case macOSPermissionDenied(String)
+    case protectedPath(String)
     case serverError(String)
     case cancelled
 
@@ -71,6 +73,10 @@ enum PeerFileError: LocalizedError {
             return "Mesh file auth token rejected (sign in with the same NodeDeck account)"
         case .hostAuthRequired:
             return "需要输入此主机的访问密码后才能远程控制或访问文件"
+        case .macOSPermissionDenied(let msg):
+            return msg
+        case .protectedPath(let msg):
+            return msg
         case .serverError(let msg):
             return msg
         case .cancelled:
@@ -546,8 +552,17 @@ final class PeerFileClient: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else { return }
         if http.statusCode == 403,
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (json["code"] as? String) == "HOST_AUTH_REQUIRED" {
-            throw PeerFileError.hostAuthRequired
+           let code = json["code"] as? String {
+            let msg = (json["error"] as? String) ?? "Access denied"
+            if code == "HOST_AUTH_REQUIRED" {
+                throw PeerFileError.hostAuthRequired
+            }
+            if code == "MACOS_PERMISSION_DENIED" {
+                throw PeerFileError.macOSPermissionDenied(msg)
+            }
+            if code == "PROTECTED_PATH" {
+                throw PeerFileError.protectedPath(msg)
+            }
         }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw PeerFileError.unauthorized
@@ -675,11 +690,28 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDeleg
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let err: Error = (http.statusCode == 401 || http.statusCode == 403)
-                ? PeerFileError.unauthorized
-                : PeerFileError.serverError("Download failed (HTTP \(http.statusCode))")
+            let errData = (try? Data(contentsOf: location)) ?? Data()
+            var err: Error? = nil
+            if let json = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
+                let code = (json["code"] as? String) ?? ""
+                let msg = (json["error"] as? String) ?? "Download failed (HTTP \(http.statusCode))"
+                if code == "HOST_AUTH_REQUIRED" {
+                    err = PeerFileError.hostAuthRequired
+                } else if code == "MACOS_PERMISSION_DENIED" {
+                    err = PeerFileError.macOSPermissionDenied(msg)
+                } else if code == "PROTECTED_PATH" {
+                    err = PeerFileError.protectedPath(msg)
+                } else if !msg.isEmpty {
+                    err = PeerFileError.serverError(msg)
+                }
+            }
+            let finalErr: Error = err ?? (
+                (http.statusCode == 401 || http.statusCode == 403)
+                    ? PeerFileError.unauthorized
+                    : PeerFileError.serverError("Download failed (HTTP \(http.statusCode))")
+            )
             lock.lock()
-            moveError = err
+            moveError = finalErr
             lock.unlock()
             return
         }

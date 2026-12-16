@@ -380,6 +380,12 @@ struct SFTPBrowserView: View {
                             loadDirectory(path)
                         }
                     )
+                } catch PeerFileError.macOSPermissionDenied(let msg) {
+                    errorMessage = msg
+                    isLoading = false
+                } catch PeerFileError.protectedPath(let msg) {
+                    errorMessage = msg
+                    isLoading = false
                 } catch {
                     // Fallback to SSH if configured
                     let conn = store.resolvedSSHConnection(for: host)

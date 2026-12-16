@@ -1374,4 +1374,91 @@ final class NodeDeckCoreTests: XCTestCase {
         let sums = AppUpdaterCore.parseSHA256Sums("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  NodeDeck.zip\n")
         XCTAssertEqual(sums["NodeDeck.zip"], String(repeating: "a", count: 64))
     }
+
+    func testMacOSProtectedFolderPermissionErrorsAndNoSilentEmptyUpload() async throws {
+        // 1. Error classifier catches Cocoa & POSIX permission errors
+        let cocoaRead = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+        let posixEperm = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        XCTAssertTrue(MacOSProtectedFolderAccess.isPermissionError(cocoaRead))
+        XCTAssertTrue(MacOSProtectedFolderAccess.isPermissionError(posixEperm))
+        XCTAssertTrue(MacOSProtectedFolderAccess.friendlyPermissionMessage(for: "/Users/test/Desktop", isRemote: false).contains("完全磁盘访问权限"))
+        XCTAssertTrue(MacOSProtectedFolderAccess.friendlyPermissionMessage(for: "/Users/test/Documents", isRemote: true).contains("目标 Mac"))
+
+        // 2. End-to-end PeerFileTransferServer + Client against chmod 000 directory & file
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-perm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let lockedDir = tmpDir.appendingPathComponent("ProtectedFolder")
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let lockedFile = tmpDir.appendingPathComponent("secret.bin")
+        try Data("hello".utf8).write(to: lockedFile)
+        let okDestDir = tmpDir.appendingPathComponent("Dest")
+        try FileManager.default.createDirectory(at: okDestDir, withIntermediateDirectories: true)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedFile.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+
+        // Local listLocalDirectory MUST throw typed local permissionDenied
+        do {
+            _ = try FileTransferService.listLocalDirectory(at: lockedDir.path)
+            XCTFail("Expected permissionDenied on chmod 000 directory")
+        } catch let err as FileTransferError {
+            XCTAssertTrue(err.isLocalPermissionDenied, "Expected local permissionDenied, got \(err)")
+            XCTAssertTrue((err.errorDescription ?? "").contains("完全磁盘访问权限"))
+        }
+
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "perm-net", networkSecret: "perm-sec")
+        let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
+        server.configure(authToken: tok, port: 0)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let port = server.boundPort
+        XCTAssertGreaterThan(port, 0)
+
+        let auth = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1", port: port, authToken: tok,
+            password: accessMgr.currentPassword,
+            clientId: "perm-client", deviceName: "PermMac", uniqueId: "perm-uid", certPem: "", remember: true
+        )
+        let clientTok = try XCTUnwrap(auth.client_token)
+
+        // 2a. Remote list on locked folder returns typed remote permissionDenied (not generic HTTP 400!)
+        do {
+            _ = try await PeerFileTransferClient.listDirectory(
+                host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok, path: lockedDir.path
+            )
+            XCTFail("Expected remote permissionDenied on /peer/v1/list")
+        } catch let err as FileTransferError {
+            XCTAssertTrue(err.isRemotePermissionDenied, "Expected remote permissionDenied, got \(err)")
+            XCTAssertTrue((err.errorDescription ?? "").contains("完全磁盘访问权限"))
+        }
+
+        // 2b. Remote download on locked file returns typed remote permissionDenied (NEVER HTTP 404 File not found!)
+        do {
+            _ = try await PeerFileTransferClient.downloadItem(
+                host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok,
+                remotePath: lockedFile.path, localDir: okDestDir.path, conflict: .overwrite
+            )
+            XCTFail("Expected remote permissionDenied on /peer/v1/download")
+        } catch let err as FileTransferError {
+            XCTAssertTrue(err.isRemotePermissionDenied, "Expected remote permissionDenied on download, got \(err)")
+        }
+
+        // 2c. Uploading a locked local folder MUST fail fast with local permissionDenied (NEVER silently upload 0 files!)
+        do {
+            _ = try await PeerFileTransferClient.uploadItem(
+                host: "127.0.0.1", port: port, authToken: tok, clientToken: clientTok,
+                localPath: lockedDir.path, remoteDir: okDestDir.path, conflict: .overwrite
+            )
+            XCTFail("Expected local permissionDenied when uploading chmod 000 folder")
+        } catch let err as FileTransferError {
+            XCTAssertTrue(err.isLocalPermissionDenied, "Expected local permissionDenied on folder upload, got \(err)")
+        }
+    }
 }

@@ -84,6 +84,7 @@ final class FileTransferViewModel: ObservableObject {
     @Published var localHistory: [String] = []
     @Published var localLoading: Bool = false
     @Published var localError: String? = nil
+    @Published var localErrorIsPermission: Bool = false
 
     @Published var remotePath: String = "~"
     @Published var remotePathInput: String = "~"
@@ -92,6 +93,9 @@ final class FileTransferViewModel: ObservableObject {
     @Published var remoteHistory: [String] = []
     @Published var remoteLoading: Bool = false
     @Published var remoteError: String? = nil
+    @Published var remoteErrorIsPermission: Bool = false
+
+    @Published var transferPermissionAlert: (isRemote: Bool, message: String)? = nil
 
     @Published var tasks: [FileTransferTaskItem] = []
 
@@ -140,6 +144,18 @@ final class FileTransferViewModel: ObservableObject {
         showRememberPasswordPrompt = false
     }
 
+    func openMacFullDiskAccessSettings() {
+        NSWorkspace.shared.open(MacOSProtectedFolderAccess.fullDiskAccessSettingsURL)
+    }
+
+    func revealNodeDeckInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    func dismissTransferPermissionAlert() {
+        transferPermissionAlert = nil
+    }
+
     func cleanupOnClose() {
         guard isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !remoteIP.isEmpty else { return }
         let addr = remoteIP
@@ -173,6 +189,7 @@ final class FileTransferViewModel: ObservableObject {
         let prev = localPath
         localLoading = true
         localError = nil
+        localErrorIsPermission = false
         do {
             let (cwd, entries) = try FileTransferService.listLocalDirectory(at: path)
             if pushHistory && cwd != prev && !prev.isEmpty {
@@ -183,7 +200,11 @@ final class FileTransferViewModel: ObservableObject {
             localEntries = entries
             localSelection = localSelection.intersection(Set(entries.map(\.path)))
         } catch {
-            localError = error.localizedDescription
+            let isPerm = MacOSProtectedFolderAccess.isPermissionError(error)
+            localErrorIsPermission = isPerm
+            localError = isPerm
+                ? ((error as? FileTransferError)?.errorDescription ?? MacOSProtectedFolderAccess.friendlyPermissionMessage(for: path, isRemote: false))
+                : error.localizedDescription
         }
         localLoading = false
     }
@@ -222,7 +243,11 @@ final class FileTransferViewModel: ObservableObject {
             localSelection.remove(entry.path)
             loadLocal(path: localPath, pushHistory: false)
         } catch {
-            localError = error.localizedDescription
+            let isPerm = MacOSProtectedFolderAccess.isPermissionError(error)
+            localErrorIsPermission = isPerm
+            localError = isPerm
+                ? ((error as? FileTransferError)?.errorDescription ?? MacOSProtectedFolderAccess.friendlyPermissionMessage(for: entry.path, isRemote: false))
+                : error.localizedDescription
         }
     }
 
@@ -232,6 +257,7 @@ final class FileTransferViewModel: ObservableObject {
         let prev = remotePath
         remoteLoading = true
         remoteError = nil
+        remoteErrorIsPermission = false
         let targetHost = host
         let peerIP = remoteIP
         let authTok = peerAuthToken
@@ -253,6 +279,9 @@ final class FileTransferViewModel: ObservableObject {
                 self.remoteEntries = entries
                 self.remoteSelection = self.remoteSelection.intersection(Set(entries.map(\.path)))
             } catch {
+                let isPerm = (error as? FileTransferError)?.isPermissionDenied == true
+                    || MacOSProtectedFolderAccess.isPermissionError(error)
+                self.remoteErrorIsPermission = isPerm
                 self.remoteError = error.localizedDescription
             }
             self.remoteLoading = false
@@ -541,7 +570,14 @@ final class FileTransferViewModel: ObservableObject {
                         if cancelToken.isCancelled {
                             self.tasks[curIdx].status = .cancelled
                         } else {
-                            self.tasks[curIdx].status = .failed(error.localizedDescription)
+                            let msg = error.localizedDescription
+                            self.tasks[curIdx].status = .failed(msg)
+                            if let ftErr = error as? FileTransferError, ftErr.isPermissionDenied {
+                                self.transferPermissionAlert = (isRemote: ftErr.isRemotePermissionDenied, message: msg)
+                            } else if MacOSProtectedFolderAccess.isPermissionError(error) {
+                                let isRemote = (item.direction == .download && !msg.contains("本地"))
+                                self.transferPermissionAlert = (isRemote: isRemote, message: msg)
+                            }
                         }
                         self.tasks[curIdx].speedBytesPerSec = 0
                     }
@@ -592,6 +628,48 @@ struct FileTransferWindowView: View {
             dualToolbarRow
             Divider()
             dualPaneBrowser
+            if let permAlert = vm.transferPermissionAlert {
+                Divider()
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(AppTheme.warning)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(permAlert.isRemote
+                             ? l10n.t("目标 Mac 受保护文件夹权限不足", "Remote Mac Protected Folder Blocked")
+                             : l10n.t("本机 macOS 隐私保护阻止了文件访问", "macOS Privacy Blocked Folder Access"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(permAlert.message)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    if !permAlert.isRemote {
+                        Button(l10n.t("定位 NodeDeck", "Reveal App")) {
+                            vm.revealNodeDeckInFinder()
+                        }
+                        .controlSize(.small)
+                        Button(l10n.t("打开完全磁盘访问权限", "Open Full Disk Access")) {
+                            vm.openMacFullDiskAccessSettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AppTheme.warning)
+                        .controlSize(.small)
+                    }
+                    Button {
+                        vm.dismissTransferPermissionAlert()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(AppTheme.warning.opacity(0.11))
+            }
             Divider()
             transferQueueSection
         }
@@ -806,6 +884,7 @@ struct FileTransferWindowView: View {
                 selection: vm.localSelection,
                 isLoading: vm.localLoading,
                 errorText: vm.localError,
+                isPermissionError: vm.localErrorIsPermission,
                 isRemote: false,
                 onSelect: { entry, additive in vm.toggleLocalSelection(entry, additive: additive) },
                 onDoubleClick: { entry in
@@ -827,6 +906,7 @@ struct FileTransferWindowView: View {
                 selection: vm.remoteSelection,
                 isLoading: vm.remoteLoading,
                 errorText: vm.remoteError,
+                isPermissionError: vm.remoteErrorIsPermission,
                 isRemote: true,
                 onSelect: { entry, additive in vm.toggleRemoteSelection(entry, additive: additive) },
                 onDoubleClick: { entry in
@@ -866,6 +946,7 @@ struct FileTransferWindowView: View {
         selection: Set<String>,
         isLoading: Bool,
         errorText: String?,
+        isPermissionError: Bool,
         isRemote: Bool,
         onSelect: @escaping (FileTransferEntry, Bool) -> Void,
         onDoubleClick: @escaping (FileTransferEntry) -> Void,
@@ -900,15 +981,37 @@ struct FileTransferWindowView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let err = errorText {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.title3)
+                VStack(spacing: 10) {
+                    Image(systemName: isPermissionError ? "lock.shield.fill" : "exclamationmark.triangle")
+                        .font(.title2)
                         .foregroundStyle(AppTheme.warning)
+                    if isPermissionError {
+                        Text(isRemote
+                             ? l10n.t("目标 Mac 受保护文件夹无法访问", "Remote Mac Protected Folder")
+                             : l10n.t("此文件夹受 macOS 隐私保护", "Protected by macOS Privacy"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 24)
+                    if isPermissionError && !isRemote {
+                        HStack(spacing: 8) {
+                            Button(l10n.t("打开完全磁盘访问权限", "Open Full Disk Access")) {
+                                vm.openMacFullDiskAccessSettings()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.warning)
+                            .controlSize(.small)
+
+                            Button(l10n.t("在访达中定位 NodeDeck", "Reveal NodeDeck")) {
+                                vm.revealNodeDeckInFinder()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
                     Button(l10n.t("重试", "Retry"), action: onRetry)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1207,12 +1310,25 @@ struct FileTransferWindowView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         case .failed(let err):
-            Label(err, systemImage: "xmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(AppTheme.critical)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(err)
+            HStack(spacing: 4) {
+                Label(err, systemImage: "xmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(AppTheme.critical)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(err)
+                if err.contains("完全磁盘访问权限") || err.contains("隐私保护") {
+                    Button(l10n.t("解决", "Fix")) {
+                        let isRem = err.contains("目标 Mac")
+                        vm.transferPermissionAlert = (isRemote: isRem, message: err)
+                        if !isRem {
+                            vm.openMacFullDiskAccessSettings()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
         }
     }
 

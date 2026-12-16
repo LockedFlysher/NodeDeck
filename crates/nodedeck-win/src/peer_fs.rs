@@ -1069,9 +1069,13 @@ async fn peer_json_request(
     let (status, val) =
         peer_json_request_raw(host, port, auth_token, client_token, method, path, body, timeout_ms).await?;
     if status < 200 || status >= 300 || val["ok"].as_bool() == Some(false) {
+        let code = val["code"].as_str().unwrap_or("");
         let err = val["error"]
             .as_str()
             .unwrap_or("Peer File Agent request failed");
+        if code == "MACOS_PERMISSION_DENIED" || code == "PROTECTED_PATH" {
+            bail!("[{code}] {err}");
+        }
         bail!("{err} (HTTP {status})");
     }
     Ok(val)
@@ -1898,6 +1902,28 @@ async fn peer_download_single(
 
     let (status, cl, initial) = read_http_response_headers(&mut stream).await?;
     if status < 200 || status >= 300 {
+        let mut err_buf = initial;
+        let mut tmp = [0u8; 4096];
+        while err_buf.len() < 64 * 1024 {
+            if let Some(expected) = cl {
+                if err_buf.len() as u64 >= expected {
+                    break;
+                }
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => err_buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&err_buf) {
+            let code = v["code"].as_str().unwrap_or("");
+            if let Some(err) = v["error"].as_str() {
+                if !code.is_empty() {
+                    bail!("[{code}] {err}");
+                }
+                bail!("{err}");
+            }
+        }
         bail!("Peer download failed (HTTP {status})");
     }
     let expected_total = agg_total.max(base_offset + cl.unwrap_or(0));

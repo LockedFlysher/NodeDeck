@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import com.nodedeck.android.core.AppLanguage
 import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.DisplayFormat
+import com.nodedeck.android.core.PeerPermissionDeniedException
 import com.nodedeck.android.core.PeerTransferProgress
 import com.nodedeck.android.core.RemoteFileEntry
 import com.nodedeck.android.core.SSHHost
@@ -153,8 +154,10 @@ fun SftpBrowserScreen(
                     entries = items
                 }
                 .onFailure { err ->
-                    // If peer agent failed unexpectedly, try SSH fallback once
-                    if (usePeerAgent) {
+                    // Never swallow macOS TCC / protected security path errors into SSH fallback
+                    if (err is PeerPermissionDeniedException) {
+                        errorMsg = err.message ?: "受保护文件夹无权限访问"
+                    } else if (usePeerAgent) {
                         val fallback = runCatching { viewModel.sshManager.listDirectory(host, allHosts, path) }
                         if (fallback.isSuccess) {
                             usePeerAgent = false

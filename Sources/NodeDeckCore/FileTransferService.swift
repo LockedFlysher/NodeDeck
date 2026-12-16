@@ -93,6 +93,8 @@ public enum FileTransferError: LocalizedError {
     case sshFailed(String)
     case transferFailed(String)
     case invalidResponse(String)
+    case permissionDenied(path: String, isRemote: Bool, message: String)
+    case protectedSecurityPath(path: String, message: String)
     case cancelled
 
     public var errorDescription: String? {
@@ -100,8 +102,118 @@ public enum FileTransferError: LocalizedError {
         case .sshFailed(let msg): return msg
         case .transferFailed(let msg): return msg
         case .invalidResponse(let msg): return msg
+        case .permissionDenied(_, _, let msg): return msg
+        case .protectedSecurityPath(_, let msg): return msg
         case .cancelled: return "已取消传输"
         }
+    }
+
+    public var isPermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
+        return false
+    }
+
+    public var isRemotePermissionDenied: Bool {
+        if case .permissionDenied(_, let isRemote, _) = self { return isRemote }
+        return false
+    }
+
+    public var isLocalPermissionDenied: Bool {
+        if case .permissionDenied(_, let isRemote, _) = self { return !isRemote }
+        return false
+    }
+}
+
+public enum MacOSProtectedFolderAccess {
+    public static let fullDiskAccessSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+    )!
+
+    public static func isPOSIXPermissionErrno(_ code: Int32) -> Bool {
+        code == EPERM || code == EACCES
+    }
+
+    public static func isPermissionError(_ error: Error) -> Bool {
+        if let ft = error as? FileTransferError, ft.isPermissionDenied {
+            return true
+        }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && (
+            ns.code == NSFileReadNoPermissionError || ns.code == NSFileWriteNoPermissionError
+        ) {
+            return true
+        }
+        if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EPERM) || ns.code == Int(EACCES)) {
+            return true
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isPermissionError(underlying)
+        }
+        let desc = ns.localizedDescription.lowercased()
+        return desc.contains("operation not permitted")
+            || desc.contains("permission denied")
+            || desc.contains("don’t have permission")
+            || desc.contains("don't have permission")
+            || desc.contains("没有查看它的权限")
+            || desc.contains("没有权限")
+    }
+
+    public static func isTCCProtectedPath(_ rawPath: String) -> Bool {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let std = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let guarded = [
+            "\(home)/Desktop",
+            "\(home)/Documents",
+            "\(home)/Downloads",
+            "\(home)/Pictures",
+            "\(home)/Movies",
+            "\(home)/Music",
+            "\(home)/Library",
+            "/Volumes/"
+        ]
+        return guarded.contains { prefix in
+            std == prefix || std.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/")
+        }
+    }
+
+    /// Lightweight non-invasive check for macOS Full Disk Access.
+    public static func hasFullDiskAccess() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let probes = [
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            "\(home)/Library/Safari/Bookmarks.plist"
+        ]
+        for p in probes {
+            if FileManager.default.fileExists(atPath: p) {
+                return Darwin.access(p, R_OK) == 0
+            }
+        }
+        // Fallback: check Desktop + Documents readability if present
+        for dir in ["\(home)/Desktop", "\(home)/Documents", "\(home)/Downloads"] {
+            if FileManager.default.fileExists(atPath: dir) {
+                if (try? FileManager.default.contentsOfDirectory(atPath: dir)) == nil {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    public static func friendlyPermissionMessage(for rawPath: String, isRemote: Bool) -> String {
+        let folder = FileTransferService.baseName(of: rawPath)
+        let target = folder.isEmpty ? rawPath : "「\(folder)」"
+        if isRemote {
+            return "目标 Mac 的系统隐私保护阻止了访问 \(target)。请在目标 Mac 上打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，开启 NodeDeck 并重启后重试。"
+        }
+        return "macOS 隐私保护阻止了 NodeDeck 访问 \(target)。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启 NodeDeck（开启后重启 NodeDeck 即可正常传输）。"
+    }
+
+    public static func protectedSecurityPathMessage(for rawPath: String) -> String {
+        let name = FileTransferService.baseName(of: rawPath)
+        let target = name.isEmpty ? rawPath : "「\(name)」"
+        return "安全策略已保护密钥与凭据路径 \(target)（如 .ssh 私钥或 NodeDeck 认证文件），不允许通过远端文件传输读写或删除。"
     }
 }
 
@@ -221,11 +333,23 @@ public enum FileTransferService {
             .fileSizeKey,
             .contentModificationDateKey
         ]
-        let items = try FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: Array(keys),
-            options: []
-        )
+        let items: [URL]
+        do {
+            items = try FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: Array(keys),
+                options: []
+            )
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error) {
+                throw FileTransferError.permissionDenied(
+                    path: url.path,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: url.path, isRemote: false)
+                )
+            }
+            throw error
+        }
 
         var entries: [FileTransferEntry] = []
         entries.reserveCapacity(items.count)
@@ -261,12 +385,34 @@ public enum FileTransferService {
             throw FileTransferError.invalidResponse("Invalid folder name")
         }
         let target = joinPath(parent, cleanName)
-        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error) {
+                throw FileTransferError.permissionDenied(
+                    path: parent,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: parent, isRemote: false)
+                )
+            }
+            throw error
+        }
         return target
     }
 
     public static func deleteLocalItem(at path: String) throws {
-        try FileManager.default.removeItem(atPath: path)
+        do {
+            try FileManager.default.removeItem(atPath: path)
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error) {
+                throw FileTransferError.permissionDenied(
+                    path: path,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: path, isRemote: false)
+                )
+            }
+            throw error
+        }
     }
 
     // MARK: - SSH / SCP Helpers (with ControlMaster Multiplexing)
@@ -364,13 +510,22 @@ public enum FileTransferService {
         peerClientToken: String = ""
     ) async throws -> (cwd: String, entries: [FileTransferEntry]) {
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if let peerRes = try? await PeerFileTransferClient.listDirectory(
-                host: addr,
-                authToken: peerAuthToken,
-                clientToken: peerClientToken,
-                path: path
-            ) {
-                return peerRes
+            do {
+                return try await PeerFileTransferClient.listDirectory(
+                    host: addr,
+                    authToken: peerAuthToken,
+                    clientToken: peerClientToken,
+                    path: path
+                )
+            } catch let err as FileTransferError {
+                switch err {
+                case .permissionDenied, .protectedSecurityPath:
+                    throw err
+                default:
+                    break
+                }
+            } catch {
+                // Fall through to SSH if Peer File Agent is unreachable
             }
         }
 
@@ -460,10 +615,20 @@ public enum FileTransferService {
         }
         let target = joinPath(parent, cleanName)
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if (try? await PeerFileTransferClient.createDirectory(
-                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: target
-            )) != nil {
+            do {
+                try await PeerFileTransferClient.createDirectory(
+                    host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: target
+                )
                 return target
+            } catch let err as FileTransferError {
+                switch err {
+                case .permissionDenied, .protectedSecurityPath:
+                    throw err
+                default:
+                    break
+                }
+            } catch {
+                // Fall through to SSH if Peer File Agent is unreachable
             }
         }
 
@@ -494,10 +659,20 @@ public enum FileTransferService {
         peerClientToken: String = ""
     ) async throws {
         if let addr = peerAddress, !addr.isEmpty, !peerAuthToken.isEmpty {
-            if (try? await PeerFileTransferClient.deleteItem(
-                host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: path
-            )) != nil {
+            do {
+                try await PeerFileTransferClient.deleteItem(
+                    host: addr, authToken: peerAuthToken, clientToken: peerClientToken, path: path
+                )
                 return
+            } catch let err as FileTransferError {
+                switch err {
+                case .permissionDenied, .protectedSecurityPath:
+                    throw err
+                default:
+                    break
+                }
+            } catch {
+                // Fall through to SSH if Peer File Agent is unreachable
             }
         }
 
@@ -580,6 +755,25 @@ public enum FileTransferService {
             throw FileTransferError.transferFailed("本地文件不存在: \(localPath)")
         }
         let isDir = isDirObj.boolValue
+        // Pre-flight macOS TCC readability check so protected folders never fail obscurely inside scp/ssh
+        do {
+            if isDir {
+                _ = try FileManager.default.contentsOfDirectory(atPath: localPath)
+            } else {
+                let h = try FileHandle(forReadingFrom: URL(fileURLWithPath: localPath))
+                try? h.close()
+            }
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error)
+                || MacOSProtectedFolderAccess.isTCCProtectedPath(localPath) {
+                throw FileTransferError.permissionDenied(
+                    path: localPath,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: localPath, isRemote: false)
+                )
+            }
+            throw error
+        }
         let itemName = baseName(of: localPath)
 
         // Resolve conflict against remote directory

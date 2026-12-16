@@ -50,6 +50,9 @@ data class PeerAuthorizeResult(
 class HostAuthRequiredException(message: String = "需要输入此主机的访问密码后才能远程控制或访问文件") :
     IllegalStateException(message)
 
+class PeerPermissionDeniedException(val code: String, message: String) :
+    IllegalStateException(message)
+
 data class PeerClipboardSnapshot(
     val changed: Boolean,
     val text: String?,
@@ -561,7 +564,7 @@ class PeerFileClient {
             val code = conn.responseCode
             val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code !in 200..299) {
-                throw IllegalStateException("Upload failed (HTTP $code): ${extractError(raw)}")
+                throwHttpFailure("Upload failed", code, raw)
             }
             val resp = json.decodeFromString<PeerUploadResp>(raw)
             if (!resp.ok) throw IllegalStateException(resp.error.ifBlank { "Upload failed" })
@@ -587,7 +590,7 @@ class PeerFileClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val err = readStreamText(conn.errorStream)
-                throw IllegalStateException("Download failed (HTTP $code): ${extractError(err)}")
+                throwHttpFailure("Download failed", code, err)
             }
             val total = conn.contentLengthLong.takeIf { it > 0L } ?: expectedBytes.coerceAtLeast(0L)
             val buf = ByteArray(CHUNK_BYTES)
@@ -644,8 +647,12 @@ class PeerFileClient {
     }
 
     private fun throwHttpFailure(prefix: String, code: Int, raw: String): Nothing {
-        if (code == 403 && runCatching { JSONObject(raw).optString("code") == "HOST_AUTH_REQUIRED" }.getOrDefault(false)) {
+        val errCode = runCatching { JSONObject(raw).optString("code") }.getOrDefault("")
+        if (code == 403 && errCode == "HOST_AUTH_REQUIRED") {
             throw HostAuthRequiredException(extractError(raw).ifBlank { "需要输入此主机的访问密码" })
+        }
+        if (code == 403 && (errCode == "MACOS_PERMISSION_DENIED" || errCode == "PROTECTED_PATH")) {
+            throw PeerPermissionDeniedException(errCode, extractError(raw).ifBlank { "受保护文件夹无权限访问" })
         }
         throw IllegalStateException("$prefix (HTTP $code): ${extractError(raw)}")
     }
@@ -656,6 +663,6 @@ class PeerFileClient {
     }
 
     private fun extractError(raw: String): String {
-        return runCatching { JSONObject(raw).optString("error").ifBlank { raw } }.getOrDefault(raw).take(160)
+        return runCatching { JSONObject(raw).optString("error").ifBlank { raw } }.getOrDefault(raw).take(320)
     }
 }

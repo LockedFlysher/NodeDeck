@@ -346,8 +346,17 @@ function renderFileTransferWindow() {
       return `<div class="ft-empty">${isZh ? '正在加载目录…' : 'Loading directory…'}</div>`;
     }
     if (err) {
+      const cleanErr = String(err).replace(/^\[(MACOS_PERMISSION_DENIED|PROTECTED_PATH)\]\s*/, '');
+      const isMacPerm = /MACOS_PERMISSION_DENIED|完全磁盘访问权限|隐私保护/.test(String(err));
+      if (isMacPerm) {
+        return `<div class="ft-empty" style="gap:8px;padding:18px;max-width:420px;margin:auto;">
+          <div style="color:var(--amber,#d97706);font-weight:600;font-size:13px;">${isZh ? '目标 Mac 受保护文件夹权限不足' : 'Remote Mac Protected Folder'}</div>
+          <div style="color:var(--secondary);font-size:12px;line-height:1.5;text-align:center;">${esc(cleanErr)}</div>
+          <button class="btn sm" onclick="${side==='local' ? `ftLoadLocal(FT.localCwd, false)` : `ftLoadRemote(FT.remoteCwd, false)`}">${isZh ? '重试' : 'Retry'}</button>
+        </div>`;
+      }
       return `<div class="ft-empty">
-        <div style="color:var(--red);font-weight:500;">${esc(err)}</div>
+        <div style="color:var(--red);font-weight:500;">${esc(cleanErr)}</div>
         <button class="btn sm" onclick="${side==='local' ? `ftLoadLocal(FT.localCwd, false)` : `ftLoadRemote(FT.remoteCwd, false)`}">${isZh ? '重试' : 'Retry'}</button>
       </div>`;
     }
@@ -450,6 +459,15 @@ function renderFileTransferWindow() {
       </div>
     </div>
 
+    ${(() => {
+      const permTask = FT.tasks.find(x => x.status === 'failed' && /MACOS_PERMISSION_DENIED|完全磁盘访问权限|隐私保护/.test(String(x.error || '')));
+      if (!permTask) return '';
+      const clean = String(permTask.error || '').replace(/^\[(MACOS_PERMISSION_DENIED|PROTECTED_PATH)\]\s*/, '');
+      return `<div style="padding:8px 14px;background:rgba(217,119,6,0.12);border-top:1px solid rgba(217,119,6,0.28);font-size:11.5px;display:flex;align-items:center;gap:8px;">
+        <span style="color:var(--amber,#d97706);font-weight:600;white-space:nowrap;">${isZh ? 'macOS 权限提示' : 'macOS Permission'}</span>
+        <span style="color:var(--text);flex:1;">${esc(clean)}</span>
+      </div>`;
+    })()}
     <div class="ft-queue-section">
       <div class="ft-queue-bar">
         <div style="display:flex;align-items:center;gap:8px;">

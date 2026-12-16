@@ -1481,18 +1481,35 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                             "error": "需要输入此主机的访问密码后才能访问文件"
                         }));
                     }
-                    if let Ok((cwd, entries)) =
-                        crate::peer_fs::peer_list_dir(&peer_ip, &peer_tok, &client_tok, remote_path).await
-                    {
-                        let keys = state.host_auth_keys(host_id, &peer_ip);
-                        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                        return Ok(json!({
-                            "ok": true,
-                            "cwd": cwd,
-                            "entries": entries,
-                            "transport": "peer_agent",
-                            "prompt_remember": state.remembered_auth.is_ephemeral_only(&refs)
-                        }));
+                    match crate::peer_fs::peer_list_dir(&peer_ip, &peer_tok, &client_tok, remote_path).await {
+                        Ok((cwd, entries)) => {
+                            let keys = state.host_auth_keys(host_id, &peer_ip);
+                            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                            return Ok(json!({
+                                "ok": true,
+                                "cwd": cwd,
+                                "entries": entries,
+                                "transport": "peer_agent",
+                                "prompt_remember": state.remembered_auth.is_ephemeral_only(&refs)
+                            }));
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Some(rest) = msg.strip_prefix("[MACOS_PERMISSION_DENIED] ") {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "code": "MACOS_PERMISSION_DENIED",
+                                    "error": rest
+                                }));
+                            }
+                            if let Some(rest) = msg.strip_prefix("[PROTECTED_PATH] ") {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "code": "PROTECTED_PATH",
+                                    "error": rest
+                                }));
+                            }
+                        }
                     }
                 }
             }
@@ -1507,12 +1524,19 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
                 let client_tok = state.client_token_for_host(host_id, &peer_ip);
-                if !peer_tok.is_empty()
-                    && crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, &client_tok, remote_path)
-                        .await
-                        .is_ok()
-                {
-                    return Ok(json!({ "ok": true }));
+                if !peer_tok.is_empty() {
+                    match crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, &client_tok, remote_path).await {
+                        Ok(()) => return Ok(json!({ "ok": true })),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Some(rest) = msg.strip_prefix("[MACOS_PERMISSION_DENIED] ") {
+                                return Ok(json!({ "ok": false, "code": "MACOS_PERMISSION_DENIED", "error": rest }));
+                            }
+                            if let Some(rest) = msg.strip_prefix("[PROTECTED_PATH] ") {
+                                return Ok(json!({ "ok": false, "code": "PROTECTED_PATH", "error": rest }));
+                            }
+                        }
+                    }
                 }
             }
             let target = state.resolved_ssh_target(host_id)?;
@@ -1526,12 +1550,19 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
                 let client_tok = state.client_token_for_host(host_id, &peer_ip);
-                if !peer_tok.is_empty()
-                    && crate::peer_fs::peer_delete(&peer_ip, &peer_tok, &client_tok, remote_path)
-                        .await
-                        .is_ok()
-                {
-                    return Ok(json!({ "ok": true }));
+                if !peer_tok.is_empty() {
+                    match crate::peer_fs::peer_delete(&peer_ip, &peer_tok, &client_tok, remote_path).await {
+                        Ok(()) => return Ok(json!({ "ok": true })),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Some(rest) = msg.strip_prefix("[MACOS_PERMISSION_DENIED] ") {
+                                return Ok(json!({ "ok": false, "code": "MACOS_PERMISSION_DENIED", "error": rest }));
+                            }
+                            if let Some(rest) = msg.strip_prefix("[PROTECTED_PATH] ") {
+                                return Ok(json!({ "ok": false, "code": "PROTECTED_PATH", "error": rest }));
+                            }
+                        }
+                    }
                 }
             }
             let target = state.resolved_ssh_target(host_id)?;

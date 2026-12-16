@@ -489,6 +489,7 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 "hostname": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
                 "home": FileTransferService.localHomeDirectory(),
                 "clipboard": true,
+                "full_disk_access": MacOSProtectedFolderAccess.hasFullDiskAccess(),
                 "auth_required": true,
                 "authorized": isAuth
             ])
@@ -690,6 +691,15 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 return
             }
             let reqPath = (obj["path"] as? String) ?? "~"
+            guard !PeerFileAgentProtocol.isProtectedSecurityPath(reqPath) else {
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "PROTECTED_PATH",
+                    "path": reqPath,
+                    "error": MacOSProtectedFolderAccess.protectedSecurityPathMessage(for: reqPath)
+                ])
+                return
+            }
             do {
                 let (cwd, entries) = try FileTransferService.listLocalDirectory(at: reqPath)
                 let entryDicts: [[String: Any]] = entries.map {
@@ -702,7 +712,16 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                     "entries": entryDicts
                 ])
             } catch {
-                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                if MacOSProtectedFolderAccess.isPermissionError(error) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": reqPath,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: reqPath, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                }
             }
 
         case ("POST", "/peer/v1/mkdir"):
@@ -713,7 +732,12 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 return
             }
             guard !PeerFileAgentProtocol.isProtectedSecurityPath(targetPath) else {
-                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "PROTECTED_PATH",
+                    "path": targetPath,
+                    "error": MacOSProtectedFolderAccess.protectedSecurityPathMessage(for: targetPath)
+                ])
                 return
             }
             do {
@@ -721,7 +745,16 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 try FileManager.default.createDirectory(atPath: expanded, withIntermediateDirectories: true)
                 Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: ["ok": true, "path": expanded])
             } catch {
-                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                if MacOSProtectedFolderAccess.isPermissionError(error) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": targetPath,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: targetPath, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                }
             }
 
         case ("POST", "/peer/v1/delete"):
@@ -732,14 +765,28 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 return
             }
             guard !PeerFileAgentProtocol.isProtectedSecurityPath(targetPath) else {
-                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "PROTECTED_PATH",
+                    "path": targetPath,
+                    "error": MacOSProtectedFolderAccess.protectedSecurityPathMessage(for: targetPath)
+                ])
                 return
             }
             do {
                 try FileTransferService.deleteLocalItem(at: (targetPath as NSString).expandingTildeInPath)
                 Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: ["ok": true])
             } catch {
-                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                if MacOSProtectedFolderAccess.isPermissionError(error) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": targetPath,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: targetPath, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                }
             }
 
         case ("POST", "/peer/v1/stat"):
@@ -779,10 +826,27 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             let targetUploadPath = FileTransferService.joinPath(dirExpanded, nameRaw)
             guard !PeerFileAgentProtocol.isProtectedSecurityPath(dirExpanded),
                   !PeerFileAgentProtocol.isProtectedSecurityPath(targetUploadPath) else {
-                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "PROTECTED_PATH",
+                    "path": targetUploadPath,
+                    "error": MacOSProtectedFolderAccess.protectedSecurityPathMessage(for: targetUploadPath)
+                ])
                 return
             }
-            try? FileManager.default.createDirectory(atPath: dirExpanded, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(atPath: dirExpanded, withIntermediateDirectories: true)
+            } catch {
+                if MacOSProtectedFolderAccess.isPermissionError(error) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": dirExpanded,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: dirExpanded, isRemote: true)
+                    ])
+                    return
+                }
+            }
 
             let existing = (try? FileManager.default.contentsOfDirectory(atPath: dirExpanded)) ?? []
             let existingSet = Set(existing)
@@ -811,9 +875,24 @@ public final class PeerFileTransferServer: @unchecked Sendable {
 
             let finalPath = FileTransferService.joinPath(dirExpanded, finalName)
             let partPath = FileTransferService.joinPath(dirExpanded, ".nodedeck-part-\(UUID().uuidString.prefix(8))")
-            guard FileManager.default.createFile(atPath: partPath, contents: nil),
-                  let handle = FileHandle(forWritingAtPath: partPath) else {
-                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: ["ok": false, "error": "Failed to create destination file"])
+            errno = 0
+            let created = FileManager.default.createFile(atPath: partPath, contents: nil)
+            let createErrno = errno
+            guard created, let handle = FileHandle(forWritingAtPath: partPath) else {
+                if MacOSProtectedFolderAccess.isPOSIXPermissionErrno(createErrno)
+                    || MacOSProtectedFolderAccess.isTCCProtectedPath(dirExpanded) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": dirExpanded,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: dirExpanded, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: [
+                        "ok": false,
+                        "error": "Failed to create destination file (errno \(createErrno))"
+                    ])
+                }
                 return
             }
 
@@ -873,16 +952,57 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 return
             }
             guard !PeerFileAgentProtocol.isProtectedSecurityPath(reqPath) else {
-                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: ["ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"])
+                Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                    "ok": false,
+                    "code": "PROTECTED_PATH",
+                    "path": reqPath,
+                    "error": MacOSProtectedFolderAccess.protectedSecurityPathMessage(for: reqPath)
+                ])
                 return
             }
             let expanded = (reqPath as NSString).expandingTildeInPath
             var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue,
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: expanded),
-                  let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
-                  let handle = FileHandle(forReadingAtPath: expanded) else {
-                Self.sendJSON(fd: fd, status: 404, reason: "Not Found", payload: ["ok": false, "error": "File not found"])
+            let exists = FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir)
+            if !exists {
+                // Distinguish macOS TCC permission denial on parent folder from genuine missing file
+                var st = stat()
+                errno = 0
+                let statRc = stat(expanded, &st)
+                let statErr = errno
+                if statRc != 0 && MacOSProtectedFolderAccess.isPOSIXPermissionErrno(statErr) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": expanded,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: expanded, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 404, reason: "Not Found", payload: ["ok": false, "error": "File not found"])
+                }
+                return
+            }
+            if isDir.boolValue {
+                Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "Path is a directory"])
+                return
+            }
+            let fileSize: UInt64
+            let handle: FileHandle
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: expanded)
+                fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: expanded))
+            } catch {
+                if MacOSProtectedFolderAccess.isPermissionError(error)
+                    || MacOSProtectedFolderAccess.isTCCProtectedPath(expanded) {
+                    Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
+                        "ok": false,
+                        "code": "MACOS_PERMISSION_DENIED",
+                        "path": expanded,
+                        "error": MacOSProtectedFolderAccess.friendlyPermissionMessage(for: expanded, isRemote: true)
+                    ])
+                } else {
+                    Self.sendJSON(fd: fd, status: 400, reason: "Bad Request", payload: ["ok": false, "error": error.localizedDescription])
+                }
                 return
             }
             defer { try? handle.close() }
@@ -1081,8 +1201,16 @@ public enum PeerFileTransferClient {
             out.append(tmp, count: n)
         }
         if status < 200 || status >= 300 {
-            if let obj = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
-               let err = obj["error"] as? String {
+            if let obj = try? JSONSerialization.jsonObject(with: out) as? [String: Any] {
+                let code = (obj["code"] as? String) ?? ""
+                let err = (obj["error"] as? String) ?? "Peer File Agent HTTP \(status)"
+                let errPath = (obj["path"] as? String) ?? ""
+                if code == "MACOS_PERMISSION_DENIED" {
+                    throw FileTransferError.permissionDenied(path: errPath, isRemote: true, message: err)
+                }
+                if code == "PROTECTED_PATH" {
+                    throw FileTransferError.protectedSecurityPath(path: errPath, message: err)
+                }
                 throw FileTransferError.transferFailed(err)
             }
             throw FileTransferError.transferFailed("Peer File Agent HTTP \(status)")
@@ -1414,8 +1542,19 @@ public enum PeerFileTransferClient {
                 return FileTransferOutcome(finalPath: destPath, bytesTransferred: 0, skipped: true)
             }
         }
-        guard let handle = FileHandle(forReadingAtPath: localFilePath) else {
-            throw FileTransferError.transferFailed("无法读取本地文件: \(localFilePath)")
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: localFilePath))
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error)
+                || MacOSProtectedFolderAccess.isTCCProtectedPath(localFilePath) {
+                throw FileTransferError.permissionDenied(
+                    path: localFilePath,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: localFilePath, isRemote: false)
+                )
+            }
+            throw FileTransferError.transferFailed("无法读取本地文件: \(localFilePath) (\(error.localizedDescription))")
         }
         defer { try? handle.close() }
 
@@ -1478,6 +1617,18 @@ public enum PeerFileTransferClient {
         guard status >= 200 && status < 300,
               let parsed = try? JSONDecoder().decode(PeerUploadResponse.self, from: respData),
               parsed.ok else {
+            if let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] {
+                let code = (obj["code"] as? String) ?? ""
+                let err = (obj["error"] as? String) ?? "远端接收失败 (HTTP \(status))"
+                let errPath = (obj["path"] as? String) ?? remoteDir
+                if code == "MACOS_PERMISSION_DENIED" {
+                    throw FileTransferError.permissionDenied(path: errPath, isRemote: true, message: err)
+                }
+                if code == "PROTECTED_PATH" {
+                    throw FileTransferError.protectedSecurityPath(path: errPath, message: err)
+                }
+                throw FileTransferError.transferFailed(err)
+            }
             throw FileTransferError.transferFailed("远端接收失败 (HTTP \(status))")
         }
         return FileTransferOutcome(finalPath: parsed.path, bytesTransferred: parsed.bytes, skipped: parsed.skipped ?? false)
@@ -1485,11 +1636,41 @@ public enum PeerFileTransferClient {
 
     private static func collectLocalDirectoryTree(
         at localPath: String
-    ) -> (subdirs: [String], files: [(local: String, relDir: String, name: String, size: UInt64)]) {
+    ) throws -> (subdirs: [String], files: [(local: String, relDir: String, name: String, size: UInt64)]) {
         var files: [(local: String, relDir: String, name: String, size: UInt64)] = []
         var subdirs: [String] = []
         let baseURL = URL(fileURLWithPath: localPath).standardizedFileURL
-        if let enumerator = FileManager.default.enumerator(at: baseURL, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+        // Fail fast if macOS TCC blocks listing the root folder itself (prevents silent 0-file upload!)
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: baseURL.path)
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error)
+                || MacOSProtectedFolderAccess.isTCCProtectedPath(baseURL.path) {
+                throw FileTransferError.permissionDenied(
+                    path: baseURL.path,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: baseURL.path, isRemote: false)
+                )
+            }
+            throw error
+        }
+
+        var firstPermissionError: Error? = nil
+        if let enumerator = FileManager.default.enumerator(
+            at: baseURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            options: [],
+            errorHandler: { url, err in
+                if firstPermissionError == nil && MacOSProtectedFolderAccess.isPermissionError(err) {
+                    firstPermissionError = FileTransferError.permissionDenied(
+                        path: url.path,
+                        isRemote: false,
+                        message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: url.path, isRemote: false)
+                    )
+                }
+                return true
+            }
+        ) {
             for case let fileURL as URL in enumerator {
                 let rel = fileURL.path.replacingOccurrences(of: baseURL.path, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 guard !rel.isEmpty else { continue }
@@ -1502,6 +1683,9 @@ public enum PeerFileTransferClient {
                     files.append((fileURL.path, parentRel, fname, UInt64(max(0, vals?.fileSize ?? 0))))
                 }
             }
+        }
+        if let permErr = firstPermissionError, files.isEmpty && subdirs.isEmpty {
+            throw permErr
         }
         return (subdirs, files)
     }
@@ -1535,6 +1719,9 @@ public enum PeerFileTransferClient {
                 )
             }
 
+            // Verify local folder is readable BEFORE creating an empty remote folder!
+            let (subdirs, files) = try collectLocalDirectoryTree(at: localPath)
+
             // Recursive folder upload over Peer File Agent
             let remoteListData = try jsonRequest(
                 host: host, port: port, authToken: authToken, clientToken: clientToken,
@@ -1556,7 +1743,6 @@ public enum PeerFileTransferClient {
             let rootRemoteDir = FileTransferService.joinPath(remoteDir, targetFolderName)
             _ = try jsonRequest(host: host, port: port, authToken: authToken, clientToken: clientToken, method: "POST", path: "/peer/v1/mkdir", body: ["path": rootRemoteDir], timeoutMs: 3000)
 
-            let (subdirs, files) = collectLocalDirectoryTree(at: localPath)
             for sd in subdirs {
                 if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
                 var cur = rootRemoteDir
@@ -1604,7 +1790,19 @@ public enum PeerFileTransferClient {
         onProgress: (@Sendable (FileTransferProgress) -> Void)?
     ) throws -> FileTransferOutcome {
         if cancelToken?.isCancelled == true { throw FileTransferError.cancelled }
-        try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
+        } catch {
+            if MacOSProtectedFolderAccess.isPermissionError(error)
+                || MacOSProtectedFolderAccess.isTCCProtectedPath(localDir) {
+                throw FileTransferError.permissionDenied(
+                    path: localDir,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: localDir, isRemote: false)
+                )
+            }
+            throw error
+        }
         let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: localDir)) ?? [])
         var finalName = localName
         if existing.contains(where: { $0.caseInsensitiveCompare(localName) == .orderedSame }) {
@@ -1639,15 +1837,48 @@ public enum PeerFileTransferClient {
         guard writeAll(fd: fd, data: Data(req.utf8)) else {
             throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("下载请求发送失败")
         }
-        guard let (status, cl, initial) = readHTTPResponseHeaders(fd: fd), status >= 200 && status < 300 else {
+        guard let (status, cl, initial) = readHTTPResponseHeaders(fd: fd) else {
             throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("远端下载失败")
+        }
+        if status < 200 || status >= 300 {
+            var errData = initial
+            var tmp = [UInt8](repeating: 0, count: 4096)
+            while errData.count < 64 * 1024 {
+                if let cl, UInt64(errData.count) >= cl { break }
+                let n = Darwin.read(fd, &tmp, tmp.count)
+                if n <= 0 { break }
+                errData.append(tmp, count: n)
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
+                let code = (obj["code"] as? String) ?? ""
+                let err = (obj["error"] as? String) ?? "远端下载失败 (HTTP \(status))"
+                let errPath = (obj["path"] as? String) ?? remotePath
+                if code == "MACOS_PERMISSION_DENIED" {
+                    throw FileTransferError.permissionDenied(path: errPath, isRemote: true, message: err)
+                }
+                if code == "PROTECTED_PATH" {
+                    throw FileTransferError.protectedSecurityPath(path: errPath, message: err)
+                }
+                throw FileTransferError.transferFailed(err)
+            }
+            throw cancelToken?.isCancelled == true ? FileTransferError.cancelled : FileTransferError.transferFailed("远端下载失败 (HTTP \(status))")
         }
 
         let expectedBytes = cl ?? 0
         let effTotal = max(aggregateTotal, baseOffset + expectedBytes)
-        guard FileManager.default.createFile(atPath: partPath, contents: nil),
-              let handle = FileHandle(forWritingAtPath: partPath) else {
-            throw FileTransferError.transferFailed("无法创建本地目标文件")
+        errno = 0
+        let createdLocal = FileManager.default.createFile(atPath: partPath, contents: nil)
+        let localErrno = errno
+        guard createdLocal, let handle = FileHandle(forWritingAtPath: partPath) else {
+            if MacOSProtectedFolderAccess.isPOSIXPermissionErrno(localErrno)
+                || MacOSProtectedFolderAccess.isTCCProtectedPath(localDir) {
+                throw FileTransferError.permissionDenied(
+                    path: localDir,
+                    isRemote: false,
+                    message: MacOSProtectedFolderAccess.friendlyPermissionMessage(for: localDir, isRemote: false)
+                )
+            }
+            throw FileTransferError.transferFailed("无法创建本地目标文件 (errno \(localErrno))")
         }
 
         var received: UInt64 = 0
