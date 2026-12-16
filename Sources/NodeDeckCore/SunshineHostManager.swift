@@ -36,6 +36,8 @@ public final class SunshineHostManager: @unchecked Sendable {
     private let lock = NSLock()
     private var managedProcess: Process?
     private var pendingCertReloadAfterStream = false
+    private var deferredReloadWatcherActive = false
+    private var lastHostStartedAt: Date? = nil
 
     private init() {}
 
@@ -256,6 +258,7 @@ public final class SunshineHostManager: @unchecked Sendable {
         Self.isAutoStartEnabled = true
         lock.withLock {
             managedProcess = proc
+            lastHostStartedAt = Date()
         }
         return proc.processIdentifier
     }
@@ -315,15 +318,99 @@ public final class SunshineHostManager: @unchecked Sendable {
         return active
     }
 
-    /// If a certificate update was deferred to avoid interrupting an active stream, applies the reload once idle.
+    /// Returns the process start time of the currently running `nodedeck-host` (even if spawned
+    /// before this NodeDeck.app instance launched) using `sysctl` `KERN_PROC_PID`.
+    private func runningHostStartDate() -> Date? {
+        if let managed = lock.withLock({ managedProcess }), managed.isRunning {
+            if let started = lock.withLock({ lastHostStartedAt }) {
+                return started
+            }
+            return Self.processStartDate(pid: managed.processIdentifier)
+        }
+        let pgrep = ProcessRunner.run(
+            executable: "/usr/bin/pgrep",
+            arguments: ["-x", "nodedeck-host"],
+            timeout: 2
+        )
+        guard pgrep.status == 0,
+              let firstLine = pgrep.stdout.split(whereSeparator: \.isNewline).first,
+              let pid = Int32(firstLine.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        return Self.processStartDate(pid: pid)
+    }
+
+    private static func processStartDate(pid: Int32) -> Date? {
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        let rc = mib.withUnsafeMutableBufferPointer { buf in
+            sysctl(buf.baseAddress, u_int(buf.count), &kp, &size, nil, 0)
+        }
+        guard rc == 0, size > 0 else { return nil }
+        let tv = kp.kp_proc.p_starttime
+        return Date(timeIntervalSince1970: Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0)
+    }
+
+    /// Returns true if `host_state.json` on disk was modified after `nodedeck-host` loaded it
+    /// (e.g., a peer paired while another stream was active, or across an app restart).
+    private func hostStateFileIsNewerThanRunningHost() -> Bool {
+        let stateURL = Self.hostConfigDirectoryURL.appendingPathComponent("host_state.json")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: stateURL.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              let started = runningHostStartDate() else {
+            return false
+        }
+        return mtime.timeIntervalSince(started) > 1.5
+    }
+
+    /// Polls every 5 seconds after a deferred certificate reload until no stream is active,
+    /// then immediately reloads `nodedeck-host` so newly paired peers are trusted without manual restart.
+    private func scheduleDeferredReloadWatcher() {
+        let shouldStart: Bool = lock.withLock {
+            if deferredReloadWatcherActive { return false }
+            deferredReloadWatcherActive = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                self?.lock.withLock { self?.deferredReloadWatcherActive = false }
+            }
+            for _ in 0..<720 { // up to 1 hour
+                Thread.sleep(forTimeInterval: 5.0)
+                guard let self else { return }
+                let stillPending = self.lock.withLock { self.pendingCertReloadAfterStream }
+                if !stillPending && !self.hostStateFileIsNewerThanRunningHost() {
+                    return
+                }
+                if self.currentState() != .running {
+                    self.lock.withLock { self.pendingCertReloadAfterStream = false }
+                    return
+                }
+                if !self.hasActiveStreamSession() {
+                    self.flushPendingReloadIfIdle()
+                    return
+                }
+            }
+        }
+    }
+
+    /// If a certificate update was deferred to avoid interrupting an active stream (or if
+    /// `host_state.json` is newer than the running `nodedeck-host` process), applies the reload once idle.
     public func flushPendingReloadIfIdle() {
-        let needsReload = lock.withLock { pendingCertReloadAfterStream }
+        let flagPending = lock.withLock { pendingCertReloadAfterStream }
+        let needsReload = flagPending || hostStateFileIsNewerThanRunningHost()
         guard needsReload else { return }
         guard currentState() == .running else {
             lock.withLock { pendingCertReloadAfterStream = false }
             return
         }
-        guard !hasActiveStreamSession() else { return }
+        guard !hasActiveStreamSession() else {
+            lock.withLock { pendingCertReloadAfterStream = true }
+            scheduleDeferredReloadWatcher()
+            return
+        }
         lock.withLock { pendingCertReloadAfterStream = false }
         stopHost()
         usleep(400_000)
@@ -417,6 +504,7 @@ public final class SunshineHostManager: @unchecked Sendable {
         if currentState() == .running {
             if hasActiveStreamSession() {
                 lock.withLock { pendingCertReloadAfterStream = true }
+                scheduleDeferredReloadWatcher()
             } else {
                 lock.withLock { pendingCertReloadAfterStream = false }
                 stopHost()
@@ -457,6 +545,7 @@ public final class SunshineHostManager: @unchecked Sendable {
         if currentState() == .running {
             if hasActiveStreamSession() {
                 lock.withLock { pendingCertReloadAfterStream = true }
+                scheduleDeferredReloadWatcher()
             } else {
                 lock.withLock { pendingCertReloadAfterStream = false }
                 stopHost()
