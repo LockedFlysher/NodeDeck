@@ -695,6 +695,10 @@ function openStreamBusyModal(hostId, appTitle) {
   const host = S?.hosts?.find(h => h.id === hostId);
   const name = host?.alias || hostId;
   const isZh = lang() === 'zh';
+  window._pendingStreamTakeover = () => {
+    closeModal();
+    launchStreamNow(hostId, appTitle, true);
+  };
   openModal(`
     <div class="modal-hdr"><span>${isZh ? `「${esc(name)}」正在被远控中` : `"${esc(name)}" Is Already in Use`}</span><button onclick="closeModal()">×</button></div>
     <div style="font-size:13px;line-height:1.65;color:var(--text);margin-bottom:14px;">
@@ -707,7 +711,7 @@ function openStreamBusyModal(hostId, appTitle) {
     </div>
     <div class="modal-footer">
       <button class="btn" onclick="closeModal()">${isZh ? '取消' : 'Cancel'}</button>
-      <button class="btn danger" onclick="closeModal();launchStreamNow(${JSON.stringify(hostId)}, ${JSON.stringify(appTitle)}, true)">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>
+      <button class="btn danger" onclick="window._pendingStreamTakeover && window._pendingStreamTakeover()">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>
     </div>
   `);
 }

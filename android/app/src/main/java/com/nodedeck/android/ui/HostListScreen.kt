@@ -48,21 +48,25 @@ import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -78,6 +82,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -110,6 +115,12 @@ import com.nodedeck.android.ui.theme.AppThemeMode
 import com.nodedeck.android.ui.theme.NodeDeckColors
 import kotlin.math.roundToInt
 
+private enum class HomeBottomTab {
+    HOSTS,
+    COLLAB,
+    SETTINGS
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HostListScreen(
@@ -137,7 +148,7 @@ fun HostListScreen(
     val meshSnapshot by viewModel.meshSnapshot.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var showOverflowMenu by remember { mutableStateOf(false) }
+    var activeTab by rememberSaveable { mutableStateOf(HomeBottomTab.HOSTS) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(feedback) {
@@ -194,216 +205,222 @@ fun HostListScreen(
                     scrolledContainerColor = MaterialTheme.colorScheme.background
                 ),
                 title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(9.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(32.dp)
+                    when (activeTab) {
+                        HomeBottomTab.HOSTS -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Terminal,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                        Column {
-                            Text(
-                                text = "NodeDeck",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(32.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (onlineCount > 0) NodeDeckColors.Online else MaterialTheme.colorScheme.outline)
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Terminal,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Column {
                                 Text(
-                                    text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线", "online", lang)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = "NodeDeck",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (onlineCount > 0) NodeDeckColors.Online else MaterialTheme.colorScheme.outline)
+                                    )
+                                    Text(
+                                        text = "${onlineCount}/${hosts.size} ${AppLocalization.t("在线", "online", lang)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
+
+                        HomeBottomTab.COLLAB -> Text(
+                            text = AppLocalization.t("联机与协助", "Co-op & Assist", lang),
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1
+                        )
+
+                        HomeBottomTab.SETTINGS -> Text(
+                            text = AppLocalization.t("我的与设置", "Settings & Account", lang),
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1
+                        )
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.openCoopRooms() }, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.Groups,
-                            contentDescription = "Co-op Rooms",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(onClick = { viewModel.openRemoteAssist() }, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.ScreenShare,
-                            contentDescription = "Remote Assistance",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .padding(horizontal = 2.dp)
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable(onClick = onAddHost)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Add Host",
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Box(modifier = Modifier.padding(end = 6.dp)) {
-                        IconButton(onClick = { showOverflowMenu = true }, modifier = Modifier.size(36.dp)) {
+                    if (activeTab == HomeBottomTab.HOSTS) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onAddHost)
+                        ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "More",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add Host",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
                                     modifier = Modifier.size(20.dp)
                                 )
-                                if (updateState.availableInfo != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(NodeDeckColors.Online)
-                                    )
-                                }
                             }
-                        }
-                        val langName = when (lang) {
-                            AppLanguage.SYSTEM -> AppLocalization.t("语言：跟随系统", "Language: Auto", lang)
-                            AppLanguage.ZH_HANS -> "语言：中文"
-                            AppLanguage.EN -> "Language: English"
-                        }
-                        val themeName = when (themeMode) {
-                            AppThemeMode.SYSTEM -> AppLocalization.t("外观：跟随系统", "Theme: System", lang)
-                            AppThemeMode.LIGHT -> AppLocalization.t("外观：浅色", "Theme: Light", lang)
-                            AppThemeMode.DARK -> AppLocalization.t("外观：深色", "Theme: Dark", lang)
-                        }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (updateState.availableInfo != null) {
-                                            AppLocalization.t(
-                                                "检查更新 (v${updateState.availableInfo?.latestVersion} 可用)",
-                                                "Update Available (v${updateState.availableInfo?.latestVersion})",
-                                                lang
-                                            )
-                                        } else {
-                                            AppLocalization.t("检查更新", "Check for Updates", lang)
-                                        }
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        Icons.Default.SystemUpdateAlt,
-                                        contentDescription = null,
-                                        tint = if (updateState.availableInfo != null) NodeDeckColors.Online else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    showUpdateDialog = true
-                                    if (updateState.availableInfo == null && !updateState.isBusy) {
-                                        viewModel.checkForUpdates(userInitiated = true)
-                                    }
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(AppLocalization.t("导入 SSH 配置", "Import SSH Config", lang)) },
-                                leadingIcon = { Icon(Icons.Default.FileDownload, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onImportSshConfig()
-                                }
-                            )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text(langName) },
-                                leadingIcon = { Icon(Icons.Default.Language, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    viewModel.cycleLanguage()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(themeName) },
-                                leadingIcon = {
-                                    Icon(
-                                        when (themeMode) {
-                                            AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
-                                            AppThemeMode.LIGHT -> Icons.Default.LightMode
-                                            AppThemeMode.DARK -> Icons.Default.DarkMode
-                                        },
-                                        contentDescription = null
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onCycleTheme()
-                                }
-                            )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text(AppLocalization.t("架构与安全说明", "Architecture & Security", lang)) },
-                                leadingIcon = { Icon(Icons.Default.Shield, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onOpenGuide()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(AppLocalization.t("用户须知与开源致谢", "Terms & Open-Source Credits", lang)) },
-                                leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    viewModel.openUserAgreement()
-                                }
-                            )
                         }
                     }
                 }
             )
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = activeTab == HomeBottomTab.HOSTS,
+                    onClick = { activeTab = HomeBottomTab.HOSTS },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.Computer,
+                            contentDescription = null
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = AppLocalization.t("设备", "Devices", lang),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = activeTab == HomeBottomTab.COLLAB,
+                    onClick = { activeTab = HomeBottomTab.COLLAB },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.Groups,
+                            contentDescription = null
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = AppLocalization.t("联机协助", "Co-op", lang),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = activeTab == HomeBottomTab.SETTINGS,
+                    onClick = { activeTab = HomeBottomTab.SETTINGS },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (updateState.availableInfo != null) {
+                                    Badge(containerColor = NodeDeckColors.Online)
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = null
+                            )
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = AppLocalization.t("我的", "Me", lang),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    )
+                )
+            }
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
+        when (activeTab) {
+            HomeBottomTab.COLLAB -> {
+                CollabHubTabContent(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    lang = lang,
+                    onOpenCoopRooms = { viewModel.openCoopRooms() },
+                    onOpenRemoteAssist = { viewModel.openRemoteAssist() }
+                )
+            }
+
+            HomeBottomTab.SETTINGS -> {
+                SettingsHubTabContent(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    loggedIn = accountSession.isLoggedIn,
+                    username = accountSession.username,
+                    virtualIp = accountSession.virtualIp,
+                    meshState = meshSnapshot.state,
+                    peerCount = meshSnapshot.peers.size,
+                    currentVersion = viewModel.currentVersionName(),
+                    updateState = updateState,
+                    lang = lang,
+                    themeMode = themeMode,
+                    onOpenAccount = onOpenAccount,
+                    onCheckUpdates = {
+                        showUpdateDialog = true
+                        if (updateState.availableInfo == null && !updateState.isBusy) {
+                            viewModel.checkForUpdates(userInitiated = true)
+                        }
+                    },
+                    onImportSshConfig = onImportSshConfig,
+                    onCycleLanguage = { viewModel.cycleLanguage() },
+                    onCycleTheme = onCycleTheme,
+                    onOpenGuide = onOpenGuide,
+                    onOpenAgreement = { viewModel.openUserAgreement() }
+                )
+            }
+
+            HomeBottomTab.HOSTS -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
             // 1. Account & Built-in Mesh Status Strip (1:1 macOS/Windows/Linux sidebar strip)
             MeshAccountStrip(
                 loggedIn = accountSession.isLoggedIn,
@@ -526,6 +543,7 @@ fun HostListScreen(
                 }
             }
         }
+        }
     }
 
     if (showUpdateDialog) {
@@ -537,6 +555,318 @@ fun HostListScreen(
             onCheckAgain = { viewModel.checkForUpdates(userInitiated = true) },
             onStartUpdate = { viewModel.startUpdateDownloadAndInstall() },
             onCancelDownload = { viewModel.cancelUpdateDownload() }
+        )
+    }
+}
+
+@Composable
+private fun CollabHubTabContent(
+    modifier: Modifier = Modifier,
+    lang: AppLanguage,
+    onOpenCoopRooms: () -> Unit,
+    onOpenRemoteAssist: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Section 1: Game Co-op Rooms
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Groups,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = AppLocalization.t("跨用户游戏联机", "Co-op Game Rooms", lang),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = AppLocalization.t(
+                                "与好友组建独立加密虚拟局域网，支持语音开麦与端口映射，免登录即可加入",
+                                "Encrypted virtual LAN for Minecraft, Project Zomboid & LAN games with room voice chat",
+                                lang
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Button(
+                    onClick = onOpenCoopRooms,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(11.dp)
+                ) {
+                    Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(AppLocalization.t("进入游戏联机房间", "Open Co-op Rooms", lang), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Section 2: Temporary Remote Assistance (strictly separated from Co-op)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = NodeDeckColors.Online.copy(alpha = 0.14f),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.ScreenShare,
+                                contentDescription = null,
+                                tint = NodeDeckColors.Online,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = AppLocalization.t("临时远程协助", "Remote Assistance", lang),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = AppLocalization.t(
+                                "通过口令或邀请链接临时协助好友设备，断开即自动吊销访问凭证",
+                                "Join a friend's screen with a one-time invite link or code; permissions revoke on disconnect",
+                                lang
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenRemoteAssist,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(11.dp)
+                ) {
+                    Icon(Icons.Default.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(AppLocalization.t("输入协助口令 / 链接", "Enter Assist Code / Link", lang), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsHubTabContent(
+    modifier: Modifier = Modifier,
+    loggedIn: Boolean,
+    username: String,
+    virtualIp: String,
+    meshState: MeshConnectionState,
+    peerCount: Int,
+    currentVersion: String,
+    updateState: AppUpdateState,
+    lang: AppLanguage,
+    themeMode: AppThemeMode,
+    onOpenAccount: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onImportSshConfig: () -> Unit,
+    onCycleLanguage: () -> Unit,
+    onCycleTheme: () -> Unit,
+    onOpenGuide: () -> Unit,
+    onOpenAgreement: () -> Unit
+) {
+    val langLabel = when (lang) {
+        AppLanguage.SYSTEM -> AppLocalization.t("跟随系统", "Auto", lang)
+        AppLanguage.ZH_HANS -> "中文"
+        AppLanguage.EN -> "English"
+    }
+    val themeLabel = when (themeMode) {
+        AppThemeMode.SYSTEM -> AppLocalization.t("跟随系统", "System", lang)
+        AppThemeMode.LIGHT -> AppLocalization.t("浅色", "Light", lang)
+        AppThemeMode.DARK -> AppLocalization.t("深色", "Dark", lang)
+    }
+
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        MeshAccountStrip(
+            loggedIn = loggedIn,
+            username = username,
+            virtualIp = virtualIp,
+            meshState = meshState,
+            peerCount = peerCount,
+            lang = lang,
+            onClick = onOpenAccount
+        )
+
+        // Group 1: Tools & Updates
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column {
+                SettingsRowItem(
+                    icon = Icons.Default.SystemUpdateAlt,
+                    iconTint = if (updateState.availableInfo != null) NodeDeckColors.Online else MaterialTheme.colorScheme.primary,
+                    title = AppLocalization.t("检查更新", "Check for Updates", lang),
+                    trailingText = if (updateState.availableInfo != null) {
+                        "v${updateState.availableInfo?.latestVersion} ${AppLocalization.t("可用", "new", lang)}"
+                    } else {
+                        "v$currentVersion"
+                    },
+                    trailingHighlight = updateState.availableInfo != null,
+                    onClick = onCheckUpdates
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+                SettingsRowItem(
+                    icon = Icons.Default.FileDownload,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = AppLocalization.t("导入 SSH 配置", "Import SSH Config", lang),
+                    trailingText = null,
+                    onClick = onImportSshConfig
+                )
+            }
+        }
+
+        // Group 2: Preferences
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column {
+                SettingsRowItem(
+                    icon = Icons.Default.Language,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = AppLocalization.t("显示语言", "Language", lang),
+                    trailingText = langLabel,
+                    onClick = onCycleLanguage
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+                SettingsRowItem(
+                    icon = when (themeMode) {
+                        AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                        AppThemeMode.LIGHT -> Icons.Default.LightMode
+                        AppThemeMode.DARK -> Icons.Default.DarkMode
+                    },
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    title = AppLocalization.t("外观主题", "Appearance", lang),
+                    trailingText = themeLabel,
+                    onClick = onCycleTheme
+                )
+            }
+        }
+
+        // Group 3: About & Security
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column {
+                SettingsRowItem(
+                    icon = Icons.Default.Shield,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    title = AppLocalization.t("架构与安全说明", "Architecture & Security", lang),
+                    trailingText = null,
+                    onClick = onOpenGuide
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp), thickness = 0.5.dp)
+                SettingsRowItem(
+                    icon = Icons.Default.Description,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    title = AppLocalization.t("用户须知与开源致谢", "Terms & Open-Source Credits", lang),
+                    trailingText = null,
+                    onClick = onOpenAgreement
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowItem(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    trailingText: String?,
+    trailingHighlight: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (!trailingText.isNullOrBlank()) {
+            Text(
+                text = trailingText,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (trailingHighlight) NodeDeckColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (trailingHighlight) FontWeight.SemiBold else FontWeight.Normal
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp)
         )
     }
 }

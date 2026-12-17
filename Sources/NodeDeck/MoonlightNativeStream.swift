@@ -716,11 +716,24 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var isTogglingPrivacyScreen: Bool = false
     @Published var privacyStatusMessage: String? = nil
     @Published var isVirtualDisplaySession: Bool = false
-    private static let swapCmdToCtrlKey = "nodedeck.swapCmdToCtrl"
-    @Published var swapCmdToCtrl: Bool = UserDefaults.standard.bool(forKey: "nodedeck.swapCmdToCtrl") {
+    private static let swapCmdToCtrlPcKey = "nodedeck.swapCmdToCtrl.pc"
+    private static let swapCmdToCtrlMacKey = "nodedeck.swapCmdToCtrl.mac"
+    @Published var remoteIsMacOS: Bool = false
+    private var remotePlatform: String = ""
+    @Published var swapCmdToCtrl: Bool = true {
         didSet {
-            UserDefaults.standard.set(swapCmdToCtrl, forKey: Self.swapCmdToCtrlKey)
+            let key = remoteIsMacOS ? Self.swapCmdToCtrlMacKey : Self.swapCmdToCtrlPcKey
+            UserDefaults.standard.set(swapCmdToCtrl, forKey: key)
         }
+    }
+
+    private static func resolveSwapCmdDefault(remoteIsMacOS: Bool) -> Bool {
+        let key = remoteIsMacOS ? swapCmdToCtrlMacKey : swapCmdToCtrlPcKey
+        if UserDefaults.standard.object(forKey: key) != nil {
+            return UserDefaults.standard.bool(forKey: key)
+        }
+        // Smart OS-aware default: macOS -> Windows/Linux maps Cmd->Ctrl automatically; macOS -> macOS stays native 1:1.
+        return !remoteIsMacOS
     }
     @Published var relativeMouseEnabled: Bool = false
     @Published var isAudioMuted: Bool = false {
@@ -897,9 +910,19 @@ final class MoonlightStreamSession: ObservableObject {
         enablePrivacyScreen: Bool = false,
         enableVirtualDisplay: Bool = false,
         peerClientToken: String? = nil,
-        isEphemeralAuth: Bool? = nil
+        isEphemeralAuth: Bool? = nil,
+        remotePlatform: String? = nil
     ) {
         stop(quitRemoteApp: false, restorePrivacyScreen: !enablePrivacyScreen, restoreVirtualDisplay: !enableVirtualDisplay, revokeEphemeralAuth: false)
+        if let remotePlatform {
+            self.remotePlatform = remotePlatform
+        }
+        let platLower = self.remotePlatform.lowercased()
+        let aliasLower = (hostAlias ?? "").lowercased()
+        let isMac = platLower.contains("mac") || platLower.contains("darwin")
+            || (platLower.isEmpty && aliasLower.contains("mac"))
+        self.remoteIsMacOS = isMac
+        self.swapCmdToCtrl = Self.resolveSwapCmdDefault(remoteIsMacOS: isMac)
         if let peerClientToken {
             self.peerClientToken = peerClientToken
         }
@@ -1092,7 +1115,8 @@ final class MoonlightStreamSession: ObservableObject {
             enablePrivacyScreen: isPrivacyScreenEnabled,
             enableVirtualDisplay: isVirtualDisplaySession,
             peerClientToken: peerClientToken,
-            isEphemeralAuth: isEphemeralAuth
+            isEphemeralAuth: isEphemeralAuth,
+            remotePlatform: remotePlatform
         )
     }
 
@@ -1109,7 +1133,8 @@ final class MoonlightStreamSession: ObservableObject {
             enablePrivacyScreen: isPrivacyScreenEnabled,
             enableVirtualDisplay: isVirtualDisplaySession,
             peerClientToken: peerClientToken,
-            isEphemeralAuth: isEphemeralAuth
+            isEphemeralAuth: isEphemeralAuth,
+            remotePlatform: remotePlatform
         )
     }
 
@@ -1778,6 +1803,7 @@ private final class MoonlightCanvasNSView: NSView {
         }
     }
     var onRelativeMouseChange: ((Bool) -> Void)?
+    var onToggleSwapCmdToCtrl: (() -> Void)?
     private var isCursorHidden = false
     var relativeMouseEnabled: Bool = false {
         didSet {
@@ -2115,6 +2141,11 @@ private final class MoonlightCanvasNSView: NSView {
                 }
                 return
             }
+            if event.keyCode == 40 { // K: Toggle Cmd->Ctrl mapping on the fly
+                releaseAllPressedKeys()
+                onToggleSwapCmdToCtrl?()
+                return
+            }
         }
 
         syncModifiers(from: event.modifierFlags)
@@ -2174,15 +2205,24 @@ private final class MoonlightCanvasNSView: NSView {
         let lCmd   = cmdDown   && ((raw & UInt(NX_DEVICELCMDKEYMASK)) != 0   || (raw & UInt(NX_DEVICERCMDKEYMASK)) == 0)
         let rCmd   = cmdDown   && (raw & UInt(NX_DEVICERCMDKEYMASK)) != 0
 
+        // When swapCmdToCtrl is ON (macOS -> Windows/Linux):
+        //   - Command (⌘) maps to Ctrl so ⌘C/⌘V/⌘A/⌘Z/⌘S/⌘W/⌘T work seamlessly;
+        //   - Control (⌃) ALSO stays Ctrl so terminal ⌃C/⌃D/⌃R/⌃Z never break!
+        // When swapCmdToCtrl is OFF (macOS -> macOS): pure 1:1 Command->Command, Control->Control.
+        let effectiveLCtrl = swapCmdToCtrl ? (lCtrl || lCmd) : lCtrl
+        let effectiveRCtrl = swapCmdToCtrl ? (rCtrl || rCmd) : rCtrl
+        let effectiveLCmd  = swapCmdToCtrl ? false : lCmd
+        let effectiveRCmd  = swapCmdToCtrl ? false : rCmd
+
         let desired: [(vk: UInt16, down: Bool, extended: Bool)] = [
             (0xA0, lShift, false),
             (0xA1, rShift, true),
-            (swapCmdToCtrl ? 0x5B : 0xA2, lCtrl, swapCmdToCtrl ? true : false),
-            (swapCmdToCtrl ? 0x5C : 0xA3, rCtrl, true),
+            (0xA2, effectiveLCtrl, false),
+            (0xA3, effectiveRCtrl, true),
             (0xA4, lAlt, false),
             (0xA5, rAlt, true),
-            (swapCmdToCtrl ? 0xA2 : 0x5B, lCmd, swapCmdToCtrl ? false : true),
-            (swapCmdToCtrl ? 0xA3 : 0x5C, rCmd, true)
+            (0x5B, effectiveLCmd, true),
+            (0x5C, effectiveRCmd, true)
         ]
 
         for item in desired {
@@ -2317,6 +2357,7 @@ private struct MoonlightCanvasView: NSViewRepresentable {
     let swapCmdToCtrl: Bool
     let relativeMouseEnabled: Bool
     let onRelativeMouseChange: (Bool) -> Void
+    let onToggleSwapCmdToCtrl: () -> Void
 
     func makeNSView(context: Context) -> MoonlightCanvasNSView {
         let view = MoonlightCanvasNSView(displayLayer: displayLayer)
@@ -2324,6 +2365,7 @@ private struct MoonlightCanvasView: NSViewRepresentable {
         view.swapCmdToCtrl = swapCmdToCtrl
         view.relativeMouseEnabled = relativeMouseEnabled
         view.onRelativeMouseChange = onRelativeMouseChange
+        view.onToggleSwapCmdToCtrl = onToggleSwapCmdToCtrl
         return view
     }
 
@@ -2332,6 +2374,7 @@ private struct MoonlightCanvasView: NSViewRepresentable {
         nsView.swapCmdToCtrl = swapCmdToCtrl
         nsView.relativeMouseEnabled = relativeMouseEnabled
         nsView.onRelativeMouseChange = onRelativeMouseChange
+        nsView.onToggleSwapCmdToCtrl = onToggleSwapCmdToCtrl
     }
 }
 
@@ -2370,6 +2413,15 @@ private struct MoonlightStreamContentView: View {
                     relativeMouseEnabled: session.relativeMouseEnabled,
                     onRelativeMouseChange: { enabled in
                         session.relativeMouseEnabled = enabled
+                    },
+                    onToggleSwapCmdToCtrl: {
+                        session.swapCmdToCtrl.toggle()
+                        session.showStreamNotice(
+                            session.swapCmdToCtrl
+                                ? l10n.t("⌘ → Ctrl 已开启（⌘C/V 直接复制粘贴，保留 ⌃）", "⌘ → Ctrl ON (keep ⌃ as Ctrl)")
+                                : l10n.t("⌘ → Ctrl 已关闭（原生 1:1 映射）", "⌘ → Ctrl OFF (Native 1:1)"),
+                            autoDismissSeconds: 2.5
+                        )
                     }
                 )
                     .ignoresSafeArea()
@@ -2680,7 +2732,7 @@ private struct MoonlightStreamContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Toggle(l10n.t("⌘ 键映射为 Linux Ctrl（⌘C/⌘V 直接用）", "Map ⌘ Command to Linux Ctrl"), isOn: $session.swapCmdToCtrl)
+            Toggle(l10n.t("⌘ 映射为 Ctrl（⌘C/V 复制粘贴，保留 ⌃ · ⌃⌥⇧K）", "Map ⌘ to Ctrl (keep ⌃ · ⌃⌥⇧K)"), isOn: $session.swapCmdToCtrl)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.caption)
@@ -2878,6 +2930,7 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         enableVirtualDisplay: Bool = false,
         peerClientToken: String = "",
         isEphemeralAuth: Bool = false,
+        remotePlatform: String = "",
         onStreamConfigChanged: ((Int, Int, Int) -> Void)? = nil,
         onSessionClosed: (() -> Void)? = nil
     ) {
@@ -2930,7 +2983,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
             enablePrivacyScreen: enablePrivacyScreen,
             enableVirtualDisplay: enableVirtualDisplay,
             peerClientToken: peerClientToken,
-            isEphemeralAuth: isEphemeralAuth
+            isEphemeralAuth: isEphemeralAuth,
+            remotePlatform: remotePlatform
         )
     }
 

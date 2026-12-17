@@ -134,7 +134,7 @@ public enum AppUpdaterCore {
         if let v = bundle.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return normalizeVersion(v)
         }
-        return "3.4.2"
+        return "3.4.3"
     }
 
     public static func normalizeVersion(_ raw: String) -> String {
@@ -351,7 +351,9 @@ public enum AppUpdaterCore {
 
         let script = """
         #!/bin/sh
+        trap '' HUP
         set -eu
+        exec >/tmp/nodedeck-updater.log 2>&1
         PID=\(pid)
         SRC=\(shQuote(stagedAppURL.path))
         DST=\(shQuote(targetAppURL.path))
@@ -360,11 +362,24 @@ public enum AppUpdaterCore {
         SELF=\(shQuote(scriptURL.path))
         LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
+        # Wait up to 4s for graceful quit, then escalate to TERM/KILL so open -a never focuses the stale PID.
         i=0
-        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 60 ]; do
+        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 20 ]; do
           sleep 0.2
           i=$((i + 1))
         done
+        if kill -0 "$PID" 2>/dev/null; then
+          kill -TERM "$PID" 2>/dev/null || true
+          j=0
+          while kill -0 "$PID" 2>/dev/null && [ "$j" -lt 10 ]; do
+            sleep 0.2
+            j=$((j + 1))
+          done
+        fi
+        if kill -0 "$PID" 2>/dev/null; then
+          kill -KILL "$PID" 2>/dev/null || true
+          sleep 0.3
+        fi
 
         # Only restart nodedeck-host if its binary actually changed (avoid dropping active host/TCC unnecessarily).
         OLD_HOST="$DST/Contents/MacOS/nodedeck-host"
@@ -397,7 +412,8 @@ public enum AppUpdaterCore {
           "$LSREG" -f "$DST" 2>/dev/null || true
         fi
 
-        open -a "$DST"
+        sleep 0.3
+        open -n -a "$DST" || open "$DST"
         rm -rf "$WORK" "$SELF"
         """
 

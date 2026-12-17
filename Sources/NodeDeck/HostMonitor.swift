@@ -179,6 +179,7 @@ final class HostMonitor: ObservableObject {
             enablePrivacyScreen: false,
             peerClientToken: "",
             isEphemeralAuth: true,
+            remotePlatform: room.host?.platform ?? "",
             onSessionClosed: { [weak self] in
                 Task { @MainActor in
                     try? await CoopRoomClient.endCollab(
@@ -476,8 +477,23 @@ final class HostMonitor: ObservableObject {
     }
 
     func shutdownAndQuit() {
+        // Dismiss any active SwiftUI sheet (e.g. UpdateSheet) first: AppKit silently ignores
+        // NSApplication.terminate(nil) whenever a window still has an attached modal sheet!
+        for win in NSApplication.shared.windows {
+            if let sheet = win.attachedSheet {
+                win.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+            win.orderOut(nil)
+        }
+        WindowCoordinator.shared.prepareForTermination()
+        DisplayPrivacyManager.shared.restoreAllOnTerminate()
         stop()
         NSApplication.shared.terminate(nil)
+        // Hard fallback in case any AppKit modal session still vetoes terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            exit(0)
+        }
     }
 
     func openFileTransfer(for host: SSHHost) {

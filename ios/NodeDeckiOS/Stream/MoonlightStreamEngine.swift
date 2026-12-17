@@ -177,6 +177,25 @@ final class LimelightLifecycle: @unchecked Sendable {
         }
     }
 
+    func tapCombo(
+        modifierVK: UInt16,
+        modifierBit: Int8,
+        modifierExtended: Bool = false,
+        keyVK: UInt16,
+        keyExtended: Bool = false
+    ) {
+        sendKey(vk: modifierVK, down: true, modifiers: modifierBit, extended: modifierExtended)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+            self.sendKey(vk: keyVK, down: true, modifiers: modifierBit, extended: keyExtended)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                self.sendKey(vk: keyVK, down: false, modifiers: modifierBit, extended: keyExtended)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                    self.sendKey(vk: modifierVK, down: false, modifiers: 0, extended: modifierExtended)
+                }
+            }
+        }
+    }
+
     func sendUTF8Text(_ text: String) {
         guard !text.isEmpty else { return }
         let bytes = Array(text.utf8)

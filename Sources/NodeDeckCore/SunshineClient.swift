@@ -358,6 +358,9 @@ public final class SunshineClient: @unchecked Sendable {
         for _ in 0..<8 {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if let cur = try? await fetchServerInfo(address: address, httpPort: httpPort), cur.currentGame == 0 {
+                // Allow Sunshine's ENet control channel & capture pipeline to finish draining
+                // any preempted WAN/relay peer before launching the takeover session.
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
                 return
             }
         }

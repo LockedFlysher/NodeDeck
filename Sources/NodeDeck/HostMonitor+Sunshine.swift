@@ -389,6 +389,13 @@ extension HostMonitor {
         if let alias = hostAlias {
             setHostSunshineBusy(alias, busy: true)
         }
+        let resolvedPlatform: String = {
+            if let alias = hostAlias, let snap = snapshots[alias] {
+                if snap.platform != .unknown { return snap.platform.rawValue }
+                if let os = snap.metrics?.osName, !os.isEmpty { return os }
+            }
+            return ""
+        }()
         MoonlightStreamWindowController.shared.openStream(
             hostAlias: hostAlias,
             address: address,
@@ -401,6 +408,7 @@ extension HostMonitor {
             enableVirtualDisplay: enableVirtualDisplay,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
+            remotePlatform: resolvedPlatform,
             onStreamConfigChanged: { [weak self] newWidth, newHeight, newFPS in
                 guard let self else { return }
                 if let preset = StreamResolutionPreset(width: newWidth, height: newHeight),

@@ -147,7 +147,7 @@ function renderRemoteAssistBody(loggedIn) {
               <span class="mono" style="font-size:24px;font-weight:700;color:var(--accent);letter-spacing:0.5px;user-select:text;">${esc(_assistMaskCode ? 'C-•••• ••••' : formatAssistCodeDisplay(hostCollab.room_code))}</span>
               <button class="btn sm" title="${isZh ? '显示/隐藏' : 'Show/Hide'}" onclick="_assistMaskCode=!_assistMaskCode;renderRemoteAssistBody(${loggedIn})">${_assistMaskCode ? '显示' : '隐藏'}</button>
               <button class="btn sm" title="${isZh ? '刷新口令' : 'Regenerate'}" onclick="runBtnAction(this, () => assistRotateCode('${esc(hostCollab.id)}'))">${ICO.refresh}</button>
-              <button class="btn prominent" style="margin-left:auto;" onclick="coopCopy(${JSON.stringify(shareText)})">${ICO.copy} ${isZh ? '复制并分享' : 'Copy & Share'}</button>
+              <button class="btn prominent" style="margin-left:auto;" data-copy="${esc(shareText)}" onclick="coopCopy(this.dataset.copy)">${ICO.copy} ${isZh ? '复制并分享' : 'Copy & Share'}</button>
             ` : `
               <span class="mono muted" style="font-size:22px;font-weight:600;">${isZh ? '未开启' : 'Disabled'}</span>
               ${loggedIn ? `<button class="btn" style="margin-left:auto;" onclick="runBtnAction(this, () => collabSubmitCreate())">${ICO.link} ${isZh ? '生成临时口令' : 'Generate Code'}</button>` : ''}
@@ -422,7 +422,7 @@ function renderCoopRoomsBody(loggedIn) {
               <span class="capsule compact">${esc(rm.game_name || 'Co-op')}</span>
               ${rm.is_guest_viewer ? `<span class="capsule compact online">${isZh ? '访客已连入' : 'Guest'}</span>` : ''}
               ${rm.has_password ? `<span class="capsule compact" style="display:inline-flex;align-items:center;gap:3px;">${ICO.lock}</span>` : ''}
-              <button class="capsule compact mono" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;" title="Copy Room Invite" onclick="coopCopy(${JSON.stringify((selfProf.displayName || '好友') + ' 邀请你一起玩「' + (rm.game_name || '联机游戏') + '」，房间「' + rm.name + '」已就绪！\\n房间码：' + rm.room_code)})">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> ${ICO.copy}</button>
+              <button class="capsule compact mono" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;" title="Copy Room Invite" data-copy="${esc((selfProf.displayName || '好友') + ' 邀请你一起玩「' + (rm.game_name || '联机游戏') + '」，房间「' + rm.name + '」已就绪！\n房间码：' + rm.room_code)}" onclick="coopCopy(this.dataset.copy)">${isZh ? '房间码' : 'Code'}: <strong>${esc(rm.room_code)}</strong> ${ICO.copy}</button>
             </div>
             <div class="muted mono" style="font-size:11.5px;margin-top:3px;">
               ${isZh ? '房间 IP' : 'Room IP'}: ${esc(rm.my_virtual_ip)} · ${rm.is_host ? (isZh ? '房主' : 'Host') : (rm.is_guest_viewer ? (isZh ? '访客' : 'Guest') : (isZh ? '成员' : 'Member'))}

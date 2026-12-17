@@ -279,7 +279,12 @@ class SunshineClient(
             repeat(8) {
                 kotlinx.coroutines.delay(300L)
                 val cur = runCatching { fetchServerInfo(address, httpPort) }.getOrNull()
-                if (cur != null && cur.currentGame == 0) return
+                if (cur != null && cur.currentGame == 0) {
+                    // Allow Sunshine's ENet control channel & capture pipeline to finish draining
+                    // any preempted WAN/relay peer before launching the takeover session.
+                    kotlinx.coroutines.delay(1800L)
+                    return
+                }
             }
         }
 

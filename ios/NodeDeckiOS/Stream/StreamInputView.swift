@@ -96,7 +96,7 @@ struct StreamSurfaceRepresentable: UIViewRepresentable {
     }
 }
 
-final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
+final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIPencilInteractionDelegate {
     private let videoLayer: AVSampleBufferDisplayLayer
     var videoWidth: Int = 1920
     var videoHeight: Int = 1080
@@ -108,6 +108,7 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
     var onKeyboardDismissed: (() -> Void)?
 
     private var pointerInteraction: UIPointerInteraction?
+    private var pencilInteraction: UIPencilInteraction?
     private var softwareKeyboardWanted = false
     private var keyboardOverlapHeight: CGFloat = 0
     private let hiddenInputView = UIView(frame: .zero)
@@ -397,11 +398,11 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
 
     private func remappedVK(_ m: (vk: UInt16, extended: Bool)) -> (vk: UInt16, extended: Bool) {
         guard swapCmdToCtrl else { return m }
+        // Map Command (⌘) -> Ctrl for Windows/Linux copy-paste while keeping physical Control (⌃) as Ctrl
+        // so terminal shortcuts like ⌃C / ⌃D / ⌃R never break.
         switch m.vk {
-        case 0x5B: return (0xA2, false) // LWin/LCmd -> LCtrl
-        case 0x5C: return (0xA3, true)  // RWin/RCmd -> RCtrl
-        case 0xA2: return (0x5B, true)  // LCtrl -> LWin
-        case 0xA3: return (0x5C, true)  // RCtrl -> RWin
+        case 0x5B: return (0xA2, false) // LCmd -> LCtrl
+        case 0x5C: return (0xA3, true)  // RCmd -> RCtrl
         default: return m
         }
     }
@@ -431,7 +432,7 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
         var m: Int32 = 0
         if flags.contains(.shift) { m |= MODIFIER_SHIFT }
         if flags.contains(.control) {
-            m |= swapCmdToCtrl ? MODIFIER_META : MODIFIER_CTRL
+            m |= MODIFIER_CTRL
         }
         if flags.contains(.alternate) { m |= MODIFIER_ALT }
         if flags.contains(.command) {
@@ -448,11 +449,22 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
         self.pointerInteraction = pInteraction
 
         let indirectOnly = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        let pointerAndPencil = [
+            NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
 
-        // Pointer hover (exact absolute position or relative delta)
+        // Pointer & Apple Pencil hover (exact absolute position or relative delta)
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.allowedTouchTypes = pointerAndPencil
         hover.delegate = self
         addGestureRecognizer(hover)
+
+        // Apple Pencil Pro Squeeze -> Right-Click (iPadOS 17.5+)
+        let pencil = UIPencilInteraction()
+        pencil.delegate = self
+        addInteraction(pencil)
+        self.pencilInteraction = pencil
 
         // Direct hardware mouse/trackpad button + drag recognizer (Left, Right, Middle, X1, X2)
         let pointerGR = IndirectPointerGestureRecognizer(target: nil, action: nil)
@@ -579,6 +591,24 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
         if !relativeMouseEnabled {
             sendAbsoluteCursor(at: gr.location(in: self))
         }
+        pulseMouseButton(Int32(BUTTON_RIGHT), duration: 0.036)
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard isStreaming, squeeze.phase == .ended else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastPointerSecondaryTime > 0.18 else { return }
+        lastPointerSecondaryTime = now
+
+        if !relativeMouseEnabled {
+            if let pose = squeeze.hoverPose {
+                sendAbsoluteCursor(at: pose.location)
+            } else if let hoverPt = lastHoverPoint {
+                sendAbsoluteCursor(at: hoverPt)
+            }
+        }
+        lightHaptic.impactOccurred()
         pulseMouseButton(Int32(BUTTON_RIGHT), duration: 0.036)
     }
 

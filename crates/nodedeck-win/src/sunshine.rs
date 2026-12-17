@@ -327,6 +327,11 @@ async fn cancel_and_wait_until_free(
         tokio::time::sleep(Duration::from_millis(300)).await;
         if let Ok(cur) = fetch_server_info(identity, address, http_port, 3, false).await {
             if cur.current_game == 0 {
+                // Sunshine marks currentgame=0 on HTTP before its ENet control_server (UDP 47999)
+                // and macOS/Windows capture pipeline finish draining a preempted WAN/relay peer.
+                // Without this settle grace, a delayed CLIENT DISCONNECTED (~1.5s after /cancel)
+                // can tear down the brand-new takeover session right after FIRST_FRAME_DECODED.
+                tokio::time::sleep(Duration::from_millis(1800)).await;
                 return;
             }
         }

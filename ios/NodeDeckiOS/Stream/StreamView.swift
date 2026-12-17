@@ -27,6 +27,21 @@ struct StreamView: View {
     @State private var didDragOrb = false
     private let orbSize: CGFloat = 46
 
+    private var remoteIsMacOS: Bool {
+        let p = target.host.platform.lowercased()
+        if p.contains("mac") || p.contains("darwin") { return true }
+        return p.isEmpty && target.host.alias.lowercased().contains("mac")
+    }
+
+    private func resolvedSwapCmdToCtrl() -> Bool {
+        let key = remoteIsMacOS ? "nodedeck.ios.swapCmdToCtrl.mac" : "nodedeck.ios.swapCmdToCtrl.pc"
+        if UserDefaults.standard.object(forKey: key) != nil {
+            return UserDefaults.standard.bool(forKey: key)
+        }
+        // Smart OS-aware default: iPadOS -> macOS stays native ⌘; iPadOS -> Windows/Linux maps ⌘ -> Ctrl.
+        return remoteIsMacOS ? false : store.swapCmdToCtrl
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -196,7 +211,7 @@ struct StreamView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            session.swapCmdToCtrl = store.swapCmdToCtrl
+            session.swapCmdToCtrl = resolvedSwapCmdToCtrl()
             session.start(target: target)
         }
         .onDisappear {
@@ -209,7 +224,11 @@ struct StreamView: View {
             }
         }
         .onChange(of: session.swapCmdToCtrl) { _, newVal in
-            store.swapCmdToCtrl = newVal
+            let key = remoteIsMacOS ? "nodedeck.ios.swapCmdToCtrl.mac" : "nodedeck.ios.swapCmdToCtrl.pc"
+            UserDefaults.standard.set(newVal, forKey: key)
+            if !remoteIsMacOS {
+                store.swapCmdToCtrl = newVal
+            }
         }
         .onChange(of: session.inputMode) { _, newVal in
             store.defaultInputMode = newVal
@@ -471,7 +490,7 @@ struct StreamView: View {
                         .font(.caption)
                 }
 
-                Toggle(L("Map ⌘ Command to Linux Ctrl", "⌘ 键映射为 Linux Ctrl"), isOn: $session.swapCmdToCtrl)
+                Toggle(L("Map ⌘ to Ctrl (keep ⌃)", "⌘ 映射为 Ctrl（保留 ⌃ 键）"), isOn: $session.swapCmdToCtrl)
                     .font(.caption)
 
                 Toggle(L("Relative Mouse Lock", "相对鼠标锁定"), isOn: $session.relativeMouseEnabled)
@@ -595,12 +614,20 @@ struct StreamView: View {
             HStack(spacing: 8) {
                 shortcutChip("Esc") { LimelightLifecycle.shared.tapKey(vk: 0x1B) }
                 shortcutChip("Tab") { LimelightLifecycle.shared.tapKey(vk: 0x09) }
-                shortcutChip("Win") { LimelightLifecycle.shared.tapKey(vk: 0x5B, extended: true) }
-                shortcutChip("Ctrl+C") { LimelightLifecycle.shared.tapKey(vk: 0x43, modifiers: Int8(MODIFIER_CTRL)) }
-                shortcutChip("Ctrl+V") { LimelightLifecycle.shared.tapKey(vk: 0x56, modifiers: Int8(MODIFIER_CTRL)) }
-                shortcutChip("Ctrl+Z") { LimelightLifecycle.shared.tapKey(vk: 0x5A, modifiers: Int8(MODIFIER_CTRL)) }
-                shortcutChip("Alt+Tab") { LimelightLifecycle.shared.tapKey(vk: 0x09, modifiers: Int8(MODIFIER_ALT)) }
-                shortcutChip("Ctrl+Alt+Del") { session.sendCtrlAltDel() }
+                if remoteIsMacOS {
+                    shortcutChip("⌘C") { LimelightLifecycle.shared.tapCombo(modifierVK: 0x5B, modifierBit: Int8(MODIFIER_META), modifierExtended: true, keyVK: 0x43) }
+                    shortcutChip("⌘V") { LimelightLifecycle.shared.tapCombo(modifierVK: 0x5B, modifierBit: Int8(MODIFIER_META), modifierExtended: true, keyVK: 0x56) }
+                    shortcutChip("⌘Z") { LimelightLifecycle.shared.tapCombo(modifierVK: 0x5B, modifierBit: Int8(MODIFIER_META), modifierExtended: true, keyVK: 0x5A) }
+                    shortcutChip("⌘Space") { LimelightLifecycle.shared.tapCombo(modifierVK: 0x5B, modifierBit: Int8(MODIFIER_META), modifierExtended: true, keyVK: 0x20) }
+                    shortcutChip("⌃C") { LimelightLifecycle.shared.tapCombo(modifierVK: 0xA2, modifierBit: Int8(MODIFIER_CTRL), keyVK: 0x43) }
+                } else {
+                    shortcutChip("Win") { LimelightLifecycle.shared.tapKey(vk: 0x5B, extended: true) }
+                    shortcutChip("Ctrl+C") { LimelightLifecycle.shared.tapCombo(modifierVK: 0xA2, modifierBit: Int8(MODIFIER_CTRL), keyVK: 0x43) }
+                    shortcutChip("Ctrl+V") { LimelightLifecycle.shared.tapCombo(modifierVK: 0xA2, modifierBit: Int8(MODIFIER_CTRL), keyVK: 0x56) }
+                    shortcutChip("Ctrl+Z") { LimelightLifecycle.shared.tapCombo(modifierVK: 0xA2, modifierBit: Int8(MODIFIER_CTRL), keyVK: 0x5A) }
+                    shortcutChip("Alt+Tab") { LimelightLifecycle.shared.tapCombo(modifierVK: 0xA4, modifierBit: Int8(MODIFIER_ALT), keyVK: 0x09) }
+                    shortcutChip("Ctrl+Alt+Del") { session.sendCtrlAltDel() }
+                }
                 Divider().frame(height: 18).overlay(.white.opacity(0.25))
                 shortcutChip("←") { LimelightLifecycle.shared.tapKey(vk: 0x25, extended: true) }
                 shortcutChip("↑") { LimelightLifecycle.shared.tapKey(vk: 0x26, extended: true) }

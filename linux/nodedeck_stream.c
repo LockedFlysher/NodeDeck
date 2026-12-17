@@ -88,6 +88,7 @@ static bool g_relative_mouse = false;
 static bool g_fullscreen = false;
 static bool g_show_stats_title = true;
 static bool g_remote_is_macos = false;
+static bool g_swap_ctrl_cmd = false;
 static bool g_caps_to_ime = false;
 static bool g_lang_zh = true;
 static Uint32 g_caps_last_down_tick = 0;
@@ -126,6 +127,7 @@ typedef enum {
     HUD_BTN_CLOSE,
     HUD_BTN_FS,
     HUD_BTN_MOUSE,
+    HUD_BTN_SWAP_CMD,
     HUD_BTN_CAPS_IME,
     HUD_BTN_CAD,
     HUD_BTN_SUPER,
@@ -140,7 +142,7 @@ static bool g_orb_drag_moved = false;
 static int g_orb_drag_start_x = 0, g_orb_drag_start_y = 0;
 static int g_orb_drag_dx = 0, g_orb_drag_dy = 0;
 static HudBtnId g_pressed_btn = HUD_BTN_NONE;
-static char g_hud_toast[64] = "";
+static char g_hud_toast[128] = "";
 static Uint32 g_hud_toast_until = 0;
 
 /* Last rendered hitboxes in renderer pixel coordinates */
@@ -151,6 +153,7 @@ static SDL_Rect g_panel_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_close_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_fs_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_mouse_rect = {0, 0, 0, 0};
+static SDL_Rect g_btn_swap_cmd_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_caps_ime_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_cad_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_super_rect = {0, 0, 0, 0};
@@ -379,7 +382,9 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     st.orb_drag_dy = g_orb_drag_dy;
     st.fullscreen = g_fullscreen;
     st.relative_mouse = g_relative_mouse;
+    st.swap_ctrl_cmd = g_swap_ctrl_cmd;
     st.caps_to_ime = g_caps_to_ime;
+    st.remote_is_macos = g_remote_is_macos;
     st.is_zh = g_lang_zh;
     st.mouse_px = g_mouse_px;
     st.mouse_py = g_mouse_py;
@@ -396,6 +401,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
         g_btn_close_rect = lay.btn_close_rect;
         g_btn_fs_rect = lay.btn_fs_rect;
         g_btn_mouse_rect = lay.btn_mouse_rect;
+        g_btn_swap_cmd_rect = lay.btn_swap_cmd_rect;
         g_btn_caps_ime_rect = lay.btn_caps_ime_rect;
         g_btn_cad_rect = lay.btn_cad_rect;
         g_btn_super_rect = lay.btn_super_rect;
@@ -528,7 +534,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     int row_h = (int)(28 * sc);
     int gap = (int)(10 * sc);
     int toast_h = toast_active ? (int)(20 * sc) : 0;
-    int ph = pad + (int)(22 * sc) + gap + card_h + gap + btn_h + gap + row_h + gap + (int)(1 * sc) + gap + btn_h + toast_h + pad;
+    int ph = pad + (int)(22 * sc) + gap + card_h + gap + btn_h + gap + row_h + (int)(6 * sc) + row_h + gap + (int)(1 * sc) + gap + btn_h + toast_h + pad;
 
     int px = g_orb_docked_right
         ? (g_orb_rect.x - pw - (int)(10 * sc))
@@ -610,6 +616,17 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     draw_panel_btn(g_btn_mouse_rect, g_relative_mouse ? "Rel Mouse" : "Abs Mouse", ts, text_h, g_relative_mouse, false, HUD_BTN_MOUSE, sc_i);
     cur_y += btn_h + gap;
 
+    /* Ctrl <-> Cmd Switch Row (auto-enabled for macOS targets) */
+    g_btn_swap_cmd_rect = (SDL_Rect){ ix, cur_y, iw, row_h };
+    bool swp_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_swap_cmd_rect);
+    bool swp_prs = (g_pressed_btn == HUD_BTN_SWAP_CMD) && swp_hov;
+    if (swp_hov) {
+        hud_fill_rounded_rect(g_renderer, g_btn_swap_cmd_rect, (int)(6 * sc), (SDL_Color){ 255, 255, 255, 16 });
+    }
+    hud_draw_text(g_renderer, ix + (int)(4 * sc), cur_y + (row_h - text_h) / 2, "Ctrl <-> Cmd", ts, white);
+    draw_macos_toggle(ix + iw - sw_w - (int)(2 * sc), cur_y + (row_h - sw_h) / 2, sw_w, sw_h, g_swap_ctrl_cmd, swp_hov, swp_prs);
+    cur_y += row_h + (int)(6 * sc);
+
     /* CapsLock -> macOS IME macOS Switch Row */
     g_btn_caps_ime_rect = (SDL_Rect){ ix, cur_y, iw, row_h };
     bool cap_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_caps_ime_rect);
@@ -626,7 +643,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     SDL_RenderDrawLine(g_renderer, ix, cur_y, ix + iw, cur_y);
     cur_y += (int)(1 * sc) + gap;
 
-    /* Bottom System Actions Row: Ctrl+Alt+Del | Super | Disconnect (red) */
+    /* Bottom System Actions Row: Ctrl+Alt+Del (or ^C on macOS) | Super (or Spot on macOS) | Disconnect */
     int b_gap = (int)(6 * sc);
     int w_cad = (int)(92 * sc);
     int w_sup = (int)(68 * sc);
@@ -634,8 +651,8 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     g_btn_cad_rect = (SDL_Rect){ ix, cur_y, w_cad, btn_h };
     g_btn_super_rect = (SDL_Rect){ ix + w_cad + b_gap, cur_y, w_sup, btn_h };
     g_btn_disc_rect = (SDL_Rect){ ix + w_cad + w_sup + b_gap * 2, cur_y, w_dis, btn_h };
-    draw_panel_btn(g_btn_cad_rect, "C+A+Del", ts, text_h, false, false, HUD_BTN_CAD, sc_i);
-    draw_panel_btn(g_btn_super_rect, "Super", ts, text_h, false, false, HUD_BTN_SUPER, sc_i);
+    draw_panel_btn(g_btn_cad_rect, g_remote_is_macos ? "Ctrl+C" : "C+A+Del", ts, text_h, false, false, HUD_BTN_CAD, sc_i);
+    draw_panel_btn(g_btn_super_rect, g_remote_is_macos ? "Spot" : "Super", ts, text_h, false, false, HUD_BTN_SUPER, sc_i);
     draw_panel_btn(g_btn_disc_rect, "Disconnect", ts, text_h, false, true, HUD_BTN_DISC, sc_i);
     cur_y += btn_h;
 
@@ -677,6 +694,39 @@ static void send_super_key(void) {
     send_moonlight_key(0x5B, true, MODIFIER_META, true);
     SDL_Delay(25);
     send_moonlight_key(0x5B, false, 0, true);
+}
+
+static void send_ctrl_c(void) {
+    send_moonlight_key(0xA2, true, MODIFIER_CTRL, false);
+    SDL_Delay(10);
+    send_moonlight_key(0x43, true, MODIFIER_CTRL, false);
+    SDL_Delay(20);
+    send_moonlight_key(0x43, false, MODIFIER_CTRL, false);
+    SDL_Delay(10);
+    send_moonlight_key(0xA2, false, 0, false);
+}
+
+static void send_cmd_space(void) {
+    send_moonlight_key(0x5B, true, MODIFIER_META, true);
+    SDL_Delay(10);
+    send_moonlight_key(0x20, true, MODIFIER_META, false);
+    SDL_Delay(20);
+    send_moonlight_key(0x20, false, MODIFIER_META, false);
+    SDL_Delay(10);
+    send_moonlight_key(0x5B, false, 0, true);
+}
+
+static void toggle_swap_ctrl_cmd(void) {
+    raise_all_keys();
+    g_swap_ctrl_cmd = !g_swap_ctrl_cmd;
+    g_hud_dirty = true;
+#ifdef _WIN32
+    show_hud_toast(g_lang_zh
+        ? (g_swap_ctrl_cmd ? "Ctrl ↔ ⌘ 已开启 (Ctrl+C/V 直接复制粘贴)" : "Ctrl ↔ ⌘ 已关闭 (原生 Ctrl)")
+        : (g_swap_ctrl_cmd ? "Ctrl <-> Cmd: ON (Ctrl+C/V = Cmd+C/V)" : "Ctrl <-> Cmd: OFF (Native Ctrl)"));
+#else
+    show_hud_toast(g_swap_ctrl_cmd ? "Ctrl <-> Cmd: ON (Ctrl+C/V = Cmd+C/V)" : "Ctrl <-> Cmd: OFF (Native Ctrl)");
+#endif
 }
 
 static void send_macos_ime_switch(void) {
@@ -738,6 +788,7 @@ static HudBtnId hit_test_hud(int px, int py) {
         if (hud_pt_in_rect(px, py, g_btn_close_rect))    return HUD_BTN_CLOSE;
         if (hud_pt_in_rect(px, py, g_btn_fs_rect))       return HUD_BTN_FS;
         if (hud_pt_in_rect(px, py, g_btn_mouse_rect))    return HUD_BTN_MOUSE;
+        if (hud_pt_in_rect(px, py, g_btn_swap_cmd_rect)) return HUD_BTN_SWAP_CMD;
         if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) return HUD_BTN_CAPS_IME;
         if (hud_pt_in_rect(px, py, g_btn_cad_rect))      return HUD_BTN_CAD;
         if (hud_pt_in_rect(px, py, g_btn_super_rect))    return HUD_BTN_SUPER;
@@ -864,6 +915,9 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
             g_menu_open = false;
             set_relative_mouse(!g_relative_mouse);
             break;
+        case HUD_BTN_SWAP_CMD:
+            toggle_swap_ctrl_cmd();
+            break;
         case HUD_BTN_CAPS_IME:
             g_caps_to_ime = !g_caps_to_ime;
 #ifdef _WIN32
@@ -875,20 +929,38 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
 #endif
             break;
         case HUD_BTN_CAD:
-            send_ctrl_alt_del();
+            if (g_remote_is_macos) {
+                send_ctrl_c();
 #ifdef _WIN32
-            show_hud_toast(g_lang_zh ? "已发送 Ctrl+Alt+Del" : "Sent Ctrl+Alt+Del");
+                show_hud_toast(g_lang_zh ? "已发送 ⌃C (终端中断)" : "Sent ^C (Interrupt)");
 #else
-            show_hud_toast("Sent Ctrl+Alt+Del");
+                show_hud_toast("Sent ^C (Interrupt)");
 #endif
+            } else {
+                send_ctrl_alt_del();
+#ifdef _WIN32
+                show_hud_toast(g_lang_zh ? "已发送 Ctrl+Alt+Del" : "Sent Ctrl+Alt+Del");
+#else
+                show_hud_toast("Sent Ctrl+Alt+Del");
+#endif
+            }
             break;
         case HUD_BTN_SUPER:
-            send_super_key();
+            if (g_remote_is_macos) {
+                send_cmd_space();
 #ifdef _WIN32
-            show_hud_toast(g_lang_zh ? "已发送 Win 键" : "Sent Super Key");
+                show_hud_toast(g_lang_zh ? "已发送 ⌘+Space (聚焦搜索)" : "Sent Cmd+Space (Spotlight)");
 #else
-            show_hud_toast("Sent Super Key");
+                show_hud_toast("Sent Cmd+Space (Spotlight)");
 #endif
+            } else {
+                send_super_key();
+#ifdef _WIN32
+                show_hud_toast(g_lang_zh ? "已发送 Win 键" : "Sent Super Key");
+#else
+                show_hud_toast("Sent Super Key");
+#endif
+            }
             break;
         case HUD_BTN_DISC:
             raise_all_keys();
@@ -1429,12 +1501,28 @@ static uint16_t sdl_keycode_to_vk(SDL_Keycode sym, bool *is_extended) {
     }
 }
 
+static uint16_t remap_ctrl_cmd_vk(uint16_t vk, bool *is_extended) {
+    if (!g_swap_ctrl_cmd) return vk;
+    switch (vk) {
+        case 0xA2: *is_extended = true;  return 0x5B; /* Left Ctrl  -> Left Command */
+        case 0xA3: *is_extended = true;  return 0x5C; /* Right Ctrl -> Right Command */
+        case 0x5B: *is_extended = false; return 0xA2; /* Left Win   -> Left Control */
+        case 0x5C: *is_extended = true;  return 0xA3; /* Right Win  -> Right Control */
+        default: return vk;
+    }
+}
+
 static char sdl_mods_to_moonlight(SDL_Keymod mod) {
     char m = 0;
     if (mod & KMOD_SHIFT) m |= MODIFIER_SHIFT;
-    if (mod & KMOD_CTRL)  m |= MODIFIER_CTRL;
     if (mod & KMOD_ALT)   m |= MODIFIER_ALT;
-    if (mod & KMOD_GUI)   m |= MODIFIER_META;
+    if (g_swap_ctrl_cmd) {
+        if (mod & KMOD_CTRL) m |= MODIFIER_META;
+        if (mod & KMOD_GUI)  m |= MODIFIER_CTRL;
+    } else {
+        if (mod & KMOD_CTRL) m |= MODIFIER_CTRL;
+        if (mod & KMOD_GUI)  m |= MODIFIER_META;
+    }
     return m;
 }
 
@@ -1631,6 +1719,7 @@ int main(int argc, char **argv) {
     } else if (!remote_os[0] && alias_arg && ascii_strcasestr(alias_arg, "mac")) {
         g_remote_is_macos = true;
     }
+    g_swap_ctrl_cmd = g_remote_is_macos;
     g_caps_to_ime = g_remote_is_macos;
 
     /* Prevent local Windows/Linux IME from swallowing physical WM_KEYDOWN/KeyPress events */
@@ -1680,6 +1769,16 @@ int main(int argc, char **argv) {
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     SDL_RaiseWindow(g_window);
     disable_local_ime(g_window, true);
+    if (g_swap_ctrl_cmd) {
+#ifdef _WIN32
+        show_hud_toast(g_lang_zh
+            ? "Ctrl ↔ ⌘ 已开启 · Ctrl+C/V 直接复制粘贴"
+            : "Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
+#else
+        show_hud_toast("Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
+#endif
+        g_hud_toast_until = SDL_GetTicks() + 3500;
+    }
 
     SERVER_INFORMATION serverInfo;
     LiInitializeServerInformation(&serverInfo);
@@ -1861,6 +1960,10 @@ int main(int argc, char **argv) {
                         set_relative_mouse(false);
                         continue;
                     }
+                    if (combo && ev.key.keysym.scancode == SDL_SCANCODE_K) {
+                        toggle_swap_ctrl_cmd();
+                        continue;
+                    }
                     if (combo && ev.key.keysym.scancode == SDL_SCANCODE_S) {
                         g_show_stats_title = !g_show_stats_title;
                         g_hud_dirty = true;
@@ -1900,6 +2003,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (vk != 0) {
+                    vk = remap_ctrl_cmd_vk(vk, &is_extended);
                     char mods = sdl_mods_to_moonlight(kmod);
                     bool down = (ev.type == SDL_KEYDOWN);
                     if (down) {

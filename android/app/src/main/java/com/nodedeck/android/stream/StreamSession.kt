@@ -173,6 +173,12 @@ class StreamSession(
     }
 
     val hasSshHost: Boolean get() = currentHost != null
+    val isRemoteMacOS: Boolean
+        get() {
+            val notes = (currentHost?.notes ?: "").lowercase()
+            val alias = (currentHost?.alias ?: "").lowercase()
+            return notes.contains("mac") || notes.contains("darwin") || alias.contains("mac")
+        }
     val canTogglePrivacy: Boolean
         get() = (currentAddress.isNotBlank() && currentPeerAuthToken().isNotBlank()) || currentHost != null
     val canSyncClipboard: Boolean

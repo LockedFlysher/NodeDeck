@@ -36,7 +36,9 @@ typedef struct {
 
     bool fullscreen;
     bool relative_mouse;
+    bool swap_ctrl_cmd;
     bool caps_to_ime;
+    bool remote_is_macos;
     bool is_zh;
 
     int mouse_px;
@@ -53,6 +55,7 @@ typedef struct {
     SDL_Rect btn_hud_rect;
     SDL_Rect btn_fs_rect;
     SDL_Rect btn_mouse_rect;
+    SDL_Rect btn_swap_cmd_rect;
     SDL_Rect btn_caps_ime_rect;
     SDL_Rect btn_cad_rect;
     SDL_Rect btn_super_rect;

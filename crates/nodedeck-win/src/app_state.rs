@@ -2533,6 +2533,15 @@ $out = @{{
                 }
             };
 
+            let effective_remote_os = if !host.platform.trim().is_empty() && !host.platform.eq_ignore_ascii_case("unknown") {
+                host.platform.clone()
+            } else {
+                probe
+                    .as_ref()
+                    .and_then(|p| p.metrics.as_ref())
+                    .map(|m| m.os_name.clone())
+                    .unwrap_or_default()
+            };
             let _ = fs::remove_file(&exit_file);
             let mut cmd = std::process::Command::new(&stream_bin);
             cmd.args([
@@ -2550,7 +2559,7 @@ $out = @{{
                 "--codec-support", &launched.server_codec_mode_support.to_string(),
                 "--codec", &host.codec,
                 "--hwaccel", &host.hwaccel,
-                "--remote-os", &host.platform,
+                "--remote-os", &effective_remote_os,
                 "--lang", &ui_lang,
                 "--route", &route_badge,
                 "--route-file", &route_file.to_string_lossy(),
@@ -2577,7 +2586,6 @@ $out = @{{
             *self.active_stream_pid.lock().unwrap() = Some(pid);
 
             let mut decoded_first_frame = false;
-            let mut decoder_initialized = false;
             let mut exited_early: Option<std::process::ExitStatus> = None;
             let deadline = std::time::Instant::now() + Duration::from_millis(8500);
             while std::time::Instant::now() < deadline {
@@ -2590,17 +2598,50 @@ $out = @{{
                         decoded_first_frame = true;
                         break;
                     }
-                    if log_txt.contains("Enabled ") && log_txt.contains("decoder") {
-                        decoder_initialized = true;
+                    // If decoder is open but 4+ consecutive 1s ticks received 0 frames (e.g.
+                    // Sunshine logged a delayed CLIENT DISCONNECTED right after takeover), fail
+                    // fast instead of waiting out ENet's full 10s timeout so attempt 1 can recover.
+                    let zero_stats = log_txt
+                        .lines()
+                        .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
+                        .count();
+                    if zero_stats >= 4 || log_txt.contains("Stream terminated by remote/network") {
+                        break;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
 
-            // Never SIGKILL a live, healthy nodedeck-stream whose decoder initialized cleanly
-            // (protects against slower WAN/VideoToolbox startup or older nodedeck-stream builds);
-            // nodedeck-stream runs its own internal 12s zero-frame + IDR-recovery watchdog.
-            if decoded_first_frame || (exited_early.is_none() && decoder_initialized) {
+            // When taking over an active session, verify the stream survives the initial ~2.4s window
+            // without suffering a delayed Sunshine ENet disconnect (fps=0 stall or early exit) from
+            // the preempted peer's teardown before reporting success.
+            let mut takeover_stalled = false;
+            if decoded_first_frame && force_takeover {
+                let settle_deadline = std::time::Instant::now() + Duration::from_millis(2400);
+                while std::time::Instant::now() < settle_deadline {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exited_early = Some(status);
+                        takeover_stalled = true;
+                        break;
+                    }
+                    if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
+                        let zero_stats = log_txt
+                            .lines()
+                            .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
+                            .count();
+                        if zero_stats >= 2 || log_txt.contains("Stream terminated by remote/network") {
+                            takeover_stalled = true;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+
+            // ZERO FAKE SUCCESS: require a real decoded first frame (and clean post-takeover stability)
+            // before accepting the stream. If attempt 0 hit a Sunshine ENet disconnect race during
+            // takeover, clean it up and let attempt 1 establish a fresh healthy stream.
+            if decoded_first_frame && !takeover_stalled && exited_early.is_none() {
                 verified_child = Some((child, pid));
                 break;
             }
@@ -2893,8 +2934,30 @@ $out = @{{
                 tokio::time::sleep(Duration::from_millis(450)).await;
             }
 
-            if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
-                *state_arc.active_stream_pid.lock().unwrap() = None;
+            let was_current_stream = {
+                let mut active = state_arc.active_stream_pid.lock().unwrap();
+                if *active == Some(pid) {
+                    *active = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            let was_remote_terminated = fs::read_to_string(&exit_file_clone)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("remote_terminated").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            // If user cleanly closed the active stream (not preempted by another controller or replaced
+            // by a newer local stream), release Sunshine's idle Desktop session via /cancel so the host
+            // immediately returns to FREE instead of staying falsely marked "控制中" for the next connection.
+            if was_current_stream && !was_remote_terminated && !addr_clone.is_empty() {
+                sunshine::cancel_session(&state_arc.identity, &addr_clone, host_clone.https_port).await;
+                if let Ok(mut ps) = state_arc.probes.lock() {
+                    if let Some(p) = ps.get_mut(&host_clone.id) {
+                        p.sunshine_busy = false;
+                    }
+                }
             }
             // IMPORTANT: Restore remote privacy screen & virtual display BEFORE revoking one-time ("仅本次")
             // ephemeral auth token, otherwise PeerFS :48025 returns 401/403 and leaves the host stuck black!
@@ -4135,6 +4198,9 @@ mod tests {
         assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
         assert!(html.contains("renderRemoteAssistBody"), "must separate remote assistance into its own view");
         assert!(html.contains("openStreamBusyModal") && html.contains("接管并连接"), "must include single-controller takeover confirmation modal");
+        assert!(!html.contains("onclick=\"closeModal();launchStreamNow(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside HTML onclick attributes");
+        assert!(!html.contains("onclick=\"coopCopy(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside coopCopy onclick attributes");
+        assert!(html.contains("_pendingStreamTakeover"), "stream takeover modal must dispatch via quote-safe callback");
         assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
         assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
         // Performance & dead-UI regression guards (v3.2.1):

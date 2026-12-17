@@ -21,10 +21,11 @@ enum {
     WBTN_CLOSE = 3,
     WBTN_FS = 4,
     WBTN_MOUSE = 5,
-    WBTN_CAPS_IME = 6,
-    WBTN_CAD = 7,
-    WBTN_SUPER = 8,
-    WBTN_DISC = 9
+    WBTN_SWAP_CMD = 6,
+    WBTN_CAPS_IME = 7,
+    WBTN_CAD = 8,
+    WBTN_SUPER = 9,
+    WBTN_DISC = 10
 };
 
 struct WBuf {
@@ -211,17 +212,6 @@ static void draw_text_center(Graphics &g, const wchar_t *txt, const Font *f, REA
     SolidBrush br(c);
     StringFormat sf(StringFormat::GenericTypographic());
     sf.SetAlignment(StringAlignmentCenter);
-    sf.SetLineAlignment(StringAlignmentCenter);
-    sf.SetTrimming(StringTrimmingEllipsisCharacter);
-    sf.SetFormatFlags(sf.GetFormatFlags() | StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
-    g.DrawString(txt, -1, f, RectF(x, y, w, h), &sf, &br);
-}
-
-static void draw_text_right(Graphics &g, const wchar_t *txt, const Font *f, REAL x, REAL y, REAL w, REAL h, Color c) {
-    if (!txt || !txt[0] || !f) return;
-    SolidBrush br(c);
-    StringFormat sf(StringFormat::GenericTypographic());
-    sf.SetAlignment(StringAlignmentFar);
     sf.SetLineAlignment(StringAlignmentCenter);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
     sf.SetFormatFlags(sf.GetFormatFlags() | StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
@@ -438,7 +428,7 @@ void nd_win_hud_render(
             REAL row_h = 30.0f * sc;
             REAL gap = 10.0f * sc;
             REAL toast_h = (st->toast_active && st->toast_text && st->toast_text[0]) ? (22.0f * sc) : 0.0f;
-            REAL ph = pad + hdr_h + gap + card_h + gap + btn_h + gap + row_h + gap + 1.0f + gap + btn_h + toast_h + pad;
+            REAL ph = pad + hdr_h + gap + card_h + gap + btn_h + gap + row_h + (gap * 0.6f) + row_h + gap + 1.0f + gap + btn_h + toast_h + pad;
 
             int px = st->orb_docked_right
                 ? (L->orb_rect.x - (int)std::ceil(pw) - (int)(12.0f * sc))
@@ -553,7 +543,19 @@ void nd_win_hud_render(
                 st->pressed_btn == WBTN_MOUSE && pt_in_rect(st->mouse_px, st->mouse_py, L->btn_mouse_rect), sc);
             cur_y += btn_h + gap;
 
-            /* macOS-style Switch Row */
+            /* macOS-style Switch Row 1: Ctrl <-> Command (Copy/Paste on macOS) */
+            L->btn_swap_cmd_rect = { px + (int)(ix - bx), py + (int)(cur_y - by), (int)std::ceil(iw), (int)std::ceil(row_h) };
+            bool swp_hov = pt_in_rect(st->mouse_px, st->mouse_py, L->btn_swap_cmd_rect);
+            bool swp_prs = (st->pressed_btn == WBTN_SWAP_CMD) && swp_hov;
+            if (swp_hov) {
+                fill_rounded_rect(g, ix, cur_y, iw, row_h, 7.0f * sc, Color(24, 255, 255, 255));
+            }
+            draw_text_left(g, zh ? L"Ctrl ↔ ⌘ (复制/粘贴)" : L"Ctrl <-> Cmd (Copy/Paste)",
+                f_body, ix + 4.0f * sc, cur_y, iw - sw_w - 14.0f * sc, row_h, Color(235, 242, 245, 250));
+            draw_ios_switch(g, ix + iw - sw_w - 2.0f * sc, cur_y + (row_h - sw_h) * 0.5f, sw_w, sw_h, st->swap_ctrl_cmd, swp_hov, swp_prs, sc);
+            cur_y += row_h + (gap * 0.6f);
+
+            /* macOS-style Switch Row 2: CapsLock -> macOS IME */
             L->btn_caps_ime_rect = { px + (int)(ix - bx), py + (int)(cur_y - by), (int)std::ceil(iw), (int)std::ceil(row_h) };
             bool cap_hov = pt_in_rect(st->mouse_px, st->mouse_py, L->btn_caps_ime_rect);
             bool cap_prs = (st->pressed_btn == WBTN_CAPS_IME) && cap_hov;
@@ -577,10 +579,12 @@ void nd_win_hud_render(
             L->btn_super_rect = { px + (int)(ix + w_cad + sg - bx), py + (int)(cur_y - by), (int)std::ceil(w_sup), (int)std::ceil(btn_h) };
             L->btn_disc_rect  = { px + (int)(ix + w_cad + w_sup + sg * 2.0f - bx), py + (int)(cur_y - by), (int)std::ceil(w_dis), (int)std::ceil(btn_h) };
 
-            draw_button_gdip(g, ix, cur_y, w_cad, btn_h, L"Ctrl+Alt+Del", f_btn, false, false,
+            draw_button_gdip(g, ix, cur_y, w_cad, btn_h,
+                st->remote_is_macos ? (zh ? L"终端 ^C" : L"Ctrl+C") : L"Ctrl+Alt+Del", f_btn, false, false,
                 pt_in_rect(st->mouse_px, st->mouse_py, L->btn_cad_rect),
                 st->pressed_btn == WBTN_CAD && pt_in_rect(st->mouse_px, st->mouse_py, L->btn_cad_rect), sc);
-            draw_button_gdip(g, ix + w_cad + sg, cur_y, w_sup, btn_h, zh ? L"Win 键" : L"Super", f_btn, false, false,
+            draw_button_gdip(g, ix + w_cad + sg, cur_y, w_sup, btn_h,
+                st->remote_is_macos ? (zh ? L"聚焦" : L"Spotlight") : (zh ? L"Win 键" : L"Super"), f_btn, false, false,
                 pt_in_rect(st->mouse_px, st->mouse_py, L->btn_super_rect),
                 st->pressed_btn == WBTN_SUPER && pt_in_rect(st->mouse_px, st->mouse_py, L->btn_super_rect), sc);
             draw_button_gdip(g, ix + w_cad + w_sup + sg * 2.0f, cur_y, w_dis, btn_h, zh ? L"断开" : L"Disconnect", f_btn, false, true,

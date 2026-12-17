@@ -1365,12 +1365,16 @@ private fun StreamScreen(
         }
 
         // 8. Auto-Focused Direct IME Keyboard & Slim Function Key Bar
+        val isRemoteMacOS = remember(targetAlias, title) {
+            session.isRemoteMacOS || targetAlias.lowercase().contains("mac")
+        }
         if (showKeyboardDock) {
             KeyboardAccessoryDock(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .imePadding()
                     .onSizeChanged { keyboardDockHeightPx = it.height },
+                isRemoteMacOS = isRemoteMacOS,
                 onClose = { showKeyboardDock = false }
             )
         }
@@ -2209,8 +2213,10 @@ private fun ControlTileButton(
 
 private class DirectRemoteImeView(
     context: Context,
+    private val isRemoteMacOS: Boolean,
     private val onCommitText: (String) -> Unit,
-    private val onKeyTap: (vk: Int, extended: Boolean) -> Unit
+    private val onKeyTap: (vk: Int, extended: Boolean) -> Unit,
+    private val onModifierCombo: (modVk: Int, modFlag: Byte, keyVk: Int, extMod: Boolean) -> Unit
 ) : View(context) {
     init {
         isFocusable = true
@@ -2279,6 +2285,20 @@ private class DirectRemoteImeView(
             KeyEvent.KEYCODE_PAGE_UP -> { onKeyTap(0x21, true); return true }
             KeyEvent.KEYCODE_PAGE_DOWN -> { onKeyTap(0x22, true); return true }
         }
+        // Handle physical Bluetooth/USB keyboard modifier shortcuts (e.g. Ctrl+C/V -> Cmd+C/V on macOS)
+        if (event.isCtrlPressed || event.isMetaPressed) {
+            val rawChar = event.getUnicodeChar(0)
+            val keyVk = if (rawChar in 32..126) asciiCharToVk(rawChar.toChar()) else null
+            if (keyVk != null) {
+                val sendAsCmd = if (isRemoteMacOS) event.isCtrlPressed || event.isMetaPressed else event.isMetaPressed
+                if (sendAsCmd) {
+                    onModifierCombo(0x5B, MoonlightNative.MODIFIER_META, keyVk, true)
+                } else {
+                    onModifierCombo(0xA2, MoonlightNative.MODIFIER_CTRL, keyVk, false)
+                }
+                return true
+            }
+        }
         val chars = event.characters
         if (!chars.isNullOrEmpty()) {
             onCommitText(chars)
@@ -2343,6 +2363,7 @@ private fun asciiCharToVk(ch: Char): Int? = when (ch) {
 @Composable
 private fun KeyboardAccessoryDock(
     modifier: Modifier = Modifier,
+    isRemoteMacOS: Boolean = false,
     onClose: () -> Unit
 ) {
     var ctrlSticky by remember { mutableStateOf(false) }
@@ -2470,8 +2491,12 @@ private fun KeyboardAccessoryDock(
                 factory = { ctx ->
                     DirectRemoteImeView(
                         context = ctx,
+                        isRemoteMacOS = isRemoteMacOS,
                         onCommitText = { sendDirectText(it) },
-                        onKeyTap = { vk, ext -> sendTapVk(vk, ext) }
+                        onKeyTap = { vk, ext -> sendTapVk(vk, ext) },
+                        onModifierCombo = { modVk, modFlag, keyVk, extMod ->
+                            sendCombo(modVk, modFlag, keyVk, extMod)
+                        }
                     ).also { view ->
                         imeViewRef = view
                         view.postDelayed({
@@ -2506,10 +2531,17 @@ private fun KeyboardAccessoryDock(
                     KeyChip("↑") { sendTapVk(0x26, extended = true) }
                     KeyChip("↓") { sendTapVk(0x28, extended = true) }
                     KeyChip("→") { sendTapVk(0x27, extended = true) }
-                    KeyChip("Ctrl+C") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
-                    KeyChip("Ctrl+V") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
-                    KeyChip("⌘+C") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x43, extMod = true) }
-                    KeyChip("⌘+V") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x56, extMod = true) }
+                    if (isRemoteMacOS) {
+                        KeyChip("⌘+C") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x43, extMod = true) }
+                        KeyChip("⌘+V") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x56, extMod = true) }
+                        KeyChip("Ctrl+C") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
+                        KeyChip("Ctrl+V") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
+                    } else {
+                        KeyChip("Ctrl+C") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x43) }
+                        KeyChip("Ctrl+V") { sendCombo(0xA2, MoonlightNative.MODIFIER_CTRL, 0x56) }
+                        KeyChip("⌘+C") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x43, extMod = true) }
+                        KeyChip("⌘+V") { sendCombo(0x5B, MoonlightNative.MODIFIER_META, 0x56, extMod = true) }
+                    }
                     KeyChip("Del") { sendTapVk(0x2E, extended = true) }
                 }
                 IconButton(
