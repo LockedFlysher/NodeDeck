@@ -81,12 +81,16 @@ void nd_win_hud_init(void) {
     }
 }
 
-void nd_win_hud_shutdown(void) {
+void nd_win_hud_reset(void) {
     destroy_widget(&g_tex_pill);
     destroy_widget(&g_tex_orb);
     destroy_widget(&g_tex_panel);
-    g_cached_renderer = nullptr;
     g_has_cached = false;
+}
+
+void nd_win_hud_shutdown(void) {
+    nd_win_hud_reset();
+    g_cached_renderer = nullptr;
     if (g_gdip_token != 0) {
         GdiplusShutdown(g_gdip_token);
         g_gdip_token = 0;

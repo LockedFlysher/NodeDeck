@@ -134,7 +134,7 @@ public enum AppUpdaterCore {
         if let v = bundle.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return normalizeVersion(v)
         }
-        return "3.4.3"
+        return "3.4.4"
     }
 
     public static func normalizeVersion(_ raw: String) -> String {

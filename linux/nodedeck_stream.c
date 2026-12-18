@@ -14,11 +14,13 @@
 #endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 #include <opus/opus_multistream.h>
 
 #include <ctype.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,6 +46,7 @@ static int g_tex_w = 0, g_tex_h = 0;
 static SDL_mutex *g_frame_mutex = NULL;
 
 static const AVCodec *g_codec = NULL;
+static enum AVCodecID g_codec_id = AV_CODEC_ID_H264;
 static AVCodecContext *g_codec_ctx = NULL;
 static AVBufferRef *g_hw_device_ctx = NULL;
 static enum AVPixelFormat g_hw_pix_fmt = AV_PIX_FMT_NONE;
@@ -53,19 +56,30 @@ static char g_hwaccel_pref[16] = "auto";
 static AVFrame *g_avframe = NULL;
 static AVFrame *g_sw_frame = NULL;
 static AVFrame *g_present_frame = NULL;
+static AVFrame *g_render_frame = NULL;
 static AVPacket *g_avpkt = NULL;
 static struct SwsContext *g_sws = NULL;
 static enum AVPixelFormat g_sws_src_fmt = AV_PIX_FMT_NONE;
 static int g_sws_src_w = 0, g_sws_src_h = 0;
+
+/* Main-thread NV12 -> IYUV fallback converter if D3D11 NV12 texture fails */
+static bool g_nv12_tex_broken = false;
+static struct SwsContext *g_upload_sws = NULL;
+static int g_upload_sws_w = 0, g_upload_sws_h = 0;
+static AVFrame *g_upload_iyuv = NULL;
 
 static uint8_t *g_decode_buf = NULL;
 static size_t g_decode_buf_cap = 0;
 static bool g_has_new_frame = false;
 static bool g_has_submitted_idr = false;
 static int g_hw_consecutive_errors = 0;
+static int g_submitted_without_output = 0;
+static volatile bool g_pending_decoder_flush = false;
+static volatile bool g_pending_hw_fallback = false;
 
 /* Live telemetry (updated under g_frame_mutex or on decode thread) */
 static uint32_t g_stat_frames = 0;
+static uint32_t g_stat_submitted = 0;
 static uint64_t g_total_decoded_frames = 0;
 static uint64_t g_stat_bytes = 0;
 static int g_video_w = 1920, g_video_h = 1080;
@@ -977,17 +991,39 @@ static void handle_sigint(int sig) {
 }
 
 /* ---- FFmpeg HW decode selection ---- */
+static const AVCodec *find_sw_decoder_for_codec(enum AVCodecID codec_id) {
+    if (codec_id == AV_CODEC_ID_AV1) {
+        const AVCodec *dav1d = avcodec_find_decoder_by_name("libdav1d");
+        if (dav1d) return dav1d;
+    }
+    return avcodec_find_decoder(codec_id);
+}
+
 static enum AVPixelFormat hw_get_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
     (void)ctx;
+    if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+        for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == g_hw_pix_fmt) {
+                return *p;
+            }
+        }
+        fprintf(stderr, "[nodedeck-stream] Hardware pixel format unavailable (%s), falling back to software\n", g_decoder_backend);
+        fflush(stderr);
+        g_hw_pix_fmt = AV_PIX_FMT_NONE;
+        snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
+    }
+    /* Select the first software pixel format (prefer NV12 / YUV420P) — NEVER return an unsupported HW format */
+    enum AVPixelFormat fallback_sw = AV_PIX_FMT_NONE;
     for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
-        if (*p == g_hw_pix_fmt) {
+        if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12) {
             return *p;
         }
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
+        if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL) && fallback_sw == AV_PIX_FMT_NONE) {
+            fallback_sw = *p;
+        }
     }
-    fprintf(stderr, "[nodedeck-stream] Hardware pixel format unavailable, falling back to software\n");
-    g_hw_pix_fmt = AV_PIX_FMT_NONE;
-    snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
-    return pix_fmts[0];
+    return fallback_sw != AV_PIX_FMT_NONE ? fallback_sw : pix_fmts[0];
 }
 
 static bool try_init_hwaccel(const AVCodec *codec, AVCodecContext *ctx, enum AVHWDeviceType type, const char *label) {
@@ -1012,9 +1048,11 @@ static bool try_init_hwaccel(const AVCodec *codec, AVCodecContext *ctx, enum AVH
     g_hw_device_ctx = hw_ctx;
     g_hw_pix_fmt = target_fmt;
     ctx->hw_device_ctx = av_buffer_ref(hw_ctx);
+    ctx->extra_hw_frames = 4;
     ctx->get_format = hw_get_format;
     snprintf(g_decoder_backend, sizeof(g_decoder_backend), "%s", label);
     fprintf(stderr, "[nodedeck-stream] Enabled %s hardware decoder\n", label);
+    fflush(stderr);
     return true;
 }
 
@@ -1029,8 +1067,13 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
     } else if (videoFormat & VIDEO_FORMAT_MASK_H265) {
         codec_id = AV_CODEC_ID_HEVC;
     }
+    g_codec_id = codec_id;
 
-    g_codec = avcodec_find_decoder(codec_id);
+    bool force_sw = (strcmp(g_hwaccel_pref, "none") == 0 || strcmp(g_hwaccel_pref, "sw") == 0);
+    g_codec = force_sw ? find_sw_decoder_for_codec(codec_id) : avcodec_find_decoder(codec_id);
+    if (!g_codec) {
+        g_codec = find_sw_decoder_for_codec(codec_id);
+    }
     if (!g_codec) {
         fprintf(stderr, "[nodedeck-stream] Failed to find FFmpeg decoder for codec %d\n", codec_id);
         return -1;
@@ -1049,7 +1092,7 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
     snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
 
     bool hw_ok = false;
-    if (strcmp(g_hwaccel_pref, "none") != 0 && strcmp(g_hwaccel_pref, "sw") != 0) {
+    if (!force_sw) {
 #ifdef _WIN32
         if (strcmp(g_hwaccel_pref, "d3d11va") == 0) {
             hw_ok = try_init_hwaccel(g_codec, g_codec_ctx, AV_HWDEVICE_TYPE_D3D11VA, "D3D11VA");
@@ -1083,6 +1126,19 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
     }
 
     if (!hw_ok) {
+        if (codec_id == AV_CODEC_ID_AV1) {
+            const AVCodec *sw_av1 = find_sw_decoder_for_codec(AV_CODEC_ID_AV1);
+            if (sw_av1 && sw_av1 != g_codec) {
+                avcodec_free_context(&g_codec_ctx);
+                g_codec = sw_av1;
+                g_codec_ctx = avcodec_alloc_context3(g_codec);
+                if (!g_codec_ctx) return -2;
+                g_codec_ctx->width = width;
+                g_codec_ctx->height = height;
+                g_codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+                g_codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+            }
+        }
         g_codec_ctx->thread_count = 4;
         g_codec_ctx->thread_type = FF_THREAD_SLICE;
     } else {
@@ -1097,6 +1153,8 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
             av_buffer_unref(&g_hw_device_ctx);
             g_hw_pix_fmt = AV_PIX_FMT_NONE;
             snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
+            g_codec = find_sw_decoder_for_codec(codec_id);
+            if (!g_codec) return -3;
             g_codec_ctx = avcodec_alloc_context3(g_codec);
             if (!g_codec_ctx) return -2;
             g_codec_ctx->width = width;
@@ -1104,6 +1162,7 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
             g_codec_ctx->thread_count = 4;
             g_codec_ctx->thread_type = FF_THREAD_SLICE;
             g_codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            g_codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
             if (avcodec_open2(g_codec_ctx, g_codec, NULL) < 0) {
                 return -3;
             }
@@ -1115,19 +1174,23 @@ static int video_setup(int videoFormat, int width, int height, int redrawRate, v
     g_avframe = av_frame_alloc();
     g_sw_frame = av_frame_alloc();
     g_present_frame = av_frame_alloc();
+    g_render_frame = av_frame_alloc();
     g_avpkt = av_packet_alloc();
     g_video_w = width;
     g_video_h = height;
     g_has_submitted_idr = false;
     g_hw_consecutive_errors = 0;
+    g_submitted_without_output = 0;
+    g_pending_decoder_flush = false;
+    g_pending_hw_fallback = false;
     return 0;
 }
 
-static bool fallback_decoder_to_software(void) {
-    if (!g_codec || !g_codec_ctx) return false;
+static bool fallback_decoder_to_software(const char *reason) {
+    if (!g_codec_ctx) return false;
     int w = g_video_w > 0 ? g_video_w : g_codec_ctx->width;
     int h = g_video_h > 0 ? g_video_h : g_codec_ctx->height;
-    fprintf(stderr, "[nodedeck-stream] HW decoder (%s) failed repeatedly, falling back to SW\n", g_decoder_backend);
+    fprintf(stderr, "[nodedeck-stream] HW decoder (%s) fallback to SW: %s\n", g_decoder_backend, reason ? reason : "error");
     fflush(stderr);
     avcodec_free_context(&g_codec_ctx);
     if (g_hw_device_ctx) {
@@ -1135,7 +1198,12 @@ static bool fallback_decoder_to_software(void) {
     }
     g_hw_pix_fmt = AV_PIX_FMT_NONE;
     g_hw_consecutive_errors = 0;
+    g_submitted_without_output = 0;
+    g_pending_hw_fallback = false;
     snprintf(g_decoder_backend, sizeof(g_decoder_backend), "SW");
+    const AVCodec *sw_codec = find_sw_decoder_for_codec(g_codec_id);
+    if (!sw_codec) return false;
+    g_codec = sw_codec;
     g_codec_ctx = avcodec_alloc_context3(g_codec);
     if (!g_codec_ctx) return false;
     g_codec_ctx->width = w;
@@ -1157,10 +1225,14 @@ static void video_cleanup(void) {
     if (g_sws) { sws_freeContext(g_sws); g_sws = NULL; }
     g_sws_src_fmt = AV_PIX_FMT_NONE;
     g_sws_src_w = g_sws_src_h = 0;
+    if (g_upload_sws) { sws_freeContext(g_upload_sws); g_upload_sws = NULL; }
+    g_upload_sws_w = g_upload_sws_h = 0;
+    if (g_upload_iyuv) { av_frame_free(&g_upload_iyuv); }
     if (g_avpkt) { av_packet_free(&g_avpkt); }
     if (g_avframe) { av_frame_free(&g_avframe); }
     if (g_sw_frame) { av_frame_free(&g_sw_frame); }
     if (g_present_frame) { av_frame_free(&g_present_frame); }
+    if (g_render_frame) { av_frame_free(&g_render_frame); }
     if (g_codec_ctx) { avcodec_free_context(&g_codec_ctx); }
     if (g_hw_device_ctx) { av_buffer_unref(&g_hw_device_ctx); }
     g_hw_pix_fmt = AV_PIX_FMT_NONE;
@@ -1169,62 +1241,39 @@ static void video_cleanup(void) {
     g_decode_buf_cap = 0;
 }
 
-static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
-    if (!decodeUnit || !g_codec_ctx) return DR_OK;
-
-    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
-        g_has_submitted_idr = true;
-    } else if (!g_has_submitted_idr) {
-        return DR_NEED_IDR;
-    }
-
-    size_t needed = (size_t)decodeUnit->fullLength + AV_INPUT_BUFFER_PADDING_SIZE;
-    if (needed > g_decode_buf_cap) {
-        uint8_t *nb = (uint8_t *)realloc(g_decode_buf, needed);
-        if (!nb) return DR_NEED_IDR;
-        g_decode_buf = nb;
-        g_decode_buf_cap = needed;
-    }
-
-    size_t offset = 0;
-    for (PLENTRY entry = decodeUnit->bufferList; entry != NULL; entry = entry->next) {
-        if (entry->data && entry->length > 0) {
-            memcpy(g_decode_buf + offset, entry->data, (size_t)entry->length);
-            offset += (size_t)entry->length;
+static int drain_decoded_frames(uint64_t pkt_bytes, int *out_frames, bool *out_hw_fallback) {
+    *out_frames = 0;
+    *out_hw_fallback = false;
+    for (;;) {
+        int rrc = avcodec_receive_frame(g_codec_ctx, g_avframe);
+        if (rrc == AVERROR(EAGAIN) || rrc == AVERROR_EOF) {
+            return 0;
         }
-    }
-    memset(g_decode_buf + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-
-    av_packet_unref(g_avpkt);
-    g_avpkt->data = g_decode_buf;
-    g_avpkt->size = (int)offset;
-
-    if (avcodec_send_packet(g_codec_ctx, g_avpkt) < 0) {
-        if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
-            g_hw_consecutive_errors++;
-            if (g_hw_consecutive_errors >= 6 && fallback_decoder_to_software()) {
-                return DR_NEED_IDR;
-            }
+        if (rrc < 0) {
+            av_frame_unref(g_avframe);
+            return rrc;
         }
-        avcodec_flush_buffers(g_codec_ctx);
-        g_has_submitted_idr = false;
-        return DR_NEED_IDR;
-    }
 
-    while (avcodec_receive_frame(g_codec_ctx, g_avframe) == 0) {
         AVFrame *src = g_avframe;
         if (g_hw_pix_fmt != AV_PIX_FMT_NONE && g_avframe->format == g_hw_pix_fmt) {
             av_frame_unref(g_sw_frame);
-            if (av_hwframe_transfer_data(g_sw_frame, g_avframe, 0) < 0) {
+            int trc = av_hwframe_transfer_data(g_sw_frame, g_avframe, 0);
+            /* Immediately release the HW surface back to D3D11VA/DXVA2/VAAPI/CUDA pool */
+            av_frame_unref(g_avframe);
+            if (trc < 0) {
                 g_hw_consecutive_errors++;
-                if (g_hw_consecutive_errors >= 6 && fallback_decoder_to_software()) {
-                    return DR_NEED_IDR;
+                if (g_hw_consecutive_errors >= 4 && fallback_decoder_to_software("hwframe transfer failed")) {
+                    *out_hw_fallback = true;
+                    return -1;
                 }
                 continue;
             }
             src = g_sw_frame;
         }
+
         g_hw_consecutive_errors = 0;
+        g_submitted_without_output = 0;
+        (*out_frames)++;
 
         SDL_LockMutex(g_frame_mutex);
         g_stat_frames++;
@@ -1234,7 +1283,9 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
                     src->width, src->height, g_decoder_backend);
             fflush(stderr);
         }
-        g_stat_bytes += (uint64_t)decodeUnit->fullLength;
+        if (*out_frames == 1) {
+            g_stat_bytes += pkt_bytes;
+        }
         g_video_w = src->width;
         g_video_h = src->height;
 
@@ -1248,7 +1299,8 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
             /* Rare fallback (e.g., 10-bit or YUVJ420P) -> convert to YUV420P */
             if (g_present_frame->format != AV_PIX_FMT_YUV420P ||
                 g_present_frame->width != src->width ||
-                g_present_frame->height != src->height) {
+                g_present_frame->height != src->height ||
+                !av_frame_is_writable(g_present_frame)) {
                 av_frame_unref(g_present_frame);
                 g_present_frame->format = AV_PIX_FMT_YUV420P;
                 g_present_frame->width = src->width;
@@ -1278,6 +1330,125 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
             }
         }
         SDL_UnlockMutex(g_frame_mutex);
+
+        if (src == g_avframe) {
+            av_frame_unref(g_avframe);
+        }
+    }
+}
+
+static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
+    if (!decodeUnit || !g_codec_ctx) return DR_OK;
+
+    /* Handle main-thread watchdog recovery requests safely on the decoder thread */
+    if (g_pending_hw_fallback) {
+        g_pending_hw_fallback = false;
+        g_pending_decoder_flush = false;
+        if (g_hw_pix_fmt != AV_PIX_FMT_NONE && fallback_decoder_to_software("watchdog stall fallback")) {
+            return DR_NEED_IDR;
+        }
+    }
+    if (g_pending_decoder_flush) {
+        g_pending_decoder_flush = false;
+        avcodec_flush_buffers(g_codec_ctx);
+        g_has_submitted_idr = false;
+        g_submitted_without_output = 0;
+        if (decodeUnit->frameType != FRAME_TYPE_IDR) {
+            return DR_NEED_IDR;
+        }
+    }
+
+    SDL_LockMutex(g_frame_mutex);
+    g_stat_submitted++;
+    SDL_UnlockMutex(g_frame_mutex);
+
+    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
+        g_has_submitted_idr = true;
+    } else if (!g_has_submitted_idr) {
+        return DR_NEED_IDR;
+    }
+
+    size_t needed = (size_t)decodeUnit->fullLength + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (needed > g_decode_buf_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_decode_buf, needed);
+        if (!nb) return DR_NEED_IDR;
+        g_decode_buf = nb;
+        g_decode_buf_cap = needed;
+    }
+
+    size_t offset = 0;
+    for (PLENTRY entry = decodeUnit->bufferList; entry != NULL; entry = entry->next) {
+        if (entry->data && entry->length > 0) {
+            memcpy(g_decode_buf + offset, entry->data, (size_t)entry->length);
+            offset += (size_t)entry->length;
+        }
+    }
+    memset(g_decode_buf + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+    av_packet_unref(g_avpkt);
+    g_avpkt->data = g_decode_buf;
+    g_avpkt->size = (int)offset;
+
+    int total_out = 0;
+    bool did_fallback = false;
+    int src = avcodec_send_packet(g_codec_ctx, g_avpkt);
+    if (src == AVERROR(EAGAIN)) {
+        /* Drain pending output frames first, then retry sending this packet once */
+        int drained = 0;
+        drain_decoded_frames((uint64_t)decodeUnit->fullLength, &drained, &did_fallback);
+        total_out += drained;
+        if (did_fallback) {
+            return DR_NEED_IDR;
+        }
+        src = avcodec_send_packet(g_codec_ctx, g_avpkt);
+    }
+
+    if (src < 0) {
+        if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+            g_hw_consecutive_errors++;
+            if (g_hw_consecutive_errors >= 4 && fallback_decoder_to_software("avcodec_send_packet error")) {
+                return DR_NEED_IDR;
+            }
+        }
+        avcodec_flush_buffers(g_codec_ctx);
+        g_has_submitted_idr = false;
+        return DR_NEED_IDR;
+    }
+
+    int out_now = 0;
+    int drc = drain_decoded_frames((uint64_t)decodeUnit->fullLength, &out_now, &did_fallback);
+    total_out += out_now;
+    if (did_fallback) {
+        return DR_NEED_IDR;
+    }
+    if (drc < 0) {
+        if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+            g_hw_consecutive_errors++;
+            if (g_hw_consecutive_errors >= 4 && fallback_decoder_to_software("avcodec_receive_frame error")) {
+                return DR_NEED_IDR;
+            }
+        }
+        avcodec_flush_buffers(g_codec_ctx);
+        g_has_submitted_idr = false;
+        return DR_NEED_IDR;
+    }
+
+    if (total_out == 0) {
+        g_submitted_without_output++;
+        /* Silent HW decoder wedge detector: packets are arriving & accepted, yet 0 frames come out */
+        if (g_hw_pix_fmt != AV_PIX_FMT_NONE && g_submitted_without_output >= 12) {
+            if (fallback_decoder_to_software("0 frames output across 12 decode units")) {
+                return DR_NEED_IDR;
+            }
+        } else if (g_submitted_without_output >= 24) {
+            fprintf(stderr, "[nodedeck-stream] Decoder produced 0 frames across %d decode units, flushing & requesting IDR\n",
+                    g_submitted_without_output);
+            fflush(stderr);
+            avcodec_flush_buffers(g_codec_ctx);
+            g_has_submitted_idr = false;
+            g_submitted_without_output = 0;
+            return DR_NEED_IDR;
+        }
     }
 
     return DR_OK;
@@ -1354,6 +1525,43 @@ static void conn_terminated(int errorCode) {
 static void stage_failed(int stage, int errorCode) {
     fprintf(stderr, "[nodedeck-stream] Stage %s (%d) failed: %d\n", LiGetStageName(stage), stage, errorCode);
     fflush(stderr);
+}
+
+static void conn_log_message(const char *format, ...) {
+    static Uint32 last_log_tick = 0;
+    static int burst_count = 0;
+    char buf[512];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(buf, sizeof(buf), format, ap);
+    va_end(ap);
+    if (!ascii_strcasestr(buf, "corrupt") &&
+        !ascii_strcasestr(buf, "dropped") &&
+        !ascii_strcasestr(buf, "idr") &&
+        !ascii_strcasestr(buf, "error") &&
+        !ascii_strcasestr(buf, "fail") &&
+        !ascii_strcasestr(buf, "timeout") &&
+        !ascii_strcasestr(buf, "terminat") &&
+        !ascii_strcasestr(buf, "fec") &&
+        !ascii_strcasestr(buf, "ref")) {
+        return;
+    }
+    Uint32 now = SDL_GetTicks();
+    if (now - last_log_tick >= 2000) {
+        last_log_tick = now;
+        burst_count = 0;
+    }
+    if (burst_count < 8) {
+        burst_count++;
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+            buf[--len] = '\0';
+        }
+        if (len > 0) {
+            fprintf(stderr, "[moonlight] %s\n", buf);
+            fflush(stderr);
+        }
+    }
 }
 
 static int hex_to_bytes(const char *hex, uint8_t *out, size_t max_len) {
@@ -1629,42 +1837,88 @@ static void toggle_fullscreen(void) {
     raise_all_keys();
 }
 
-/* ---- Direct texture upload (NV12 / IYUV) ---- */
-static void upload_frame_to_texture(const AVFrame *frame) {
-    Uint32 desired_fmt = (frame->format == AV_PIX_FMT_NV12) ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV;
-    if (!g_texture || g_tex_w != frame->width || g_tex_h != frame->height || g_tex_format != desired_fmt) {
-        if (g_texture) SDL_DestroyTexture(g_texture);
-        g_tex_w = frame->width;
-        g_tex_h = frame->height;
+/* ---- Direct texture upload (NV12 via SDL_UpdateNVTexture with automatic IYUV fallback) ---- */
+static bool upload_frame_to_texture(const AVFrame *frame) {
+    if (!frame || frame->width <= 0 || frame->height <= 0) return false;
+
+    const AVFrame *src = frame;
+    Uint32 desired_fmt = (src->format == AV_PIX_FMT_NV12 && !g_nv12_tex_broken)
+        ? SDL_PIXELFORMAT_NV12
+        : SDL_PIXELFORMAT_IYUV;
+
+    if (src->format == AV_PIX_FMT_NV12 && desired_fmt == SDL_PIXELFORMAT_IYUV) {
+        /* Fallback path: convert NV12 -> YUV420P on main thread if D3D11 NV12 texture is unsupported */
+        if (!g_upload_iyuv) {
+            g_upload_iyuv = av_frame_alloc();
+        }
+        if (!g_upload_iyuv) return false;
+        if (g_upload_iyuv->width != src->width || g_upload_iyuv->height != src->height ||
+            g_upload_iyuv->format != AV_PIX_FMT_YUV420P) {
+            av_frame_unref(g_upload_iyuv);
+            g_upload_iyuv->format = AV_PIX_FMT_YUV420P;
+            g_upload_iyuv->width = src->width;
+            g_upload_iyuv->height = src->height;
+            if (av_frame_get_buffer(g_upload_iyuv, 32) < 0) return false;
+        }
+        if (!g_upload_sws || g_upload_sws_w != src->width || g_upload_sws_h != src->height) {
+            if (g_upload_sws) sws_freeContext(g_upload_sws);
+            g_upload_sws_w = src->width;
+            g_upload_sws_h = src->height;
+            g_upload_sws = sws_getContext(
+                src->width, src->height, AV_PIX_FMT_NV12,
+                src->width, src->height, AV_PIX_FMT_YUV420P,
+                SWS_FAST_BILINEAR, NULL, NULL, NULL
+            );
+        }
+        if (!g_upload_sws) return false;
+        sws_scale(
+            g_upload_sws,
+            (const uint8_t *const *)src->data, src->linesize,
+            0, src->height,
+            g_upload_iyuv->data, g_upload_iyuv->linesize
+        );
+        src = g_upload_iyuv;
+    }
+
+    if (!g_texture || g_tex_w != src->width || g_tex_h != src->height || g_tex_format != desired_fmt) {
+        if (g_texture) {
+            SDL_DestroyTexture(g_texture);
+            g_texture = NULL;
+        }
+        g_tex_w = src->width;
+        g_tex_h = src->height;
         g_tex_format = desired_fmt;
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
         g_texture = SDL_CreateTexture(g_renderer, desired_fmt, SDL_TEXTUREACCESS_STREAMING, g_tex_w, g_tex_h);
+        if (!g_texture && desired_fmt == SDL_PIXELFORMAT_NV12) {
+            fprintf(stderr, "[nodedeck-stream] SDL NV12 texture unavailable (%s), falling back to IYUV\n", SDL_GetError());
+            fflush(stderr);
+            g_nv12_tex_broken = true;
+            return upload_frame_to_texture(frame);
+        }
     }
-    if (!g_texture) return;
+    if (!g_texture) return false;
 
     if (desired_fmt == SDL_PIXELFORMAT_IYUV) {
-        SDL_UpdateYUVTexture(
+        return SDL_UpdateYUVTexture(
             g_texture, NULL,
-            frame->data[0], frame->linesize[0],
-            frame->data[1], frame->linesize[1],
-            frame->data[2], frame->linesize[2]
-        );
+            src->data[0], src->linesize[0],
+            src->data[1], src->linesize[1],
+            src->data[2], src->linesize[2]
+        ) == 0;
     } else {
-        /* SDL_PIXELFORMAT_NV12: Y plane (h rows of w bytes) + UV plane (h/2 rows of w bytes) */
-        void *pixels = NULL;
-        int pitch = 0;
-        if (SDL_LockTexture(g_texture, NULL, &pixels, &pitch) == 0) {
-            uint8_t *dst_y = (uint8_t *)pixels;
-            for (int y = 0; y < frame->height; y++) {
-                memcpy(dst_y + y * pitch, frame->data[0] + y * frame->linesize[0], (size_t)frame->width);
-            }
-            uint8_t *dst_uv = dst_y + pitch * frame->height;
-            int uv_h = frame->height / 2;
-            for (int y = 0; y < uv_h; y++) {
-                memcpy(dst_uv + y * pitch, frame->data[1] + y * frame->linesize[1], (size_t)frame->width);
-            }
-            SDL_UnlockTexture(g_texture);
+        if (SDL_UpdateNVTexture(
+                g_texture, NULL,
+                src->data[0], src->linesize[0],
+                src->data[1], src->linesize[1]) == 0) {
+            return true;
         }
+        fprintf(stderr, "[nodedeck-stream] SDL_UpdateNVTexture failed (%s), falling back to IYUV\n", SDL_GetError());
+        fflush(stderr);
+        g_nv12_tex_broken = true;
+        SDL_DestroyTexture(g_texture);
+        g_texture = NULL;
+        return upload_frame_to_texture(frame);
     }
 }
 
@@ -1766,7 +2020,10 @@ int main(int argc, char **argv) {
         1280, 720,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
     );
-    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
+    if (!g_renderer) {
+        g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+    }
     SDL_RaiseWindow(g_window);
     disable_local_ime(g_window, true);
     if (g_swap_ctrl_cmd) {
@@ -1808,16 +2065,12 @@ int main(int argc, char **argv) {
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
     } else if (strcmp(codec_pref, "hevc") == 0 || strcmp(codec_pref, "h265") == 0) {
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265;
-    } else if (strcmp(codec_pref, "av1") == 0 && avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL) {
+    } else if (strcmp(codec_pref, "av1") == 0 && (avcodec_find_decoder_by_name("libdav1d") != NULL || avcodec_find_decoder(AV_CODEC_ID_AV1) != NULL)) {
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
     } else {
-        /* Auto mode: advertise HEVC + H.264 universally; only advertise AV1 if a software fallback
-           decoder (libdav1d) is compiled in, because FFmpeg's built-in `av1` decoder is HW-only
-           and fails with zero frames on GPUs/headless modes without hardware AV1 decode. */
+        /* Auto mode: advertise HEVC + H.264 universally (matches macOS/iOS/Android; rock-solid HW/SW
+           decode across all Intel/AMD/NVIDIA GPUs without AV1 HW-only driver quirks). */
         streamConfig.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
-        if (avcodec_find_decoder_by_name("libdav1d") != NULL) {
-            streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
-        }
     }
     streamConfig.colorSpace = COLORSPACE_REC_709;
     streamConfig.colorRange = COLOR_RANGE_LIMITED;
@@ -1833,7 +2086,10 @@ int main(int argc, char **argv) {
     dr.setup = video_setup;
     dr.cleanup = video_cleanup;
     dr.submitDecodeUnit = video_submit_decode_unit;
-    dr.capabilities = CAPABILITY_DIRECT_SUBMIT;
+    /* Deliberately omit CAPABILITY_DIRECT_SUBMIT so moonlight-common-c runs a dedicated
+       VideoDecoderThreadProc, keeping VideoReceiveThreadProc 100% free to drain UDP packets.
+       Advertise RFI for AVC/HEVC (negotiated only if Sunshine host confirms support). */
+    dr.capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC | CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC;
 
     AUDIO_RENDERER_CALLBACKS ar = {0};
     LiInitializeAudioCallbacks(&ar);
@@ -1846,6 +2102,7 @@ int main(int argc, char **argv) {
     LiInitializeConnectionCallbacks(&cl);
     cl.connectionTerminated = conn_terminated;
     cl.stageFailed = stage_failed;
+    cl.logMessage = conn_log_message;
 
     int rc = LiStartConnection(&serverInfo, &streamConfig, &cl, &dr, &ar, NULL, 0, NULL, 0);
     if (rc != 0) {
@@ -1858,12 +2115,26 @@ int main(int argc, char **argv) {
     Uint32 last_stats_tick = SDL_GetTicks();
     int zero_frame_secs = 0;
     int active_stall_secs = 0;
+    int decoder_stall_secs = 0;
+    bool force_reupload = false;
 
     while (g_running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
                 g_running = false;
+            } else if (ev.type == SDL_RENDER_TARGETS_RESET || ev.type == SDL_RENDER_DEVICE_RESET) {
+                fprintf(stderr, "[nodedeck-stream] SDL render device/target reset (event=%u), recreating textures\n", (unsigned)ev.type);
+                fflush(stderr);
+                if (g_texture) {
+                    SDL_DestroyTexture(g_texture);
+                    g_texture = NULL;
+                }
+#ifdef _WIN32
+                nd_win_hud_reset();
+#endif
+                force_reupload = true;
+                g_hud_dirty = true;
             } else if (ev.type == SDL_WINDOWEVENT) {
                 if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
                     ev.window.event == SDL_WINDOWEVENT_MINIMIZED) {
@@ -1872,7 +2143,9 @@ int main(int argc, char **argv) {
                         set_relative_mouse(false);
                     }
                 } else if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
-                           ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                           ev.window.event == SDL_WINDOWEVENT_RESIZED ||
+                           ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                           ev.window.event == SDL_WINDOWEVENT_RESTORED) {
                     g_hud_dirty = true;
                 } else if (ev.window.event == SDL_WINDOWEVENT_LEAVE) {
                     if (g_orb_hover && !g_orb_dragging) {
@@ -1882,6 +2155,7 @@ int main(int argc, char **argv) {
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
                            ev.window.event == SDL_WINDOWEVENT_SHOWN) {
                     disable_local_ime(g_window, false);
+                    g_hud_dirty = true;
                 }
             } else if (ev.type == SDL_TEXTINPUT) {
                 /* Safety fallback: if a third-party IME bypasses IMM32 and commits non-ASCII UTF-8,
@@ -2016,18 +2290,28 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Present newest frame + 1:1 in-canvas floating Top HUD Pill & Control Orb/Panel */
+        /* Present newest frame via O(1) pointer swap under lock; upload texture completely outside lock */
         bool need_present = false;
+        bool got_new_frame = false;
         int vw = g_video_w, vh = g_video_h;
         SDL_LockMutex(g_frame_mutex);
         if (g_has_new_frame && g_present_frame && g_present_frame->width > 0) {
-            upload_frame_to_texture(g_present_frame);
+            AVFrame *tmp = g_render_frame;
+            g_render_frame = g_present_frame;
+            g_present_frame = tmp;
             g_has_new_frame = false;
-            vw = g_present_frame->width;
-            vh = g_present_frame->height;
-            need_present = true;
+            got_new_frame = true;
         }
         SDL_UnlockMutex(g_frame_mutex);
+
+        if ((got_new_frame || force_reupload) && g_render_frame && g_render_frame->width > 0) {
+            if (upload_frame_to_texture(g_render_frame)) {
+                vw = g_render_frame->width;
+                vh = g_render_frame->height;
+                need_present = true;
+            }
+            force_reupload = false;
+        }
 
         if (need_present || g_hud_dirty) {
             bool dirty_now = g_hud_dirty;
@@ -2044,7 +2328,7 @@ int main(int argc, char **argv) {
             render_hud_overlay(out_w, out_h, dirty_now);
             SDL_RenderPresent(g_renderer);
         } else {
-            SDL_Delay(2);
+            SDL_Delay(1);
         }
 
         /* Update live telemetry every 1s */
@@ -2053,9 +2337,11 @@ int main(int argc, char **argv) {
             double sec = (double)(now - last_stats_tick) / 1000.0;
             SDL_LockMutex(g_frame_mutex);
             uint32_t frames = g_stat_frames;
+            uint32_t submitted = g_stat_submitted;
             uint64_t bytes = g_stat_bytes;
             int svw = g_video_w, svh = g_video_h;
             g_stat_frames = 0;
+            g_stat_submitted = 0;
             g_stat_bytes = 0;
             SDL_UnlockMutex(g_frame_mutex);
 
@@ -2065,13 +2351,20 @@ int main(int argc, char **argv) {
             g_measured_mbps = ((double)bytes * 8.0) / (sec * 1000000.0);
             g_measured_rtt = rtt;
             g_hud_dirty = true;
-            fprintf(stderr, "[nodedeck-stream] STATS fps=%d mbps=%.1f rtt=%u backend=%s frames=%llu\n",
-                    g_measured_fps, g_measured_mbps, rtt, g_decoder_backend, (unsigned long long)frames);
+            fprintf(stderr, "[nodedeck-stream] STATS fps=%d mbps=%.1f rtt=%u backend=%s frames=%llu submitted=%u\n",
+                    g_measured_fps, g_measured_mbps, rtt, g_decoder_backend,
+                    (unsigned long long)frames, (unsigned)submitted);
             fflush(stderr);
 
             if (g_total_decoded_frames == 0) {
                 zero_frame_secs++;
-                if (zero_frame_secs == 3 || zero_frame_secs == 6 || zero_frame_secs == 9) {
+                if (submitted > 0 && zero_frame_secs >= 3 && g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+                    fprintf(stderr, "[nodedeck-stream] Initial HW decode stall (submitted=%u, frames=0), forcing SW fallback\n",
+                            (unsigned)submitted);
+                    fflush(stderr);
+                    g_pending_hw_fallback = true;
+                    LiRequestIdrFrame();
+                } else if (zero_frame_secs == 3 || zero_frame_secs == 6 || zero_frame_secs == 9) {
                     fprintf(stderr, "[nodedeck-stream] No initial frame after %ds, requesting IDR keyframe\n", zero_frame_secs);
                     fflush(stderr);
                     LiRequestIdrFrame();
@@ -2087,13 +2380,41 @@ int main(int argc, char **argv) {
                 zero_frame_secs = 0;
                 if (frames == 0) {
                     active_stall_secs++;
-                    if (active_stall_secs == 2 || active_stall_secs == 5 || active_stall_secs == 9) {
-                        fprintf(stderr, "[nodedeck-stream] Video stall detected (%ds), requesting IDR keyframe\n", active_stall_secs);
-                        fflush(stderr);
-                        LiRequestIdrFrame();
+                    if (submitted > 0) {
+                        /* Packets ARE arriving, yet decoder produced 0 frames — active decoder wedge! */
+                        decoder_stall_secs++;
+                        if (decoder_stall_secs == 2) {
+                            fprintf(stderr, "[nodedeck-stream] Decoder stall (submitted=%u, frames=0), flushing & requesting IDR\n",
+                                    (unsigned)submitted);
+                            fflush(stderr);
+                            g_pending_decoder_flush = true;
+                            LiRequestIdrFrame();
+                        } else if (decoder_stall_secs >= 4) {
+                            if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+                                fprintf(stderr, "[nodedeck-stream] Persistent HW decoder stall (%ds), switching to SW\n",
+                                        decoder_stall_secs);
+                                fflush(stderr);
+                                g_pending_hw_fallback = true;
+                            } else {
+                                g_pending_decoder_flush = true;
+                            }
+                            LiRequestIdrFrame();
+                            decoder_stall_secs = 0;
+                        }
+                    } else {
+                        /* No decode units delivered (packet loss waiting for IDR or static screen) */
+                        decoder_stall_secs = 0;
+                        if (active_stall_secs == 2 || active_stall_secs == 4 || active_stall_secs == 7 ||
+                            (active_stall_secs > 7 && (active_stall_secs - 7) % 3 == 0)) {
+                            fprintf(stderr, "[nodedeck-stream] Video stall detected (%ds, submitted=0), requesting IDR keyframe\n",
+                                    active_stall_secs);
+                            fflush(stderr);
+                            LiRequestIdrFrame();
+                        }
                     }
                 } else {
                     active_stall_secs = 0;
+                    decoder_stall_secs = 0;
                 }
             }
 

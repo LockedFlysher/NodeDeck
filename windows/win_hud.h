@@ -63,6 +63,7 @@ typedef struct {
 } NdWinHudLayout;
 
 void nd_win_hud_init(void);
+void nd_win_hud_reset(void);
 void nd_win_hud_shutdown(void);
 void nd_win_hud_render(
     SDL_Renderer *renderer,

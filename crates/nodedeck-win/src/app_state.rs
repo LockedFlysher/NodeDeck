@@ -2349,20 +2349,26 @@ $out = @{{
                 let lat = mp.latency_ms.unwrap_or(0.0);
                 let loss = mp.loss_rate_pct.unwrap_or(0.0);
                 if !mp.is_p2p {
-                    let cap = if mp.is_tcp_relay() { 5_000 } else { 8_000 };
+                    let cap = if mp.is_tcp_relay() {
+                        3_500
+                    } else if loss >= 0.5 || lat >= 65.0 {
+                        4_500
+                    } else {
+                        6_000
+                    };
                     if bitrate > cap {
                         bitrate = cap;
                         bitrate_cap_note = Some(format!(
-                            "{} · 已自动适配 {} Mbps（取消勾选「自动码率」可锁定原画）",
+                            "{} · 已自动适配 {:.1} Mbps（取消勾选「自动码率」可锁定原画）",
                             if mp.is_tcp_relay() { "TCP Relay" } else { "UDP Relay" },
-                            cap / 1000
+                            cap as f64 / 1000.0
                         ));
                     }
                 } else if loss >= 5.0 || lat >= 80.0 {
-                    if bitrate > 8_000 {
-                        bitrate = 8_000;
+                    if bitrate > 6_000 {
+                        bitrate = 6_000;
                         bitrate_cap_note = Some(format!(
-                            "网络波动 (RTT {:.0}ms / 丢包 {:.1}%) · 已自动适配 8 Mbps",
+                            "网络波动 (RTT {:.0}ms / 丢包 {:.1}%) · 已自动适配 6 Mbps",
                             lat, loss
                         ));
                     }
@@ -2373,9 +2379,9 @@ $out = @{{
                         lat
                     ));
                 }
-            } else if lower_badge.contains("relay") && bitrate > 8_000 {
-                bitrate = 8_000;
-                bitrate_cap_note = Some("Relay 中继链路 · 已自动适配 8 Mbps（取消勾选「自动码率」可锁定原画）".to_string());
+            } else if lower_badge.contains("relay") && bitrate > 5_000 {
+                bitrate = 5_000;
+                bitrate_cap_note = Some("Relay 中继链路 · 已自动适配 5 Mbps（取消勾选「自动码率」可锁定原画）".to_string());
             }
         }
 
