@@ -243,6 +243,10 @@ class StreamSession(
         audioPlayer.setMuted(muted)
     }
 
+    private var virtualDisplaySessionActive: Boolean = false
+    private var virtualDisplayMode: String = "isolated"
+    private var virtualDisplayPlacement: String = "right"
+
     fun start(
         host: SSHHost?,
         hosts: List<SSHHost>,
@@ -251,7 +255,10 @@ class StreamSession(
         width: Int = store.getStreamResolution().width,
         height: Int = store.getStreamResolution().height,
         fps: Int = store.getStreamRefreshRate().fps,
-        bitrateOverrideKbps: Int? = null
+        bitrateOverrideKbps: Int? = null,
+        enableVirtualDisplay: Boolean = false,
+        vdMode: String = "extend",
+        vdPlacement: String = "right"
     ) {
         launchJob?.cancel()
         val gen = MoonlightNative.nextGeneration()
@@ -264,10 +271,19 @@ class StreamSession(
         _targetWidth.value = width
         _targetHeight.value = height
         _targetFps.value = fps
-        _streamTitle.value = host?.alias ?: address
+        virtualDisplaySessionActive = false
+        virtualDisplayMode = vdMode
+        virtualDisplayPlacement = vdPlacement
+        _streamTitle.value = if (enableVirtualDisplay && vdMode == "extend") {
+            "${host?.alias ?: address} · ${AppLocalization.t("无线副屏", "Side Display")}"
+        } else {
+            host?.alias ?: address
+        }
 
-        StreamResolutionPreset.fromDimensions(width, height)?.let { store.setStreamResolution(it) }
-        store.setStreamRefreshRate(StreamRefreshRate.fromFps(fps))
+        if (!enableVirtualDisplay) {
+            StreamResolutionPreset.fromDimensions(width, height)?.let { store.setStreamResolution(it) }
+            store.setStreamRefreshRate(StreamRefreshRate.fromFps(fps))
+        }
 
         val baseBitrateKbps = StreamQualityMath.recommendedBitrateKbps(width, height, fps)
         var bitrateKbps = bitrateOverrideKbps ?: baseBitrateKbps
@@ -319,6 +335,41 @@ class StreamSession(
             try {
                 MoonlightNative.stopConnectionBlocking()
                 if (!MoonlightNative.isCurrent(gen)) return@launch
+
+                if (enableVirtualDisplay) {
+                    val peerTok = currentPeerAuthToken()
+                    val clientTok = store.getHostClientToken(currentHostAuthKeys())
+                    if (peerTok.isNotBlank() && address.isNotBlank()) {
+                        _state.value = StreamConnectionState.Connecting(
+                            AppLocalization.t("正在远端创建无线扩展副屏…", "Creating wireless secondary display…")
+                        )
+                        val vd = peerFileClient.setVirtualDisplay(
+                            host = address,
+                            authToken = peerTok,
+                            enabled = true,
+                            width = width,
+                            height = height,
+                            fps = fps,
+                            hiDPI = true,
+                            mode = vdMode,
+                            placement = vdPlacement,
+                            clientToken = clientTok
+                        )
+                        if (vd.virtualDisplayActive) {
+                            virtualDisplaySessionActive = true
+                            delay(1_100L)
+                        } else {
+                            val errMsg = vd.message.ifBlank {
+                                AppLocalization.t("远端未能开启无线扩展副屏", "Remote host could not enable secondary display")
+                            }
+                            if (vdMode == "extend") {
+                                _state.value = StreamConnectionState.Disconnected(errMsg)
+                                return@launch
+                            }
+                        }
+                    }
+                    if (!MoonlightNative.isCurrent(gen)) return@launch
+                }
 
                 val launched = sunshineClient.launchStream(
                     address = address,
@@ -871,8 +922,10 @@ class StreamSession(
         val launched = activeLaunch
         activeLaunch = null
         val restorePrivacy = _privacyScreenEnabled.value
+        val restoreVirtual = virtualDisplaySessionActive
         val hostToRestore = if (restorePrivacy) currentHost else null
         _privacyScreenEnabled.value = false
+        virtualDisplaySessionActive = false
         _showRememberPasswordPrompt.value = false
 
         val keys = currentHostAuthKeys()
@@ -895,6 +948,18 @@ class StreamSession(
                     runCatching {
                         sshManager.exec(hostToRestore, allHosts, "brightnessctl -r >/dev/null 2>&1 || true", timeoutMs = 5_000)
                     }
+                }
+            }
+            if (restoreVirtual && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
+                runCatching {
+                    peerFileClient.setVirtualDisplay(
+                        host = revokeAddr,
+                        authToken = revokeMeshTok,
+                        enabled = false,
+                        mode = virtualDisplayMode,
+                        placement = virtualDisplayPlacement,
+                        clientToken = revokeClientTok
+                    )
                 }
             }
             if (shouldRevoke && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank() && revokeClientTok.isNotBlank()) {

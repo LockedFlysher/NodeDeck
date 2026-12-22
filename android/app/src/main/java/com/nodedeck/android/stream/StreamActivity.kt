@@ -283,6 +283,9 @@ class StreamActivity : ComponentActivity() {
         val initialWidth = intent.getIntExtra(EXTRA_WIDTH, app.store.getStreamResolution().width)
         val initialHeight = intent.getIntExtra(EXTRA_HEIGHT, app.store.getStreamResolution().height)
         val initialFps = intent.getIntExtra(EXTRA_FPS, app.store.getStreamRefreshRate().fps)
+        val enableVirtualDisplay = intent.getBooleanExtra(EXTRA_VIRTUAL_DISPLAY, false)
+        val vdMode = intent.getStringExtra(EXTRA_VD_MODE).orEmpty().ifBlank { "extend" }
+        val vdPlacement = intent.getStringExtra(EXTRA_VD_PLACEMENT).orEmpty().ifBlank { "right" }
 
         session = StreamSession(
             context = this,
@@ -300,7 +303,10 @@ class StreamActivity : ComponentActivity() {
             httpPort = launchHttpPort,
             width = initialWidth,
             height = initialHeight,
-            fps = initialFps
+            fps = initialFps,
+            enableVirtualDisplay = enableVirtualDisplay,
+            vdMode = vdMode,
+            vdPlacement = vdPlacement
         )
 
         setContent {
@@ -388,6 +394,9 @@ class StreamActivity : ComponentActivity() {
         private const val EXTRA_WIDTH = "width"
         private const val EXTRA_HEIGHT = "height"
         private const val EXTRA_FPS = "fps"
+        private const val EXTRA_VIRTUAL_DISPLAY = "virtual_display"
+        private const val EXTRA_VD_MODE = "vd_mode"
+        private const val EXTRA_VD_PLACEMENT = "vd_placement"
 
         fun createIntent(
             context: Context,
@@ -396,7 +405,10 @@ class StreamActivity : ComponentActivity() {
             httpPort: Int,
             width: Int,
             height: Int,
-            fps: Int
+            fps: Int,
+            enableVirtualDisplay: Boolean = false,
+            vdMode: String = "extend",
+            vdPlacement: String = "right"
         ): Intent = Intent(context, StreamActivity::class.java).apply {
             putExtra(EXTRA_HOST_ID, hostId)
             putExtra(EXTRA_ADDRESS, address)
@@ -404,6 +416,9 @@ class StreamActivity : ComponentActivity() {
             putExtra(EXTRA_WIDTH, width)
             putExtra(EXTRA_HEIGHT, height)
             putExtra(EXTRA_FPS, fps)
+            putExtra(EXTRA_VIRTUAL_DISPLAY, enableVirtualDisplay)
+            putExtra(EXTRA_VD_MODE, vdMode)
+            putExtra(EXTRA_VD_PLACEMENT, vdPlacement)
         }
     }
 }

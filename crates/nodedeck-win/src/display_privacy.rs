@@ -50,8 +50,72 @@ pub struct DisplayPrivacyStatus {
     pub virtual_display_supported: bool,
     pub virtual_display_id: String,
     pub virtual_display_name: String,
+    #[serde(default)]
+    pub virtual_display_mode: String,
+    #[serde(default)]
+    pub virtual_display_placement: String,
+    #[serde(default)]
+    pub virtual_display_width: u32,
+    #[serde(default)]
+    pub virtual_display_height: u32,
+    #[serde(default)]
+    pub virtual_display_fps: u32,
+    #[serde(default)]
+    pub virtual_display_hidpi: bool,
+    #[serde(default)]
+    pub virtual_display_backend: String,
     pub displays: Vec<HostDisplayInfo>,
     pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualDisplayRequest {
+    pub enabled: bool,
+    pub mode: String,
+    pub placement: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub hidpi: bool,
+}
+
+impl VirtualDisplayRequest {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            mode: "none".to_string(),
+            placement: "right".to_string(),
+            width: 0,
+            height: 0,
+            fps: 0,
+            hidpi: true,
+        }
+    }
+
+    pub fn normalized_mode(&self) -> &'static str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "extend" | "secondary" | "wireless_secondary" => "extend",
+            _ => "isolated",
+        }
+    }
+
+    pub fn normalized_placement(&self) -> &'static str {
+        match self.placement.trim().to_ascii_lowercase().as_str() {
+            "left" => "left",
+            "top" | "above" => "top",
+            "bottom" | "below" => "bottom",
+            _ => "right",
+        }
+    }
+}
+
+pub fn placement_zh(placement: &str) -> &'static str {
+    match placement {
+        "left" => "左侧",
+        "top" => "上方",
+        "bottom" => "下方",
+        _ => "右侧",
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -60,6 +124,17 @@ struct RuntimeState {
     privacy_active: bool,
     privacy_method: String,
     virtual_display_pinned: bool,
+    virtual_display_id: String,
+    virtual_display_mode: String,
+    virtual_display_placement: String,
+    virtual_display_width: u32,
+    virtual_display_height: u32,
+    virtual_display_fps: u32,
+    virtual_display_hidpi: bool,
+    #[cfg(target_os = "windows")]
+    virtual_display_attached_by_us: bool,
+    #[cfg(target_os = "linux")]
+    linux_x11_virtual_output: String,
     watchdog_saw_stream: bool,
     watchdog_idle_ticks: u32,
     #[cfg(target_os = "linux")]
@@ -127,7 +202,7 @@ fn restart_sunshine_host(state_dir: &Path) {
         if nodedeck_core::platform::windows::start_local_sunshine(state_dir, true) {
             let _ = nodedeck_core::platform::windows::wait_until_listening(
                 47989,
-                std::time::Duration::from_secs(6),
+                std::time::Duration::from_secs(12),
             );
         }
     }
@@ -140,6 +215,88 @@ fn restart_sunshine_host(state_dir: &Path) {
     {
         let _ = state_dir;
     }
+}
+
+/// Resolves Sunshine Windows `libdisplaydevice` `{GUID}` for a GDI device name like `\\.\DISPLAY16`
+/// by parsing the latest `"Currently available display devices:"` JSON block in `host.log`, with
+/// a persistent fallback cache in `vdd_device_guid.txt` for fast single-restart activation.
+#[cfg(target_os = "windows")]
+fn parse_sunshine_windows_device_guid(state_dir: &Path, dev_id: &str) -> Option<String> {
+    let log_path = state_dir.join("host.log");
+    let text = std::fs::read_to_string(&log_path).ok()?;
+    let marker = "Currently available display devices:";
+    let pos = text.rfind(marker)?;
+    let rest = &text[pos + marker.len()..];
+    let arr_start = rest.find('[')?;
+    let slice = &rest[arr_start..];
+    // Find matching closing bracket of the top-level JSON array
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut arr_end: Option<usize> = None;
+    for (idx, ch) in slice.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    arr_end = Some(idx + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let json_str = &slice[..arr_end?];
+    let arr: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let items = arr.as_array()?;
+    let target_low = dev_id.trim().to_ascii_lowercase();
+    // 1. Exact display_name match (e.g. "\\.\DISPLAY16")
+    for item in items {
+        let dname = item.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+        let guid = item.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+        if !guid.is_empty() && dname.trim().to_ascii_lowercase() == target_low {
+            return Some(guid.to_string());
+        }
+    }
+    // 2. Fallback: friendly_name mentioning VDD / Virtual / SudoVDA / MTT
+    for item in items {
+        let fname = item.get("friendly_name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let guid = item.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+        if !guid.is_empty()
+            && (fname.contains("vdd") || fname.contains("mtt") || fname.contains("virtual") || fname.contains("sudo"))
+        {
+            return Some(guid.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn load_cached_vdd_guid(state_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(state_dir.join("vdd_device_guid.txt")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 10 {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn save_cached_vdd_guid(state_dir: &Path, guid: &str) {
+    let _ = std::fs::write(state_dir.join("vdd_device_guid.txt"), guid);
 }
 
 // =============================================================================
@@ -210,6 +367,15 @@ mod win_impl {
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: DWORD = 0x0000_0001;
     const DISPLAY_DEVICE_PRIMARY_DEVICE: DWORD = 0x0000_0004;
     const ENUM_CURRENT_SETTINGS: DWORD = 0xFFFF_FFFF;
+    const DM_POSITION: DWORD = 0x0000_0020;
+    const DM_PELSWIDTH: DWORD = 0x0008_0000;
+    const DM_PELSHEIGHT: DWORD = 0x0010_0000;
+    const DM_DISPLAYFREQUENCY: DWORD = 0x0040_0000;
+    const CDS_UPDATEREGISTRY: DWORD = 0x0000_0001;
+    const CDS_NORESET: DWORD = 0x1000_0000;
+    const DISP_CHANGE_SUCCESSFUL: LONG = 0;
+    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_APPLY: u32 = 0x0000_0080;
 
     #[repr(C)]
     struct WNDCLASSEXW {
@@ -342,6 +508,20 @@ mod win_impl {
         fn DrawTextW(hdc: HDC, lpch_text: *const u16, cch_text: i32, lprc: *mut RECT, format: UINT) -> i32;
         fn EnumDisplayDevicesW(lp_device: *const u16, i_dev_num: DWORD, lp_display_device: *mut DISPLAY_DEVICEW, dw_flags: DWORD) -> BOOL;
         fn EnumDisplaySettingsW(lpsz_device_name: *const u16, i_mode_num: DWORD, lp_dev_mode: *mut DEVMODEW) -> BOOL;
+        fn ChangeDisplaySettingsExW(
+            lpsz_device_name: *const u16,
+            lp_dev_mode: *mut DEVMODEW,
+            hwnd: HWND,
+            dwflags: DWORD,
+            lparam: *mut c_void,
+        ) -> LONG;
+        fn SetDisplayConfig(
+            num_path_array_elements: UINT,
+            path_array: *const c_void,
+            num_mode_info_array_elements: UINT,
+            mode_info_array: *const c_void,
+            flags: UINT,
+        ) -> LONG;
     }
 
     #[link(name = "gdi32")]
@@ -605,6 +785,238 @@ mod win_impl {
         }
         out
     }
+
+    fn is_preferred_open_vdd(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        let is_proprietary = low.contains("gameviewer") || low.contains("raylink") || low.contains("todesk") || low.contains("oray");
+        !is_proprietary
+            && (low.contains("virtual display driver")
+                || low.contains("mtt")
+                || low.contains("sudovda")
+                || low.contains("sudo maker")
+                || low.contains("iddsample")
+                || low.contains("parsec"))
+    }
+
+    /// Finds the best installed Windows virtual display adapter — INCLUDING detached/inactive ones
+    /// so we can automatically switch Windows to Extend topology and attach them on demand.
+    /// Strongly prefers open-source controllable VDDs (Virtual Display Driver / MttVDD / SudoVDA)
+    /// over proprietary third-party adapters (GameViewer / RayLink).
+    /// Returns `(device_name, friendly_name, is_currently_attached)`.
+    pub fn find_any_virtual_display() -> Option<(String, String, bool)> {
+        unsafe {
+            let mut idx: DWORD = 0;
+            let mut best: Option<(u8, String, String, bool)> = None;
+            loop {
+                let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+                dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
+                if EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) == 0 {
+                    break;
+                }
+                idx += 1;
+                let dev_name = from_wide(&dd.device_name);
+                let adapter_str = from_wide(&dd.device_string);
+                let attached = (dd.state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+
+                let mut mon: DISPLAY_DEVICEW = std::mem::zeroed();
+                mon.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
+                let mon_name = if EnumDisplayDevicesW(dd.device_name.as_ptr(), 0, &mut mon, 0) != 0 {
+                    let s = from_wide(&mon.device_string);
+                    if s.is_empty() { adapter_str.clone() } else { format!("{s} ({adapter_str})") }
+                } else {
+                    adapter_str.clone()
+                };
+
+                if is_virtual_adapter_name(&adapter_str) || is_virtual_adapter_name(&mon_name) {
+                    let open_vdd = is_preferred_open_vdd(&adapter_str) || is_preferred_open_vdd(&mon_name);
+                    let score = match (attached, open_vdd) {
+                        (true, true) => 4,
+                        (true, false) => 3,
+                        (false, true) => 2,
+                        (false, false) => 1,
+                    };
+                    if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                        best = Some((score, dev_name, mon_name, attached));
+                    }
+                }
+            }
+            best.map(|(_, d, m, a)| (d, m, a))
+        }
+    }
+
+    pub fn ensure_extend_topology() {
+        unsafe {
+            let _ = SetDisplayConfig(
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+
+    /// Applies resolution, refresh rate, and position (`right`/`left`/`top`/`bottom` relative to
+    /// the Windows primary display) to a virtual display via `ChangeDisplaySettingsExW`.
+    /// Returns `(applied_w, applied_h, applied_fps)` on success.
+    pub fn configure_virtual_display_geometry(
+        dev_name: &str,
+        target_w: u32,
+        target_h: u32,
+        target_fps: u32,
+        placement: &str,
+    ) -> Result<(u32, u32, u32), String> {
+        let wide_dev = to_wide(dev_name);
+
+        // 1. Read primary monitor geometry so we anchor the secondary display cleanly along its edge.
+        let (pri_x, pri_y, pri_w, pri_h) = {
+            let mut res = (0i32, 0i32, 1920i32, 1080i32);
+            unsafe {
+                let mut idx: DWORD = 0;
+                loop {
+                    let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+                    dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
+                    if EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) == 0 {
+                        break;
+                    }
+                    idx += 1;
+                    if (dd.state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 {
+                        let mut dm: DEVMODEW = std::mem::zeroed();
+                        dm.dm_size = std::mem::size_of::<DEVMODEW>() as WORD;
+                        if EnumDisplaySettingsW(dd.device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+                            res = (
+                                dm.dm_position_x,
+                                dm.dm_position_y,
+                                dm.dm_pels_width as i32,
+                                dm.dm_pels_height as i32,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            res
+        };
+
+        // 2. Pick exact or closest supported mode on the virtual display adapter.
+        let mut best_dm: Option<DEVMODEW> = None;
+        let mut best_score: i64 = i64::MAX;
+        unsafe {
+            let mut mode_idx: DWORD = 0;
+            loop {
+                let mut dm: DEVMODEW = std::mem::zeroed();
+                dm.dm_size = std::mem::size_of::<DEVMODEW>() as WORD;
+                if EnumDisplaySettingsW(wide_dev.as_ptr(), mode_idx, &mut dm) == 0 {
+                    break;
+                }
+                mode_idx += 1;
+                if dm.dm_pels_width < 800 || dm.dm_pels_height < 600 {
+                    continue;
+                }
+                let dw = (dm.dm_pels_width as i64 - target_w as i64).abs();
+                let dh = (dm.dm_pels_height as i64 - target_h as i64).abs();
+                let df = (dm.dm_display_frequency as i64 - target_fps as i64).abs();
+                let score = (dw + dh) * 100 + df;
+                if score < best_score {
+                    best_score = score;
+                    best_dm = Some(dm);
+                }
+            }
+        }
+
+        let mut dm: DEVMODEW = unsafe {
+            let mut cur: DEVMODEW = std::mem::zeroed();
+            cur.dm_size = std::mem::size_of::<DEVMODEW>() as WORD;
+            if let Some(m) = best_dm {
+                m
+            } else if EnumDisplaySettingsW(wide_dev.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur) != 0 {
+                cur
+            } else {
+                cur.dm_pels_width = target_w.clamp(800, 3840);
+                cur.dm_pels_height = target_h.clamp(600, 2160);
+                cur.dm_display_frequency = target_fps.clamp(30, 165);
+                cur
+            }
+        };
+
+        let vw = dm.dm_pels_width.max(800) as i32;
+        let vh = dm.dm_pels_height.max(600) as i32;
+        let (pos_x, pos_y) = match placement {
+            "left" => (pri_x - vw, pri_y + (pri_h - vh) / 2),
+            "top" => (pri_x + (pri_w - vw) / 2, pri_y - vh),
+            "bottom" => (pri_x + (pri_w - vw) / 2, pri_y + pri_h),
+            _ => (pri_x + pri_w, pri_y + (pri_h - vh) / 2),
+        };
+
+        dm.dm_position_x = pos_x;
+        dm.dm_position_y = pos_y;
+        dm.dm_fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+        let rc1 = unsafe {
+            ChangeDisplaySettingsExW(
+                wide_dev.as_ptr(),
+                &mut dm,
+                0,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc1 != DISP_CHANGE_SUCCESSFUL {
+            // Retry position-only in case the driver rejects custom frequency/resolution changes
+            dm.dm_fields = DM_POSITION;
+            let rc_pos = unsafe {
+                ChangeDisplaySettingsExW(
+                    wide_dev.as_ptr(),
+                    &mut dm,
+                    0,
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc_pos != DISP_CHANGE_SUCCESSFUL {
+                return Err(format!("ChangeDisplaySettingsExW stage 1 failed (code {rc1}/{rc_pos})"));
+            }
+        }
+        let rc2 = unsafe {
+            ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc2 != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!("ChangeDisplaySettingsExW commit failed (code {rc2})"));
+        }
+        Ok((dm.dm_pels_width, dm.dm_pels_height, dm.dm_display_frequency.max(60)))
+    }
+
+    pub fn detach_virtual_display(dev_name: &str) {
+        let wide_dev = to_wide(dev_name);
+        unsafe {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dm_size = std::mem::size_of::<DEVMODEW>() as WORD;
+            dm.dm_fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            dm.dm_pels_width = 0;
+            dm.dm_pels_height = 0;
+            let _ = ChangeDisplaySettingsExW(
+                wide_dev.as_ptr(),
+                &mut dm,
+                0,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                std::ptr::null_mut(),
+            );
+            let _ = ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            );
+        }
+    }
 }
 
 // =============================================================================
@@ -802,6 +1214,210 @@ mod linux_impl {
             "当前 Linux 物理显示器未检测到可控硬件背光（brightnessctl/ddcutil）；建议在主机配置中启用「独立虚拟显示器 (:99)」实现物理彻底隔离。".to_string(),
         )
     }
+
+    fn x11_env() -> (String, String) {
+        let display = std::env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ":0".to_string());
+        let xauth = std::env::var("XAUTHORITY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let uid = std::env::var("UID").unwrap_or_else(|_| "1000".to_string());
+                let gdm = format!("/run/user/{uid}/gdm/Xauthority");
+                if Path::new(&gdm).exists() {
+                    gdm
+                } else {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                        .join(".Xauthority")
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            });
+        (display, xauth)
+    }
+
+    fn run_xrandr(args: &[&str]) -> std::io::Result<std::process::Output> {
+        let (display, xauth) = x11_env();
+        let mut cmd = Command::new("xrandr");
+        cmd.env("DISPLAY", &display);
+        if Path::new(&xauth).exists() {
+            cmd.env("XAUTHORITY", &xauth);
+        }
+        cmd.args(args);
+        cmd.output()
+    }
+
+    pub fn clamp_linux_virtual_dims(w: u32, h: u32) -> (u32, u32) {
+        let mut fw = w.max(800) as f64;
+        let mut fh = h.max(600) as f64;
+        let scale = (2560.0 / fw).min(1440.0 / fh).min(1.0);
+        fw *= scale;
+        fh *= scale;
+        let cw = (((fw.round() as u32) / 8) * 8).clamp(800, 2560);
+        let ch = (((fh.round() as u32) / 8) * 8).clamp(600, 1440);
+        (cw, ch)
+    }
+
+    /// Detects an available X11 virtual RandR output (`VIRTUAL*`, `Virtual-*`, `DVI-I-*` from VKMS/EVDI)
+    /// along with its 0-based XRandR output index (matching Sunshine's `x11grab.cpp` `output_name` index),
+    /// its built-in mode names, and the current primary connected physical output.
+    pub fn find_x11_virtual_detail() -> (Option<(String, usize, Vec<String>)>, Option<String>) {
+        let Ok(out) = run_xrandr(&["--query"]) else {
+            return (None, None);
+        };
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut primary: Option<String> = None;
+        let mut first_connected: Option<String> = None;
+        let mut virtual_out: Option<(String, usize, Vec<String>)> = None;
+        let mut output_idx: usize = 0;
+        let mut cur_is_virt = false;
+        for line in txt.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if cur_is_virt {
+                    if let Some(m) = line.split_whitespace().next() {
+                        if let Some((_, _, ref mut modes)) = virtual_out {
+                            modes.push(m.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                cur_is_virt = false;
+                continue;
+            }
+            let name = parts[0];
+            let status = parts[1];
+            if status != "connected" && status != "disconnected" {
+                cur_is_virt = false;
+                continue;
+            }
+            let idx = output_idx;
+            output_idx += 1;
+            cur_is_virt = false;
+            let low = name.to_ascii_lowercase();
+            let is_virt_name = low.starts_with("virtual")
+                || low.starts_with("dvi-i-")
+                || low.contains("vkms")
+                || low.contains("evdi");
+            if is_virt_name {
+                if virtual_out.is_none() || status == "connected" {
+                    virtual_out = Some((name.to_string(), idx, Vec::new()));
+                    cur_is_virt = true;
+                }
+                continue;
+            }
+            if status == "connected" {
+                if first_connected.is_none() {
+                    first_connected = Some(name.to_string());
+                }
+                if line.contains(" primary ") {
+                    primary = Some(name.to_string());
+                }
+            }
+        }
+        (virtual_out, primary.or(first_connected))
+    }
+
+    pub fn find_x11_virtual_and_primary() -> (Option<String>, Option<String>) {
+        let (v, p) = find_x11_virtual_detail();
+        (v.map(|(n, _, _)| n), p)
+    }
+
+    pub fn enable_x11_virtual_display(
+        width: u32,
+        height: u32,
+        fps: u32,
+        placement: &str,
+        reassert_mode: bool,
+    ) -> Result<(String, usize, u32, u32), String> {
+        let (virt_opt, primary_opt) = find_x11_virtual_detail();
+        let Some((virt, virt_idx, builtin_modes)) = virt_opt else {
+            return Err("未检测到 X11 虚拟输出接口（可加载 `sudo modprobe vkms` 或安装 `evdi-dkms` 启用 Linux 扩展副屏，或在主机配置切换为独立虚拟屏 :99）".to_string());
+        };
+        let (w, h) = clamp_linux_virtual_dims(width, height);
+        let hz = fps.clamp(30, 120);
+        let native_mode = format!("{w}x{h}");
+        let chosen_mode = if builtin_modes.iter().any(|m| m == &native_mode) {
+            native_mode
+        } else {
+            let mode_name = format!("ND_{w}x{h}_{hz}");
+            if let Ok(cvt_out) = Command::new("cvt")
+                .args([&w.to_string(), &h.to_string(), &hz.to_string()])
+                .output()
+            {
+                let txt = String::from_utf8_lossy(&cvt_out.stdout);
+                if let Some(mline) = txt.lines().find(|l| l.trim_start().starts_with("Modeline ")) {
+                    let tokens: Vec<&str> = mline.split_whitespace().collect();
+                    if tokens.len() >= 12 {
+                        let mut newmode_args: Vec<&str> = vec!["--newmode", &mode_name];
+                        newmode_args.extend_from_slice(&tokens[2..]);
+                        let _ = run_xrandr(&newmode_args);
+                        let _ = run_xrandr(&["--addmode", &virt, &mode_name]);
+                    }
+                }
+            }
+            mode_name
+        };
+
+        let pos_flag = match placement {
+            "left" => "--left-of",
+            "top" => "--above",
+            "bottom" => "--below",
+            _ => "--right-of",
+        };
+        let mut args: Vec<&str> = vec!["--output", &virt, "--mode", &chosen_mode];
+        let primary_ref;
+        if let Some(pri) = primary_opt {
+            primary_ref = pri;
+            args.push(pos_flag);
+            args.push(&primary_ref);
+        }
+        let apply = run_xrandr(&args);
+        let ok = apply.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if ok && reassert_mode {
+            // Prevent GNOME Shell / Mutter from reverting a newly enabled output to 1024x768.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            let _ = run_xrandr(&args);
+        }
+        if !ok {
+            // Fallback to `--auto` if custom modeline was rejected by driver
+            let mut auto_args: Vec<&str> = vec!["--output", &virt, "--auto"];
+            if let Some((_, Some(pri))) = Some(find_x11_virtual_and_primary()) {
+                let p = pri;
+                auto_args.push(pos_flag);
+                auto_args.push(&p);
+                let out2 = run_xrandr(&auto_args)
+                    .map_err(|e| format!("xrandr 执行失败: {e}"))?;
+                if !out2.status.success() {
+                    return Err(format!(
+                        "启用 Linux 扩展虚拟副屏 {virt} 失败: {}",
+                        String::from_utf8_lossy(&out2.stderr).trim()
+                    ));
+                }
+            } else {
+                let out2 = run_xrandr(&["--output", &virt, "--auto"])
+                    .map_err(|e| format!("xrandr 执行失败: {e}"))?;
+                if !out2.status.success() {
+                    return Err(format!(
+                        "启用 Linux 扩展虚拟副屏 {virt} 失败: {}",
+                        String::from_utf8_lossy(&out2.stderr).trim()
+                    ));
+                }
+            }
+        }
+        Ok((virt, virt_idx, w, h))
+    }
+
+    pub fn disable_x11_virtual_display(virt: &str) {
+        if !virt.is_empty() {
+            let _ = run_xrandr(&["--output", virt, "--off"]);
+        }
+    }
 }
 
 // =============================================================================
@@ -813,23 +1429,64 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
     {
         let displays = win_impl::enumerate_displays();
         let configured = read_configured_output_name(state_dir);
-        let virtual_disp = displays.iter().find(|d| d.is_virtual);
-        let virtual_active = match (&configured, virtual_disp) {
-            (Some(cfg), Some(vd)) => cfg.eq_ignore_ascii_case(&vd.id),
-            _ => false,
-        };
+        let attached_vd = displays.iter().find(|d| d.is_virtual);
+        let any_vd = win_impl::find_any_virtual_display();
+        let cached_guid = load_cached_vdd_guid(state_dir);
         let privacy_active = win_impl::is_overlay_active();
         let mut g = state().lock().unwrap();
         g.privacy_active = privacy_active;
+        let virtual_active = match (&configured, attached_vd) {
+            (Some(cfg), Some(vd)) => {
+                cfg.eq_ignore_ascii_case(&vd.id)
+                    || cached_guid
+                        .as_deref()
+                        .map(|cg| cfg.eq_ignore_ascii_case(cg))
+                        .unwrap_or(false)
+                    || (cfg.starts_with('{') && cfg.ends_with('}') && g.virtual_display_pinned)
+            }
+            _ => false,
+        };
+        let vd_id = attached_vd
+            .map(|d| d.id.clone())
+            .or_else(|| any_vd.as_ref().map(|v| v.0.clone()))
+            .unwrap_or_default();
+        let vd_name = attached_vd
+            .map(|d| d.name.clone())
+            .or_else(|| any_vd.as_ref().map(|v| v.1.clone()))
+            .unwrap_or_default();
+        let vd_supported = attached_vd.is_some() || any_vd.is_some();
         return DisplayPrivacyStatus {
             ok,
             os: "windows".to_string(),
             privacy_active,
             privacy_method: if privacy_active { "wda_overlay".to_string() } else { "none".to_string() },
             virtual_display_active: virtual_active,
-            virtual_display_supported: virtual_disp.is_some(),
-            virtual_display_id: virtual_disp.map(|d| d.id.clone()).unwrap_or_default(),
-            virtual_display_name: virtual_disp.map(|d| d.name.clone()).unwrap_or_default(),
+            virtual_display_supported: vd_supported,
+            virtual_display_id: vd_id,
+            virtual_display_name: vd_name,
+            virtual_display_mode: if virtual_active {
+                if g.virtual_display_mode.is_empty() { "extend".to_string() } else { g.virtual_display_mode.clone() }
+            } else {
+                "none".to_string()
+            },
+            virtual_display_placement: if g.virtual_display_placement.is_empty() {
+                "right".to_string()
+            } else {
+                g.virtual_display_placement.clone()
+            },
+            virtual_display_width: if virtual_active {
+                attached_vd.map(|d| d.width.max(0) as u32).unwrap_or(g.virtual_display_width)
+            } else {
+                0
+            },
+            virtual_display_height: if virtual_active {
+                attached_vd.map(|d| d.height.max(0) as u32).unwrap_or(g.virtual_display_height)
+            } else {
+                0
+            },
+            virtual_display_fps: if virtual_active { g.virtual_display_fps } else { 0 },
+            virtual_display_hidpi: g.virtual_display_hidpi,
+            virtual_display_backend: if vd_supported { "windows_vdd".to_string() } else { "none".to_string() },
             displays,
             message: message.to_string(),
         };
@@ -840,7 +1497,17 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
         let _ = state_dir;
         let displays = linux_impl::list_displays();
         let x99 = linux_impl::is_isolated_x99_active();
+        let (x11_virt_avail, _) = linux_impl::find_x11_virtual_and_primary();
         let g = state().lock().unwrap();
+        let x11_active = g.virtual_display_pinned && !g.linux_x11_virtual_output.is_empty();
+        let active = x11_active || x99;
+        let backend = if x11_active || x11_virt_avail.is_some() {
+            "linux_x11_virtual"
+        } else if x99 {
+            "linux_isolated_x99"
+        } else {
+            "none"
+        };
         return DisplayPrivacyStatus {
             ok,
             os: "linux".to_string(),
@@ -852,14 +1519,39 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             } else {
                 "none".to_string()
             },
-            virtual_display_active: x99,
-            virtual_display_supported: true,
-            virtual_display_id: if x99 { ":99".to_string() } else { String::new() },
-            virtual_display_name: if x99 {
+            virtual_display_active: active,
+            virtual_display_supported: x11_virt_avail.is_some() || x99,
+            virtual_display_id: if x11_active {
+                g.linux_x11_virtual_output.clone()
+            } else if x99 {
+                ":99".to_string()
+            } else {
+                x11_virt_avail.unwrap_or_default()
+            },
+            virtual_display_name: if x11_active {
+                format!("NodeDeck SideDisplay ({})", g.linux_x11_virtual_output)
+            } else if x99 {
                 "NodeDeck Isolated Virtual Display (:99)".to_string()
             } else {
                 String::new()
             },
+            virtual_display_mode: if x11_active {
+                if g.virtual_display_mode.is_empty() { "extend".to_string() } else { g.virtual_display_mode.clone() }
+            } else if x99 {
+                "isolated".to_string()
+            } else {
+                "none".to_string()
+            },
+            virtual_display_placement: if g.virtual_display_placement.is_empty() {
+                "right".to_string()
+            } else {
+                g.virtual_display_placement.clone()
+            },
+            virtual_display_width: if active { g.virtual_display_width } else { 0 },
+            virtual_display_height: if active { g.virtual_display_height } else { 0 },
+            virtual_display_fps: if active { g.virtual_display_fps } else { 0 },
+            virtual_display_hidpi: g.virtual_display_hidpi,
+            virtual_display_backend: backend.to_string(),
             displays,
             message: message.to_string(),
         };
@@ -877,6 +1569,13 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             virtual_display_supported: false,
             virtual_display_id: String::new(),
             virtual_display_name: String::new(),
+            virtual_display_mode: "none".to_string(),
+            virtual_display_placement: "right".to_string(),
+            virtual_display_width: 0,
+            virtual_display_height: 0,
+            virtual_display_fps: 0,
+            virtual_display_hidpi: true,
+            virtual_display_backend: "none".to_string(),
             displays: Vec::new(),
             message: message.to_string(),
         }
@@ -912,69 +1611,291 @@ pub fn set_privacy_screen(state_dir: &Path, enabled: bool) -> DisplayPrivacyStat
     }
 }
 
-pub fn set_virtual_display(state_dir: &Path, enabled: bool) -> DisplayPrivacyStatus {
+pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> DisplayPrivacyStatus {
     #[cfg(target_os = "windows")]
     {
-        if !enabled {
-            if let Ok(mut g) = state().lock() {
+        if !req.enabled {
+            let detach_dev = {
+                let mut g = state().lock().unwrap();
+                let dev = g.virtual_display_id.clone();
                 g.virtual_display_pinned = false;
-            }
+                g.virtual_display_attached_by_us = false;
+                g.virtual_display_mode = "none".to_string();
+                g.virtual_display_width = 0;
+                g.virtual_display_height = 0;
+                g.virtual_display_fps = 0;
+                dev
+            };
             let _ = update_host_conf_output_name(state_dir, None);
+            // Always detach the virtual monitor on teardown when at least one physical monitor is
+            // active so the host returns cleanly to single-screen desktop without a ghost monitor.
+            let target_detach = if !detach_dev.is_empty() {
+                Some(detach_dev)
+            } else {
+                win_impl::find_any_virtual_display()
+                    .filter(|(_, _, att)| *att)
+                    .map(|(id, _, _)| id)
+            };
+            if let Some(dev) = target_detach {
+                let active_displays = win_impl::enumerate_displays();
+                let has_other_display = active_displays
+                    .iter()
+                    .any(|d| !d.id.eq_ignore_ascii_case(&dev));
+                if has_other_display {
+                    win_impl::detach_virtual_display(&dev);
+                }
+            }
             restart_sunshine_host(state_dir);
-            return current_status(state_dir, true, "已切回默认主显示器");
+            return current_status(state_dir, true, "无线副屏已关闭，已切回默认主显示器");
         }
-        let displays = win_impl::enumerate_displays();
-        let Some(vd) = displays.iter().find(|d| d.is_virtual) else {
+
+        let mode = req.normalized_mode();
+        let placement = req.normalized_placement();
+        let target_w = req.width.clamp(800, 3840);
+        let target_h = req.height.clamp(600, 2160);
+        let target_fps = req.fps.clamp(30, 165);
+
+        let Some((mut dev_id, mut dev_name, was_attached)) = win_impl::find_any_virtual_display() else {
             return current_status(
                 state_dir,
                 false,
-                "未检测到 Windows 虚拟显示驱动（支持 SudoVDA / Virtual-Display-Driver / Parsec VDD）；可直接开启零驱动隐私屏，或先安装开源虚拟显示驱动。",
+                "未检测到 Windows 虚拟显示驱动（支持 SudoVDA / Virtual-Display-Driver / Parsec VDD / GameViewer VDD）；请先安装开源虚拟显示驱动后再开启无线副屏。",
             );
         };
-        if let Err(e) = update_host_conf_output_name(state_dir, Some(&vd.id)) {
+
+        let mut attached_by_us = false;
+        if !was_attached {
+            win_impl::ensure_extend_topology();
+            if let Some((new_id, new_name, now_att)) = win_impl::find_any_virtual_display() {
+                dev_id = new_id;
+                dev_name = new_name;
+                attached_by_us = now_att;
+            }
+        }
+
+        // Fast path: already bound to this virtual display with same resolution/fps -> live reposition in-place!
+        let can_live_reposition = {
+            let g = state().lock().unwrap();
+            g.virtual_display_pinned
+                && g.virtual_display_id.eq_ignore_ascii_case(&dev_id)
+                && g.virtual_display_width == target_w
+                && g.virtual_display_height == target_h
+                && g.virtual_display_fps == target_fps
+        };
+
+        let (applied_w, applied_h, applied_fps) = match win_impl::configure_virtual_display_geometry(
+            &dev_id, target_w, target_h, target_fps, placement,
+        ) {
+            Ok(dims) => dims,
+            Err(_) => (target_w, target_h, target_fps),
+        };
+
+        // Verify the virtual display is genuinely attached to the Windows desktop (proprietary
+        // third-party adapters like GameViewer VDD stay detached until their own service plugs in a screen).
+        let is_actually_attached = win_impl::enumerate_displays()
+            .iter()
+            .any(|d| d.id.eq_ignore_ascii_case(&dev_id));
+        if !is_actually_attached {
+            return current_status(
+                state_dir,
+                false,
+                &format!(
+                    "检测到虚拟显卡 {dev_name} ({dev_id}) 但其虚拟显示器未挂载到桌面；Windows 无线副屏需要已激活的虚拟显示器（推荐使用开源 Virtual Display Driver / SudoVDA）"
+                ),
+            );
+        }
+
+        if can_live_reposition {
+            if let Ok(mut g) = state().lock() {
+                g.virtual_display_mode = mode.to_string();
+                g.virtual_display_placement = placement.to_string();
+            }
+            return current_status(
+                state_dir,
+                true,
+                &format!(
+                    "无线副屏已实时调整至主屏{} ({}×{}@{}Hz)",
+                    placement_zh(placement),
+                    applied_w,
+                    applied_h,
+                    applied_fps
+                ),
+            );
+        }
+
+        // Modern Windows Sunshine (libdisplaydevice) selects displays by `{device_id}` GUID rather
+        // than GDI `\\.\DISPLAYx`. Resolve the GUID from Sunshine's `host.log` or cached file.
+        let mut sunshine_target = parse_sunshine_windows_device_guid(state_dir, &dev_id)
+            .or_else(|| load_cached_vdd_guid(state_dir));
+        if sunshine_target.is_none() {
+            // Trigger one clean Sunshine discovery cycle so `host.log` prints the newly attached VDD's GUID.
+            let _ = update_host_conf_output_name(state_dir, None);
+            restart_sunshine_host(state_dir);
+            sunshine_target = parse_sunshine_windows_device_guid(state_dir, &dev_id);
+        }
+        if let Some(ref guid) = sunshine_target {
+            save_cached_vdd_guid(state_dir, guid);
+        }
+        let output_value = sunshine_target.as_deref().unwrap_or(&dev_id);
+        if let Err(e) = update_host_conf_output_name(state_dir, Some(output_value)) {
             return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
         }
         if let Ok(mut g) = state().lock() {
             g.virtual_display_pinned = true;
+            g.virtual_display_id = dev_id.clone();
+            g.virtual_display_mode = mode.to_string();
+            g.virtual_display_placement = placement.to_string();
+            g.virtual_display_width = applied_w;
+            g.virtual_display_height = applied_h;
+            g.virtual_display_fps = applied_fps;
+            g.virtual_display_hidpi = req.hidpi;
+            if attached_by_us {
+                g.virtual_display_attached_by_us = true;
+            }
             g.watchdog_saw_stream = false;
             g.watchdog_idle_ticks = 0;
         }
         restart_sunshine_host(state_dir);
+        let label = if mode == "extend" {
+            format!("无线扩展副屏（主屏{}）", placement_zh(placement))
+        } else {
+            "独立虚拟显示器".to_string()
+        };
         return current_status(
             state_dir,
             true,
-            &format!("已切换至独立虚拟显示器：{} ({})", vd.name, vd.id),
+            &format!("{label}已开启：{} ({}, {}×{}@{}Hz)", dev_name, dev_id, applied_w, applied_h, applied_fps),
         );
     }
 
     #[cfg(target_os = "linux")]
     {
-        let x99 = linux_impl::is_isolated_x99_active();
-        if enabled {
-            if x99 {
-                return current_status(state_dir, true, "独立虚拟显示器 (:99) 已在运行中");
+        if !req.enabled {
+            let old_virt = {
+                let mut g = state().lock().unwrap();
+                let v = std::mem::take(&mut g.linux_x11_virtual_output);
+                g.virtual_display_pinned = false;
+                g.virtual_display_mode = "none".to_string();
+                g.virtual_display_width = 0;
+                g.virtual_display_height = 0;
+                g.virtual_display_fps = 0;
+                v
+            };
+            if !old_virt.is_empty() {
+                linux_impl::disable_x11_virtual_display(&old_virt);
             }
-            return current_status(
-                state_dir,
-                false,
-                "请在该 Linux 主机的「主机配置」中将显示模式切换为「独立虚拟屏 (:99)」并应用。",
-            );
-        } else {
             let _ = update_host_conf_output_name(state_dir, None);
-            return current_status(state_dir, true, "虚拟显示器设置已更新");
+            if !old_virt.is_empty() {
+                restart_sunshine_host(state_dir);
+            }
+            return current_status(state_dir, true, "虚拟副屏已关闭，已切回默认物理显示器");
         }
+
+        let mode = req.normalized_mode();
+        let placement = req.normalized_placement();
+        let (target_w, target_h) = linux_impl::clamp_linux_virtual_dims(req.width, req.height);
+        let target_fps = req.fps.clamp(30, 120);
+
+        if mode == "extend" {
+            let can_live_reposition = {
+                let g = state().lock().unwrap();
+                g.virtual_display_pinned
+                    && !g.linux_x11_virtual_output.is_empty()
+                    && g.virtual_display_width == target_w
+                    && g.virtual_display_height == target_h
+                    && g.virtual_display_fps == target_fps
+            };
+            match linux_impl::enable_x11_virtual_display(
+                target_w,
+                target_h,
+                target_fps,
+                placement,
+                !can_live_reposition,
+            ) {
+                Ok((virt_name, virt_idx, eff_w, eff_h)) => {
+                    if can_live_reposition {
+                        if let Ok(mut g) = state().lock() {
+                            g.virtual_display_placement = placement.to_string();
+                        }
+                        return current_status(
+                            state_dir,
+                            true,
+                            &format!("Linux 无线副屏 ({virt_name}) 已实时调整至主屏{}", placement_zh(placement)),
+                        );
+                    }
+                    // Sunshine's Linux X11 backend (`x11grab.cpp`) selects displays by 0-based
+                    // XRandR output index (`id: N`), NOT by string name (`Virtual-2-1`).
+                    let idx_str = virt_idx.to_string();
+                    let _ = update_host_conf_output_name(state_dir, Some(&idx_str));
+                    if let Ok(mut g) = state().lock() {
+                        g.virtual_display_pinned = true;
+                        g.linux_x11_virtual_output = virt_name.clone();
+                        g.virtual_display_id = virt_name.clone();
+                        g.virtual_display_mode = "extend".to_string();
+                        g.virtual_display_placement = placement.to_string();
+                        g.virtual_display_width = eff_w;
+                        g.virtual_display_height = eff_h;
+                        g.virtual_display_fps = target_fps;
+                        g.virtual_display_hidpi = req.hidpi;
+                        g.watchdog_saw_stream = false;
+                        g.watchdog_idle_ticks = 0;
+                    }
+                    restart_sunshine_host(state_dir);
+                    return current_status(
+                        state_dir,
+                        true,
+                        &format!(
+                            "Linux 无线扩展副屏已开启 ({virt_name} [id:{virt_idx}], 主屏{}, {eff_w}×{eff_h}@{target_fps}Hz)",
+                            placement_zh(placement)
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return current_status(state_dir, false, &err);
+                }
+            }
+        }
+
+        let x99 = linux_impl::is_isolated_x99_active();
+        if x99 {
+            return current_status(state_dir, true, "独立虚拟显示器 (:99) 已在运行中");
+        }
+        return current_status(
+            state_dir,
+            false,
+            "请在该 Linux 主机的「主机配置」中将显示模式切换为「独立虚拟屏 (:99)」并应用。",
+        );
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (state_dir, enabled);
+        let _ = (state_dir, req);
         current_status(state_dir, false, "Unsupported OS")
+    }
+}
+
+/// Startup self-healing: if a prior crash left `output_name` pinned to a vanished virtual display
+/// in `host.conf`, clear it so Sunshine does not fail capture on launch.
+pub fn cleanup_orphaned_virtual_output_on_boot(state_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(cfg) = read_configured_output_name(state_dir) {
+            let displays = win_impl::enumerate_displays();
+            let exists = displays.iter().any(|d| d.id.eq_ignore_ascii_case(&cfg));
+            if !exists {
+                let _ = update_host_conf_output_name(state_dir, None);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state_dir;
     }
 }
 
 /// Host-side safety watchdog: if Privacy Screen or Virtual Display was enabled by a remote client
 /// and that client crashes or disconnects abnormally, automatically restore physical displays
-/// once Sunshine has no active streaming session for consecutive heartbeat ticks.
+/// once Sunshine has no active streaming session for consecutive ticks.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -993,8 +1914,8 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
                 return;
             }
             g.watchdog_idle_ticks = g.watchdog_idle_ticks.saturating_add(1);
-            // Restore after 2 idle ticks (~16-24s) once a stream was seen, or after 5 ticks (~50s) if stream never attached.
-            let threshold = if g.watchdog_saw_stream { 2 } else { 5 };
+            // Restore after 3 ticks (~15s) once a stream was seen, or after 10 ticks (~50s) if stream never attached.
+            let threshold = if g.watchdog_saw_stream { 3 } else { 10 };
             if g.watchdog_idle_ticks >= threshold {
                 let p = g.privacy_active;
                 let v = g.virtual_display_pinned;
@@ -1009,7 +1930,7 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
             let _ = set_privacy_screen(state_dir, false);
         }
         if should_restore_vd {
-            let _ = set_virtual_display(state_dir, false);
+            let _ = set_virtual_display(state_dir, VirtualDisplayRequest::disabled());
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -1057,7 +1978,7 @@ pub fn restore_all_on_exit(state_dir: &Path) {
     {
         let was_vd = state().lock().map(|g| g.virtual_display_pinned).unwrap_or(false);
         if was_vd {
-            let _ = set_virtual_display(state_dir, false);
+            let _ = set_virtual_display(state_dir, VirtualDisplayRequest::disabled());
         }
     }
 }

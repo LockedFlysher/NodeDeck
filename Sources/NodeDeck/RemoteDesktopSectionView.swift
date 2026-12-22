@@ -168,6 +168,40 @@ struct RemoteDesktopSectionView: View {
                     .menuStyle(.borderlessButton)
                     .fixedSize()
 
+                    Menu {
+                        ForEach(VirtualDisplayPlacement.allCases, id: \.self) { pos in
+                            Button {
+                                store.secondaryDisplayPlacement = pos
+                                store.launchWirelessSecondaryDisplay(
+                                    hostAlias: snapshot.host.alias,
+                                    address: config.address,
+                                    httpPort: config.httpPort,
+                                    placement: pos
+                                )
+                            } label: {
+                                Label(
+                                    l10n.t("扩展到主屏\(pos.zhLabel)", "Extend to \(pos.enLabel)"),
+                                    systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label(l10n.t("无线副屏", "Side Display"), systemImage: "display.2")
+                            .lineLimit(1)
+                    } primaryAction: {
+                        store.launchWirelessSecondaryDisplay(
+                            hostAlias: snapshot.host.alias,
+                            address: config.address,
+                            httpPort: config.httpPort
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(l10n.t(
+                        "将本机作为远端主机的无线扩展副屏（主屏\(store.secondaryDisplayPlacement.zhLabel)，自动匹配本屏分辨率与刷新率）",
+                        "Use this Mac as a wireless extended secondary display (\(store.secondaryDisplayPlacement.enLabel) of host main display)"
+                    ))
+
                     Button {
                         store.launchNativeMoonlightStream(
                             hostAlias: snapshot.host.alias,

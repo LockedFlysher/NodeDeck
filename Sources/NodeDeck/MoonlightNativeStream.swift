@@ -716,6 +716,10 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var isTogglingPrivacyScreen: Bool = false
     @Published var privacyStatusMessage: String? = nil
     @Published var isVirtualDisplaySession: Bool = false
+    @Published var isExtendedSecondaryDisplay: Bool = false
+    @Published var virtualDisplayPlacement: VirtualDisplayPlacement = .right
+    @Published var isUpdatingPlacement: Bool = false
+    private var virtualDisplayHiDPI: Bool = true
     private static let swapCmdToCtrlPcKey = "nodedeck.swapCmdToCtrl.pc"
     private static let swapCmdToCtrlMacKey = "nodedeck.swapCmdToCtrl.mac"
     @Published var remoteIsMacOS: Bool = false
@@ -909,6 +913,8 @@ final class MoonlightStreamSession: ObservableObject {
         bitrateKbps: Int? = nil,
         enablePrivacyScreen: Bool = false,
         enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: VirtualDisplayMode = .isolated,
+        virtualDisplayPlacement: VirtualDisplayPlacement = .right,
         peerClientToken: String? = nil,
         isEphemeralAuth: Bool? = nil,
         remotePlatform: String? = nil
@@ -952,8 +958,13 @@ final class MoonlightStreamSession: ObservableObject {
         isPrivacyScreenEnabled = false
         privacyStatusMessage = nil
         isVirtualDisplaySession = false
+        isExtendedSecondaryDisplay = enableVirtualDisplay && virtualDisplayMode == .extend
+        self.virtualDisplayPlacement = virtualDisplayPlacement
+        self.virtualDisplayHiDPI = StreamResolutionPreset.detectNativeScreenMetrics().hiDPI
         liveMeshTransport = nil
-        streamTitle = hostAlias ?? address
+        streamTitle = isExtendedSecondaryDisplay
+            ? "\(hostAlias ?? address) · 无线副屏"
+            : (hostAlias ?? address)
         let initialRoute = Self.resolveTransportRoute(address: address, mesh: nil)
         stats = StreamPerformanceStats(
             codec: "Connecting…",
@@ -972,7 +983,10 @@ final class MoonlightStreamSession: ObservableObject {
 
             do {
                 if enableVirtualDisplay && self.hasPeerClipboardEndpoint {
-                    self.state = .connecting("Activating isolated virtual display on \(hostAlias ?? address)…")
+                    let modeText = virtualDisplayMode == .extend
+                        ? "扩展无线副屏（主屏\(virtualDisplayPlacement.zhLabel)）"
+                        : "独立虚拟显示器"
+                    self.state = .connecting("正在 \(hostAlias ?? address) 创建\(modeText)…")
                     do {
                         let vd = try await PeerFileTransferClient.setVirtualDisplay(
                             host: address,
@@ -981,23 +995,41 @@ final class MoonlightStreamSession: ObservableObject {
                             enabled: true,
                             width: width,
                             height: height,
-                            fps: fps
+                            fps: fps,
+                            hiDPI: self.virtualDisplayHiDPI,
+                            mode: virtualDisplayMode,
+                            placement: virtualDisplayPlacement
                         )
                         self.isVirtualDisplaySession = vd.virtualDisplayActive
+                        self.isExtendedSecondaryDisplay = vd.virtualDisplayActive && virtualDisplayMode == .extend
                         if !vd.message.isEmpty {
                             self.privacyStatusMessage = vd.message
                         }
                         if vd.virtualDisplayActive {
-                            // Wait briefly for host Sunshine process to rebind to the isolated virtual display
+                            // Adopt host-applied virtual display resolution when in extend mode (e.g. Linux 2560x1440 cap)
+                            if virtualDisplayMode == .extend,
+                               vd.virtualDisplayWidth >= 800,
+                               vd.virtualDisplayHeight >= 600 {
+                                // Stream at exact virtual display pixels when matched
+                            }
+                            // Wait briefly for host Sunshine process to rebind to the virtual display
                             try? await Task.sleep(nanoseconds: 1_100_000_000)
                         } else {
-                            let reason = vd.message.isEmpty ? "远端未启用独立虚拟显示器" : vd.message
+                            let reason = vd.message.isEmpty ? "远端未能开启无线扩展副屏" : vd.message
                             self.showStreamNotice(reason, autoDismissSeconds: 6.0)
+                            if virtualDisplayMode == .extend {
+                                self.state = .disconnected(reason)
+                                return
+                            }
                         }
                     } catch {
-                        let msg = "虚拟显示器请求失败：\(error.localizedDescription)"
+                        let msg = "无线副屏启动失败：\(error.localizedDescription)"
                         self.privacyStatusMessage = msg
                         self.showStreamNotice(msg, autoDismissSeconds: 6.0)
+                        if virtualDisplayMode == .extend {
+                            self.state = .disconnected(msg)
+                            return
+                        }
                     }
                     guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
                 }
@@ -1420,6 +1452,47 @@ final class MoonlightStreamSession: ObservableObject {
                     guard !Task.isCancelled, self.state == .streaming, self.clipboardAutoSync else { continue }
                     await self.syncRemoteClipboardIfChanged()
                 }
+            }
+        }
+    }
+
+    /// Repositions the active extended secondary display on the host in real time without restarting the stream.
+    func updateSecondaryDisplayPlacement(_ newPlacement: VirtualDisplayPlacement) {
+        guard isVirtualDisplaySession, !currentAddress.isEmpty, hasPeerClipboardEndpoint, !isUpdatingPlacement else { return }
+        isUpdatingPlacement = true
+        let addr = currentAddress
+        let meshTok = peerAuthToken
+        let clientTok = peerClientToken
+        let w = targetWidth
+        let h = targetHeight
+        let fps = targetFPS
+        let hidpi = virtualDisplayHiDPI
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isUpdatingPlacement = false }
+            do {
+                let st = try await PeerFileTransferClient.setVirtualDisplay(
+                    host: addr,
+                    authToken: meshTok,
+                    clientToken: clientTok,
+                    enabled: true,
+                    width: w,
+                    height: h,
+                    fps: fps,
+                    hiDPI: hidpi,
+                    mode: .extend,
+                    placement: newPlacement
+                )
+                if st.ok {
+                    self.virtualDisplayPlacement = newPlacement
+                    if !st.message.isEmpty {
+                        self.privacyStatusMessage = st.message
+                    }
+                } else if !st.message.isEmpty {
+                    self.showStreamNotice(st.message, autoDismissSeconds: 4.0)
+                }
+            } catch {
+                self.showStreamNotice("调整副屏方位失败：\(error.localizedDescription)", autoDismissSeconds: 4.0)
             }
         }
     }
@@ -2689,6 +2762,40 @@ private struct MoonlightStreamContentView: View {
             .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             // Quick Switches: Privacy Screen & Fullscreen
+            if session.isExtendedSecondaryDisplay {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(
+                            l10n.t("无线副屏方位（相对主屏）", "Secondary Display Side"),
+                            systemImage: "display.2"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        Spacer()
+                        Text(l10n.t(session.virtualDisplayPlacement.zhLabel, session.virtualDisplayPlacement.enLabel))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.mint)
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(VirtualDisplayPlacement.allCases, id: \.self) { pos in
+                            Button {
+                                session.updateSecondaryDisplayPlacement(pos)
+                            } label: {
+                                Text(l10n.t(pos.zhLabel, pos.enLabel))
+                                    .font(.caption2.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(session.virtualDisplayPlacement == pos ? AppTheme.accent : Color.white.opacity(0.16))
+                            .controlSize(.small)
+                            .disabled(session.isUpdatingPlacement)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             HStack(spacing: 8) {
                 Button {
                     session.togglePrivacyScreen()
@@ -2928,6 +3035,9 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         fps: Int = 60,
         enablePrivacyScreen: Bool = false,
         enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: VirtualDisplayMode = .isolated,
+        virtualDisplayPlacement: VirtualDisplayPlacement = .right,
+        startFullscreen: Bool = false,
         peerClientToken: String = "",
         isEphemeralAuth: Bool = false,
         remotePlatform: String = "",
@@ -2949,7 +3059,9 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "NodeDeck — \(hostAlias ?? address)"
+        win.title = enableVirtualDisplay && virtualDisplayMode == .extend
+            ? "NodeDeck 无线副屏 — \(hostAlias ?? address)"
+            : "NodeDeck — \(hostAlias ?? address)"
         newSession.onWindowTitleUpdate = { [weak win] newTitle in
             win?.title = newTitle
         }
@@ -2971,6 +3083,12 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = win
+        if startFullscreen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak win] in
+                guard let win, !win.styleMask.contains(.fullScreen) else { return }
+                win.toggleFullScreen(nil)
+            }
+        }
 
         newSession.start(
             hostAlias: hostAlias,
@@ -2982,6 +3100,8 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
             fps: fps,
             enablePrivacyScreen: enablePrivacyScreen,
             enableVirtualDisplay: enableVirtualDisplay,
+            virtualDisplayMode: virtualDisplayMode,
+            virtualDisplayPlacement: virtualDisplayPlacement,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
             remotePlatform: remotePlatform

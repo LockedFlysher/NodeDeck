@@ -210,6 +210,7 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         var running: Bool = false
         var clipboardReader: (@Sendable () -> String?)? = nil
         var clipboardWriter: (@Sendable (String) -> Bool)? = nil
+        var virtualDisplayRebindHost: Bool = true
         var accessManager: HostAccessManager = .shared
         /// Called when a client successfully authenticates with the host access password and supplies a Moonlight cert.
         var certAuthorizer: (@Sendable (_ uniqueId: String, _ deviceName: String, _ certPem: String) -> Bool)? = { uniqueId, deviceName, certPem in
@@ -257,6 +258,13 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             st.accessManager = manager
             if let certAuthorizer { st.certAuthorizer = certAuthorizer }
             if let certRevoker { st.certRevoker = certRevoker }
+        }
+    }
+
+    /// Override whether `/peer/v1/virtual-display` rebinds/restarts the local Sunshine host (primarily for unit tests).
+    public func setVirtualDisplayRebindHost(_ enabled: Bool) {
+        lock.withLock { st in
+            st.virtualDisplayRebindHost = enabled
         }
     }
 
@@ -671,12 +679,18 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             let height = (obj["height"] as? Int) ?? 1200
             let fps = (obj["fps"] as? Int) ?? 60
             let hiDPI = (obj["hidpi"] as? Bool) ?? true
+            let mode = VirtualDisplayMode.parse(obj["mode"] as? String)
+            let placement = VirtualDisplayPlacement.parse(obj["placement"] as? String)
+            let rebindHost = lock.withLock { $0.virtualDisplayRebindHost }
             let st = DisplayPrivacyManager.shared.setVirtualDisplay(
                 enabled: enabled,
                 width: width,
                 height: height,
                 fps: fps,
-                hiDPI: hiDPI
+                hiDPI: hiDPI,
+                mode: mode,
+                placement: placement,
+                rebindHost: rebindHost
             )
             if let data = try? JSONEncoder().encode(st) {
                 Self.sendRawJSON(fd: fd, status: 200, reason: "OK", data: data)
@@ -1451,7 +1465,27 @@ public enum PeerFileTransferClient {
         }.value
     }
 
-    /// Enables or disables an isolated virtual display on the remote host over Zero-SSH TCP 48025.
+    /// Queries remote host display & virtual display capability/status over Zero-SSH TCP 48025.
+    public static func getDisplayStatus(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        timeoutMs: Int32 = 4000
+    ) async throws -> DisplayPrivacyStatus {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "GET", path: "/peer/v1/display/status",
+                body: nil,
+                timeoutMs: timeoutMs
+            )
+            return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
+        }.value
+    }
+
+    /// Enables, repositions, or disables a virtual display (extended secondary screen or isolated privacy display)
+    /// on the remote host over Zero-SSH TCP 48025.
     public static func setVirtualDisplay(
         host: String,
         port: Int = PeerFileAgentProtocol.defaultPort,
@@ -1462,7 +1496,9 @@ public enum PeerFileTransferClient {
         height: Int = 1200,
         fps: Int = 60,
         hiDPI: Bool = true,
-        timeoutMs: Int32 = 12000
+        mode: VirtualDisplayMode = .isolated,
+        placement: VirtualDisplayPlacement = .right,
+        timeoutMs: Int32 = 30000
     ) async throws -> DisplayPrivacyStatus {
         try await Task.detached(priority: .userInitiated) {
             let data = try jsonRequest(
@@ -1470,6 +1506,8 @@ public enum PeerFileTransferClient {
                 method: "POST", path: "/peer/v1/virtual-display",
                 body: [
                     "enabled": enabled,
+                    "mode": mode.rawValue,
+                    "placement": placement.rawValue,
                     "width": width,
                     "height": height,
                     "fps": fps,

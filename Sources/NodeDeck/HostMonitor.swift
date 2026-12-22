@@ -226,9 +226,16 @@ final class HostMonitor: ObservableObject {
         }
     }
 
+    @Published var secondaryDisplayPlacement: VirtualDisplayPlacement {
+        didSet {
+            UserDefaults.standard.set(secondaryDisplayPlacement.rawValue, forKey: Self.secondaryDisplayPlacementKey)
+        }
+    }
+
     private static let refreshIntervalKey = "nodedeck.refreshInterval"
     private static let streamResolutionKey = "nodedeck.streamResolution"
     private static let streamRefreshRateKey = "nodedeck.streamRefreshRate"
+    private static let secondaryDisplayPlacementKey = "nodedeck.secondaryDisplayPlacement"
     static let pinnedAliasesKey = "nodedeck.pinnedAliases"
     static let silentStartKey = "nodedeck.silentStart"
     let configURL: URL
@@ -256,6 +263,9 @@ final class HostMonitor: ObservableObject {
         self.streamResolution = storedRes
         let storedFPS = UserDefaults.standard.integer(forKey: Self.streamRefreshRateKey)
         self.streamRefreshRate = StreamRefreshRate(rawValue: storedFPS) ?? .hz60
+        self.secondaryDisplayPlacement = VirtualDisplayPlacement.parse(
+            UserDefaults.standard.string(forKey: Self.secondaryDisplayPlacementKey)
+        )
         let storedPins = UserDefaults.standard.stringArray(forKey: Self.pinnedAliasesKey) ?? []
         self.pinnedAliases = Set(storedPins)
         self.launchAtLogin = LaunchAtLoginManager.isEnabled()

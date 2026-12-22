@@ -163,6 +163,9 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         raiseOpenFileDescriptorLimit()
         installSignalHandlers()
+        DispatchQueue.global(qos: .utility).async {
+            DisplayPrivacyManager.shared.cleanupOrphanedVirtualOutputOnBoot()
+        }
         statusBarController = StatusBarController(store: store)
         store.start()
 

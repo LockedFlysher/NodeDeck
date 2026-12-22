@@ -12,7 +12,10 @@ struct HostAccessAuthRequest: Identifiable {
             height: Int,
             fps: Int,
             enablePrivacyScreen: Bool,
-            enableVirtualDisplay: Bool
+            enableVirtualDisplay: Bool,
+            virtualDisplayMode: VirtualDisplayMode = .isolated,
+            virtualDisplayPlacement: VirtualDisplayPlacement = .right,
+            startFullscreen: Bool = false
         )
         case fileTransfer(host: SSHHost, remoteIP: String)
     }

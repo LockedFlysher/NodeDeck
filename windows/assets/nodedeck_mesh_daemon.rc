@@ -1,0 +1,28 @@
+1 ICON "nodedeck.ico"
+1 24 "nodedeck.manifest"
+
+1 VERSIONINFO
+FILEVERSION     3,5,0,0
+PRODUCTVERSION  3,5,0,0
+FILEOS          0x40004
+FILETYPE        0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "NodeDeck Project"
+      VALUE "FileDescription",  "NodeDeck Mesh Network Daemon"
+      VALUE "FileVersion",      "3.5.0.0"
+      VALUE "InternalName",     "nodedeck-mesh-daemon"
+      VALUE "LegalCopyright",   "Copyright (c) NodeDeck Project. Open-source software."
+      VALUE "OriginalFilename", "nodedeck-mesh-daemon.exe"
+      VALUE "ProductName",      "NodeDeck"
+      VALUE "ProductVersion",   "3.5.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

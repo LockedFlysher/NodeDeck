@@ -226,7 +226,7 @@ function renderSettingsInlineView(pane) {
         <div class="form-row">
           <div class="switch-row-meta">
             <div class="switch-row-title">${isZh ? '软件更新' : 'Software Update'}</div>
-            <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '3.3.1')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
+            <div class="switch-row-sub mono">v${esc(S?.update?.current_version || '3.5.0')}${S?.update?.has_update ? ` → <strong style="color:var(--accent)">v${esc(S.update.latest_version)}</strong>` : ''}</div>
           </div>
           <button class="btn ${S?.update?.has_update ? 'prominent' : ''}" onclick="openUpdateModal(${S?.update?.has_update ? 'false' : 'true'})">
             ${ICO.downloadCircle} ${S?.update?.has_update ? (isZh ? '立即更新' : 'Update Now') : (isZh ? '检查更新' : 'Check Updates')}

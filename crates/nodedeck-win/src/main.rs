@@ -221,6 +221,13 @@ fn main() {
                 }
             });
 
+            // Boot self-healing: clear any orphaned virtual display output_name left by a prior crash
+            let boot_sd = bg.state_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                display_privacy::cleanup_orphaned_virtual_output_on_boot(&boot_sd);
+            })
+            .await;
+
             let mut tick: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -232,6 +239,14 @@ fn main() {
                 let _ = tokio::task::spawn_blocking(move || {
                     bg_mesh.refresh_mesh_peers();
                     bg_mesh.refresh_local_status_cache();
+                    // Decoupled local display/privacy safety watchdog (runs even offline or if cloud heartbeat fails)
+                    #[cfg(target_os = "windows")]
+                    let busy = nodedeck_core::platform::windows::has_active_stream_session(47989);
+                    #[cfg(target_os = "linux")]
+                    let busy = nodedeck_core::platform::linux::has_active_stream_session(47989);
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    let busy = false;
+                    display_privacy::watchdog_tick(&bg_mesh.state_dir, busy);
                 })
                 .await;
                 if bg.is_shutting_down() {

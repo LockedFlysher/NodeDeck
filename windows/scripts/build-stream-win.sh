@@ -73,11 +73,11 @@ x86_64-w64-mingw32-g++ -O2 -std=c++17 -fno-exceptions -fno-rtti -Wall -Wno-depre
     -I"$ROOT/windows" -I"$SDL_DIR/include" \
     -c "$ROOT/windows/win_hud.cpp" -o "$WIN_HUD_OBJ"
 
-echo "==> Compiling Windows icon resource for nodedeck-stream.exe..."
-RES_OBJ="$OBJ_DIR/nodedeck_res.o"
+echo "==> Compiling Windows icon/manifest/version resource for nodedeck-stream.exe..."
+RES_OBJ="$OBJ_DIR/nodedeck_stream_res.o"
 x86_64-w64-mingw32-windres \
     -I"$ROOT/windows/assets" \
-    -i "$ROOT/windows/assets/nodedeck.rc" \
+    -i "$ROOT/windows/assets/nodedeck_stream.rc" \
     -O coff \
     -o "$RES_OBJ"
 
@@ -87,7 +87,7 @@ AVCODEC_DLL="$(ls "$FF_DIR"/bin/avcodec-*.dll | head -n 1)"
 AVUTIL_DLL="$(ls "$FF_DIR"/bin/avutil-*.dll | head -n 1)"
 SWSCALE_DLL="$(ls "$FF_DIR"/bin/swscale-*.dll | head -n 1)"
 
-"$CC" -O2 -mwindows -o "$OUT_DIR/nodedeck-stream.exe" \
+"$CC" -O2 -mwindows -Wl,--dynamicbase,--nxcompat,--high-entropy-va -o "$OUT_DIR/nodedeck-stream.exe" \
     "${OBJS[@]}" "$WIN_HUD_OBJ" "$RES_OBJ" \
     "$SDL_DIR/lib/libSDL2.dll.a" \
     "$AVCODEC_DLL" "$AVUTIL_DLL" "$SWSCALE_DLL" \

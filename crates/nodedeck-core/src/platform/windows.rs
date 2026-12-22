@@ -103,14 +103,7 @@ pub fn has_active_stream_session(port: u16) -> bool {
     let mut buf = Vec::with_capacity(2048);
     let _ = stream.read_to_end(&mut buf);
     let xml = String::from_utf8_lossy(&buf);
-    if let Some(start) = xml.find("<currentgame>") {
-        let rest = &xml[start + "<currentgame>".len()..];
-        if let Some(end) = rest.find("</currentgame>") {
-            let val = rest[..end].trim();
-            return !val.is_empty() && val != "0";
-        }
-    }
-    false
+    super::is_serverinfo_stream_busy(&xml)
 }
 
 /// Actively wakes the Windows display (DPMS / monitor-off / Modern Standby screen blank)

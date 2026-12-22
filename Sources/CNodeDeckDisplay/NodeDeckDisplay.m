@@ -44,6 +44,7 @@
 
 static id gVirtualDisplay = nil;
 static uint32_t gVirtualDisplayID = 0;
+static bool gVirtualDisplaySessionConfigured = false;
 static dispatch_queue_t gVirtualDisplayQueue = nil;
 static NSMutableArray<NSWindow *> *gCurtainWindows = nil;
 
@@ -67,9 +68,19 @@ uint32_t nd_vdisplay_current_id(void) {
 }
 
 void nd_vdisplay_destroy(void) {
+    bool shouldRestoreSession = false;
     @synchronized([NSObject class]) {
-        gVirtualDisplay = nil;
-        gVirtualDisplayID = 0;
+        @autoreleasepool {
+            shouldRestoreSession = gVirtualDisplaySessionConfigured && (gVirtualDisplay != nil || gVirtualDisplayID != 0);
+            gVirtualDisplay = nil;
+            gVirtualDisplayID = 0;
+            gVirtualDisplaySessionConfigured = false;
+        }
+    }
+    if (shouldRestoreSession) {
+        // Release the kCGConfigureForSession overlay so WindowServer tears down the
+        // virtual display immediately and restores the user's permanent monitor layout.
+        CGRestorePermanentDisplayConfiguration();
     }
 }
 
@@ -88,88 +99,216 @@ uint32_t nd_vdisplay_create(
     uint32_t h = height >= 600 ? height : 1200;
     double hz = (refresh_rate >= 24.0 && refresh_rate <= 240.0) ? refresh_rate : 60.0;
 
+    // Destroy previous instance first so macOS cleanly tears down the old display ID
+    // (including clearing any prior kCGConfigureForSession overlay).
+    nd_vdisplay_destroy();
+
     @synchronized([NSObject class]) {
-        // Destroy previous instance first so macOS cleanly tears down old ID.
-        gVirtualDisplay = nil;
-        gVirtualDisplayID = 0;
+        @autoreleasepool {
+            gVirtualDisplay = nil;
+            gVirtualDisplayID = 0;
 
-        Class descClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
-        Class dispClass = NSClassFromString(@"CGVirtualDisplay");
-        Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
-        Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+            Class descClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
+            Class dispClass = NSClassFromString(@"CGVirtualDisplay");
+            Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
+            Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
 
-        NDVirtualDisplayDescriptor *desc = (NDVirtualDisplayDescriptor *)[[descClass alloc] init];
-        if (!desc) return 0;
+            NDVirtualDisplayDescriptor *desc = (NDVirtualDisplayDescriptor *)[[descClass alloc] init];
+            if (!desc) return 0;
 
-        NSString *displayName = (name && name[0] != '\0')
-            ? [NSString stringWithUTF8String:name]
-            : @"NodeDeck Virtual";
+            NSString *displayName = (name && name[0] != '\0')
+                ? [NSString stringWithUTF8String:name]
+                : @"NodeDeck Virtual";
 
-        // When hiDPI is requested, allocate 2x pixel backing so macOS exposes crisp Retina scaling.
-        unsigned int maxW = hi_dpi ? (unsigned int)(w * 2) : (unsigned int)w;
-        unsigned int maxH = hi_dpi ? (unsigned int)(h * 2) : (unsigned int)h;
-        if (maxW > 7680) maxW = 7680;
-        if (maxH > 4320) maxH = 4320;
-
-        desc.name = displayName;
-        desc.maxPixelsWide = maxW;
-        desc.maxPixelsHigh = maxH;
-        // ~110 PPI logical display size in millimeters (e.g. 1920x1080 ~= 20" monitor)
-        double mmW = ((double)w / 110.0) * 25.4;
-        double mmH = ((double)h / 110.0) * 25.4;
-        desc.sizeInMillimeters = CGSizeMake(mmW, mmH);
-        desc.vendorID = 0x4E44;    // "ND"
-        desc.productID = 0x0001;
-        desc.serialNum = 0x0001;
-        desc.queue = nd_vdisplay_queue();
-        // Standard sRGB chromaticity primaries
-        desc.redPrimary = CGPointMake(0.6400, 0.3300);
-        desc.greenPrimary = CGPointMake(0.3000, 0.6000);
-        desc.bluePrimary = CGPointMake(0.1500, 0.0600);
-        desc.whitePoint = CGPointMake(0.3127, 0.3290);
-
-        NDVirtualDisplay *vdisp = [(NDVirtualDisplay *)[dispClass alloc] initWithDescriptor:desc];
-        if (!vdisp) {
-            return 0;
-        }
-
-        NSMutableArray *modes = [NSMutableArray array];
-        NDVirtualDisplayMode *primaryMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:(unsigned int)w height:(unsigned int)h refreshRate:hz];
-        if (primaryMode) {
-            [modes addObject:primaryMode];
-        }
-        if (hi_dpi && maxW != w && maxH != h) {
-            NDVirtualDisplayMode *nativeMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:maxW height:maxH refreshRate:hz];
-            if (nativeMode) {
-                [modes addObject:nativeMode];
+            // Smart HiDPI backing & logical mode mapping (Sidecar-grade Retina ergonomics):
+            // - When hiDPI is requested with high-res physical pixels (e.g. iPad Pro 2388x1668, 2732x2048,
+            //   or 4K 3840x2160), expose a 2x Retina logical mode (w/2 x h/2) backed by w x h physical
+            //   pixels so UI/text scale matches Sidecar naturally instead of looking microscopic.
+            // - When hiDPI is requested with logical desktop dimensions (e.g. 1440x900, 1920x1080, 1920x1200),
+            //   allocate 2x backing (up to 7680x4320) with w x h as the primary Retina logical mode.
+            unsigned int logicalW = (unsigned int)w;
+            unsigned int logicalH = (unsigned int)h;
+            unsigned int maxW = (unsigned int)w;
+            unsigned int maxH = (unsigned int)h;
+            if (hi_dpi) {
+                if (w >= 2000 && h >= 1200) {
+                    logicalW = ((unsigned int)(w / 2)) & ~1u;
+                    logicalH = ((unsigned int)(h / 2)) & ~1u;
+                    maxW = (unsigned int)w;
+                    maxH = (unsigned int)h;
+                } else {
+                    logicalW = (unsigned int)w;
+                    logicalH = (unsigned int)h;
+                    maxW = (unsigned int)(w * 2);
+                    maxH = (unsigned int)(h * 2);
+                }
             }
-        }
-        // Always include a safe 1920x1080@60 fallback mode if requested mode differs.
-        if (w != 1920 || h != 1080) {
-            NDVirtualDisplayMode *fallbackMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:1920 height:1080 refreshRate:60.0];
-            if (fallbackMode) {
-                [modes addObject:fallbackMode];
+            if (maxW > 7680) maxW = 7680;
+            if (maxH > 4320) maxH = 4320;
+            if (logicalW < 640) logicalW = 640;
+            if (logicalH < 480) logicalH = 480;
+
+            desc.name = displayName;
+            desc.maxPixelsWide = maxW;
+            desc.maxPixelsHigh = maxH;
+            // ~110 PPI logical display size in millimeters (proportional to aspect ratio so cursor/DPI scale stays natural)
+            double mmW = ((double)logicalW / 110.0) * 25.4;
+            double mmH = ((double)logicalH / 110.0) * 25.4;
+            desc.sizeInMillimeters = CGSizeMake(mmW, mmH);
+            desc.vendorID = 0x4E44;    // "ND"
+            desc.productID = 0x0001;
+            desc.serialNum = 0x0001;
+            desc.queue = nd_vdisplay_queue();
+            // Standard sRGB chromaticity primaries
+            desc.redPrimary = CGPointMake(0.6400, 0.3300);
+            desc.greenPrimary = CGPointMake(0.3000, 0.6000);
+            desc.bluePrimary = CGPointMake(0.1500, 0.0600);
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+
+            NDVirtualDisplay *vdisp = [(NDVirtualDisplay *)[dispClass alloc] initWithDescriptor:desc];
+            if (!vdisp) {
+                return 0;
             }
+
+            NSMutableArray *modes = [NSMutableArray array];
+            NDVirtualDisplayMode *primaryMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:logicalW height:logicalH refreshRate:hz];
+            if (primaryMode) {
+                [modes addObject:primaryMode];
+            }
+            if (maxW != logicalW || maxH != logicalH) {
+                NDVirtualDisplayMode *nativeMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:maxW height:maxH refreshRate:hz];
+                if (nativeMode) {
+                    [modes addObject:nativeMode];
+                }
+            }
+            // Always include a safe 1920x1080@60 fallback mode if requested mode differs.
+            if (logicalW != 1920 || logicalH != 1080) {
+                NDVirtualDisplayMode *fallbackMode = [(NDVirtualDisplayMode *)[modeClass alloc] initWithWidth:1920 height:1080 refreshRate:60.0];
+                if (fallbackMode) {
+                    [modes addObject:fallbackMode];
+                }
+            }
+
+            NDVirtualDisplaySettings *settings = (NDVirtualDisplaySettings *)[[settingsClass alloc] init];
+            settings.hiDPI = hi_dpi ? 1 : 0;
+            settings.modes = modes;
+
+            BOOL ok = [vdisp applySettings:settings];
+            if (!ok) {
+                return 0;
+            }
+
+            CGDirectDisplayID did = vdisp.displayID;
+            if (did == 0) {
+                return 0;
+            }
+
+            // Explicitly select the exact HiDPI (2x backing) display mode when available so
+            // 4K clients (e.g. 3840x2160) get true Retina pixel backing instead of 1x 1920x1080.
+            if (hi_dpi && maxW > logicalW && maxH > logicalH) {
+                CFStringRef keys[] = { kCGDisplayShowDuplicateLowResolutionModes };
+                CFTypeRef vals[] = { kCFBooleanTrue };
+                CFDictionaryRef opts = CFDictionaryCreate(
+                    kCFAllocatorDefault,
+                    (const void **)keys,
+                    (const void **)vals,
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks
+                );
+                CFArrayRef allModes = CGDisplayCopyAllDisplayModes(did, opts);
+                if (opts) CFRelease(opts);
+                if (allModes) {
+                    CFIndex cnt = CFArrayGetCount(allModes);
+                    CGDisplayModeRef best = NULL;
+                    for (CFIndex i = 0; i < cnt; i++) {
+                        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+                        if (!m) continue;
+                        size_t mw = CGDisplayModeGetWidth(m);
+                        size_t mh = CGDisplayModeGetHeight(m);
+                        size_t pw = CGDisplayModeGetPixelWidth(m);
+                        size_t ph = CGDisplayModeGetPixelHeight(m);
+                        if (mw == logicalW && mh == logicalH && pw == maxW && ph == maxH) {
+                            best = m;
+                            break;
+                        }
+                    }
+                    if (best) {
+                        CGDisplaySetDisplayMode(did, best, NULL);
+                    }
+                    CFRelease(allModes);
+                }
+            }
+
+            gVirtualDisplay = vdisp;
+            gVirtualDisplayID = (uint32_t)did;
         }
-
-        NDVirtualDisplaySettings *settings = (NDVirtualDisplaySettings *)[[settingsClass alloc] init];
-        settings.hiDPI = hi_dpi ? 1 : 0;
-        settings.modes = modes;
-
-        BOOL ok = [vdisp applySettings:settings];
-        if (!ok) {
-            return 0;
-        }
-
-        CGDirectDisplayID did = vdisp.displayID;
-        if (did == 0) {
-            return 0;
-        }
-
-        gVirtualDisplay = vdisp;
-        gVirtualDisplayID = (uint32_t)did;
         return gVirtualDisplayID;
     }
+}
+
+int32_t nd_vdisplay_position(
+    uint32_t display_id,
+    int32_t placement
+) {
+    if (display_id == 0) {
+        return kCGErrorIllegalArgument;
+    }
+    CGDirectDisplayID mainID = CGMainDisplayID();
+    CGDirectDisplayID targetID = (CGDirectDisplayID)display_id;
+    if (mainID == 0 || targetID == mainID) {
+        return kCGErrorIllegalArgument;
+    }
+
+    CGRect mainBounds = CGDisplayBounds(mainID);
+    CGRect virtBounds = CGDisplayBounds(targetID);
+    if (virtBounds.size.width <= 0 || virtBounds.size.height <= 0) {
+        return kCGErrorInvalidOperation;
+    }
+
+    int32_t x = 0;
+    int32_t y = 0;
+    switch (placement) {
+        case NDDisplayPlacementLeft:
+            x = (int32_t)llround(mainBounds.origin.x - virtBounds.size.width);
+            y = (int32_t)llround(mainBounds.origin.y + (mainBounds.size.height - virtBounds.size.height) / 2.0);
+            break;
+        case NDDisplayPlacementTop:
+            x = (int32_t)llround(mainBounds.origin.x + (mainBounds.size.width - virtBounds.size.width) / 2.0);
+            y = (int32_t)llround(mainBounds.origin.y - virtBounds.size.height);
+            break;
+        case NDDisplayPlacementBottom:
+            x = (int32_t)llround(mainBounds.origin.x + (mainBounds.size.width - virtBounds.size.width) / 2.0);
+            y = (int32_t)llround(mainBounds.origin.y + mainBounds.size.height);
+            break;
+        case NDDisplayPlacementRight:
+        default:
+            x = (int32_t)llround(mainBounds.origin.x + mainBounds.size.width);
+            y = (int32_t)llround(mainBounds.origin.y + (mainBounds.size.height - virtBounds.size.height) / 2.0);
+            break;
+    }
+
+    CGDisplayConfigRef cfg = NULL;
+    CGError err = CGBeginDisplayConfiguration(&cfg);
+    if (err != kCGErrorSuccess || cfg == NULL) {
+        return (int32_t)err;
+    }
+
+    // Explicitly detach from any mirror set so macOS treats it as an extended secondary display.
+    CGConfigureDisplayMirrorOfDisplay(cfg, targetID, kCGNullDirectDisplay);
+    err = CGConfigureDisplayOrigin(cfg, targetID, x, y);
+    if (err != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return (int32_t)err;
+    }
+
+    err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    if (err == kCGErrorSuccess) {
+        @synchronized([NSObject class]) {
+            gVirtualDisplaySessionConfigured = true;
+        }
+    }
+    return (int32_t)err;
 }
 
 // MARK: - DisplayServices Hardware Backlight Control

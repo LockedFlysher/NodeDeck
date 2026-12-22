@@ -83,6 +83,8 @@ pub struct HostRecord {
     pub privacy_screen: bool,
     #[serde(default)]
     pub virtual_display: bool,
+    #[serde(default = "default_extend_placement")]
+    pub extend_placement: String, // "right" | "left" | "top" | "bottom"
     #[serde(default)]
     pub recent_vscode_paths: Vec<String>,
 }
@@ -96,6 +98,7 @@ fn default_codec() -> String { "auto".into() }
 fn default_hwaccel() -> String { "auto".into() }
 fn default_true() -> bool { true }
 fn default_bitrate() -> u32 { 25000 }
+fn default_extend_placement() -> String { "right".into() }
 
 impl HostRecord {
     pub fn primary_address(&self) -> String {
@@ -152,7 +155,16 @@ impl HostRecord {
             "1440p" => (2560, 1440),
             "4k" => (3840, 2160),
             "native" => crate::display_privacy::detect_primary_monitor_dims(),
-            _ => (1920, 1080),
+            other => {
+                if let Some((w_s, h_s)) = other.split_once('x').or_else(|| other.split_once('X')) {
+                    if let (Ok(w), Ok(h)) = (w_s.trim().parse::<u32>(), h_s.trim().parse::<u32>()) {
+                        if w >= 800 && h >= 600 {
+                            return ((w.clamp(800, 3840) & !15).max(800), (h.clamp(600, 2160) & !15).max(600));
+                        }
+                    }
+                }
+                (1920, 1080)
+            }
         }
     }
 }
@@ -1728,7 +1740,7 @@ $out = @{{
                 use std::os::windows::process::CommandExt;
                 if is_process_elevated() {
                     let st = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                        .args(["-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File"])
                         .arg(&ps1_clone)
                         .creation_flags(CREATE_NO_WINDOW)
                         .status()
@@ -1739,10 +1751,10 @@ $out = @{{
                 } else {
                     let escaped = ps1_clone.to_string_lossy().replace('\'', "''");
                     let launcher = format!(
-                        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}'); if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
+                        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','RemoteSigned','-File','{escaped}'); if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
                     );
                     let st = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+                        .args(["-NoProfile", "-Command", &launcher])
                         .creation_flags(CREATE_NO_WINDOW)
                         .status()
                         .context("launch elevated activate-full-host.ps1")?;
@@ -2299,6 +2311,8 @@ $out = @{{
         host_id: &str,
         app_title: Option<&str>,
         force_takeover: bool,
+        secondary_display: bool,
+        placement_override: Option<&str>,
     ) -> Result<String> {
         let host = self
             .hosts
@@ -2328,7 +2342,16 @@ $out = @{{
             .map(|p| p.route_badge.clone())
             .unwrap_or_else(|| "Direct".to_string());
 
-        let (width, height) = host.resolution_dims();
+        let (mut width, mut height) = if secondary_display {
+            crate::display_privacy::detect_primary_monitor_dims()
+        } else {
+            host.resolution_dims()
+        };
+        let vd_mode = if secondary_display { "extend" } else { "isolated" };
+        let vd_placement = placement_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if host.extend_placement.is_empty() { "right" } else { &host.extend_placement })
+            .to_string();
         let fps = host.fps.max(30);
         let base_bitrate = if host.auto_bitrate {
             recommended_bitrate_kbps(width, height, fps)
@@ -2421,10 +2444,11 @@ $out = @{{
             }
         }
 
-        // Optional isolated virtual display before Sunshine launch (Zero-SSH PeerFS :48025)
+        // Optional virtual display before Sunshine launch (Wireless Secondary Display extend mode OR isolated privacy mode)
+        let want_virtual_display = secondary_display || host.virtual_display;
         let mut enabled_remote_virtual_display = false;
         let mut launch_warnings: Vec<String> = Vec::new();
-        if host.virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
+        if want_virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
             match crate::peer_fs::peer_set_virtual_display(
                 &addr,
                 &gate_peer_tok,
@@ -2433,31 +2457,47 @@ $out = @{{
                 width,
                 height,
                 fps,
+                vd_mode,
+                &vd_placement,
+                true,
             )
             .await
             {
                 Ok(vd) if vd.virtual_display_active => {
                     enabled_remote_virtual_display = true;
+                    if secondary_display
+                        && vd.virtual_display_width >= 800
+                        && vd.virtual_display_height >= 600
+                    {
+                        width = vd.virtual_display_width;
+                        height = vd.virtual_display_height;
+                    }
                     tokio::time::sleep(Duration::from_millis(1100)).await;
                 }
                 Ok(vd) => {
                     let msg = if vd.message.trim().is_empty() {
-                        "远端未启用独立虚拟显示器".to_string()
+                        "远端未启用虚拟显示器".to_string()
                     } else {
                         vd.message
                     };
+                    if secondary_display {
+                        bail!("无线副屏启动失败：{}", msg);
+                    }
                     launch_warnings.push(format!("虚拟屏未生效：{}", msg));
                 }
                 Err(e) => {
+                    if secondary_display {
+                        bail!("无线副屏请求失败：{}", e);
+                    }
                     launch_warnings.push(format!("虚拟屏请求失败：{}", e));
                 }
             }
         }
 
-        // Optional real privacy screen before launch (Zero-SSH PeerFS :48025 primary, SSH brightnessctl fallback)
+        // Optional real privacy screen before launch (disabled in wireless secondary display extend mode!)
         let ssh_target = host.ssh_target(Some(&addr));
         let mut enabled_remote_privacy = false;
-        if host.privacy_screen {
+        if !secondary_display && host.privacy_screen {
             let mut peer_privacy_err: Option<String> = None;
             if !gate_peer_tok.is_empty() && !addr.is_empty() {
                 match crate::peer_fs::peer_set_privacy_screen(
@@ -2571,6 +2611,9 @@ $out = @{{
                 "--route-file", &route_file.to_string_lossy(),
                 "--exit-file", &exit_file.to_string_lossy(),
             ]);
+            if secondary_display {
+                cmd.args(["--fullscreen", "--secondary-display"]);
+            }
             let log_file_out = fs::File::create(&stream_log_path).ok();
             let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
             cmd.stdin(Stdio::null());
@@ -2722,6 +2765,9 @@ $out = @{{
                     width,
                     height,
                     fps,
+                    vd_mode,
+                    &vd_placement,
+                    true,
                 )
                 .await;
             }
@@ -2980,7 +3026,19 @@ $out = @{{
                 let ptok = state_arc.current_peer_auth_token();
                 let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
                 if !ptok.is_empty() && !addr_clone.is_empty() {
-                    let _ = crate::peer_fs::peer_set_virtual_display(&addr_clone, &ptok, &ctok, false, width, height, fps).await;
+                    let _ = crate::peer_fs::peer_set_virtual_display(
+                        &addr_clone,
+                        &ptok,
+                        &ctok,
+                        false,
+                        width,
+                        height,
+                        fps,
+                        "extend",
+                        "right",
+                        true,
+                    )
+                    .await;
                 }
             }
             // If this session used a one-time ("仅本次") password auth and was NOT remembered,
@@ -3699,6 +3757,7 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                extend_placement: "right".into(),
                 recent_vscode_paths: Vec::new(),
             });
         }
@@ -3820,6 +3879,7 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                extend_placement: "right".into(),
                 recent_vscode_paths: Vec::new(),
             });
         }
@@ -4266,6 +4326,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                extend_placement: "right".into(),
                 pinned: false,
                 platform: "linux".into(),
                 source: "account".into(),
@@ -4297,6 +4358,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                extend_placement: "right".into(),
                 pinned: false,
                 platform: "macos".into(),
                 source: "account".into(),
@@ -4328,6 +4390,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                extend_placement: "right".into(),
                 pinned: false,
                 platform: "linux".into(),
                 source: "ssh".into(),
@@ -4432,6 +4495,7 @@ mod tests {
             clipboard_sync: true,
             privacy_screen: false,
             virtual_display: false,
+            extend_placement: "right".into(),
             pinned: false,
             platform: "windows".into(),
             source: "account".into(),

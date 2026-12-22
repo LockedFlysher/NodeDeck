@@ -297,6 +297,28 @@ public final class SunshineHostManager: @unchecked Sendable {
         return Self.isLocalPortOpen(port)
     }
 
+    /// Parses Sunshine `/serverinfo` XML to determine whether a live stream session is truly active.
+    /// Requires `<currentgame>` non-zero AND `<state>` ending with `_SERVER_BUSY` when `<state>` is present,
+    /// avoiding false positives when Sunshine reports `SUNSHINE_SERVER_FREE` with a stale `<currentgame>`.
+    public static func isServerInfoStreamBusy(_ xml: String) -> Bool {
+        var currentGame: String = ""
+        if let r1 = xml.range(of: "<currentgame>"),
+           let r2 = xml.range(of: "</currentgame>", range: r1.upperBound..<xml.endIndex) {
+            currentGame = xml[r1.upperBound..<r2.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !currentGame.isEmpty && currentGame != "0" else {
+            return false
+        }
+        if let s1 = xml.range(of: "<state>"),
+           let s2 = xml.range(of: "</state>", range: s1.upperBound..<xml.endIndex) {
+            let state = xml[s1.upperBound..<s2.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !state.isEmpty {
+                return state.hasSuffix("_SERVER_BUSY")
+            }
+        }
+        return true
+    }
+
     /// Best-effort synchronous check for whether local `nodedeck-host` currently has an active streaming session.
     /// Prevents background certificate sync from killing an active remote desktop session mid-stream.
     public func hasActiveStreamSession(port: UInt16 = 47989) -> Bool {
@@ -313,13 +335,7 @@ public final class SunshineHostManager: @unchecked Sendable {
         let task = session.dataTask(with: url) { data, _, _ in
             defer { sem.signal() }
             guard let data, let xml = String(data: data, encoding: .utf8) else { return }
-            if let r1 = xml.range(of: "<currentgame>"),
-               let r2 = xml.range(of: "</currentgame>", range: r1.upperBound..<xml.endIndex) {
-                let val = xml[r1.upperBound..<r2.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !val.isEmpty && val != "0" {
-                    active = true
-                }
-            }
+            active = Self.isServerInfoStreamBusy(xml)
         }
         task.resume()
         _ = sem.wait(timeout: .now() + 0.85)
@@ -565,8 +581,26 @@ public final class SunshineHostManager: @unchecked Sendable {
         return true
     }
 
+    /// Returns the currently configured `output_name` in `host.conf`, if any.
+    public func currentOutputName() -> String? {
+        guard let confURL = try? Self.ensureDefaultConfig(),
+              let raw = try? String(contentsOf: confURL, encoding: .utf8) else {
+            return nil
+        }
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("output_name") else { continue }
+            let parts = trimmed.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty { return val }
+            }
+        }
+        return nil
+    }
+
     /// Updates or removes `output_name = <id>` in `host.conf` so `nodedeck-host` binds to a specific
-    /// `CGDirectDisplayID` (such as NodeDeck's isolated `CGVirtualDisplay`) or falls back to the main display.
+    /// `CGDirectDisplayID` (such as NodeDeck's `CGVirtualDisplay`) or falls back to the main display.
     public func setOutputName(_ outputName: String?, restartIfRunning: Bool = true) throws {
         let confURL = try Self.ensureDefaultConfig()
         let raw = (try? String(contentsOf: confURL, encoding: .utf8)) ?? ""

@@ -67,24 +67,43 @@ for dll in avcodec-*.dll avutil-*.dll swresample-*.dll swscale-*.dll; do
   cp "$DEPS/ffmpeg/bin"/$dll "$OUT_DIR/"
 done
 
-# 4. Embedded EasyTier mesh + Wintun + Packet.dll + WinDivert64.sys
+# 4. Embedded EasyTier mesh + Wintun + Packet.dll
+# NOTE: Intentionally omit WinDivert64.sys — NodeDeck only uses Wintun TUN mode and
+# WinDivert64.sys triggers HackTool/PUA false positives in Windows Defender & Chinese AVs.
 cp "$DEPS/easytier/easytier-core.exe" "$OUT_DIR/"
 cp "$DEPS/easytier/easytier-cli.exe" "$OUT_DIR/"
 cp "$DEPS/easytier/wintun.dll" "$OUT_DIR/"
 cp "$DEPS/easytier/Packet.dll" "$OUT_DIR/"
-if [[ -f "$DEPS/easytier/WinDivert64.sys" ]]; then
-  cp "$DEPS/easytier/WinDivert64.sys" "$OUT_DIR/"
-fi
 
 # 5. Embedded Windows local Sunshine host (All-in-One Host role)
 cp -R "$DEPS/sunshine-host/"* "$OUT_DIR/host/"
 
-# 6. Helper elevated launcher for Wintun automatic TUN mesh
-cat > "$OUT_DIR/NodeDeck-Admin.bat" << 'EOF'
-@echo off
-cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~dp0NodeDeck.exe' -WorkingDirectory '%~dp0' -Verb RunAs"
-EOF
+# 6. Optional Authenticode code signing (eliminates SmartScreen/AV unknown-publisher warnings)
+sign_pe() {
+  local target="$1"
+  if [[ -n "${WIN_SIGN_PFX:-}" && -f "${WIN_SIGN_PFX}" ]]; then
+    if command -v osslsigncode >/dev/null 2>&1; then
+      local tmp="${target}.signed"
+      osslsigncode sign \
+        -pkcs12 "$WIN_SIGN_PFX" \
+        -pass "${WIN_SIGN_PASS:-}" \
+        -n "NodeDeck" \
+        -i "https://github.com/sunnypea/NodeDeck" \
+        -h sha256 \
+        -t "${WIN_SIGN_TSA:-http://timestamp.digicert.com}" \
+        -in "$target" \
+        -out "$tmp"
+      mv -f "$tmp" "$target"
+      echo "  [signed] $(basename "$target")"
+    else
+      echo "  [warn] WIN_SIGN_PFX set but osslsigncode not found; skipping signing $(basename "$target")" >&2
+    fi
+  fi
+}
+
+for exe in "$OUT_DIR/NodeDeck.exe" "$OUT_DIR/nodedeck-stream.exe" "$OUT_DIR/nodedeck-mesh-daemon.exe"; do
+  sign_pe "$exe"
+done
 
 cat > "$OUT_DIR/README-Windows.txt" << 'EOF'
 NodeDeck for Windows (x86_64 All-in-One)
@@ -98,8 +117,8 @@ Quick Start / 快速开始:
 2. Launch NodeDeck from Desktop or Start Menu shortcut.
    从桌面或开始菜单快捷方式启动 NodeDeck。
 3. Built-in EasyTier Mesh (Wintun Virtual NIC): NodeDeck automatically elevates
-   its mesh daemon via UAC when you sign in, or launch via NodeDeck-Admin.bat.
-   使用内置 EasyTier 组网时，登录后会自动通过 UAC 提权启动组网服务。
+   its mesh daemon via UAC when you sign in (or right-click NodeDeck -> Run as administrator).
+   使用内置 EasyTier 组网时，登录后会自动通过 UAC 提权启动组网服务（也可右键以管理员身份运行）。
 
 Included Components / 内置组件:
 - NodeDeck.exe                Desktop control panel (Edge WebView2 + Rust Core)
@@ -117,6 +136,7 @@ done
 
 echo "=== [6/6] Packaging Windows MSI installer ($MSI_PATH) ==="
 bash "$SCRIPT_DIR/build-msi-win.sh" "$OUT_DIR" "$VERSION" "$MSI_PATH"
+sign_pe "$MSI_PATH"
 cp -f "$MSI_PATH" "$MSI_LATEST"
 
 ls -lh "$MSI_PATH"

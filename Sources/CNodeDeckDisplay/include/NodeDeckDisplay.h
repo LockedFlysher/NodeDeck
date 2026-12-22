@@ -8,7 +8,16 @@
 extern "C" {
 #endif
 
-/// Creates (or recreates) an isolated macOS CGVirtualDisplay.
+/// Placement of the virtual secondary display relative to the host's main display.
+/// 0 = right, 1 = left, 2 = top, 3 = bottom
+typedef enum NDDisplayPlacement {
+    NDDisplayPlacementRight = 0,
+    NDDisplayPlacementLeft = 1,
+    NDDisplayPlacementTop = 2,
+    NDDisplayPlacementBottom = 3
+} NDDisplayPlacement;
+
+/// Creates (or recreates) a macOS CGVirtualDisplay.
 /// Returns the active CGDirectDisplayID (> 0) on success, or 0 on failure.
 uint32_t nd_vdisplay_create(
     const char *name,
@@ -16,6 +25,13 @@ uint32_t nd_vdisplay_create(
     uint32_t height,
     double refresh_rate,
     bool hi_dpi
+);
+
+/// Positions a virtual display relative to the main display in non-mirrored Extended mode.
+/// Returns 0 on success (kCGErrorSuccess), or a non-zero CGError code on failure.
+int32_t nd_vdisplay_position(
+    uint32_t display_id,
+    int32_t placement
 );
 
 /// Destroys the currently managed CGVirtualDisplay, if any.

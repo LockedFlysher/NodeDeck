@@ -428,29 +428,104 @@ async fn handle_conn(
         }
         ("GET", "/peer/v1/display/status") | ("POST", "/peer/v1/privacy") => {
             let x99 = Path::new("/tmp/.X11-unix/X99").exists();
-            let msg = if x99 {
-                "当前 Linux 服务器运行在独立虚拟显示器 (:99)，物理显示器天然隔离"
+            let is_status_query = method == "GET";
+            let (x11_out, x11_w, x11_h, x11_fps, x11_place) = {
+                let g = headless_vd_state().lock().unwrap();
+                (
+                    g.active_output.clone(),
+                    g.width,
+                    g.height,
+                    g.fps,
+                    if g.placement.is_empty() { "right".to_string() } else { g.placement.clone() },
+                )
+            };
+            let x11_active = !x11_out.is_empty();
+            let vd_active = x11_active || x99;
+            let msg = if x11_active {
+                format!("Linux 无线扩展副屏 ({x11_out}, {x11_w}×{x11_h}@{x11_fps}Hz) 运行中")
+            } else if x99 {
+                "当前 Linux 服务器运行在独立虚拟显示器 (:99)，物理显示器天然隔离".to_string()
             } else {
-                "无头 Linux 节点未检测到可控硬件背光，建议启用独立虚拟显示器 (:99)"
+                "无头 Linux 节点未检测到可控硬件背光，建议启用独立虚拟显示器 (:99) 或无线扩展副屏".to_string()
             };
             write_json(
                 &mut stream,
                 200,
                 "OK",
                 json!({
-                    "ok": x99,
+                    "ok": is_status_query || vd_active,
                     "os": "linux",
                     "privacy_active": x99,
                     "privacy_method": if x99 { "isolated_virtual_display" } else { "none" },
-                    "virtual_display_active": x99,
+                    "virtual_display_active": vd_active,
                     "virtual_display_supported": true,
-                    "virtual_display_id": if x99 { ":99" } else { "" },
-                    "virtual_display_name": if x99 { "NodeDeck Isolated Virtual Display (:99)" } else { "" },
+                    "virtual_display_id": if x11_active { x11_out.as_str() } else if x99 { ":99" } else { "" },
+                    "virtual_display_name": if x11_active { format!("NodeDeck SideDisplay ({x11_out})") } else if x99 { "NodeDeck Isolated Virtual Display (:99)".to_string() } else { String::new() },
+                    "virtual_display_mode": if x11_active { "extend" } else if x99 { "isolated" } else { "none" },
+                    "virtual_display_placement": x11_place,
+                    "virtual_display_width": if x11_active { x11_w } else if x99 { 1920 } else { 0 },
+                    "virtual_display_height": if x11_active { x11_h } else if x99 { 1080 } else { 0 },
+                    "virtual_display_fps": if x11_active { x11_fps } else if x99 { 60 } else { 0 },
+                    "virtual_display_hidpi": false,
+                    "virtual_display_backend": if x11_active { "linux_x11_virtual" } else if x99 { "linux_isolated_x99" } else { "linux_x11_virtual" },
                     "displays": [],
                     "message": msg
                 }),
             )
             .await?;
+        }
+        ("POST", "/peer/v1/virtual-display") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let Some(enabled) = v["enabled"].as_bool() else {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "message": "Missing enabled field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            let mode = v["mode"].as_str().unwrap_or("isolated").to_string();
+            let placement = v["placement"].as_str().unwrap_or("right").to_string();
+            let width = (v["width"].as_u64().unwrap_or(1920) as u32).clamp(800, 3840);
+            let height = (v["height"].as_u64().unwrap_or(1200) as u32).clamp(600, 2160);
+            let fps = (v["fps"].as_u64().unwrap_or(60) as u32).clamp(30, 144);
+            let owner_clone = owner_user.clone();
+            let user_dir_clone = user_dir.clone();
+            let resp = tokio::task::spawn_blocking(move || {
+                headless_linux_set_virtual_display(
+                    &user_dir_clone,
+                    owner_clone.as_deref(),
+                    enabled,
+                    &mode,
+                    &placement,
+                    width,
+                    height,
+                    fps,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| json!({
+                "ok": false,
+                "os": "linux",
+                "privacy_active": false,
+                "privacy_method": "none",
+                "virtual_display_active": false,
+                "virtual_display_supported": false,
+                "virtual_display_id": "",
+                "virtual_display_name": "",
+                "virtual_display_mode": "none",
+                "virtual_display_placement": "right",
+                "virtual_display_width": 0,
+                "virtual_display_height": 0,
+                "virtual_display_fps": 0,
+                "virtual_display_hidpi": false,
+                "virtual_display_backend": "none",
+                "displays": [],
+                "message": format!("Task error: {e}")
+            }));
+            write_json(&mut stream, 200, "OK", resp).await?;
         }
         _ => {
             write_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Endpoint not available in headless mesh daemon"})).await?;
@@ -458,4 +533,404 @@ async fn handle_conn(
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HeadlessVdState {
+    active_output: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    placement: String,
+    saw_stream: bool,
+    idle_ticks: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn headless_vd_state() -> &'static std::sync::Mutex<HeadlessVdState> {
+    static ST: std::sync::OnceLock<std::sync::Mutex<HeadlessVdState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| std::sync::Mutex::new(HeadlessVdState::default()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn watchdog_tick_headless_vdisplay(state_dir: &Path, hint_user: &str, has_active_stream: bool) {
+    let should_teardown = {
+        let mut g = headless_vd_state().lock().unwrap();
+        if g.active_output.is_empty() {
+            g.saw_stream = false;
+            g.idle_ticks = 0;
+            return;
+        }
+        if has_active_stream {
+            g.saw_stream = true;
+            g.idle_ticks = 0;
+            return;
+        }
+        g.idle_ticks = g.idle_ticks.saturating_add(1);
+        let threshold = if g.saw_stream { 2 } else { 5 };
+        if g.idle_ticks >= threshold {
+            g.saw_stream = false;
+            g.idle_ticks = 0;
+            true
+        } else {
+            false
+        }
+    };
+    if should_teardown {
+        let (user_dir, owner_user) = resolve_user_nodedeck_dir(state_dir, hint_user);
+        let _ = headless_linux_set_virtual_display(
+            &user_dir,
+            owner_user.as_deref(),
+            false,
+            "extend",
+            "right",
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_linux_virtual_dims(w: u32, h: u32) -> (u32, u32) {
+    let mut fw = w.max(800) as f64;
+    let mut fh = h.max(600) as f64;
+    // Cap Linux X11/vkms virtual display safely at 2560×1440 to stay within hybrid PRIME
+    // Intel+NVIDIA framebuffer limits while preserving the client's aspect ratio.
+    let scale = (2560.0 / fw).min(1440.0 / fh).min(1.0);
+    fw *= scale;
+    fh *= scale;
+    let cw = (((fw.round() as u32) / 8) * 8).clamp(800, 2560);
+    let ch = (((fh.round() as u32) / 8) * 8).clamp(600, 1440);
+    (cw, ch)
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_conf_port(conf_path: &Path) -> u16 {
+    if let Ok(text) = std::fs::read_to_string(conf_path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("port") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    if let Ok(p) = val.trim().parse::<u16>() {
+                        if p > 0 {
+                            return p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    47989
+}
+
+#[cfg(target_os = "linux")]
+fn wait_sunshine_ready(port: u16, max_wait: Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+            // Give Sunshine's async encoder probe (~1.3s) a moment to complete so the very first
+            // client /launch request succeeds without hitting "No working encoder".
+            std::thread::sleep(Duration::from_millis(1600));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn headless_linux_set_virtual_display(
+    user_dir: &Path,
+    owner_user: Option<&str>,
+    enabled: bool,
+    mode: &str,
+    placement: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Value {
+    let conf_path = if user_dir.join("host").join("host.conf").exists() {
+        user_dir.join("host").join("host.conf")
+    } else {
+        user_dir.join("host.conf")
+    };
+    let sunshine_port = read_host_conf_port(&conf_path);
+    let set_conf_output = |out_name: Option<&str>| {
+        let existing = std::fs::read_to_string(&conf_path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("output_name"))
+            .map(|s| s.to_string())
+            .collect();
+        while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        if let Some(n) = out_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            lines.push(format!("output_name = {n}"));
+        }
+        let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+        let _ = std::fs::write(&conf_path, body);
+        preserve_owner(&conf_path, owner_user);
+    };
+
+    let run_xrandr_as_user = |args: &str| -> std::io::Result<std::process::Output> {
+        let u = owner_user.filter(|s| !s.is_empty() && *s != "root");
+        let cmd = if let Some(user) = u {
+            format!(
+                "UID_NUM=$(id -u {user} 2>/dev/null || echo 1000); \
+                 XAUTH=/run/user/$UID_NUM/gdm/Xauthority; [ -f \"$XAUTH\" ] || XAUTH=/home/{user}/.Xauthority; \
+                 sudo -u {user} DISPLAY=:0 XAUTHORITY=\"$XAUTH\" xrandr {args}"
+            )
+        } else {
+            format!("DISPLAY=${{DISPLAY:-:0}} xrandr {args}")
+        };
+        std::process::Command::new("sh").args(["-c", &cmd]).output()
+    };
+
+    // Scans `xrandr --query` in exact XRRGetScreenResourcesCurrent order so `virt_idx`
+    // matches Sunshine's `x11grab.cpp` 0-based `output_name` numeric display index.
+    let find_virt_and_primary = || -> (Option<(String, usize, Vec<String>)>, Option<String>) {
+        let Ok(out) = run_xrandr_as_user("--query") else { return (None, None); };
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut primary: Option<String> = None;
+        let mut first_conn: Option<String> = None;
+        let mut virt: Option<(String, usize, Vec<String>)> = None;
+        let mut output_idx: usize = 0;
+        let mut cur_is_selected_virt = false;
+        for line in txt.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if cur_is_selected_virt {
+                    if let Some(mode_tok) = line.split_whitespace().next() {
+                        if let Some((_, _, ref mut modes)) = virt {
+                            modes.push(mode_tok.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                cur_is_selected_virt = false;
+                continue;
+            }
+            let name = parts[0];
+            let status = parts[1];
+            if status != "connected" && status != "disconnected" {
+                cur_is_selected_virt = false;
+                continue;
+            }
+            let idx = output_idx;
+            output_idx += 1;
+            cur_is_selected_virt = false;
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("virtual") || low.starts_with("dvi-i-") || low.contains("vkms") || low.contains("evdi") {
+                if virt.is_none() || status == "connected" {
+                    virt = Some((name.to_string(), idx, Vec::new()));
+                    cur_is_selected_virt = true;
+                }
+                continue;
+            }
+            if status == "connected" {
+                if first_conn.is_none() { first_conn = Some(name.to_string()); }
+                if line.contains(" primary ") { primary = Some(name.to_string()); }
+            }
+        }
+        (virt, primary.or(first_conn))
+    };
+
+    if !enabled {
+        let tracked = {
+            let mut g = headless_vd_state().lock().unwrap();
+            let prev = std::mem::take(&mut g.active_output);
+            g.width = 0;
+            g.height = 0;
+            g.fps = 0;
+            g.saw_stream = false;
+            g.idle_ticks = 0;
+            prev
+        };
+        let (virt_opt, _) = find_virt_and_primary();
+        let target_off = if !tracked.is_empty() { Some(tracked) } else { virt_opt.map(|(n, _, _)| n) };
+        if let Some(v) = target_off {
+            let _ = run_xrandr_as_user(&format!("--output {v} --off"));
+        }
+        set_conf_output(None);
+        reload_user_sunshine_for(owner_user);
+        return json!({
+            "ok": true,
+            "os": "linux",
+            "privacy_active": false,
+            "privacy_method": "none",
+            "virtual_display_active": false,
+            "virtual_display_supported": true,
+            "virtual_display_id": "",
+            "virtual_display_name": "",
+            "virtual_display_mode": "none",
+            "virtual_display_placement": placement,
+            "virtual_display_width": 0,
+            "virtual_display_height": 0,
+            "virtual_display_fps": 0,
+            "virtual_display_hidpi": false,
+            "virtual_display_backend": "linux_x11_virtual",
+            "displays": [],
+            "message": "Linux 虚拟副屏已关闭，已切回默认物理显示器"
+        });
+    }
+
+    let norm_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "extend" | "secondary" | "wireless_secondary" => "extend",
+        _ => "isolated",
+    };
+    if norm_mode == "extend" {
+        let (eff_w, eff_h) = clamp_linux_virtual_dims(width, height);
+        let eff_fps = fps.clamp(30, 120);
+        let (mut virt_opt, mut pri_opt) = find_virt_and_primary();
+        if virt_opt.is_none() {
+            // Root mesh daemon can safely attempt `modprobe vkms` once to expose a kernel virtual connector
+            let _ = std::process::Command::new("modprobe").arg("vkms").output();
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            let rescan = find_virt_and_primary();
+            virt_opt = rescan.0;
+            pri_opt = rescan.1;
+        }
+        if let Some((virt, virt_idx, builtin_modes)) = virt_opt {
+            let can_live_reposition = {
+                let g = headless_vd_state().lock().unwrap();
+                !g.active_output.is_empty()
+                    && g.active_output == virt
+                    && g.width == eff_w
+                    && g.height == eff_h
+                    && g.fps == eff_fps
+            };
+            let pos_flag = match placement {
+                "left" => "--left-of",
+                "top" | "above" => "--above",
+                "bottom" | "below" => "--below",
+                _ => "--right-of",
+            };
+            let native_mode = format!("{eff_w}x{eff_h}");
+            let chosen_mode = if builtin_modes.iter().any(|m| m == &native_mode) {
+                native_mode
+            } else {
+                let mode_name = format!("ND_{eff_w}x{eff_h}_{eff_fps}");
+                if let Ok(cvt_out) = std::process::Command::new("cvt")
+                    .args([&eff_w.to_string(), &eff_h.to_string(), &eff_fps.to_string()])
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&cvt_out.stdout);
+                    if let Some(mline) = txt.lines().find(|l| l.trim_start().starts_with("Modeline ")) {
+                        let tokens: Vec<&str> = mline.split_whitespace().collect();
+                        if tokens.len() >= 12 {
+                            let rest = tokens[2..].join(" ");
+                            let _ = run_xrandr_as_user(&format!("--newmode {mode_name} {rest}"));
+                            let _ = run_xrandr_as_user(&format!("--addmode {virt} {mode_name}"));
+                        }
+                    }
+                }
+                mode_name
+            };
+            let pos_arg = pri_opt.map(|p| format!("{pos_flag} {p}")).unwrap_or_default();
+            let mut applied = run_xrandr_as_user(&format!("--output {virt} --mode {chosen_mode} {pos_arg}"))
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !can_live_reposition && applied {
+                // GNOME Shell / Mutter often overrides a newly enabled virtual output back to its
+                // default 1024x768 preferred mode ~200-400ms after activation; re-assert target mode.
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                let _ = run_xrandr_as_user(&format!("--output {virt} --mode {chosen_mode} {pos_arg}"));
+            }
+            if !applied {
+                applied = run_xrandr_as_user(&format!("--output {virt} --auto {pos_arg}"))
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+            }
+            if applied {
+                if let Ok(mut g) = headless_vd_state().lock() {
+                    g.active_output = virt.clone();
+                    g.width = eff_w;
+                    g.height = eff_h;
+                    g.fps = eff_fps;
+                    g.placement = placement.to_string();
+                    if !can_live_reposition {
+                        g.saw_stream = false;
+                        g.idle_ticks = 0;
+                    }
+                }
+                if !can_live_reposition {
+                    // Sunshine's Linux X11 backend (`x11grab.cpp`) selects displays by 0-based
+                    // XRandR output index (e.g. `5`), NOT by string name (`Virtual-2-1`).
+                    let idx_str = virt_idx.to_string();
+                    set_conf_output(Some(&idx_str));
+                    reload_user_sunshine_for(owner_user);
+                    wait_sunshine_ready(sunshine_port, Duration::from_secs(8));
+                }
+                return json!({
+                    "ok": true,
+                    "os": "linux",
+                    "privacy_active": false,
+                    "privacy_method": "none",
+                    "virtual_display_active": true,
+                    "virtual_display_supported": true,
+                    "virtual_display_id": virt,
+                    "virtual_display_name": format!("NodeDeck SideDisplay ({virt})"),
+                    "virtual_display_mode": "extend",
+                    "virtual_display_placement": placement,
+                    "virtual_display_width": eff_w,
+                    "virtual_display_height": eff_h,
+                    "virtual_display_fps": eff_fps,
+                    "virtual_display_hidpi": false,
+                    "virtual_display_backend": "linux_x11_virtual",
+                    "displays": [],
+                    "message": if can_live_reposition {
+                        format!("Linux 无线副屏 ({virt}) 已实时调整方位至 {placement} ({eff_w}×{eff_h}@{eff_fps}Hz)")
+                    } else {
+                        format!("Linux 无线扩展副屏已开启 ({virt} [id:{virt_idx}], {eff_w}×{eff_h}@{eff_fps}Hz)")
+                    }
+                });
+            }
+        }
+        return json!({
+            "ok": false,
+            "os": "linux",
+            "privacy_active": false,
+            "privacy_method": "none",
+            "virtual_display_active": false,
+            "virtual_display_supported": false,
+            "virtual_display_id": "",
+            "virtual_display_name": "",
+            "virtual_display_mode": "none",
+            "virtual_display_placement": placement,
+            "virtual_display_width": 0,
+            "virtual_display_height": 0,
+            "virtual_display_fps": 0,
+            "virtual_display_hidpi": false,
+            "virtual_display_backend": "none",
+            "displays": [],
+            "message": "当前 Linux Xorg 会话未暴露虚拟输出（NVIDIA 驱动可安装 `evdi-dkms` 或配置虚拟输出，或在主机配置切换为独立虚拟屏 :99）"
+        });
+    }
+
+    let x99 = Path::new("/tmp/.X11-unix/X99").exists();
+    json!({
+        "ok": x99,
+        "os": "linux",
+        "privacy_active": x99,
+        "privacy_method": if x99 { "isolated_virtual_display" } else { "none" },
+        "virtual_display_active": x99,
+        "virtual_display_supported": true,
+        "virtual_display_id": if x99 { ":99" } else { "" },
+        "virtual_display_name": if x99 { "NodeDeck Isolated Virtual Display (:99)" } else { "" },
+        "virtual_display_mode": if x99 { "isolated" } else { "none" },
+        "virtual_display_placement": placement,
+        "virtual_display_width": if x99 { 1920 } else { 0 },
+        "virtual_display_height": if x99 { 1080 } else { 0 },
+        "virtual_display_fps": if x99 { 60 } else { 0 },
+        "virtual_display_hidpi": false,
+        "virtual_display_backend": if x99 { "linux_isolated_x99" } else { "none" },
+        "displays": [],
+        "message": if x99 { "独立虚拟显示器 (:99) 已在运行中" } else { "请在该 Linux 主机配置中切换为「独立虚拟屏 (:99)」" }
+    })
 }

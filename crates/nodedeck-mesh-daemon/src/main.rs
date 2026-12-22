@@ -750,7 +750,35 @@ fn get_or_create_device_id(state_dir: &Path, device_name: &str) -> String {
 
 fn detect_local_sunshine(state_dir: &Path) -> (bool, u16, u16) {
     let mut http_port: u16 = 47989;
-    for cand in [state_dir.join("host.conf"), state_dir.join("host").join("host.conf")] {
+    #[allow(unused_mut)]
+    let mut candidates = vec![
+        state_dir.join("host.conf"),
+        state_dir.join("host").join("host.conf"),
+    ];
+    // System daemon often runs as root with --state-dir /etc/nodedeck while nodedeck-host
+    // runs under the desktop user's home directory (~/.config/nodedeck/host/host.conf).
+    if let Some(sess) = load_session(state_dir) {
+        let user = sess.ssh_user.trim();
+        if !user.is_empty() && !user.contains('/') && !user.contains("..") {
+            #[cfg(target_os = "linux")]
+            {
+                let home = if user == "root" {
+                    PathBuf::from("/root")
+                } else {
+                    PathBuf::from("/home").join(user)
+                };
+                candidates.push(home.join(".config/nodedeck/host/host.conf"));
+                candidates.push(home.join(".config/nodedeck/host.conf"));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let home = PathBuf::from("/Users").join(user);
+                candidates.push(home.join("Library/Application Support/NodeDeck/host/host.conf"));
+                candidates.push(home.join("Library/Application Support/NodeDeck/host.conf"));
+            }
+        }
+    }
+    for cand in candidates {
         if let Ok(txt) = fs::read_to_string(&cand) {
             let cfg = parse_host_conf(&txt);
             if let Some(p) = cfg.get("port").and_then(|s| s.parse::<u16>().ok()) {
@@ -1289,8 +1317,12 @@ async fn handle_certs_keys_and_commands(
             nodedeck_core::platform::windows::pulse_keep_display_awake();
         }
         #[cfg(target_os = "linux")]
-        if nodedeck_core::platform::linux::has_active_stream_session(sun_http) {
-            nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+        {
+            let linux_busy = nodedeck_core::platform::linux::has_active_stream_session(sun_http);
+            if linux_busy {
+                nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+            }
+            headless_peer_auth::watchdog_tick_headless_vdisplay(state_dir, &sess.ssh_user, linux_busy);
         }
 
         for cmd in pending {

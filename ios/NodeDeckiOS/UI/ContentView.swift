@@ -98,6 +98,8 @@ struct ContentView: View {
                     appTitle: prompt.appTitle,
                     enablePrivacyScreen: prompt.enablePrivacyScreen,
                     enableVirtualDisplay: prompt.enableVirtualDisplay,
+                    virtualDisplayMode: prompt.virtualDisplayMode,
+                    virtualDisplayPlacement: prompt.virtualDisplayPlacement,
                     forceTakeover: true
                 )
             }

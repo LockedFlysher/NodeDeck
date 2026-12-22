@@ -1934,13 +1934,17 @@ int main(int argc, char **argv) {
     const char *remote_os = "";
     uint32_t rikeyid = 1;
     int width = 1920, height = 1080, fps = 60, bitrate = 20000, codec_support = 0;
+    bool start_fullscreen = false;
+    bool secondary_display_mode = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("NodeDeck Native Hardware Streamer (SDL2 + FFmpeg + Moonlight)\n");
-            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH]\n");
+            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH --fullscreen --secondary-display]\n");
             return 0;
         }
+        if (strcmp(argv[i], "--fullscreen") == 0) { start_fullscreen = true; continue; }
+        if (strcmp(argv[i], "--secondary-display") == 0) { secondary_display_mode = true; continue; }
         if (i + 1 >= argc) break;
         if (strcmp(argv[i], "--host") == 0) { host = argv[++i]; }
         else if (strcmp(argv[i], "--alias") == 0) { alias_arg = argv[++i]; }
@@ -2013,13 +2017,25 @@ int main(int argc, char **argv) {
     }
     SDL_Thread *route_thr = SDL_CreateThread(route_poll_thread, "nd-route-poll", NULL);
     char title[256];
-    snprintf(title, sizeof(title), "NodeDeck Remote Desktop — %s", host);
+    if (secondary_display_mode) {
+        snprintf(title, sizeof(title), g_lang_zh ? "NodeDeck 无线副屏 — %s" : "NodeDeck Side Display — %s",
+                 (alias_arg && alias_arg[0]) ? alias_arg : host);
+    } else {
+        snprintf(title, sizeof(title), "NodeDeck Remote Desktop — %s", host);
+    }
+    Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (start_fullscreen) {
+        win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
     g_window = SDL_CreateWindow(
         title,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+        win_flags
     );
+    if (start_fullscreen) {
+        g_fullscreen = true;
+    }
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
     if (!g_renderer) {
         g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);

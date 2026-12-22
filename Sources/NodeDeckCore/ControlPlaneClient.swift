@@ -271,20 +271,91 @@ public struct AccountSession: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case serverUrl, username, displayName, avatar, token, deviceId, deviceName, virtualIp, virtualCidr, mesh
+        // Rust `nodedeck-mesh-daemon` canonical snake_case / nested keys
+        case serverUrlSnake = "server_url"
+        case user
+        case device
+    }
+
+    private struct NestedUser: Codable {
+        let username: String?
+        let display_name: String?
+        let avatar: String?
+    }
+
+    private struct NestedDevice: Codable {
+        let device_id: String?
+        let device_name: String?
+        let virtual_ip: String?
+        let virtual_cidr: String?
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        serverUrl = try c.decodeIfPresent(String.self, forKey: .serverUrl) ?? ControlPlaneClient.defaultServerURL
-        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
-        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
-        avatar = try c.decodeIfPresent(String.self, forKey: .avatar) ?? ""
-        token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
-        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
-        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
-        virtualIp = try c.decodeIfPresent(String.self, forKey: .virtualIp) ?? ""
-        virtualCidr = try c.decodeIfPresent(String.self, forKey: .virtualCidr) ?? ""
-        mesh = try c.decodeIfPresent(ControlPlaneMeshInfo.self, forKey: .mesh)
+        let nestedUser = try? c.decodeIfPresent(NestedUser.self, forKey: .user)
+        let nestedDevice = try? c.decodeIfPresent(NestedDevice.self, forKey: .device)
+
+        let rawServerUrl = (try? c.decodeIfPresent(String.self, forKey: .serverUrl))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .serverUrlSnake))
+            ?? ""
+        serverUrl = rawServerUrl.isEmpty ? ControlPlaneClient.defaultServerURL : rawServerUrl
+
+        let flatUser = (try? c.decodeIfPresent(String.self, forKey: .username)) ?? ""
+        username = flatUser.isEmpty ? (nestedUser?.username ?? "") : flatUser
+
+        let flatDisplay = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? ""
+        displayName = flatDisplay.isEmpty ? (nestedUser?.display_name ?? "") : flatDisplay
+
+        let flatAvatar = (try? c.decodeIfPresent(String.self, forKey: .avatar)) ?? ""
+        avatar = flatAvatar.isEmpty ? (nestedUser?.avatar ?? "") : flatAvatar
+
+        token = (try? c.decodeIfPresent(String.self, forKey: .token)) ?? ""
+
+        let flatDevId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
+        deviceId = flatDevId.isEmpty ? (nestedDevice?.device_id ?? "") : flatDevId
+
+        let flatDevName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+        deviceName = flatDevName.isEmpty ? (nestedDevice?.device_name ?? "") : flatDevName
+
+        let flatVip = (try? c.decodeIfPresent(String.self, forKey: .virtualIp)) ?? ""
+        virtualIp = flatVip.isEmpty ? (nestedDevice?.virtual_ip ?? "") : flatVip
+
+        let flatCidr = (try? c.decodeIfPresent(String.self, forKey: .virtualCidr)) ?? ""
+        virtualCidr = flatCidr.isEmpty ? (nestedDevice?.virtual_cidr ?? "") : flatCidr
+
+        mesh = try? c.decodeIfPresent(ControlPlaneMeshInfo.self, forKey: .mesh)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        // Write BOTH Swift camelCase keys and Rust `nodedeck-mesh-daemon` canonical snake_case/nested keys
+        // so NodeDeck.app and nodedeck-mesh-daemon share account.json seamlessly across upgrades.
+        try c.encode(serverUrl, forKey: .serverUrl)
+        try c.encode(serverUrl, forKey: .serverUrlSnake)
+        try c.encode(username, forKey: .username)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encode(avatar, forKey: .avatar)
+        try c.encode(token, forKey: .token)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(deviceName, forKey: .deviceName)
+        try c.encode(virtualIp, forKey: .virtualIp)
+        try c.encode(virtualCidr, forKey: .virtualCidr)
+        try c.encodeIfPresent(mesh, forKey: .mesh)
+        if isLoggedIn {
+            try c.encode(
+                NestedUser(username: username, display_name: displayName, avatar: avatar),
+                forKey: .user
+            )
+            try c.encode(
+                NestedDevice(
+                    device_id: deviceId,
+                    device_name: deviceName,
+                    virtual_ip: virtualIp,
+                    virtual_cidr: virtualCidr
+                ),
+                forKey: .device
+            )
+        }
     }
 }
 

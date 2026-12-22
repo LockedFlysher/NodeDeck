@@ -5,7 +5,14 @@ import UIKit
 
 struct HostAccessPromptRequest: Identifiable {
     enum Action {
-        case stream(host: HostRecord, appTitle: String?, enablePrivacyScreen: Bool, enableVirtualDisplay: Bool)
+        case stream(
+            host: HostRecord,
+            appTitle: String?,
+            enablePrivacyScreen: Bool,
+            enableVirtualDisplay: Bool,
+            virtualDisplayMode: String = "isolated",
+            virtualDisplayPlacement: SecondaryDisplayPlacement = .right
+        )
         case fileBrowser(host: HostRecord, onAuthorized: @MainActor () -> Void)
     }
 
@@ -65,6 +72,16 @@ final class AppStore: ObservableObject {
         let appTitle: String?
         let enablePrivacyScreen: Bool
         let enableVirtualDisplay: Bool
+        let virtualDisplayMode: String
+        let virtualDisplayPlacement: SecondaryDisplayPlacement
+    }
+
+    @Published var secondaryDisplayPlacement: SecondaryDisplayPlacement = SecondaryDisplayPlacement(
+        rawValue: UserDefaults.standard.string(forKey: "nodedeck.ios.secondaryDisplayPlacement") ?? "right"
+    ) ?? .right {
+        didSet {
+            UserDefaults.standard.set(secondaryDisplayPlacement.rawValue, forKey: "nodedeck.ios.secondaryDisplayPlacement")
+        }
     }
 
     @Published var activeStream: ActiveStreamTarget?
@@ -254,8 +271,15 @@ final class AppStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
         }
         switch request.action {
-        case .stream(let host, let appTitle, let enablePrivacyScreen, let enableVirtualDisplay):
-            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
+        case .stream(let host, let appTitle, let enablePrivacyScreen, let enableVirtualDisplay, let vdMode, let vdPlacement):
+            await prepareAndStartStream(
+                for: host,
+                appTitle: appTitle,
+                enablePrivacyScreen: enablePrivacyScreen,
+                enableVirtualDisplay: enableVirtualDisplay,
+                virtualDisplayMode: vdMode,
+                virtualDisplayPlacement: vdPlacement
+            )
         case .fileBrowser(_, let onAuthorized):
             onAuthorized()
         }
@@ -1347,13 +1371,50 @@ final class AppStore: ObservableObject {
 
     // MARK: - Stream Launch
 
-    func startStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false, forceTakeover: Bool = false) {
+    func startWirelessSecondaryDisplay(for host: HostRecord, placement: SecondaryDisplayPlacement? = nil, forceTakeover: Bool = false) {
+        let chosen = placement ?? secondaryDisplayPlacement
+        startStream(
+            for: host,
+            appTitle: "Desktop",
+            enablePrivacyScreen: false,
+            enableVirtualDisplay: true,
+            virtualDisplayMode: "extend",
+            virtualDisplayPlacement: chosen,
+            forceTakeover: forceTakeover
+        )
+    }
+
+    func startStream(
+        for host: HostRecord,
+        appTitle: String? = nil,
+        enablePrivacyScreen: Bool = false,
+        enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: String = "isolated",
+        virtualDisplayPlacement: SecondaryDisplayPlacement = .right,
+        forceTakeover: Bool = false
+    ) {
         Task {
-            await prepareAndStartStream(for: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay, forceTakeover: forceTakeover)
+            await prepareAndStartStream(
+                for: host,
+                appTitle: appTitle,
+                enablePrivacyScreen: enablePrivacyScreen,
+                enableVirtualDisplay: enableVirtualDisplay,
+                virtualDisplayMode: virtualDisplayMode,
+                virtualDisplayPlacement: virtualDisplayPlacement,
+                forceTakeover: forceTakeover
+            )
         }
     }
 
-    private func prepareAndStartStream(for host: HostRecord, appTitle: String? = nil, enablePrivacyScreen: Bool = false, enableVirtualDisplay: Bool = false, forceTakeover: Bool = false) async {
+    private func prepareAndStartStream(
+        for host: HostRecord,
+        appTitle: String? = nil,
+        enablePrivacyScreen: Bool = false,
+        enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: String = "isolated",
+        virtualDisplayPlacement: SecondaryDisplayPlacement = .right,
+        forceTakeover: Bool = false
+    ) async {
         guard !isPreparingStream else { return }
         let probe = probes[host.id]
 
@@ -1415,14 +1476,18 @@ final class AppStore: ObservableObject {
             }
         }
 
-        let dims = host.resolution.dimensions
-        let requestedFPS = host.refreshRate.fps
+        let isExtendSecondary = enableVirtualDisplay && virtualDisplayMode == "extend"
+        let dims = isExtendSecondary ? StreamResolutionPreset.ipadNative.dimensions : host.resolution.dimensions
+        let requestedFPS = isExtendSecondary
+            ? (UIScreen.main.maximumFramesPerSecond >= 120 ? 120 : 60)
+            : host.refreshRate.fps
         let requestedBitrate = host.autoBitrate
             ? StreamQualityMath.recommendedBitrateKbps(width: dims.width, height: dims.height, fps: requestedFPS)
             : host.customBitrateKbps
 
         let liveMeshPeer = useMeshTunnel ? mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias) : nil
-        let latencyFirstActive = host.latencyFirst
+        // Preserve exact native iPad aspect/resolution in Wireless Secondary Display mode on direct LAN
+        let latencyFirstActive = isExtendSecondary && !useMeshTunnel ? false : host.latencyFirst
         let qualityProfile = StreamQualityMath.latencyFirstProfile(
             requestedWidth: dims.width,
             requestedHeight: dims.height,
@@ -1467,7 +1532,14 @@ final class AppStore: ObservableObject {
                     peerHost: peerEp.host,
                     peerPort: peerEp.port,
                     meshToken: peerEp.token,
-                    action: .stream(host: host, appTitle: appTitle, enablePrivacyScreen: enablePrivacyScreen, enableVirtualDisplay: enableVirtualDisplay)
+                    action: .stream(
+                        host: host,
+                        appTitle: appTitle,
+                        enablePrivacyScreen: enablePrivacyScreen,
+                        enableVirtualDisplay: enableVirtualDisplay,
+                        virtualDisplayMode: virtualDisplayMode,
+                        virtualDisplayPlacement: virtualDisplayPlacement
+                    )
                 )
                 return
             }
@@ -1493,7 +1565,9 @@ final class AppStore: ObservableObject {
                     host: host,
                     appTitle: appTitle,
                     enablePrivacyScreen: enablePrivacyScreen,
-                    enableVirtualDisplay: enableVirtualDisplay
+                    enableVirtualDisplay: enableVirtualDisplay,
+                    virtualDisplayMode: virtualDisplayMode,
+                    virtualDisplayPlacement: virtualDisplayPlacement
                 )
                 return
             }
@@ -1510,17 +1584,26 @@ final class AppStore: ObservableObject {
                     enabled: true,
                     width: qualityProfile.width,
                     height: qualityProfile.height,
-                    fps: qualityProfile.fps
+                    fps: qualityProfile.fps,
+                    hiDPI: UIScreen.main.scale >= 1.5,
+                    mode: virtualDisplayMode,
+                    placement: virtualDisplayPlacement.rawValue
                 )
                 if vd.virtualDisplayActive {
                     virtualDisplayActivated = true
                     try? await Task.sleep(nanoseconds: 1_100_000_000)
                 } else {
-                    let msg = vd.message.isEmpty ? L("Remote host could not enable virtual display.", "远端未能开启独立虚拟显示器") : vd.message
+                    let msg = vd.message.isEmpty ? L("Remote host could not enable virtual display.", "远端未能开启虚拟显示器") : vd.message
                     showFeedback(msg, isError: true)
+                    if isExtendSecondary {
+                        return
+                    }
                 }
             } catch {
                 showFeedback(L("Virtual display error: \(error.localizedDescription)", "虚拟显示器请求失败：\(error.localizedDescription)"), isError: true)
+                if isExtendSecondary {
+                    return
+                }
             }
         }
 
@@ -1542,6 +1625,8 @@ final class AppStore: ObservableObject {
             routeLabel: routeLabel,
             enablePrivacyScreen: enablePrivacyScreen,
             enableVirtualDisplay: virtualDisplayActivated,
+            virtualDisplayMode: virtualDisplayActivated ? virtualDisplayMode : "none",
+            virtualDisplayPlacement: virtualDisplayPlacement,
             sshHost: sshConn.host,
             sshPort: sshConn.port,
             sshUser: sshConn.user,

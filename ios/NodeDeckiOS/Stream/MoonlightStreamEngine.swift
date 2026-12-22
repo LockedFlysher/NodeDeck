@@ -1003,6 +1003,9 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var adaptiveQualityNotice: String?
     @Published var isPrivacyScreenEnabled: Bool = false
     @Published var isTogglingPrivacyScreen: Bool = false
+    @Published var isExtendedSecondaryDisplay: Bool = false
+    @Published var secondaryDisplayPlacement: SecondaryDisplayPlacement = .right
+    @Published var isUpdatingPlacement: Bool = false
     private var isVirtualDisplaySession: Bool = false
     private static let clipboardAutoSyncKey = "nodedeck.ios.clipboardAutoSync"
     @Published var clipboardAutoSync: Bool = {
@@ -1132,6 +1135,8 @@ final class MoonlightStreamSession: ObservableObject {
         peerClientToken = target.peerClientToken
         isPrivacyScreenEnabled = false
         isVirtualDisplaySession = target.enableVirtualDisplay
+        isExtendedSecondaryDisplay = target.enableVirtualDisplay && target.virtualDisplayMode == "extend"
+        secondaryDisplayPlacement = target.virtualDisplayPlacement
         hasInitializedRemoteClipboardBaseline = false
         lastSyncedHash = ""
         lastRemoteHash = ""
@@ -1158,6 +1163,43 @@ final class MoonlightStreamSession: ObservableObject {
             Task { await setPrivacyScreen(enabled: true) }
         }
         updateClipboardAutoSyncTask()
+    }
+
+    func updateSecondaryDisplayPlacement(_ newPlacement: SecondaryDisplayPlacement) {
+        guard isVirtualDisplaySession, !peerClipboardHost.isEmpty, !peerClipboardToken.isEmpty, !isUpdatingPlacement else { return }
+        isUpdatingPlacement = true
+        let h = peerClipboardHost
+        let p = peerClipboardPort
+        let t = peerClipboardToken
+        let ct = peerClientToken
+        let w = targetWidth
+        let hh = targetHeight
+        let f = targetFPS
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isUpdatingPlacement = false }
+            do {
+                let st = try await PeerFileClient.shared.setVirtualDisplay(
+                    host: h,
+                    port: p,
+                    token: t,
+                    clientToken: ct,
+                    enabled: true,
+                    width: w,
+                    height: hh,
+                    fps: f,
+                    hiDPI: UIScreen.main.scale >= 1.5,
+                    mode: "extend",
+                    placement: newPlacement.rawValue
+                )
+                if st.ok {
+                    self.secondaryDisplayPlacement = newPlacement
+                    self.showAdaptiveNotice(L("Secondary display moved to \(newPlacement.label)", "无线副屏已移至主屏\(newPlacement.label)"))
+                }
+            } catch {
+                self.showAdaptiveNotice(L("Failed to move display: \(error.localizedDescription)", "调整副屏方位失败"))
+            }
+        }
     }
 
     func start(

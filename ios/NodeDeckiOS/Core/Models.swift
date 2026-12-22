@@ -26,7 +26,8 @@ enum StreamResolutionPreset: String, CaseIterable, Identifiable, Codable, Sendab
             let scale = screen.scale
             let longSide = max(bounds.width, bounds.height) * scale
             let shortSide = min(bounds.width, bounds.height) * scale
-            let capRatio = longSide > 2560 ? (2560.0 / longSide) : 1.0
+            // Allow full native iPad Pro 11"/12.9"/13" pixel resolution (up to 2880 long side) for crisp Sidecar-like secondary display
+            let capRatio = longSide > 2880 ? (2880.0 / longSide) : 1.0
             let w = max(1280, (Int((longSide * capRatio).rounded()) / 16) * 16)
             let h = max(720, (Int((shortSide * capRatio).rounded()) / 16) * 16)
             return (w, h)
@@ -751,6 +752,25 @@ struct HostProbeSnapshot: Equatable, Sendable {
     var lastUpdated: Date?
 }
 
+enum SecondaryDisplayPlacement: String, CaseIterable, Identifiable, Codable, Sendable {
+    case left
+    case right
+    case top
+    case bottom
+
+    var id: String { rawValue }
+
+    @MainActor
+    var label: String {
+        switch self {
+        case .left: return L("Left", "左侧")
+        case .right: return L("Right", "右侧")
+        case .top: return L("Top", "上方")
+        case .bottom: return L("Bottom", "下方")
+        }
+    }
+}
+
 struct ActiveStreamTarget: Identifiable, Sendable {
     let id = UUID()
     let host: HostRecord
@@ -770,6 +790,8 @@ struct ActiveStreamTarget: Identifiable, Sendable {
     let routeLabel: String
     let enablePrivacyScreen: Bool
     let enableVirtualDisplay: Bool
+    let virtualDisplayMode: String
+    let virtualDisplayPlacement: SecondaryDisplayPlacement
     let sshHost: String
     let sshPort: Int
     let sshUser: String

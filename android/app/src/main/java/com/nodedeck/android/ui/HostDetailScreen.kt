@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
@@ -88,6 +89,7 @@ fun HostDetailScreen(
     onOpenTerminal: (SSHHost) -> Unit,
     onOpenSftp: (SSHHost, String) -> Unit,
     onLaunchStream: (SSHHost, SunshineHostConfig, StreamResolutionPreset, StreamRefreshRate) -> Unit,
+    onLaunchSecondaryDisplay: (SSHHost, SunshineHostConfig, String) -> Unit = { _, _, _ -> },
     onEditHost: (SSHHost) -> Unit
 ) {
     val lang by AppLocalization.language.collectAsState()
@@ -294,6 +296,7 @@ fun HostDetailScreen(
                     onSelectResolution = { viewModel.setStreamResolution(it) },
                     onSelectRefreshRate = { viewModel.setStreamRefreshRate(it) },
                     onLaunchStream = { cfg -> onLaunchStream(host, cfg, resolution, refreshRate) },
+                    onLaunchSecondaryDisplay = { cfg, placement -> onLaunchSecondaryDisplay(host, cfg, placement) },
                     onOpenPair = { showPairDialog = true },
                     onUnpair = { viewModel.removeSunshineConfig(host.alias) },
                     onOpenProfile = { showProfileDialog = true },
@@ -706,6 +709,7 @@ private fun RemoteAndNetworkTab(
     onSelectResolution: (StreamResolutionPreset) -> Unit,
     onSelectRefreshRate: (StreamRefreshRate) -> Unit,
     onLaunchStream: (SunshineHostConfig) -> Unit,
+    onLaunchSecondaryDisplay: (SunshineHostConfig, String) -> Unit,
     onOpenPair: () -> Unit,
     onUnpair: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -778,6 +782,7 @@ private fun RemoteAndNetworkTab(
                         "${sunshine.address}:${sunshine.httpPort} (${sunshine.serverName.ifBlank { host.alias }})"
                     )
                     Spacer(Modifier.height(6.dp))
+                    var extendPlacement by remember { mutableStateOf("right") }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onLaunchStream(sunshine) }
@@ -785,6 +790,37 @@ private fun RemoteAndNetworkTab(
                         Icon(Icons.Default.Computer, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(AppLocalization.t("连接远程桌面", "Stream Remote Desktop", lang))
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onLaunchSecondaryDisplay(sunshine, extendPlacement) }
+                    ) {
+                        Icon(Icons.Default.DesktopWindows, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(AppLocalization.t("用作无线副屏（扩展显示器）", "Use as Wireless Secondary Display", lang))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            AppLocalization.t("副屏方位", "Side", lang),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        listOf(
+                            "left" to AppLocalization.t("左", "L", lang),
+                            "right" to AppLocalization.t("右", "R", lang),
+                            "top" to AppLocalization.t("上", "T", lang),
+                            "bottom" to AppLocalization.t("下", "B", lang)
+                        ).forEach { (key, lbl) ->
+                            ChoiceChip(
+                                label = lbl,
+                                selected = extendPlacement == key,
+                                onClick = { extendPlacement = key }
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),

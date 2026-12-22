@@ -415,6 +415,7 @@ function renderRemoteTab(host, p, fwds, caps) {
             <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(addr)}:${host.http_port}</div>
           </div>
           <div style="display:flex;gap:7px;">
+            <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchSecondaryDisplayNow('${esc(host.id)}')" title="${lang()==='zh'?'将本机作为远端主机的无线扩展副屏（自动匹配本屏分辨率与全屏）':'Use this device as a wireless extended secondary display'}">${lang()==='zh'?'无线副屏':'Side Display'}</button>
             <button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('streamDesktop')}</button>
           </div>
         </div>
@@ -478,6 +479,14 @@ function renderRemoteTab(host, p, fwds, caps) {
             <input type="checkbox" ${host.virtual_display?'checked':''} onchange="updateHostPref('${esc(host.id)}',{virtual_display:this.checked})" />
             <span>${t('virtualDisplay')}</span>
           </label>
+          <div class="rd-seg-group" style="margin-left:auto;">
+            <span class="rd-seg-label">${lang()==='zh'?'副屏方位':'Side'}</span>
+            <div class="seg-picker">
+              ${[['left',lang()==='zh'?'左':'L'],['right',lang()==='zh'?'右':'R'],['top',lang()==='zh'?'上':'T'],['bottom',lang()==='zh'?'下':'B']].map(([v,lbl]) =>
+                `<button class="${(host.extend_placement||'right')===v?'active':''}" onclick="updateHostPref('${esc(host.id)}',{extend_placement:'${v}'})">${lbl}</button>`
+              ).join('')}
+            </div>
+          </div>
         </div>
 
         ${apps.length > 0 ? `<div class="rd-extra" style="gap:7px;">
@@ -691,13 +700,17 @@ async function confirmRememberHostAuth(hostId) {
   }
 }
 
-function openStreamBusyModal(hostId, appTitle) {
+function openStreamBusyModal(hostId, appTitle, secondaryDisplay = false) {
   const host = S?.hosts?.find(h => h.id === hostId);
   const name = host?.alias || hostId;
   const isZh = lang() === 'zh';
   window._pendingStreamTakeover = () => {
     closeModal();
-    launchStreamNow(hostId, appTitle, true);
+    if (secondaryDisplay) {
+      launchSecondaryDisplayNow(hostId, true);
+    } else {
+      launchStreamNow(hostId, appTitle, true);
+    }
   };
   openModal(`
     <div class="modal-hdr"><span>${isZh ? `「${esc(name)}」正在被远控中` : `"${esc(name)}" Is Already in Use`}</span><button onclick="closeModal()">×</button></div>
@@ -714,6 +727,43 @@ function openStreamBusyModal(hostId, appTitle) {
       <button class="btn danger" onclick="window._pendingStreamTakeover && window._pendingStreamTakeover()">${isZh ? '接管并连接' : 'Take Over & Connect'}</button>
     </div>
   `);
+}
+
+async function launchSecondaryDisplayNow(hostId, forceTakeover = false) {
+  if (busyActions['stream']) return;
+  const h = (S?.hosts || []).find(x => x.id === hostId);
+  const placement = h?.extend_placement || 'right';
+  setBtnBusy('stream', true);
+  renderMain();
+  showBanner(lang() === 'zh' ? '正在启动无线扩展副屏…' : 'Launching wireless secondary display…', 'info');
+  try {
+    const res = await api('/api/stream/start', {
+      host_id: hostId,
+      app_title: 'Desktop',
+      force_takeover: !!forceTakeover,
+      secondary_display: true,
+      placement,
+    });
+    showBanner(res.message || (lang() === 'zh' ? '无线副屏已启动' : 'Wireless secondary display started'), 'ok');
+    if (res.prompt_remember) {
+      openRememberPasswordModal(hostId);
+    }
+  } catch (e) {
+    if (e.code === 'HOST_AUTH_REQUIRED') {
+      setBtnBusy('stream', false);
+      renderMain();
+      openHostAccessPromptModal(hostId, () => launchSecondaryDisplayNow(hostId, forceTakeover));
+      return;
+    }
+    if (e.code === 'HOST_STREAM_BUSY') {
+      setBtnBusy('stream', false);
+      renderMain();
+      openStreamBusyModal(hostId, 'Desktop', true);
+      return;
+    }
+    showBanner(e.message, 'err');
+  }
+  finally { setBtnBusy('stream', false); renderMain(); }
 }
 
 async function launchStreamNow(hostId, appTitle = null, forceTakeover = false) {

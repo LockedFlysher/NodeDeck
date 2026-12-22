@@ -167,9 +167,51 @@ pub fn secure_write_file(path: &std::path::Path, content: &[u8]) -> std::io::Res
     Ok(())
 }
 
+/// Parses Sunshine `/serverinfo` XML to determine whether a live stream session is truly active.
+/// Requires `<currentgame>` non-zero AND `<state>` ending with `_SERVER_BUSY` when `<state>` is present,
+/// preventing false positives when Sunshine reports `SUNSHINE_SERVER_FREE` with a stale `<currentgame>`.
+pub fn is_serverinfo_stream_busy(xml: &str) -> bool {
+    let current_game = xml
+        .find("<currentgame>")
+        .and_then(|start| {
+            let rest = &xml[start + "<currentgame>".len()..];
+            rest.find("</currentgame>").map(|end| rest[..end].trim())
+        })
+        .unwrap_or("");
+    if current_game.is_empty() || current_game == "0" {
+        return false;
+    }
+    if let Some(start) = xml.find("<state>") {
+        let rest = &xml[start + "<state>".len()..];
+        if let Some(end) = rest.find("</state>") {
+            let st = rest[..end].trim();
+            if !st.is_empty() {
+                return st.ends_with("_SERVER_BUSY");
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod security_primitive_tests {
     use super::*;
+
+    #[test]
+    fn serverinfo_busy_requires_server_busy_state() {
+        assert!(!is_serverinfo_stream_busy(
+            "<root><state>SUNSHINE_SERVER_FREE</state><currentgame>958645192</currentgame></root>"
+        ));
+        assert!(is_serverinfo_stream_busy(
+            "<root><state>SUNSHINE_SERVER_BUSY</state><currentgame>958645192</currentgame></root>"
+        ));
+        assert!(!is_serverinfo_stream_busy(
+            "<root><state>SUNSHINE_SERVER_BUSY</state><currentgame>0</currentgame></root>"
+        ));
+        assert!(is_serverinfo_stream_busy(
+            "<root><currentgame>12345</currentgame></root>"
+        ));
+    }
 
     #[test]
     fn csprng_tokens_are_unique_and_correct_length() {

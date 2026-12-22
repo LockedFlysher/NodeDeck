@@ -236,6 +236,32 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             },
+                            onLaunchSecondaryDisplay = { host, sunshine, placement ->
+                                viewModel.checkHostAccessOrPrompt(host, sunshine.address) {
+                                    viewModel.checkHostStreamBusyOrLaunch(host, sunshine) {
+                                        val dm = resources.displayMetrics
+                                        val longSide = maxOf(dm.widthPixels, dm.heightPixels)
+                                        val shortSide = minOf(dm.widthPixels, dm.heightPixels)
+                                        val scale = if (longSide > 2560) 2560.0 / longSide else 1.0
+                                        val nativeW = ((longSide * scale).toInt() / 16 * 16).coerceIn(1280, 2560)
+                                        val nativeH = ((shortSide * scale).toInt() / 16 * 16).coerceIn(720, 1600)
+                                        startActivity(
+                                            StreamActivity.createIntent(
+                                                context = this,
+                                                hostId = host.id,
+                                                address = sunshine.address,
+                                                httpPort = sunshine.httpPort,
+                                                width = nativeW,
+                                                height = nativeH,
+                                                fps = refreshRate.fps,
+                                                enableVirtualDisplay = true,
+                                                vdMode = "extend",
+                                                vdPlacement = placement
+                                            )
+                                        )
+                                    }
+                                }
+                            },
                             onEditHost = { host ->
                                 editingHost = host
                                 showAddEditor = true

@@ -419,6 +419,37 @@ struct StreamView: View {
                 .padding(10)
                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
+                // Wireless Secondary Display live placement selector
+                if session.isExtendedSecondaryDisplay {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label(L("Side Display Placement", "无线副屏方位"), systemImage: "display.2")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Text(session.secondaryDisplayPlacement.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AppTheme.accent)
+                        }
+                        HStack(spacing: 6) {
+                            ForEach(SecondaryDisplayPlacement.allCases) { pos in
+                                Button {
+                                    session.updateSecondaryDisplayPlacement(pos)
+                                } label: {
+                                    Text(pos.label)
+                                        .font(.caption2.weight(.medium))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(session.secondaryDisplayPlacement == pos ? AppTheme.accent : Color.secondary.opacity(0.22))
+                                .controlSize(.small)
+                                .disabled(session.isUpdatingPlacement)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
                 // Input & Display Quick Controls
                 HStack(spacing: 8) {
                     Button {

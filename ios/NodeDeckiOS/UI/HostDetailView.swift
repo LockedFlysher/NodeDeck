@@ -362,6 +362,30 @@ struct HostDetailView: View {
                     .controlSize(.small)
                 }
 
+                Menu {
+                    ForEach(SecondaryDisplayPlacement.allCases) { pos in
+                        Button {
+                            store.secondaryDisplayPlacement = pos
+                            store.startWirelessSecondaryDisplay(for: host, placement: pos)
+                        } label: {
+                            Label(
+                                L("Extend to \(pos.label)", "扩展到主屏\(pos.label)"),
+                                systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(L("Side Display", "无线副屏"), systemImage: "display.2")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } primaryAction: {
+                    store.startWirelessSecondaryDisplay(for: host)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canConnectDesktop || store.isPreparingStream)
+
                 Button {
                     if canConnectDesktop {
                         store.startStream(for: host)
@@ -863,6 +887,30 @@ struct HostDetailView: View {
                 } label: {
                     Image(systemName: "eye.slash")
                         .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canConnectDesktop || store.isPreparingStream)
+
+                Menu {
+                    ForEach(SecondaryDisplayPlacement.allCases) { pos in
+                        Button {
+                            store.secondaryDisplayPlacement = pos
+                            store.startWirelessSecondaryDisplay(for: host, placement: pos)
+                        } label: {
+                            Label(
+                                L("Extend to \(pos.label)", "扩展到主屏\(pos.label)"),
+                                systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(L("Side Display", "无线副屏"), systemImage: "display.2")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } primaryAction: {
+                    store.startWirelessSecondaryDisplay(for: host)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

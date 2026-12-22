@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.c");
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.h");
     println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.rc");
+    println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.manifest");
     println!("cargo:rerun-if-changed=../../windows/assets/nodedeck.ico");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

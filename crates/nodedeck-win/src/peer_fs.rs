@@ -635,8 +635,17 @@ async fn handle_peer_conn(
                 .await?;
                 return Ok(());
             };
+            let req = crate::display_privacy::VirtualDisplayRequest {
+                enabled,
+                mode: v["mode"].as_str().unwrap_or("isolated").to_string(),
+                placement: v["placement"].as_str().unwrap_or("right").to_string(),
+                width: v["width"].as_u64().unwrap_or(1920) as u32,
+                height: v["height"].as_u64().unwrap_or(1200) as u32,
+                fps: v["fps"].as_u64().unwrap_or(60) as u32,
+                hidpi: v["hidpi"].as_bool().unwrap_or(true),
+            };
             let sd = hooks.state_dir.clone();
-            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_virtual_display(&sd, enabled))
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::set_virtual_display(&sd, req))
                 .await?;
             write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
         }
@@ -1304,6 +1313,26 @@ pub async fn peer_set_privacy_screen(
     Ok(serde_json::from_value(v)?)
 }
 
+#[allow(dead_code)]
+pub async fn peer_get_display_status(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        "GET",
+        "/peer/v1/display/status",
+        None,
+        4000,
+    )
+    .await?;
+    Ok(serde_json::from_value(v)?)
+}
+
 pub async fn peer_set_virtual_display(
     host: &str,
     auth_token: &str,
@@ -1312,6 +1341,9 @@ pub async fn peer_set_virtual_display(
     width: u32,
     height: u32,
     fps: u32,
+    mode: &str,
+    placement: &str,
+    hidpi: bool,
 ) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
     let v = peer_json_request(
         host,
@@ -1322,12 +1354,14 @@ pub async fn peer_set_virtual_display(
         "/peer/v1/virtual-display",
         Some(json!({
             "enabled": enabled,
+            "mode": mode,
+            "placement": placement,
             "width": width,
             "height": height,
             "fps": fps,
-            "hidpi": true
+            "hidpi": hidpi
         })),
-        12000,
+        30000,
     )
     .await?;
     Ok(serde_json::from_value(v)?)

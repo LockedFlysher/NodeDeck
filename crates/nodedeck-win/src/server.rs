@@ -261,6 +261,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     if let Some(v) = body["clipboard_sync"].as_bool() { h.clipboard_sync = v; }
                     if let Some(v) = body["privacy_screen"].as_bool() { h.privacy_screen = v; }
                     if let Some(v) = body["virtual_display"].as_bool() { h.virtual_display = v; }
+                    if let Some(v) = body["extend_placement"].as_str() { h.extend_placement = v.into(); }
                 }
             }
             state.save_hosts();
@@ -271,7 +272,9 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let host_id = body["host_id"].as_str().unwrap_or("");
             let app_title = body["app_title"].as_str();
             let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
-            match state.start_stream(host_id, app_title, force_takeover).await {
+            let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
+            let placement = body["placement"].as_str();
+            match state.start_stream(host_id, app_title, force_takeover, secondary_display, placement).await {
                 Ok(msg) => {
                     let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
                     let keys = state.host_auth_keys(host_id, &peer_ip);

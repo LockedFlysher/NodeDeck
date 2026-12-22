@@ -18,6 +18,9 @@ struct StreamConflictPrompt: Identifiable {
     let fps: Int
     let enablePrivacyScreen: Bool
     let enableVirtualDisplay: Bool
+    let virtualDisplayMode: VirtualDisplayMode
+    let virtualDisplayPlacement: VirtualDisplayPlacement
+    let startFullscreen: Bool
     let peerClientToken: String
     let isEphemeralAuth: Bool
 }
@@ -193,6 +196,33 @@ extension HostMonitor {
         }
     }
 
+    /// Launches Wireless Secondary Display (无线副屏 — Extend mode): auto-matches this Mac's native
+    /// resolution/HiDPI/refresh rate, extends the remote host's desktop on the chosen edge, and
+    /// opens fullscreen automatically.
+    func launchWirelessSecondaryDisplay(
+        hostAlias: String? = nil,
+        address: String,
+        httpPort: Int = 47989,
+        placement: VirtualDisplayPlacement? = nil
+    ) {
+        let native = StreamResolutionPreset.detectNativeScreenMetrics()
+        let chosenPlacement = placement ?? secondaryDisplayPlacement
+        launchNativeMoonlightStream(
+            hostAlias: hostAlias,
+            address: address,
+            httpPort: httpPort,
+            appTitle: "Desktop",
+            width: native.width,
+            height: native.height,
+            fps: native.fps,
+            enablePrivacyScreen: false,
+            enableVirtualDisplay: true,
+            virtualDisplayMode: .extend,
+            virtualDisplayPlacement: chosenPlacement,
+            startFullscreen: true
+        )
+    }
+
     func launchNativeMoonlightStream(
         hostAlias: String? = nil,
         address: String,
@@ -202,17 +232,22 @@ extension HostMonitor {
         height: Int? = nil,
         fps: Int? = nil,
         enablePrivacyScreen: Bool = false,
-        enableVirtualDisplay: Bool = false
+        enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: VirtualDisplayMode = .isolated,
+        virtualDisplayPlacement: VirtualDisplayPlacement = .right,
+        startFullscreen: Bool = false
     ) {
         let resolvedWidth = width ?? streamResolution.width
         let resolvedHeight = height ?? streamResolution.height
         let resolvedFPS = fps ?? streamRefreshRate.fps
 
-        if let preset = StreamResolutionPreset(width: resolvedWidth, height: resolvedHeight),
+        if !enableVirtualDisplay,
+           let preset = StreamResolutionPreset(width: resolvedWidth, height: resolvedHeight),
            preset != streamResolution {
             streamResolution = preset
         }
-        if let rate = StreamRefreshRate(rawValue: resolvedFPS),
+        if !enableVirtualDisplay,
+           let rate = StreamRefreshRate(rawValue: resolvedFPS),
            rate != streamRefreshRate {
             streamRefreshRate = rate
         }
@@ -236,6 +271,9 @@ extension HostMonitor {
                 fps: resolvedFPS,
                 enablePrivacyScreen: enablePrivacyScreen,
                 enableVirtualDisplay: enableVirtualDisplay,
+                virtualDisplayMode: virtualDisplayMode,
+                virtualDisplayPlacement: virtualDisplayPlacement,
+                startFullscreen: startFullscreen,
                 peerClientToken: savedToken,
                 isEphemeralAuth: false
             )
@@ -264,7 +302,10 @@ extension HostMonitor {
                         height: resolvedHeight,
                         fps: resolvedFPS,
                         enablePrivacyScreen: enablePrivacyScreen,
-                        enableVirtualDisplay: enableVirtualDisplay
+                        enableVirtualDisplay: enableVirtualDisplay,
+                        virtualDisplayMode: virtualDisplayMode,
+                        virtualDisplayPlacement: virtualDisplayPlacement,
+                        startFullscreen: startFullscreen
                     )
                 )
                 return
@@ -280,6 +321,9 @@ extension HostMonitor {
                 fps: resolvedFPS,
                 enablePrivacyScreen: enablePrivacyScreen,
                 enableVirtualDisplay: enableVirtualDisplay,
+                virtualDisplayMode: virtualDisplayMode,
+                virtualDisplayPlacement: virtualDisplayPlacement,
+                startFullscreen: startFullscreen,
                 peerClientToken: savedToken,
                 isEphemeralAuth: false
             )
@@ -298,6 +342,9 @@ extension HostMonitor {
             fps: prompt.fps,
             enablePrivacyScreen: prompt.enablePrivacyScreen,
             enableVirtualDisplay: prompt.enableVirtualDisplay,
+            virtualDisplayMode: prompt.virtualDisplayMode,
+            virtualDisplayPlacement: prompt.virtualDisplayPlacement,
+            startFullscreen: prompt.startFullscreen,
             peerClientToken: prompt.peerClientToken,
             isEphemeralAuth: prompt.isEphemeralAuth,
             forceTakeover: true
@@ -314,6 +361,9 @@ extension HostMonitor {
         fps: Int,
         enablePrivacyScreen: Bool,
         enableVirtualDisplay: Bool = false,
+        virtualDisplayMode: VirtualDisplayMode = .isolated,
+        virtualDisplayPlacement: VirtualDisplayPlacement = .right,
+        startFullscreen: Bool = false,
         peerClientToken: String,
         isEphemeralAuth: Bool,
         forceTakeover: Bool = false
@@ -336,6 +386,9 @@ extension HostMonitor {
                     fps: fps,
                     enablePrivacyScreen: enablePrivacyScreen,
                     enableVirtualDisplay: enableVirtualDisplay,
+                    virtualDisplayMode: virtualDisplayMode,
+                    virtualDisplayPlacement: virtualDisplayPlacement,
+                    startFullscreen: startFullscreen,
                     peerClientToken: peerClientToken,
                     isEphemeralAuth: isEphemeralAuth
                 )
@@ -363,6 +416,9 @@ extension HostMonitor {
                         fps: fps,
                         enablePrivacyScreen: enablePrivacyScreen,
                         enableVirtualDisplay: enableVirtualDisplay,
+                        virtualDisplayMode: virtualDisplayMode,
+                        virtualDisplayPlacement: virtualDisplayPlacement,
+                        startFullscreen: startFullscreen,
                         peerClientToken: peerClientToken,
                         isEphemeralAuth: isEphemeralAuth
                     )
@@ -378,6 +434,9 @@ extension HostMonitor {
                     fps: fps,
                     enablePrivacyScreen: enablePrivacyScreen,
                     enableVirtualDisplay: enableVirtualDisplay,
+                    virtualDisplayMode: virtualDisplayMode,
+                    virtualDisplayPlacement: virtualDisplayPlacement,
+                    startFullscreen: startFullscreen,
                     peerClientToken: peerClientToken,
                     isEphemeralAuth: isEphemeralAuth,
                     forceTakeover: true
@@ -406,11 +465,14 @@ extension HostMonitor {
             fps: fps,
             enablePrivacyScreen: enablePrivacyScreen,
             enableVirtualDisplay: enableVirtualDisplay,
+            virtualDisplayMode: virtualDisplayMode,
+            virtualDisplayPlacement: virtualDisplayPlacement,
+            startFullscreen: startFullscreen,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
             remotePlatform: resolvedPlatform,
             onStreamConfigChanged: { [weak self] newWidth, newHeight, newFPS in
-                guard let self else { return }
+                guard let self, !enableVirtualDisplay else { return }
                 if let preset = StreamResolutionPreset(width: newWidth, height: newHeight),
                    preset != self.streamResolution {
                     self.streamResolution = preset
@@ -457,7 +519,7 @@ extension HostMonitor {
 
         pendingHostAccessRequest = nil
         switch request.action {
-        case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen, let enableVirtualDisplay):
+        case .remoteDesktop(let hostAlias, let address, let httpPort, let appTitle, let width, let height, let fps, let enablePrivacyScreen, let enableVirtualDisplay, let virtualDisplayMode, let virtualDisplayPlacement, let startFullscreen):
             if remember, let alias = hostAlias {
                 RememberedHostAuthStore.shared.save(token: token, forKeys: [alias, address])
             }
@@ -475,6 +537,9 @@ extension HostMonitor {
                 fps: fps,
                 enablePrivacyScreen: enablePrivacyScreen,
                 enableVirtualDisplay: enableVirtualDisplay,
+                virtualDisplayMode: virtualDisplayMode,
+                virtualDisplayPlacement: virtualDisplayPlacement,
+                startFullscreen: startFullscreen,
                 peerClientToken: token,
                 isEphemeralAuth: !remember
             )

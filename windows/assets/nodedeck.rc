@@ -1,8 +1,9 @@
 1 ICON "nodedeck.ico"
+1 24 "nodedeck.manifest"
 
 1 VERSIONINFO
-FILEVERSION     2,3,2,0
-PRODUCTVERSION  2,3,2,0
+FILEVERSION     3,5,0,0
+PRODUCTVERSION  3,5,0,0
 FILEOS          0x40004
 FILETYPE        0x1
 BEGIN
@@ -10,13 +11,14 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName",      "NodeDeck"
-      VALUE "FileDescription",  "NodeDeck Remote Compute & Desktop"
-      VALUE "FileVersion",      "2.3.2.0"
+      VALUE "CompanyName",      "NodeDeck Project"
+      VALUE "FileDescription",  "NodeDeck Remote Compute & Wireless Secondary Display"
+      VALUE "FileVersion",      "3.5.0.0"
       VALUE "InternalName",     "NodeDeck"
+      VALUE "LegalCopyright",   "Copyright (c) NodeDeck Project. Open-source software."
       VALUE "OriginalFilename", "NodeDeck.exe"
       VALUE "ProductName",      "NodeDeck"
-      VALUE "ProductVersion",   "2.3.2"
+      VALUE "ProductVersion",   "3.5.0"
     END
   END
   BLOCK "VarFileInfo"

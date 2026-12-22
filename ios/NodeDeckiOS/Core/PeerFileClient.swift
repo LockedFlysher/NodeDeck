@@ -340,7 +340,9 @@ final class PeerFileClient: @unchecked Sendable {
         height: Int = 1200,
         fps: Int = 60,
         hiDPI: Bool = true,
-        timeout: TimeInterval = 12.0
+        mode: String = "isolated",
+        placement: String = "right",
+        timeout: TimeInterval = 30.0
     ) async throws -> DisplayPrivacyStatus {
         let url = try makeBaseURL(host: host, port: port, path: "/peer/v1/virtual-display")
         let req = try makeRequest(
@@ -351,6 +353,8 @@ final class PeerFileClient: @unchecked Sendable {
             timeout: timeout,
             jsonBody: [
                 "enabled": enabled,
+                "mode": mode,
+                "placement": placement,
                 "width": width,
                 "height": height,
                 "fps": fps,
