@@ -80,14 +80,6 @@ struct HostDetailView: View {
         return nil
     }
 
-    private var sshConnectAddress: String {
-        store.resolvedSSHConnection(for: host).host
-    }
-
-    private var sshConnectPort: Int {
-        store.resolvedSSHConnection(for: host).port
-    }
-
     private var hostForwards: [SSHPortForwardConfig] {
         store.portForwards(for: host)
     }
@@ -120,7 +112,7 @@ struct HostDetailView: View {
     private var supportsSSH: Bool {
         guard !isCurrentDevice, !isMobileTarget else { return false }
         if isWindowsTarget {
-            return probe?.sshReachable == true || probe?.metrics != nil
+            return probe?.sshReachable == true
         }
         return true
     }
@@ -182,7 +174,7 @@ struct HostDetailView: View {
             .padding()
         }
         .onAppear {
-            if isWindowsTarget && !supportsSSH {
+            if isWindowsTarget && !supportsSSH && probe?.metrics == nil && probe?.fileAgentReachable != true {
                 selectedTab = .desktopAndNetwork
             }
         }
@@ -244,8 +236,6 @@ struct HostDetailView: View {
             SunshinePairSheet(
                 host: host,
                 displayAddress: activeAddress,
-                sshConnectAddress: sshConnectAddress,
-                sshConnectPort: sshConnectPort,
                 pinConnectAddress: pairConnectAddress,
                 pinHttpPort: pairHttpPort,
                 pinHttpsPortOverride: pairHttpsPortOverride
@@ -387,11 +377,7 @@ struct HostDetailView: View {
                 .disabled(!canConnectDesktop || store.isPreparingStream)
 
                 Button {
-                    if canConnectDesktop {
-                        store.startStream(for: host)
-                    } else {
-                        showingPairSheet = true
-                    }
+                    handlePrimaryDesktopAction()
                 } label: {
                     Label(
                         canConnectDesktop ? L("Remote Desktop", "远程桌面") : L("Pair", "配对主机"),
@@ -419,19 +405,30 @@ struct HostDetailView: View {
                     .controlSize(.small)
                 }
 
-                if host.source == .synced && store.account.isLoggedIn {
+                if host.source == .synced && store.account.isLoggedIn && (!(probe?.isOnline ?? false) || !(probe?.sunshineReachable ?? false)) {
                     Button {
                         Task { await wakeHost() }
                     } label: {
                         if isWakingRemote {
-                            ProgressView().scaleEffect(0.75)
+                            HStack(spacing: 4) {
+                                ProgressView().scaleEffect(0.7)
+                                Text(L("Waking", "唤醒中"))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         } else {
-                            Image(systemName: "bolt.fill")
+                            Label(L("Wake", "唤醒"), systemImage: "bolt.fill")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(isWakingRemote)
+                    .accessibilityLabel(L("Wake Host (Wake-on-LAN & Display)", "唤醒主机（WoL 网络唤醒与亮屏）"))
+                    .help(L("Wake sleeping host via Wake-on-LAN and wake display", "通过 WoL 网络唤醒休眠主机并点亮屏幕"))
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -561,7 +558,9 @@ struct HostDetailView: View {
             metricTile(
                 title: "CPU",
                 value: m.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--",
-                subtitle: "\(m.cpuCores) cores · load \(DisplayFormat.number(m.load1))",
+                subtitle: m.load1 > 0
+                    ? "\(m.cpuCores) cores · load \(DisplayFormat.number(m.load1))"
+                    : (m.cpuCores > 0 ? "\(m.cpuCores) cores" : (m.cpuModel.isEmpty ? "--" : m.cpuModel)),
                 fraction: cpuFrac,
                 color: .blue,
                 symbol: "cpu"
@@ -575,7 +574,7 @@ struct HostDetailView: View {
                 symbol: "memorychip"
             )
             metricTile(
-                title: L("Disk (/)", "磁盘 (/)"),
+                title: isWindowsTarget ? L("Disk", "磁盘") : L("Disk (/)", "磁盘 (/)"),
                 value: DisplayFormat.percent(m.diskFraction),
                 subtitle: "\(DisplayFormat.bytes(m.diskAvailableBytes)) free of \(DisplayFormat.bytes(m.diskTotalBytes))",
                 fraction: m.diskFraction,
@@ -654,6 +653,18 @@ struct HostDetailView: View {
                             .tint(gpu.isAMD ? .red : .green)
                         HStack {
                             Text(String(format: "VRAM %.0f / %.0f MB", used, total))
+                            Spacer()
+                            if let temp = gpu.temperatureC {
+                                Text(String(format: "%.0f°C", temp))
+                            }
+                            if let pwr = gpu.powerW {
+                                Text(String(format: "%.0fW", pwr))
+                            }
+                        }
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    } else if gpu.temperatureC != nil || gpu.powerW != nil {
+                        HStack {
                             Spacer()
                             if let temp = gpu.temperatureC {
                                 Text(String(format: "%.0f°C", temp))
@@ -800,7 +811,11 @@ struct HostDetailView: View {
             if !m.kernel.isEmpty { infoRow(L("Kernel", "内核"), m.kernel) }
             if !m.architecture.isEmpty { infoRow(L("Arch", "架构"), m.architecture) }
             if !m.cpuModel.isEmpty { infoRow(L("Processor", "处理器"), m.cpuModel) }
-            if m.uptimeSeconds > 0 { infoRow(L("Uptime", "运行时间"), DisplayFormat.uptime(m.uptimeSeconds)) }
+            if m.uptimeSeconds > 0 {
+                infoRow(L("Uptime", "运行时间"), DisplayFormat.uptime(m.uptimeSeconds))
+            } else if !m.uptimeText.isEmpty {
+                infoRow(L("Uptime", "运行时间"), m.uptimeText)
+            }
             if m.swapTotalBytes > 0 {
                 infoRow("Swap", "\(DisplayFormat.bytes(m.swapUsedBytes)) / \(DisplayFormat.bytes(m.swapTotalBytes))")
             }
@@ -821,13 +836,17 @@ struct HostDetailView: View {
             Image(systemName: "gauge.with.dots.needle.0percent")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(.secondary)
-            Text(host.sshUser.isEmpty
-                ? L("Configure SSH username to view CPU, GPU, Slurm & process metrics.", "填写 SSH 用户名并配对后，可查看 CPU、多卡 GPU、Slurm 与进程监控。")
-                : L("Background monitoring is active. Telemetry will appear automatically once SSH responds.", "后台实时监测运行中，SSH 就绪后将自动同步主机监控数据。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            if host.sshUser.isEmpty {
+            Text(
+                (isWindowsTarget || probe?.fileAgentReachable == true)
+                    ? L("Background monitoring is active. Live CPU, memory, disk & GPU metrics will appear automatically once the host responds.", "后台实时监测运行中，主机就绪后将自动同步 CPU、内存、磁盘与 GPU 实时监控数据。")
+                    : (host.sshUser.isEmpty
+                        ? L("Sign in on the host or configure SSH username to view CPU, RAM, Disk & GPU metrics.", "在被控端登录同账号或配置 SSH 用户名后，即可查看 CPU、内存、磁盘与 GPU 实时监控。")
+                        : L("Background monitoring is active. Telemetry will appear automatically once the host responds.", "后台实时监测运行中，主机就绪后将自动同步监控数据。"))
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            if !isWindowsTarget && probe?.fileAgentReachable != true && host.sshUser.isEmpty {
                 Button(L("Edit SSH", "配置 SSH")) {
                     showingEditSheet = true
                 }
@@ -841,12 +860,11 @@ struct HostDetailView: View {
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
     }
 
-    // MARK: - Tab 2: Desktop & Network (Remote Desktop + Apps + Port Forwards)
+    // MARK: - Tab 2: Desktop & Network (Remote Desktop + Port Forwards)
 
     @ViewBuilder
     private var desktopAndNetworkTabContent: some View {
         streamQualityCard
-        appsSectionCard
         portForwardSectionCard
         networkDetailsCard
     }
@@ -917,11 +935,7 @@ struct HostDetailView: View {
                 .disabled(!canConnectDesktop || store.isPreparingStream)
 
                 Button {
-                    if canConnectDesktop {
-                        store.startStream(for: host)
-                    } else {
-                        showingPairSheet = true
-                    }
+                    handlePrimaryDesktopAction()
                 } label: {
                     Label(canConnectDesktop ? L("Stream", "连接桌面") : L("Pair", "配对"), systemImage: canConnectDesktop ? "play.display" : "key.horizontal")
                         .font(.caption.weight(.semibold))
@@ -1115,62 +1129,6 @@ struct HostDetailView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
     }
 
-    private var appsSectionCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(L("Remote Applications", "远端应用"), systemImage: "square.grid.2x2")
-                    .font(.headline)
-                Spacer()
-                if let info = probe?.serverInfo, info.currentGame != 0 {
-                    Text(L("Session Active", "运行中"))
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(AppTheme.online.opacity(0.16), in: Capsule())
-                        .foregroundStyle(AppTheme.online)
-                }
-            }
-
-            if let apps = probe?.apps, !apps.isEmpty {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-                    ForEach(apps) { app in
-                        Button {
-                            store.updateHost(id: host.id) { $0.preferredAppTitle = app.title }
-                            store.startStream(for: host, appTitle: app.title)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: app.title.localizedCaseInsensitiveContains("desktop") ? "macwindow" : "app.fill")
-                                    .foregroundStyle(AppTheme.accent)
-                                Text(app.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Image(systemName: "play.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(12)
-                            .background(AppTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            } else if isReachable && !isPaired {
-                Text(L("Pair this device with the host first to load its app list.", "请先完成配对，随后即可加载远端应用列表。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(L("Waiting for host apps to sync automatically in background.", "后台正在自动同步此主机的可用应用列表。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(16)
-        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.subtleBorder, lineWidth: 0.6))
-    }
-
     private var portForwardSectionCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1266,7 +1224,7 @@ struct HostDetailView: View {
                 icon: "key.horizontal.fill",
                 color: AppTheme.warning,
                 title: L("Desktop Pairing & Certificates", "远程桌面配对与证书"),
-                subtitle: L("Account activation, SSH certificate injection, or 4-digit PIN.", "账号一键配对、SSH 证书注入或 PIN 码配对。")
+                subtitle: L("Host pairing code (access password) or 4-digit PIN.", "主机配对码（访问密码）或 4 位 PIN 码配对。")
             ) { showingPairSheet = true }
         }
     }
@@ -1339,6 +1297,23 @@ struct HostDetailView: View {
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
+        }
+    }
+
+    private func handlePrimaryDesktopAction() {
+        if canConnectDesktop {
+            store.startStream(for: host)
+            return
+        }
+        if isReachable && !isPaired && store.resolvedPeerFileEndpoint(for: host) != nil {
+            Task {
+                let autoStarted = await store.connectOrAutoPairAndStartStream(for: host)
+                if !autoStarted {
+                    showingPairSheet = true
+                }
+            }
+        } else {
+            showingPairSheet = true
         }
     }
 

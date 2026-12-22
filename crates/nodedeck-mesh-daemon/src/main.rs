@@ -19,7 +19,7 @@ use nodedeck_core::{
 #[cfg(not(target_os = "macos"))]
 use nodedeck_core::{
     remove_client_cert_from_state, resolve_state_file_path, sync_client_certs_to_state,
-    ControlPlaneClientCert,
+    ControlPlaneClientCert, StaleSessionReaper,
 };
 #[cfg(not(target_os = "macos"))]
 use serde_json::json;
@@ -953,13 +953,35 @@ async fn main() -> Result<()> {
             let toml_path = runtime_toml_file(&state_dir);
             let mut room_sup = RoomTunnelSupervisor::new();
             let mut collab_guard = CollabCertGuard::new();
+            #[cfg(not(target_os = "macos"))]
+            let mut stale_reaper = StaleSessionReaper::new();
             let headless_peer = headless_peer_auth::HeadlessPeerHandle::start(state_dir.clone());
             collab_guard.scrub_stale_on_startup(&state_dir).await;
+            {
+                let boot_sd = state_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    headless_peer_auth::cleanup_orphaned_vdisplay_on_boot(&boot_sd);
+                })
+                .await;
+            }
+            #[cfg(unix)]
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+            let run_shutdown_cleanup = |sd: &Path| {
+                let sd_owned = sd.to_path_buf();
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        headless_peer_auth::restore_on_shutdown(&sd_owned);
+                    })
+                    .await;
+                }
+            };
 
             loop {
                 if is_shutdown_requested() {
                     collab_guard.clear(&state_dir).await;
                     room_sup.stop(&state_dir).await;
+                    run_shutdown_cleanup(&state_dir).await;
                     return Ok(());
                 }
                 if let (Some(boot), Some(now)) = (boot_exe_fp, current_exe_fingerprint()) {
@@ -967,6 +989,7 @@ async fn main() -> Result<()> {
                         println!("[nodedeck-mesh-daemon] binary updated on disk -> exiting cleanly so supervisor respawns new version");
                         collab_guard.clear(&state_dir).await;
                         room_sup.stop(&state_dir).await;
+                        run_shutdown_cleanup(&state_dir).await;
                         return Ok(());
                     }
                 }
@@ -978,16 +1001,34 @@ async fn main() -> Result<()> {
                     collab_guard.clear(&state_dir).await;
                     let mode = load_routing_mode(&state_dir);
                     poll_and_reconcile_guest_room(&cp, &et_bin, &state_dir, &mut room_sup, mode).await;
+                    #[cfg(unix)]
+                    let sigterm_fut = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let sigterm_fut = std::future::pending::<()>();
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                         _ = shutdown_notify().notified() => {
                             collab_guard.clear(&state_dir).await;
                             room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
                             return Ok(());
                         }
                         _ = tokio::signal::ctrl_c() => {
                             collab_guard.clear(&state_dir).await;
                             room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
+                            return Ok(());
+                        }
+                        _ = sigterm_fut => {
+                            collab_guard.clear(&state_dir).await;
+                            room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
                             return Ok(());
                         }
                     }
@@ -1090,11 +1131,22 @@ async fn main() -> Result<()> {
 
                 let mut hb_ticks: u32 = 0;
                 loop {
+                    #[cfg(unix)]
+                    let sigterm_fut = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let sigterm_fut = std::future::pending::<()>();
                     tokio::select! {
                         status = child.wait() => {
                             if is_shutdown_requested() {
                                 collab_guard.clear(&state_dir).await;
                                 room_sup.stop(&state_dir).await;
+                                run_shutdown_cleanup(&state_dir).await;
                                 return Ok(());
                             }
                             #[cfg(target_os = "windows")]
@@ -1103,6 +1155,7 @@ async fn main() -> Result<()> {
                                     eprintln!("[nodedeck-mesh-daemon] easytier-core exited with OS shutdown code ({st:?}); waiting cleanly");
                                     collab_guard.clear(&state_dir).await;
                                     room_sup.stop(&state_dir).await;
+                                    run_shutdown_cleanup(&state_dir).await;
                                     tokio::select! {
                                         _ = tokio::time::sleep(Duration::from_secs(8)) => {}
                                         _ = shutdown_notify().notified() => return Ok(()),
@@ -1119,6 +1172,7 @@ async fn main() -> Result<()> {
                                 _ = shutdown_notify().notified() => {
                                     collab_guard.clear(&state_dir).await;
                                     room_sup.stop(&state_dir).await;
+                                    run_shutdown_cleanup(&state_dir).await;
                                     return Ok(());
                                 }
                             }
@@ -1128,6 +1182,7 @@ async fn main() -> Result<()> {
                             let _ = child.kill().await;
                             collab_guard.clear(&state_dir).await;
                             room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
                             return Ok(());
                         }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
@@ -1142,6 +1197,7 @@ async fn main() -> Result<()> {
                                         let _ = child.kill().await;
                                         collab_guard.clear(&state_dir).await;
                                         room_sup.stop(&state_dir).await;
+                                        run_shutdown_cleanup(&state_dir).await;
                                         return Ok(());
                                     }
                                 }
@@ -1168,12 +1224,14 @@ async fn main() -> Result<()> {
                                 let _ = child.kill().await;
                                 collab_guard.clear(&state_dir).await;
                                 room_sup.stop(&state_dir).await;
+                                run_shutdown_cleanup(&state_dir).await;
                                 break;
                             };
                             if disk_sess.token.is_empty() {
                                 let _ = child.kill().await;
                                 collab_guard.clear(&state_dir).await;
                                 room_sup.stop(&state_dir).await;
+                                run_shutdown_cleanup(&state_dir).await;
                                 break;
                             }
                             if disk_sess.token != sess.token
@@ -1196,6 +1254,58 @@ async fn main() -> Result<()> {
                                 break;
                             }
                             let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
+                            // Unconditional local stale-session + virtual-display safety watchdog (~4s cadence,
+                            // runs even if control plane is unreachable or offline!):
+                            // 1. Keeps display awake while an active stream is running.
+                            // 2. Tears down orphaned headless Linux virtual display via watchdog_tick_headless_vdisplay.
+                            // 3. Immediately disables virtual display when stale_reaper cancels a dead Sunshine session!
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                #[cfg(target_os = "windows")]
+                                let (reap_dir, reap_user, sun_busy) = (
+                                    state_dir.clone(),
+                                    None::<String>,
+                                    sun_on && nodedeck_core::platform::windows::has_active_stream_session(sun_http),
+                                );
+                                #[cfg(target_os = "linux")]
+                                let (reap_dir, reap_user, sun_busy) = {
+                                    let (ud, uu) = headless_peer_auth::resolve_user_nodedeck_dir(&state_dir, &sess.ssh_user);
+                                    let b = sun_on && nodedeck_core::platform::linux::has_active_stream_session(sun_http);
+                                    (ud, uu, b)
+                                };
+                                #[cfg(target_os = "windows")]
+                                if sun_busy {
+                                    nodedeck_core::platform::windows::pulse_keep_display_awake();
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    if sun_busy {
+                                        nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
+                                    }
+                                    let wd_sd = state_dir.clone();
+                                    let wd_user = sess.ssh_user.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        headless_peer_auth::watchdog_tick_headless_vdisplay(&wd_sd, &wd_user, sun_busy);
+                                    })
+                                    .await;
+                                }
+                                if sun_on {
+                                    let reaped = stale_reaper
+                                        .tick(&reap_dir, sun_http, reap_user.as_deref(), sun_busy)
+                                        .await;
+                                    #[cfg(target_os = "linux")]
+                                    if reaped {
+                                        let wd_sd = state_dir.clone();
+                                        let wd_user = sess.ssh_user.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            headless_peer_auth::force_disable_headless_vdisplay(&wd_sd, &wd_user);
+                                        })
+                                        .await;
+                                    }
+                                    #[cfg(not(target_os = "linux"))]
+                                    let _ = reaped;
+                                }
+                            }
                             match cp.heartbeat(
                                 &sess.server_url,
                                 &sess.token,
@@ -1244,6 +1354,7 @@ async fn main() -> Result<()> {
                                     let _ = child.kill().await;
                                     collab_guard.clear(&state_dir).await;
                                     room_sup.stop(&state_dir).await;
+                                    run_shutdown_cleanup(&state_dir).await;
                                     break;
                                 }
                                 Err(_) => {}
@@ -1253,6 +1364,14 @@ async fn main() -> Result<()> {
                             let _ = child.kill().await;
                             collab_guard.clear(&state_dir).await;
                             room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
+                            return Ok(());
+                        }
+                        _ = sigterm_fut => {
+                            let _ = child.kill().await;
+                            collab_guard.clear(&state_dir).await;
+                            room_sup.stop(&state_dir).await;
+                            run_shutdown_cleanup(&state_dir).await;
                             return Ok(());
                         }
                     }
@@ -1290,6 +1409,47 @@ async fn finish_auth(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn is_interactive_gui_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = StdCommand::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq NodeDeck.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .to_ascii_lowercase()
+            .contains("nodedeck.exe"),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_interactive_gui_running() -> bool {
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(raw) = fs::read(entry.path().join("cmdline")) {
+                if let Some(arg0) = raw.split(|&b| b == 0).next() {
+                    let arg0_str = String::from_utf8_lossy(arg0);
+                    if Path::new(arg0_str.as_ref())
+                        .file_name()
+                        .map(|n| n == "nodedeck-desktop")
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn handle_certs_keys_and_commands(
     cp: &ControlPlaneClient,
     state_dir: &Path,
@@ -1311,23 +1471,16 @@ async fn handle_certs_keys_and_commands(
     #[cfg(not(target_os = "macos"))]
     {
         let (_, sun_http, sun_https) = detect_local_sunshine(state_dir);
-        // Keep display awake while an active remote stream is running so monitor power-off doesn't stall capture.
-        #[cfg(target_os = "windows")]
-        if nodedeck_core::platform::windows::has_active_stream_session(sun_http) {
-            nodedeck_core::platform::windows::pulse_keep_display_awake();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let linux_busy = nodedeck_core::platform::linux::has_active_stream_session(sun_http);
-            if linux_busy {
-                nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
-            }
-            headless_peer_auth::watchdog_tick_headless_vdisplay(state_dir, &sess.ssh_user, linux_busy);
-        }
 
         for cmd in pending {
             if cmd.action == "activate_host" || cmd.action == "sync_certs" {
                 let is_activate = cmd.action == "activate_host";
+                if is_activate && is_interactive_gui_running() {
+                    // When the interactive GUI (`NodeDeck.exe` / `nodedeck-desktop`) is running,
+                    // let the GUI session consume and ACK `activate_host` so display-wake APIs
+                    // run inside the user's interactive desktop session rather than Session 0 / root.
+                    continue;
+                }
                 #[cfg(target_os = "linux")]
                 let host_ready = if is_activate {
                     nodedeck_core::platform::linux::activate_user_sunshine(sun_http)

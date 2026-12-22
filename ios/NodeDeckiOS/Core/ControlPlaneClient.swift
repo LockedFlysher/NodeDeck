@@ -314,13 +314,22 @@ struct AccountSession: Codable, Equatable, Sendable {
 
 enum ControlPlaneError: LocalizedError {
     case invalidURL
-    case serverError(String)
+    case serverError(statusCode: Int? = nil, message: String)
+
+    var httpStatusCode: Int? {
+        switch self {
+        case .invalidURL:
+            return nil
+        case .serverError(let statusCode, _):
+            return statusCode
+        }
+    }
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "Invalid Control Plane Server URL"
-        case .serverError(let msg):
+        case .serverError(_, let msg):
             return msg
         }
     }
@@ -436,9 +445,9 @@ final class ControlPlaneClient: Sendable {
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
+                throw ControlPlaneError.serverError(statusCode: http.statusCode, message: err)
             }
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
         }
         return try JSONDecoder().decode(ControlPlaneActivateResponse.self, from: data)
     }
@@ -457,7 +466,7 @@ final class ControlPlaneClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
         }
         return try JSONDecoder().decode(ControlPlaneCommandStatus.self, from: data)
     }
@@ -485,11 +494,14 @@ final class ControlPlaneClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            if http.statusCode == 404 {
+                return
+            }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
+                throw ControlPlaneError.serverError(statusCode: http.statusCode, message: err)
             }
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
         }
     }
 
@@ -525,10 +537,10 @@ final class ControlPlaneClient: Sendable {
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
+                throw ControlPlaneError.serverError(statusCode: http.statusCode, message: err)
             }
             let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
+            throw ControlPlaneError.serverError(statusCode: http.statusCode, message: text)
         }
         return try JSONDecoder().decode(ControlPlaneStateResponse.self, from: data)
     }

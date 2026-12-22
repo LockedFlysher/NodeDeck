@@ -1,4 +1,4 @@
-use crate::peer_protocol::constant_time_eq;
+use crate::platform::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -32,11 +32,14 @@ struct DiskPayload {
     password: String,
     #[serde(default, alias = "authorizedClients")]
     authorized_clients: Vec<AuthorizedPeerClient>,
+    #[serde(default, alias = "requireSameAccountPassword")]
+    require_same_account_password: bool,
 }
 
 struct StoreInner {
     password: String,
     authorized_clients: Vec<AuthorizedPeerClient>,
+    require_same_account_password: bool,
     ephemeral_clients: HashMap<String, AuthorizedPeerClient>,
     failed_attempts_by_ip: HashMap<String, Vec<f64>>,
 }
@@ -62,6 +65,7 @@ impl HostAccessStore {
                 return Some(DiskPayload {
                     password: pwd,
                     authorized_clients: decoded.authorized_clients,
+                    require_same_account_password: decoded.require_same_account_password,
                 });
             }
         }
@@ -72,6 +76,11 @@ impl HostAccessStore {
         if pwd.is_empty() {
             return None;
         }
+        let require_same_account_password = v
+            .get("require_same_account_password")
+            .or_else(|| v.get("requireSameAccountPassword"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let mut clients = Vec::new();
         let arr = v
             .get("authorized_clients")
@@ -89,6 +98,7 @@ impl HostAccessStore {
         Some(DiskPayload {
             password: pwd.to_string(),
             authorized_clients: clients,
+            require_same_account_password,
         })
     }
 
@@ -124,6 +134,7 @@ impl HostAccessStore {
                     inner: Mutex::new(StoreInner {
                         password: decoded.password,
                         authorized_clients: decoded.authorized_clients,
+                        require_same_account_password: decoded.require_same_account_password,
                         ephemeral_clients: HashMap::new(),
                         failed_attempts_by_ip: HashMap::new(),
                     }),
@@ -140,6 +151,7 @@ impl HostAccessStore {
                     inner: Mutex::new(StoreInner {
                         password: decoded.password,
                         authorized_clients: decoded.authorized_clients,
+                        require_same_account_password: decoded.require_same_account_password,
                         ephemeral_clients: HashMap::new(),
                         failed_attempts_by_ip: HashMap::new(),
                     }),
@@ -152,6 +164,7 @@ impl HostAccessStore {
         let payload = DiskPayload {
             password: generated.clone(),
             authorized_clients: Vec::new(),
+            require_same_account_password: false,
         };
         Self::persist(&file_path, &payload);
         Self {
@@ -159,6 +172,7 @@ impl HostAccessStore {
             inner: Mutex::new(StoreInner {
                 password: generated,
                 authorized_clients: Vec::new(),
+                require_same_account_password: false,
                 ephemeral_clients: HashMap::new(),
                 failed_attempts_by_ip: HashMap::new(),
             }),
@@ -205,21 +219,39 @@ impl HostAccessStore {
         self.inner.lock().unwrap().password.clone()
     }
 
-    /// Reloads `password` and `authorized_clients` from disk if another process
-    /// (e.g. CLI or desktop GUI) updated `host_access.json`, while preserving
+    /// Whether same-account mesh peers (`10.99.x.x`) must also enter this host's secondary
+    /// access password before streaming/file-transfer. Defaults to `false` (1-click direct
+    /// connect for devices signed into the same account).
+    pub fn require_same_account_password(&self) -> bool {
+        self.inner.lock().unwrap().require_same_account_password
+    }
+
+    pub fn set_require_same_account_password(&self, required: bool) {
+        let payload = {
+            let mut st = self.inner.lock().unwrap();
+            st.require_same_account_password = required;
+            DiskPayload {
+                password: st.password.clone(),
+                authorized_clients: st.authorized_clients.clone(),
+                require_same_account_password: st.require_same_account_password,
+            }
+        };
+        Self::persist(&self.file_path, &payload);
+    }
+
+    /// Reloads `password`, `authorized_clients`, and `require_same_account_password` from disk if
+    /// another process (e.g. CLI or desktop GUI) updated `host_access.json`, while preserving
     /// in-memory ephemeral tokens and IP rate-limit counters.
     pub fn sync_from_disk(&self) {
         if let Ok(raw) = fs::read_to_string(&self.file_path) {
-            if let Ok(decoded) = serde_json::from_str::<DiskPayload>(&raw) {
-                let pwd = decoded.password.trim().to_string();
-                if !pwd.is_empty() {
-                    let mut st = self.inner.lock().unwrap();
-                    if st.password != pwd {
-                        st.password = pwd;
-                        st.ephemeral_clients.clear();
-                    }
-                    st.authorized_clients = decoded.authorized_clients;
+            if let Some(decoded) = Self::parse_payload_tolerant(&raw) {
+                let mut st = self.inner.lock().unwrap();
+                if st.password != decoded.password {
+                    st.password = decoded.password;
+                    st.ephemeral_clients.clear();
                 }
+                st.authorized_clients = decoded.authorized_clients;
+                st.require_same_account_password = decoded.require_same_account_password;
             }
         }
     }
@@ -243,6 +275,7 @@ impl HostAccessStore {
             DiskPayload {
                 password: st.password.clone(),
                 authorized_clients: st.authorized_clients.clone(),
+                require_same_account_password: st.require_same_account_password,
             }
         };
         Self::persist(&self.file_path, &payload);
@@ -263,6 +296,7 @@ impl HostAccessStore {
             DiskPayload {
                 password: st.password.clone(),
                 authorized_clients: Vec::new(),
+                require_same_account_password: st.require_same_account_password,
             }
         };
         Self::persist(&self.file_path, &payload);
@@ -284,7 +318,7 @@ impl HostAccessStore {
             st.failed_attempts_by_ip.insert(peer_ip.to_string(), recent);
             return HostAccessVerifyResult::RateLimited;
         }
-        if constant_time_eq(trimmed, &st.password) {
+        if !trimmed.is_empty() && constant_time_eq(trimmed.as_bytes(), st.password.as_bytes()) {
             st.failed_attempts_by_ip.insert(peer_ip.to_string(), Vec::new());
             return HostAccessVerifyResult::Ok;
         }
@@ -327,6 +361,7 @@ impl HostAccessStore {
                 Some(DiskPayload {
                     password: st.password.clone(),
                     authorized_clients: st.authorized_clients.clone(),
+                    require_same_account_password: st.require_same_account_password,
                 })
             } else {
                 st.ephemeral_clients.insert(token.clone(), entry);
@@ -345,12 +380,12 @@ impl HostAccessStore {
             return false;
         }
         let st = self.inner.lock().unwrap();
-        if st.ephemeral_clients.keys().any(|k| constant_time_eq(k, trimmed)) {
+        if st.ephemeral_clients.keys().any(|k| constant_time_eq(k.as_bytes(), trimmed.as_bytes())) {
             return true;
         }
         st.authorized_clients
             .iter()
-            .any(|c| constant_time_eq(&c.client_token, trimmed))
+            .any(|c| constant_time_eq(c.client_token.as_bytes(), trimmed.as_bytes()))
     }
 
     pub fn promote_to_remembered(&self, client_token: &str) -> bool {
@@ -363,17 +398,18 @@ impl HostAccessStore {
             if st
                 .authorized_clients
                 .iter()
-                .any(|c| constant_time_eq(&c.client_token, trimmed))
+                .any(|c| constant_time_eq(c.client_token.as_bytes(), trimmed.as_bytes()))
             {
                 Some(DiskPayload {
                     password: st.password.clone(),
                     authorized_clients: st.authorized_clients.clone(),
+                    require_same_account_password: st.require_same_account_password,
                 })
             } else {
                 let matched_key = st
                     .ephemeral_clients
                     .keys()
-                    .find(|k| constant_time_eq(k, trimmed))
+                    .find(|k| constant_time_eq(k.as_bytes(), trimmed.as_bytes()))
                     .cloned();
                 if let Some(k) = matched_key {
                     if let Some(entry) = st.ephemeral_clients.remove(&k) {
@@ -384,6 +420,7 @@ impl HostAccessStore {
                         Some(DiskPayload {
                             password: st.password.clone(),
                             authorized_clients: st.authorized_clients.clone(),
+                            require_same_account_password: st.require_same_account_password,
                         })
                     } else {
                         None
@@ -411,7 +448,7 @@ impl HostAccessStore {
             let ephem_key = st
                 .ephemeral_clients
                 .keys()
-                .find(|k| constant_time_eq(k, trimmed))
+                .find(|k| constant_time_eq(k.as_bytes(), trimmed.as_bytes()))
                 .cloned();
             if let Some(k) = ephem_key {
                 if let Some(removed) = st.ephemeral_clients.remove(&k) {
@@ -427,7 +464,7 @@ impl HostAccessStore {
             } else if let Some(idx) = st
                 .authorized_clients
                 .iter()
-                .position(|c| constant_time_eq(&c.client_token, trimmed))
+                .position(|c| constant_time_eq(c.client_token.as_bytes(), trimmed.as_bytes()))
             {
                 let removed = st.authorized_clients.remove(idx);
                 let pem = if removed.cert_pem.is_empty() {
@@ -440,6 +477,7 @@ impl HostAccessStore {
                     Some(DiskPayload {
                         password: st.password.clone(),
                         authorized_clients: st.authorized_clients.clone(),
+                        require_same_account_password: st.require_same_account_password,
                     }),
                 )
             } else {
@@ -627,6 +665,16 @@ mod tests {
         let s3 = HostAccessStore::load_or_create(file.clone());
         assert_eq!(s3.current_password(), "KEEP-9999");
         assert!(s3.is_authorized("tok-abc"));
+        assert!(!s3.require_same_account_password());
+
+        // Toggle require_same_account_password and ensure it persists across reload
+        s3.set_require_same_account_password(true);
+        assert!(s3.require_same_account_password());
+        let s4 = HostAccessStore::load_or_create(file.clone());
+        assert!(s4.require_same_account_password());
+        s4.set_require_same_account_password(false);
+        let s5 = HostAccessStore::load_or_create(file.clone());
+        assert!(!s5.require_same_account_password());
 
         let _ = fs::remove_dir_all(&dir);
     }

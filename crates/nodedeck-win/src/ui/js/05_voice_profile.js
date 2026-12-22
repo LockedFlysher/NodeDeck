@@ -388,6 +388,7 @@ async function startRoomVoice() {
   } catch (e) {
     _voiceState.error = (lang()==='zh' ? '无法启动麦克风：' : 'Mic error: ') + e.message;
     await stopRoomVoice(true);
+    try { await api('/api/rooms/voice/stop', {}); } catch (_) {}
     renderCoopRoomsBody(_coopLoggedIn);
   }
 }

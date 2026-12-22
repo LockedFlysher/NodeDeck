@@ -18,8 +18,19 @@ pub enum ControlPlaneError {
 }
 
 impl ControlPlaneError {
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            ControlPlaneError::Server { status, .. } if *status > 0 => Some(*status),
+            _ => None,
+        }
+    }
+
     pub fn is_unauthorized(&self) -> bool {
-        matches!(self, ControlPlaneError::Server { status: 401, .. })
+        self.status_code() == Some(401)
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.status_code() == Some(404)
     }
 }
 
@@ -211,12 +222,13 @@ impl ControlPlaneClient {
         &self,
         server_url: &str,
         token: &str,
+        target_device_id: &str,
         target_name: &str,
         target_ip: &str,
         action: &str,
     ) -> Result<ControlPlaneActivateResponse, ControlPlaneError> {
         let payload = json!({
-            "target_device_id": "",
+            "target_device_id": target_device_id,
             "target_name": target_name,
             "target_ip": target_ip,
             "action": action,

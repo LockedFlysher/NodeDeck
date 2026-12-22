@@ -1,10 +1,7 @@
 package com.nodedeck.android.core
 
-import android.os.Build
-import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
@@ -50,8 +47,7 @@ import javax.net.ssl.X509TrustManager
 import javax.xml.parsers.DocumentBuilderFactory
 
 class SunshineClient(
-    private val store: SecureStore,
-    private val sshManager: SshManager
+    private val store: SecureStore
 ) {
     private data class ClientIdentity(
         val certPem: String,
@@ -369,112 +365,7 @@ class SunshineClient(
     }
 
     /**
-     * Zero-PIN pairing over the user's trusted SSH connection:
-     * injects this Android device's local RSA-2048 certificate into remote sunshine_state.json
-     * and reloads nodedeck-host / sunshine.
-     */
-    suspend fun pairViaSsh(
-        host: SSHHost,
-        allHosts: List<SSHHost>,
-        httpPort: Int = 47989
-    ): SunshineHostConfig = withContext(Dispatchers.IO) {
-        val id = ensureIdentity()
-        val certB64 = Base64.encodeToString(id.certPem.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        val deviceName = "NodeDeck-${Build.MODEL}".replace("\"", "").replace("'", "")
-        val remotePy = """
-import base64, json, os, re, subprocess, sys, time, uuid
-
-cert_pem = base64.b64decode("$certB64").decode("utf-8")
-client_name = "$deviceName"
-client_uid = "${id.uniqueId}"
-
-candidates = [
-    (os.path.expanduser("~/.config/nodedeck"), "host.conf", "host_state.json"),
-    (os.path.expanduser("~/.config/nodedeck/host"), "host.conf", "sunshine_state.json"),
-    (os.path.expanduser("~/.config/sunshine"), "sunshine.conf", "sunshine_state.json"),
-]
-conf_dir, conf_name, default_state = candidates[0]
-for c_dir, c_name, d_state in candidates:
-    if os.path.exists(os.path.join(c_dir, c_name)):
-        conf_dir, conf_name, default_state = c_dir, c_name, d_state
-        break
-else:
-    if not os.path.exists("/opt/nodedeck/host/bin/nodedeck-host") and not os.path.exists(os.path.expanduser("~/.local/share/nodedeck/host/bin/nodedeck-host")):
-        conf_dir, conf_name, default_state = candidates[2]
-os.makedirs(conf_dir, exist_ok=True)
-conf_path = os.path.join(conf_dir, conf_name)
-state_path = os.path.join(conf_dir, default_state)
-
-detected_port = $httpPort
-if os.path.exists(conf_path):
-    txt = open(conf_path, "r", encoding="utf-8", errors="ignore").read()
-    m = re.search(r"^\s*port\s*=\s*(\d+)", txt, re.M)
-    if m:
-        detected_port = int(m.group(1))
-    ms = re.search(r"^\s*file_state\s*=\s*(.+)$", txt, re.M)
-    if ms:
-        raw_st = ms.group(1).strip().replace("${'$'}HOME", os.path.expanduser("~"))
-        if not re.match(r"^/bin/(ba|z|da)?sh/", raw_st):
-            state_path = raw_st if os.path.isabs(raw_st) else os.path.join(conf_dir, raw_st)
-os.makedirs(os.path.dirname(state_path), exist_ok=True)
-
-state = {}
-if os.path.exists(state_path):
-    try:
-        state = json.load(open(state_path, "r", encoding="utf-8"))
-    except Exception:
-        state = {}
-
-root = state.setdefault("root", {})
-if not root.get("uniqueid"):
-    root["uniqueid"] = str(uuid.uuid4()).upper()
-devices = root.setdefault("named_devices", [])
-devices = [d for d in devices if d.get("cert") != cert_pem and d.get("name") != client_name]
-devices.append({
-    "name": client_name,
-    "uuid": str(uuid.uuid5(uuid.NAMESPACE_DNS, "nodedeck-android-" + client_uid)).upper(),
-    "cert": cert_pem
-})
-root["named_devices"] = devices
-
-with open(state_path, "w", encoding="utf-8") as f:
-    json.dump(state, f, indent=2)
-
-restarted = False
-for svc in ["nodedeck-host", "foundation-sunshine", "sunshine"]:
-    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", svc]).returncode == 0:
-        subprocess.run(["systemctl", "--user", "restart", svc], check=False)
-        restarted = True
-        break
-
-print(f"OK:{detected_port}:{int(restarted)}")
-        """.trimIndent()
-
-        val res = sshManager.exec(host, allHosts, "python3 -", stdinText = remotePy, timeoutMs = 18_000)
-        if (res.exitCode != 0) {
-            throw IllegalStateException(res.stderr.trim().ifBlank { "SSH cert injection failed (exit ${res.exitCode})" })
-        }
-
-        var resolvedPort = httpPort
-        res.stdout.lines().lastOrNull { it.startsWith("OK:") }?.let { okLine ->
-            val parts = okLine.split(":")
-            if (parts.size >= 2) parts[1].toIntOrNull()?.let { resolvedPort = it }
-        }
-
-        delay(1500)
-        val info = fetchServerInfo(host.hostName, resolvedPort)
-        SunshineHostConfig(
-            hostAlias = host.alias,
-            address = host.hostName,
-            httpPort = resolvedPort,
-            httpsPort = info.httpsPort,
-            serverName = info.hostname,
-            isPaired = true
-        )
-    }
-
-    /**
-     * Standard Moonlight 4-digit PIN pairing flow (for hosts where SSH cert injection is not used).
+     * Standard Moonlight 4-digit PIN pairing flow.
      */
     suspend fun pairWithPin(
         hostAlias: String,

@@ -207,6 +207,17 @@ async fn handle_conn(
     Ok(())
 }
 
+fn optional_account_creds(state: &AppState) -> Option<(String, String)> {
+    let acct = state.account.lock().unwrap();
+    acct.as_ref()
+        .filter(|a| !a.token.is_empty())
+        .map(|a| (a.server_url.clone(), a.token.clone()))
+}
+
+fn require_account_creds(state: &AppState, err_msg: &str) -> Result<(String, String)> {
+    optional_account_creds(state).ok_or_else(|| anyhow::anyhow!("{err_msg}"))
+}
+
 async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/state") => Ok(serde_json::to_value(state.snapshot())?),
@@ -261,6 +272,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     if let Some(v) = body["clipboard_sync"].as_bool() { h.clipboard_sync = v; }
                     if let Some(v) = body["privacy_screen"].as_bool() { h.privacy_screen = v; }
                     if let Some(v) = body["virtual_display"].as_bool() { h.virtual_display = v; }
+                    if let Some(v) = body["match_client_aspect"].as_bool() { h.match_client_aspect = v; }
                     if let Some(v) = body["extend_placement"].as_str() { h.extend_placement = v.into(); }
                 }
             }
@@ -303,6 +315,11 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             }
         }
 
+        ("POST", "/api/stream/stop") => {
+            state.stop_active_stream().await;
+            Ok(json!({ "ok": true, "stopped": true }))
+        }
+
         ("GET", "/api/local-host/access-password") => {
             let clients = state.host_access.authorized_clients();
             let list: Vec<Value> = clients
@@ -312,6 +329,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({
                 "ok": true,
                 "password": state.host_access.current_password(),
+                "require_same_account_password": state.host_access.require_same_account_password(),
                 "authorized_count": clients.len(),
                 "authorized_clients": list,
             }))
@@ -330,15 +348,35 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 }
             };
             match action {
+                "set_policy" => {
+                    let req = body["require_same_account_password"].as_bool().unwrap_or(false);
+                    state.host_access.set_require_same_account_password(req);
+                    Ok(json!({
+                        "ok": true,
+                        "password": state.host_access.current_password(),
+                        "require_same_account_password": req,
+                        "authorized_count": state.host_access.authorized_clients().len(),
+                    }))
+                }
                 "regenerate" => {
                     let pwd = state.host_access.regenerate_password(true);
                     revoke_sunshine_all().await;
-                    Ok(json!({ "ok": true, "password": pwd, "authorized_count": 0 }))
+                    Ok(json!({
+                        "ok": true,
+                        "password": pwd,
+                        "require_same_account_password": state.host_access.require_same_account_password(),
+                        "authorized_count": 0
+                    }))
                 }
                 "revoke_all" => {
                     state.host_access.revoke_all_clients();
                     revoke_sunshine_all().await;
-                    Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
+                    Ok(json!({
+                        "ok": true,
+                        "password": state.host_access.current_password(),
+                        "require_same_account_password": state.host_access.require_same_account_password(),
+                        "authorized_count": 0
+                    }))
                 }
                 _ => {
                     let new_pwd = body["password"].as_str().unwrap_or("");
@@ -346,7 +384,12 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                         anyhow::bail!("密码长度需为 4~64 位");
                     }
                     revoke_sunshine_all().await;
-                    Ok(json!({ "ok": true, "password": state.host_access.current_password(), "authorized_count": 0 }))
+                    Ok(json!({
+                        "ok": true,
+                        "password": state.host_access.current_password(),
+                        "require_same_account_password": state.host_access.require_same_account_password(),
+                        "authorized_count": 0
+                    }))
                 }
             }
         }
@@ -419,6 +462,13 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/hosts/revoke-session") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
+            // Refuse/defer revocation while an active stream or file transfer targets this host
+            // so closing File Transfer cannot 403-break stream virtual display teardown.
+            if state.has_active_stream_for_host(host_id)
+                || state.transfers.has_active_transfers_for_host(host_id)
+            {
+                return Ok(json!({ "ok": true, "deferred": true }));
+            }
             let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
             let peer_tok = state.current_peer_auth_token();
             let keys = state.host_auth_keys(host_id, &peer_ip);
@@ -487,12 +537,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         // Cross-user secure Co-op Gaming Rooms & Remote Collaboration (works for both logged-in users and accountless Guests!)
         ("GET", "/api/rooms") => {
-            let acct_opt = {
-                let acct = state.account.lock().unwrap();
-                acct.as_ref()
-                    .filter(|a| !a.token.is_empty())
-                    .map(|a| (a.server_url.clone(), a.token.clone()))
-            };
+            let acct_opt = optional_account_creds(state);
 
             // Refresh accountless guest session (if any) & account room list FIRST — never block on
             // spawning easytier-cli against an idle/closed room portal (15889) before contacting server!
@@ -568,13 +613,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/create") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("请先登录 NodeDeck 账号后再创建联机房间"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "请先登录 NodeDeck 账号后再创建联机房间")?;
             let name = body["name"].as_str().unwrap_or("").trim();
             let game_name = body["game_name"].as_str().unwrap_or("Minecraft").trim();
             let password = body["password"].as_str().unwrap_or("");
@@ -591,13 +630,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/join") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("请先登录 NodeDeck 账号后再加入联机房间"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "请先登录 NodeDeck 账号后再加入联机房间")?;
             let room_code = body["room_code"].as_str().unwrap_or("").trim();
             let password = body["password"].as_str().unwrap_or("");
             let res = state.cp.join_room(&server_url, &token, room_code, password).await?;
@@ -606,13 +639,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/activate") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
             let res = state.cp.activate_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
@@ -620,27 +647,16 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/deactivate") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
+            state.room_voice.stop();
             let res = state.cp.deactivate_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
             Ok(json!({ "ok": true, "room": res.room }))
         }
 
         ("POST", "/api/rooms/ports") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
             let game_name = body["game_name"].as_str();
             let ports: Vec<nodedeck_core::RoomPortRule> = serde_json::from_value(
@@ -655,13 +671,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/transfer-host") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
             let user_id = body["user_id"].as_i64().unwrap_or(0);
             let device_id = body["device_id"].as_str().unwrap_or("");
@@ -673,13 +683,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/kick") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
             let user_id = body["user_id"].as_i64().unwrap_or(0);
             let device_id = body["device_id"].as_str().unwrap_or("");
@@ -692,28 +696,18 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
         }
 
         ("POST", "/api/rooms/leave") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
+            state.room_voice.stop();
             let res = state.cp.leave_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
             Ok(res)
         }
 
         ("POST", "/api/rooms/delete") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let room_id = body["room_id"].as_str().unwrap_or("");
+            state.room_voice.stop();
             let res = state.cp.delete_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
             Ok(res)
@@ -781,39 +775,8 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             Ok(json!({ "ok": true, "guest_token": res.guest_token, "room": room }))
         }
 
-        ("GET", "/api/guest/room") => {
-            let Some(mut guest) = state.load_guest_room() else {
-                return Ok(json!({ "ok": true, "room": null }));
-            };
-            match state.cp.guest_get_room(&guest.server_url, &guest.guest_token).await {
-                Ok(resp) => {
-                    if let Some(r) = resp.room {
-                        if r.status == "ended" {
-                            state.clear_guest_room();
-                            Ok(json!({ "ok": true, "room": null, "ended": true }))
-                        } else {
-                            guest.room = r.clone();
-                            let _ = state.save_guest_room(&guest);
-                            Ok(json!({ "ok": true, "room": r }))
-                        }
-                    } else {
-                        state.clear_guest_room();
-                        Ok(json!({ "ok": true, "room": null }))
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("401") || msg.contains("404") || msg.contains("410") {
-                        state.clear_guest_room();
-                        Ok(json!({ "ok": true, "room": null, "revoked": true }))
-                    } else {
-                        Err(e.into())
-                    }
-                }
-            }
-        }
-
         ("POST", "/api/guest/room/leave") => {
+            state.room_voice.stop();
             if let Some(guest) = state.load_guest_room() {
                 let _ = state
                     .cp
@@ -826,13 +789,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         // Cross-User Remote Collaboration (Initiator MUST be logged in; Collaborator can be Guest or Logged-in!)
         ("POST", "/api/collab/create") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("发起远程协作必须先登录 NodeDeck 账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "发起远程协作必须先登录 NodeDeck 账号")?;
             let title = body["title"].as_str().unwrap_or("").trim();
             let http_port = state.ensure_local_host_for_collab();
             let res = state
@@ -884,12 +841,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 .as_ref()
                 .map(|p| p.code.clone())
                 .unwrap_or_else(|| raw.to_ascii_uppercase());
-            let acct_opt = {
-                let acct = state.account.lock().unwrap();
-                acct.as_ref()
-                    .filter(|a| !a.token.is_empty())
-                    .map(|a| (a.server_url.clone(), a.token.clone()))
-            };
+            let acct_opt = optional_account_creds(state);
             let server_url = body["server_url"]
                 .as_str()
                 .map(str::trim)
@@ -973,9 +925,31 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/collab/end") => {
             let room_id_arg = body["room_id"].as_str().unwrap_or("").trim().to_string();
-            state.kill_active_stream();
-            // Try guest session first if present
+            // FIRST: stop any active stream and cancel the remote Sunshine session BEFORE
+            // tearing down the isolated collab room tunnel!
+            state.stop_active_stream().await;
+            // Also best-effort cancel Sunshine on the collab host if no local stream session was tracked
+            // (e.g. collaborator clicked Disconnect right after window exited).
             if let Some(guest) = state.load_guest_room() {
+                if guest.room.is_collab() {
+                    let host_ip = guest
+                        .room
+                        .host
+                        .as_ref()
+                        .map(|h| h.virtual_ip.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let prefix = guest.room.mesh.subnet.trim_end_matches(".0/24");
+                            format!("{prefix}.1")
+                        });
+                    let http_port = if guest.room.host_sunshine_http_port > 0 {
+                        guest.room.host_sunshine_http_port
+                    } else {
+                        47989
+                    };
+                    let https_port = http_port.saturating_sub(5).max(1);
+                    crate::sunshine::cancel_session(&state.identity, &host_ip, https_port).await;
+                }
                 let rid = if room_id_arg.is_empty() {
                     guest.room.id.clone()
                 } else {
@@ -996,11 +970,32 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                         (
                             a.server_url.clone(),
                             a.token.clone(),
-                            a.active_room.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
+                            a.active_room.clone(),
                         )
                     })
             };
-            if let Some((server_url, token, active_id)) = acct_opt {
+            if let Some((server_url, token, active_room)) = acct_opt {
+                if let Some(ref ar) = active_room {
+                    if ar.is_collab() && ar.my_role != "host" {
+                        let host_ip = ar
+                            .host
+                            .as_ref()
+                            .map(|h| h.virtual_ip.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                let prefix = ar.mesh.subnet.trim_end_matches(".0/24");
+                                format!("{prefix}.1")
+                            });
+                        let http_port = if ar.host_sunshine_http_port > 0 {
+                            ar.host_sunshine_http_port
+                        } else {
+                            47989
+                        };
+                        let https_port = http_port.saturating_sub(5).max(1);
+                        crate::sunshine::cancel_session(&state.identity, &host_ip, https_port).await;
+                    }
+                }
+                let active_id = active_room.map(|r| r.id).unwrap_or_default();
                 let rid = if room_id_arg.is_empty() { active_id } else { room_id_arg };
                 if !rid.is_empty() {
                     let _ = state
@@ -1046,13 +1041,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         // User / Guest Profile (Editable Nickname & Avatar)
         ("POST", "/api/account/profile") => {
-            let (server_url, token) = {
-                let acct = state.account.lock().unwrap();
-                match acct.as_ref() {
-                    Some(a) if !a.token.is_empty() => (a.server_url.clone(), a.token.clone()),
-                    _ => anyhow::bail!("未登录账号"),
-                }
-            };
+            let (server_url, token) = require_account_creds(state, "未登录账号")?;
             let display_name = body["display_name"].as_str().unwrap_or("").trim();
             let avatar = body["avatar"].as_str().unwrap_or("").trim();
             let res = state
@@ -1142,7 +1131,6 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             {
                 let mut s = state.settings.lock().unwrap();
                 if let Some(v) = body["language"].as_str() { s.language = v.into(); }
-                if let Some(v) = body["refresh_interval_secs"].as_u64() { s.refresh_interval_secs = v; }
                 if let Some(v) = body["mesh_routing_mode"].as_str() { s.mesh_routing_mode = v.into(); }
                 if let Some(v) = body["accepted_terms_version"].as_str() { s.accepted_terms_version = v.into(); }
                 if let Some(v) = body["theme"].as_str() {
@@ -1335,9 +1323,13 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
                 if !peer_tok.is_empty() {
-                    let client_tok = state.client_token_for_host(host_id, &peer_ip);
+                    let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
                     let ping = crate::peer_fs::peer_ping_status(&peer_ip, &peer_tok, &client_tok).await;
-                    if ping.reachable && ping.auth_required && !ping.authorized {
+                    if ping.reachable && !ping.auth_required && client_tok.is_empty() {
+                        if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
+                            client_tok = tok;
+                        }
+                    } else if ping.reachable && ping.auth_required && !ping.authorized {
                         let keys = state.host_auth_keys(host_id, &peer_ip);
                         let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                         state.remembered_auth.remove_all(&refs);

@@ -7,10 +7,9 @@ struct HostListView: View {
 
     @Binding var showingAddHost: Bool
     @Binding var showingAccountSheet: Bool
+    @Binding var showingSettingsSheet: Bool
+    @Binding var showingUpdateSheet: Bool
     @State private var searchText = ""
-    @State private var showingKeysAndImport = false
-    @State private var showingGuide = false
-    @State private var showingUpdateSheet = false
     @State private var pendingDeleteHost: HostRecord? = nil
 
     private var filteredHosts: [HostRecord] {
@@ -230,7 +229,14 @@ struct HostListView: View {
                                         if host.source == .synced {
                                             Button {
                                                 store.selectedHostId = host.id
-                                                Task { _ = try? await store.activateRemoteHost(host) }
+                                                Task {
+                                                    do {
+                                                        let msg = try await store.activateRemoteHost(host)
+                                                        store.showFeedback(msg)
+                                                    } catch {
+                                                        store.showFeedback(error.localizedDescription, isError: true)
+                                                    }
+                                                }
                                             } label: {
                                                 Label(L("Wake Host", "唤醒主机"), systemImage: "bolt.fill")
                                             }
@@ -337,44 +343,8 @@ struct HostListView: View {
                     store.isShowingRemoteAssist = true
                 }
                 Divider().padding(.leading, 36)
-                Menu {
-                    Picker(L("Appearance", "外观模式"), selection: $i18n.appearance) {
-                        ForEach(AppAppearance.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    Picker(L("Language", "语言"), selection: $i18n.language) {
-                        ForEach(AppLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    Divider()
-                    Button {
-                        showingKeysAndImport = true
-                    } label: {
-                        Label(L("SSH Keys & Config Import", "SSH 密钥与配置导入"), systemImage: "key.fill")
-                    }
-                    Button {
-                        showingUpdateSheet = true
-                        if store.updateState.availableInfo == nil && !store.updateState.isBusy {
-                            store.checkForUpdates(userInitiated: true)
-                        }
-                    } label: {
-                        Label(
-                            L("Check for Updates (v\(AppUpdaterCore.currentAppVersion()))", "检查更新 (v\(AppUpdaterCore.currentAppVersion()))"),
-                            systemImage: "arrow.down.circle"
-                        )
-                    }
-                    Button {
-                        showingGuide = true
-                    } label: {
-                        Label(L("About NodeDeck", "关于 NodeDeck"), systemImage: "info.circle")
-                    }
-                    Button {
-                        store.isShowingUserAgreement = true
-                    } label: {
-                        Label(L("Terms & Open-Source Credits", "用户须知与开源致谢"), systemImage: "doc.text.magnifyingglass")
-                    }
+                Button {
+                    showingSettingsSheet = true
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: "gearshape.fill")
@@ -400,16 +370,7 @@ struct HostListView: View {
             }
             .background(AppTheme.groupedBackground.opacity(0.6))
         }
-        .navigationBarHidden(true)
-        .sheet(isPresented: $showingKeysAndImport) {
-            SSHKeysAndImportSheet()
-        }
-        .sheet(isPresented: $showingGuide) {
-            ArchitectureGuideSheet()
-        }
-        .sheet(isPresented: $showingUpdateSheet) {
-            UpdateSheet()
-        }
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     private func sidebarFilterChip(_ filter: SidebarFilter, count: Int) -> some View {

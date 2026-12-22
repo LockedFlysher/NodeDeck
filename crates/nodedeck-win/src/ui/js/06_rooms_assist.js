@@ -531,6 +531,7 @@ async function coopSubmitJoin() {
 }
 
 async function coopGuestLeave() {
+  await stopRoomVoice();
   await api('/api/guest/room/leave', {});
   await refreshCoopRoomsModal();
   refreshVoiceMicList();
@@ -645,6 +646,7 @@ async function coopActivate(room_id) {
 }
 async function coopDeactivate(room_id) {
   try {
+    await stopRoomVoice();
     await api('/api/rooms/deactivate', { room_id });
     await refreshCoopRoomsModal();
     refreshVoiceMicList();
@@ -704,6 +706,7 @@ async function coopKickMember(room_id, user_id, device_id, guest_id, uname) {
 }
 async function coopLeave(room_id) {
   try {
+    await stopRoomVoice();
     await api('/api/rooms/leave', { room_id });
     await refreshCoopRoomsModal();
     refreshVoiceMicList();
@@ -727,6 +730,7 @@ function requestCoopDelete(room_id, room_name) {
   document.getElementById('btnConfirmDisband').onclick = function() {
     runBtnAction(this, async () => {
       try {
+        await stopRoomVoice();
         await api('/api/rooms/delete', { room_id });
         closeModal();
         await refreshCoopRoomsModal();
@@ -738,8 +742,5 @@ function requestCoopDelete(room_id, room_name) {
       }
     });
   };
-}
-async function coopDelete(room_id, room_name) {
-  requestCoopDelete(room_id, room_name || '');
 }
 

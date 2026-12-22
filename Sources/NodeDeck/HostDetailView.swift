@@ -110,7 +110,7 @@ struct HostDetailView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .id(snapshot.id)
         .onAppear {
-            if !snapshot.isCurrentDevice && !snapshot.platform.isMobile && snapshot.platform == .windows && !snapshot.sshReachable {
+            if !snapshot.isCurrentDevice && !snapshot.platform.isMobile && snapshot.platform == .windows && !snapshot.sshReachable && snapshot.metrics == nil {
                 selectedTab = .desktopAndNetwork
             }
         }
@@ -1067,7 +1067,7 @@ struct HostDetailView: View {
                         monospaced: false
                     ),
                     InfoRowData(
-                        label: "SSH RTT",
+                        label: snapshot.sshReachable ? "SSH RTT" : "Mesh RTT",
                         value: DisplayFormat.latency(snapshot.latencyMilliseconds),
                         monospaced: true
                     )

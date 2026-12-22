@@ -895,6 +895,7 @@ final class NodeDeckCoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        accessMgr.setRequirePasswordForSameAccount(true)
         let server = PeerFileTransferServer()
         server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
         server.configure(networkName: "nodedeck-demo", networkSecret: "s3cr3t-mesh-key", port: testPort)
@@ -1111,6 +1112,7 @@ final class NodeDeckCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        accessMgr.setRequirePasswordForSameAccount(true)
         let server = PeerFileTransferServer()
         server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
         server.setClipboardHandlers(reader: { mock.get() }, writer: { mock.set($0) })
@@ -1199,6 +1201,7 @@ final class NodeDeckCoreTests: XCTestCase {
         let tracker = CertTracker()
         let accessURL = tmpDir.appendingPathComponent("host_access.json")
         let accessMgr = HostAccessManager(fileURL: accessURL)
+        accessMgr.setRequirePasswordForSameAccount(true)
         XCTAssertTrue(accessMgr.setPassword("MC-2026!", revokeExisting: true))
 
         let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "mc-friends", networkSecret: "lan-party")
@@ -1414,6 +1417,7 @@ final class NodeDeckCoreTests: XCTestCase {
 
         let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "perm-net", networkSecret: "perm-sec")
         let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        accessMgr.setRequirePasswordForSameAccount(true)
         let server = PeerFileTransferServer()
         server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
         server.configure(authToken: tok, port: 0)
@@ -1461,5 +1465,405 @@ final class NodeDeckCoreTests: XCTestCase {
         } catch let err as FileTransferError {
             XCTAssertTrue(err.isLocalPermissionDenied, "Expected local permissionDenied on folder upload, got \(err)")
         }
+    }
+
+    func testSameAccountZeroPasswordAutoAuthAndTogglePersistence() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-autoauth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        final class CertTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var paired: [String] = []
+            func add(_ pem: String) { lock.lock(); paired.append(pem); lock.unlock() }
+        }
+        let tracker = CertTracker()
+        let accessURL = tmpDir.appendingPathComponent("host_access.json")
+        let accessMgr = HostAccessManager(fileURL: accessURL)
+        // Default policy MUST be same-account zero-password direct connect (requirePasswordForSameAccount == false)
+        XCTAssertFalse(accessMgr.requirePasswordForSameAccount)
+
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "self-net", networkSecret: "self-secret")
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(
+            manager: accessMgr,
+            certAuthorizer: { _, _, pem in
+                tracker.add(pem)
+                return true
+            },
+            certRevoker: { _ in }
+        )
+        server.configure(authToken: tok, port: 0)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let port = server.boundPort
+        XCTAssertGreaterThan(port, 0)
+
+        // 1. Ping advertises auth_required=false, authorized=true, same_account_auto_trust=true
+        let rawPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: port, authToken: tok)
+        let ping = try XCTUnwrap(rawPing)
+        XCTAssertTrue(ping.ok)
+        XCTAssertEqual(ping.auth_required, false)
+        XCTAssertEqual(ping.authorized, true)
+        XCTAssertEqual(ping.same_account_auto_trust, true)
+
+        // 2. PeerFS endpoints work directly with X-NodeDeck-Mesh-Auth alone (no client_token needed)
+        let listed = try await PeerFileTransferClient.listDirectory(
+            host: "127.0.0.1", port: port, authToken: tok, path: tmpDir.path
+        )
+        XCTAssertFalse(listed.cwd.isEmpty)
+
+        // 3. POST /peer/v1/authorize accepts empty password, pairs Sunshine mTLS cert, and issues client_token
+        let auth = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1",
+            port: port,
+            authToken: tok,
+            password: "",
+            clientId: "mac-client-1",
+            deviceName: "MyMac",
+            uniqueId: "uid-auto-1",
+            certPem: "-----BEGIN CERTIFICATE-----\nAUTO_CERT\n-----END CERTIFICATE-----",
+            remember: true
+        )
+        XCTAssertTrue(auth.ok)
+        XCTAssertEqual(auth.sunshine_paired, true)
+        XCTAssertEqual(auth.same_account_auto_trust, true)
+        XCTAssertFalse((auth.client_token ?? "").isEmpty)
+        XCTAssertEqual(tracker.paired.count, 1)
+
+        // 4. Toggling requirePasswordForSameAccount = true persists across disk reload and gates PeerFS
+        accessMgr.setRequirePasswordForSameAccount(true)
+        let reloaded = HostAccessManager(fileURL: accessURL)
+        XCTAssertTrue(reloaded.requirePasswordForSameAccount)
+
+        let rawGatedPing = await PeerFileTransferClient.ping(host: "127.0.0.1", port: port, authToken: tok)
+        let gatedPing = try XCTUnwrap(rawGatedPing)
+        XCTAssertEqual(gatedPing.auth_required, true)
+        XCTAssertEqual(gatedPing.authorized, false)
+        XCTAssertEqual(gatedPing.same_account_auto_trust, false)
+        do {
+            _ = try await PeerFileTransferClient.listDirectory(host: "127.0.0.1", port: port, authToken: tok, path: tmpDir.path)
+            XCTFail("Expected HOST_AUTH_REQUIRED once secondary password toggle is enabled")
+        } catch {}
+    }
+
+    func testPeerFSMetricsEndpointAndZeroSSHClientConversion() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-metrics-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        // Even with secondary password ENABLED, GET /peer/v1/metrics MUST succeed with mesh auth token alone!
+        accessMgr.setRequirePasswordForSameAccount(true)
+
+        let tok = PeerFileAgentProtocol.deriveAuthToken(networkName: "metrics-net", networkSecret: "metrics-sec")
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
+        server.configure(authToken: tok, port: 0)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let port = server.boundPort
+        XCTAssertGreaterThan(port, 0)
+
+        // Wrong mesh token must be rejected
+        let badMetrics = await PeerFileTransferClient.getHostMetrics(host: "127.0.0.1", port: port, authToken: "wrong-mesh-token")
+        XCTAssertNil(badMetrics)
+
+        // Valid mesh token returns live macOS telemetry without needing clientToken
+        let rawPeerMetrics = await PeerFileTransferClient.getHostMetrics(host: "127.0.0.1", port: port, authToken: tok)
+        let peerMetrics = try XCTUnwrap(rawPeerMetrics)
+        XCTAssertTrue(peerMetrics.ok)
+        XCTAssertEqual(peerMetrics.os, "macos")
+        XCTAssertGreaterThan(peerMetrics.cpuCores, 0)
+        XCTAssertGreaterThanOrEqual(peerMetrics.cpuPercent, 0.0)
+        XCTAssertLessThanOrEqual(peerMetrics.cpuPercent, 100.0)
+        XCTAssertGreaterThan(peerMetrics.memTotalMB, 0)
+        XCTAssertGreaterThan(peerMetrics.diskTotalGB, 0)
+        XCTAssertFalse(peerMetrics.hostname.isEmpty)
+        XCTAssertFalse(peerMetrics.osVersion.isEmpty)
+        XCTAssertFalse(peerMetrics.kernel.isEmpty)
+        XCTAssertFalse(peerMetrics.arch.isEmpty)
+        XCTAssertFalse(peerMetrics.uptime.isEmpty)
+
+        let converted = peerMetrics.toHostMetrics(fallbackHostname: "fallback-mac")
+        XCTAssertEqual(converted.cpuCores, peerMetrics.cpuCores)
+        XCTAssertGreaterThan(converted.memoryTotal, 0)
+        XCTAssertGreaterThan(converted.diskTotal, 0)
+        XCTAssertTrue(converted.osName.lowercased().contains("macos"))
+
+        // Verify tolerant Windows PeerFS /peer/v1/metrics JSON decoding (zero-SSH Windows host)
+        let winJSON = """
+        {
+          "ok": true,
+          "os": "windows",
+          "cpu_percent": 24.5,
+          "cpu_cores": 16,
+          "mem_used_mb": 12288,
+          "mem_total_mb": 32768,
+          "disk_used_pct": 45.2,
+          "disk_free_gb": 512.5,
+          "disk_total_gb": 935.0,
+          "load_1m": 3.9,
+          "load_5m": 0.0,
+          "load_15m": 0.0,
+          "uptime": "2d 4h 15m",
+          "hostname": "WIN-GAMING",
+          "os_version": "Windows 11 Pro",
+          "kernel": "Windows 10.0.26100",
+          "arch": "x86_64",
+          "cpu_model": "AMD Ryzen 9 7950X",
+          "gpus": [
+            {
+              "name": "NVIDIA GeForce RTX 4090",
+              "utilization_pct": 12.0,
+              "vram_used_mb": 2048,
+              "vram_total_mb": 24576,
+              "temp_c": 42,
+              "power_w": 38.5
+            }
+          ]
+        }
+        """
+        let decodedWin = try JSONDecoder().decode(PeerHostMetrics.self, from: Data(winJSON.utf8))
+        let winHostMetrics = decodedWin.toHostMetrics()
+        XCTAssertEqual(winHostMetrics.hostname, "WIN-GAMING")
+        XCTAssertEqual(winHostMetrics.cpuCores, 16)
+        XCTAssertEqual(winHostMetrics.cpuUsage, 24.5, accuracy: 0.01)
+        XCTAssertEqual(winHostMetrics.uptimeSeconds, 2 * 86400 + 4 * 3600 + 15 * 60, accuracy: 1.0)
+        XCTAssertEqual(winHostMetrics.gpus.count, 1)
+        XCTAssertEqual(winHostMetrics.gpus[0].name, "NVIDIA GeForce RTX 4090")
+        XCTAssertEqual(winHostMetrics.gpus[0].memoryTotalMB, 24576)
+        XCTAssertEqual(winHostMetrics.gpus[0].temperatureC, 42)
+    }
+
+    func testStaleBusySessionLogDetection() {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone.current
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+
+        let now = Date()
+        let t1 = df.string(from: now.addingTimeInterval(-60))
+        let t2 = df.string(from: now.addingTimeInterval(-10))
+        let tRecent = df.string(from: now.addingTimeInterval(-0.4))
+        let t3 = df.string(from: now.addingTimeInterval(-3))
+
+        // 1. Empty / startup-only log -> false
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected("", now: now))
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            "[\(t1)]: Info: Configuration UI available at [https://localhost:47990]\n",
+            now: now
+        ))
+
+        // 2. Active client connected (no disconnect yet) -> false
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            "[\(t1)]: Info: CLIENT CONNECTED\n",
+            now: now
+        ))
+
+        // 3. Connected then disconnected >2s ago -> stale orphaned busy session -> true!
+        XCTAssertTrue(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            """
+            [\(t1)]: Info: CLIENT CONNECTED
+            [\(t2)]: Info: CLIENT DISCONNECTED
+            """,
+            minGraceSeconds: 2.0,
+            now: now
+        ))
+
+        // 4. Disconnected within grace window (<2s) -> false (avoid racing quick reconnect)
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            """
+            [\(t1)]: Info: CLIENT CONNECTED
+            [\(tRecent)]: Info: CLIENT DISCONNECTED
+            """,
+            minGraceSeconds: 2.0,
+            now: now
+        ))
+
+        // 5. Disconnected earlier, then a NEW client connected -> false (client is active!)
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            """
+            [\(t1)]: Info: CLIENT CONNECTED
+            [\(t2)]: Info: CLIENT DISCONNECTED
+            [\(t3)]: Info: CLIENT CONNECTED
+            """,
+            minGraceSeconds: 2.0,
+            now: now
+        ))
+
+        // 6. Disconnected before a fresh host boot -> false
+        XCTAssertFalse(SunshineHostManager.isLogShowingAllClientsDisconnected(
+            """
+            [\(t1)]: Info: CLIENT CONNECTED
+            [\(t2)]: Info: CLIENT DISCONNECTED
+            [\(t3)]: Info: Configuration UI available at [https://localhost:47990]
+            """,
+            minGraceSeconds: 2.0,
+            now: now
+        ))
+    }
+
+    func testControlPlaneErrorHTTPStatusCodesAndRevokeIdempotency() async throws {
+        // 1. Direct status code helpers & localized descriptions
+        let err401 = ControlPlaneError.httpError(statusCode: 401, message: "session revoked")
+        XCTAssertEqual(err401.httpStatusCode, 401)
+        XCTAssertTrue(err401.isUnauthorized)
+        XCTAssertFalse(err401.isNotFound)
+        XCTAssertEqual(err401.errorDescription, "session revoked")
+
+        let err404 = ControlPlaneError.httpError(statusCode: 404, message: "device not found")
+        XCTAssertEqual(err404.httpStatusCode, 404)
+        XCTAssertFalse(err404.isUnauthorized)
+        XCTAssertTrue(err404.isNotFound)
+        XCTAssertEqual(err404.errorDescription, "device not found")
+
+        let localErr = ControlPlaneError.serverError("local failure")
+        XCTAssertNil(localErr.httpStatusCode)
+        XCTAssertFalse(localErr.isUnauthorized)
+        XCTAssertFalse(localErr.isNotFound)
+        XCTAssertEqual(localErr.errorDescription, "local failure")
+
+        XCTAssertNil(ControlPlaneError.invalidURL.httpStatusCode)
+        XCTAssertFalse(ControlPlaneError.invalidURL.isUnauthorized)
+        XCTAssertFalse(ControlPlaneError.invalidURL.isNotFound)
+
+        XCTAssertEqual(
+            ControlPlaneClient.extractErrorMessage(from: Data(#"{"error":"token expired"}"#.utf8), statusCode: 401),
+            "token expired"
+        )
+        XCTAssertEqual(
+            ControlPlaneClient.extractErrorMessage(from: Data(), statusCode: 503),
+            "HTTP 503"
+        )
+
+        // 2. Live loopback HTTP verification for ControlPlaneClient.revokeDevice (404 idempotent, 401 & 500 preserve statusCode)
+        func runSingleHTTPStub(statusCode: Int, body: String) throws -> (port: Int, thread: Thread) {
+            let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(listenFD, 0)
+            var reuse: Int32 = 1
+            setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(bound, 0)
+            XCTAssertEqual(Darwin.listen(listenFD, 2), 0)
+
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(listenFD, $0, &len)
+                }
+            }
+            let port = Int(UInt16(bigEndian: addr.sin_port))
+            let t = Thread {
+                defer { close(listenFD) }
+                let clientFD = accept(listenFD, nil, nil)
+                guard clientFD >= 0 else { return }
+                defer { close(clientFD) }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                _ = read(clientFD, &buf, buf.count)
+                let bodyData = Data(body.utf8)
+                let response = "HTTP/1.1 \(statusCode) Test\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n\(body)"
+                _ = response.withCString { ptr in
+                    write(clientFD, ptr, strlen(ptr))
+                }
+            }
+            t.start()
+            return (port, t)
+        }
+
+        let client = ControlPlaneClient()
+
+        // HTTP 404 -> idempotent success (does not throw)
+        let stub404 = try runSingleHTTPStub(statusCode: 404, body: #"{"error":"device not found"}"#)
+        try await client.revokeDevice(
+            serverUrl: "http://127.0.0.1:\(stub404.port)",
+            token: "tok",
+            deviceId: "dev-already-gone",
+            virtualIp: "10.99.0.9",
+            deviceName: "old-pc"
+        )
+
+        // HTTP 401 -> preserves statusCode 401 and isUnauthorized
+        let stub401 = try runSingleHTTPStub(statusCode: 401, body: #"{"error":"device revoked"}"#)
+        do {
+            try await client.revokeDevice(
+                serverUrl: "http://127.0.0.1:\(stub401.port)",
+                token: "stale-tok",
+                deviceId: "dev-1"
+            )
+            XCTFail("Expected 401 ControlPlaneError")
+        } catch let err as ControlPlaneError {
+            XCTAssertEqual(err.httpStatusCode, 401)
+            XCTAssertTrue(err.isUnauthorized)
+            XCTAssertEqual(err.errorDescription, "device revoked")
+        }
+
+        // HTTP 500 -> preserves statusCode 500
+        let stub500 = try runSingleHTTPStub(statusCode: 500, body: #"{"error":"db unavailable"}"#)
+        do {
+            try await client.revokeDevice(
+                serverUrl: "http://127.0.0.1:\(stub500.port)",
+                token: "tok",
+                deviceId: "dev-1"
+            )
+            XCTFail("Expected 500 ControlPlaneError")
+        } catch let err as ControlPlaneError {
+            XCTAssertEqual(err.httpStatusCode, 500)
+            XCTAssertFalse(err.isUnauthorized)
+            XCTAssertFalse(err.isNotFound)
+            XCTAssertEqual(err.errorDescription, "db unavailable")
+        }
+    }
+
+    func testSyncedDeviceRefPersistenceAndMatching() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nd-synced-refs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let refsURL = tmpDir.appendingPathComponent("synced_account_devices.json")
+        let refs = [
+            SyncedDeviceRef(deviceId: "win-gaming-01", deviceName: "gaming-pc", virtualIp: "10.99.0.7"),
+            SyncedDeviceRef(deviceId: "linux-lab-02", deviceName: "lab-gpu", virtualIp: "10.99.0.12")
+        ]
+
+        // 1. Persist and reload from disk
+        EmbeddedEasyTierManager.saveSyncedAccountDevices(refs, to: refsURL)
+        let loaded = EmbeddedEasyTierManager.loadSyncedAccountDevices(from: refsURL)
+        XCTAssertEqual(loaded, refs)
+
+        // 2. Cold-launch match by virtualIp (even with empty syncedAliases)
+        let syncedHost = SSHHost(alias: "gaming-pc", hostName: "10.99.0.7", user: "alice", port: 22)
+        let matchedCold = SyncedDeviceRef.match(host: syncedHost, in: loaded)
+        XCTAssertEqual(matchedCold?.deviceId, "win-gaming-01")
+
+        // 3. Survives user renaming the SSH alias while keeping the cloud virtualIp
+        let renamedHost = SSHHost(alias: "my-custom-rig", hostName: "10.99.0.7", user: "alice", port: 22)
+        let matchedRenamed = SyncedDeviceRef.match(host: renamedHost, in: loaded)
+        XCTAssertEqual(matchedRenamed?.deviceId, "win-gaming-01")
+
+        // 4. NEVER falsely matches a hand-written non-cloud ~/.ssh/config host solely by alias
+        let handWrittenLocal = SSHHost(alias: "gaming-pc", hostName: "192.168.1.50", user: "alice", port: 22)
+        XCTAssertNil(SyncedDeviceRef.match(host: handWrittenLocal, in: loaded, syncedAliases: []))
+
+        // 5. Matches by alias ONLY when explicitly tracked in syncedAliases (e.g. cloud virtual IP reassigned)
+        let readdressedTracked = SSHHost(alias: "lab-gpu", hostName: "10.99.0.99", user: "ubuntu", port: 22)
+        let matchedTracked = SyncedDeviceRef.match(host: readdressedTracked, in: loaded, syncedAliases: ["lab-gpu"])
+        XCTAssertEqual(matchedTracked?.deviceId, "linux-lab-02")
+
+        // 6. Clear removes persisted file on logout
+        EmbeddedEasyTierManager.clearSyncedAccountDevices(at: refsURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: refsURL.path))
+        XCTAssertEqual(EmbeddedEasyTierManager.loadSyncedAccountDevices(from: refsURL), [])
     }
 }

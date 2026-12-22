@@ -1620,20 +1620,20 @@ pub fn open_explorer_path(path: &str) {
 
 #[derive(Default, Clone)]
 pub struct PortForwardSupervisor {
-    children: Arc<Mutex<HashMap<String, u32>>>,
+    children: Arc<Mutex<HashMap<String, std::process::Child>>>,
 }
 
 impl PortForwardSupervisor {
     pub fn active_ids(&self) -> Vec<String> {
         let mut guard = self.children.lock().unwrap();
-        guard.retain(|_, pid| is_pid_alive(*pid));
+        guard.retain(|_, child| matches!(child.try_wait(), Ok(None)));
         guard.keys().cloned().collect()
     }
 
     pub fn is_active(&self, id: &str) -> bool {
         let mut guard = self.children.lock().unwrap();
-        if let Some(&pid) = guard.get(id) {
-            if is_pid_alive(pid) {
+        if let Some(child) = guard.get_mut(id) {
+            if matches!(child.try_wait(), Ok(None)) {
                 return true;
             }
             guard.remove(id);
@@ -1695,56 +1695,61 @@ impl PortForwardSupervisor {
             .stderr(Stdio::null());
 
         let child = cmd.spawn().context("start SSH port forward")?;
-        let pid = child.id();
-        self.children.lock().unwrap().insert(rule.id.clone(), pid);
+        self.children.lock().unwrap().insert(rule.id.clone(), child);
         Ok(())
     }
 
     pub fn stop(&self, id: &str) {
-        if let Some(pid) = self.children.lock().unwrap().remove(id) {
-            kill_pid(pid);
+        if let Some(child) = self.children.lock().unwrap().remove(id) {
+            stop_forward_child(child);
         }
     }
 
     pub fn stop_all(&self) {
-        let pids: Vec<u32> = self.children.lock().unwrap().drain().map(|(_, p)| p).collect();
-        for pid in pids {
-            kill_pid(pid);
+        let kids: Vec<std::process::Child> = self
+            .children
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for child in kids {
+            stop_forward_child(child);
         }
     }
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        out.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-}
-
-fn kill_pid(pid: u32) {
+fn stop_forward_child(mut child: std::process::Child) {
+    let pid = child.id();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
+            .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
+        let _ = child.kill();
+        let _ = child.wait();
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
+        for _ in 0..6 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -1835,12 +1840,6 @@ pub fn set_local_clipboard_text_checked(text: &str) -> bool {
         CloseClipboard();
         ok
     }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn set_windows_clipboard_text(text: &str) {
-    let _ = set_local_clipboard_text_checked(text);
 }
 
 #[cfg(target_os = "linux")]
@@ -2071,10 +2070,4 @@ pub fn set_local_clipboard_text_checked(text: &str) -> bool {
         let _ = text;
         false
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
-pub fn set_windows_clipboard_text(text: &str) {
-    let _ = set_local_clipboard_text_checked(text);
 }

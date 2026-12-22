@@ -240,6 +240,19 @@ public enum RemoteMetricsCollector {
         let sunshineReachable = (sunHit.info != nil) || (sunHit.rttMs != nil)
         let sshReachable = (sshRes.metrics != nil) || sshRes.sshReachable
 
+        // 2c. Zero-SSH PeerFS Metrics fallback (TCP 48025 GET /peer/v1/metrics) when SSH metrics
+        // are unavailable (e.g. Windows without OpenSSH, or Mac/Linux without SSH key auth).
+        var resolvedMetrics: HostMetrics? = sshRes.metrics
+        if resolvedMetrics == nil && fileAgentReachable && !targetAddr.isEmpty && !peerAuthToken.isEmpty {
+            if let peerMetrics = await PeerFileTransferClient.getHostMetrics(
+                host: targetAddr,
+                authToken: peerAuthToken,
+                timeoutMs: 2200
+            ) {
+                resolvedMetrics = peerMetrics.toHostMetrics(fallbackHostname: host.alias)
+            }
+        }
+
         // 3. ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability
         var pingMs: Double? = nil
         if !sunshineReachable && !sshReachable && !meshOnline && !fileAgentReachable && host.proxyJump == nil {
@@ -254,7 +267,7 @@ public enum RemoteMetricsCollector {
             : (sunHit.rttMs ?? meshLatencyMs ?? pingMs ?? sshRes.latencyMilliseconds)
 
         let detectedPlatform: DevicePlatform? = {
-            if let m = sshRes.metrics {
+            if let m = resolvedMetrics {
                 let inferred = DevicePlatform(rawPlatform: nil, osName: m.osName)
                 if inferred != .unknown { return inferred }
             }
@@ -262,7 +275,7 @@ public enum RemoteMetricsCollector {
         }()
 
         return HostProbeResult(
-            metrics: sshRes.metrics,
+            metrics: resolvedMetrics,
             latencyMilliseconds: bestLatency,
             errorMessage: isReachable ? sshRes.errorMessage : (sshRes.errorMessage ?? "Host unreachable on LAN / Mesh"),
             isReachable: isReachable,

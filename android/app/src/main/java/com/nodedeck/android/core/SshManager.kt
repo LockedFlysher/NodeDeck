@@ -5,9 +5,10 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
-import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -75,43 +76,6 @@ class SshManager(private val store: SecureStore) {
 
     fun activeForwardIds(): Set<String> =
         activeForwards.entries.filter { isForwardActive(it.key) }.map { it.key }.toSet()
-
-    /**
-     * Ensures Android has a local SSH keypair in app-private storage (generating a new Ed25519 keypair
-     * on first launch if none exists) and returns its single-line OpenSSH public key for account mesh exchange.
-     */
-    fun ensureLocalSshPublicKey(comment: String = "nodedeck-android"): String? {
-        val jsch = JSch()
-        for (name in listOf("id_ed25519", "id_rsa")) {
-            val pem = store.readPrivateKey(name) ?: continue
-            val pub = runCatching {
-                val kp = KeyPair.load(jsch, pem.toByteArray(Charsets.UTF_8), null)
-                try {
-                    val out = ByteArrayOutputStream()
-                    kp.writePublicKey(out, comment)
-                    out.toString("UTF-8").trim()
-                } finally {
-                    kp.dispose()
-                }
-            }.getOrNull()
-            if (!pub.isNullOrBlank() && (pub.startsWith("ssh-ed25519 ") || pub.startsWith("ssh-rsa ") || pub.startsWith("ecdsa-sha2-"))) {
-                return pub
-            }
-        }
-        return runCatching {
-            val kp = KeyPair.genKeyPair(jsch, KeyPair.ED25519)
-            try {
-                val privOut = ByteArrayOutputStream()
-                val pubOut = ByteArrayOutputStream()
-                kp.writePrivateKey(privOut)
-                kp.writePublicKey(pubOut, comment)
-                store.savePrivateKey("id_ed25519", privOut.toString("UTF-8"))
-                pubOut.toString("UTF-8").trim()
-            } finally {
-                kp.dispose()
-            }
-        }.getOrNull()
-    }
 
     private fun openSessionChain(
         host: SSHHost,
@@ -307,15 +271,23 @@ class SshManager(private val store: SecureStore) {
     ): InteractiveShellHandle = withContext(Dispatchers.IO) {
         val chain = openSessionChain(host, allHosts, 10_000)
         val session = chain.last()
+        var channel: ChannelShell? = null
         try {
-            val channel = session.openChannel("shell") as ChannelShell
-            channel.setPtyType("xterm-256color")
-            channel.setPtySize(cols, rows, cols * 8, rows * 16)
-            val input = channel.inputStream
-            val output = channel.outputStream
-            channel.connect(10_000)
-            InteractiveShellHandle(chain, channel, input, output)
+            val ch = session.openChannel("shell") as ChannelShell
+            channel = ch
+            ch.setPtyType("xterm-256color")
+            ch.setPtySize(cols, rows, cols * 8, rows * 16)
+            val input = ch.inputStream
+            val output = ch.outputStream
+            ch.connect(10_000)
+            val handle = InteractiveShellHandle(chain, ch, input, output)
+            if (!isActive) {
+                handle.close()
+                throw CancellationException("Interactive shell open cancelled")
+            }
+            handle
         } catch (t: Throwable) {
+            runCatching { channel?.disconnect() }
             chain.asReversed().forEach { runCatching { it.disconnect() } }
             throw t
         }
@@ -443,6 +415,17 @@ class SshManager(private val store: SecureStore) {
 
     fun stopPortForward(id: String) {
         activeForwards.remove(id)?.stop()
+    }
+
+    fun stopAllPortForwards() {
+        val handles = mutableListOf<ActiveForwardHandle>()
+        for (id in activeForwards.keys.toList()) {
+            activeForwards.remove(id)?.let { handles.add(it) }
+        }
+        if (handles.isEmpty()) return
+        thread(isDaemon = true, name = "nd-stop-forwards") {
+            handles.forEach { runCatching { it.stop() } }
+        }
     }
 
     private fun handleSocks5Client(client: Socket, session: Session) {

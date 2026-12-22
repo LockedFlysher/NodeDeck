@@ -68,7 +68,10 @@ import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.InteractiveShellHandle
 import com.nodedeck.android.core.SSHHost
 import com.nodedeck.android.ui.theme.NodeDeckColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -445,12 +448,16 @@ fun TerminalScreen(
     fun sendString(text: String) = sendRawBytes(text.toByteArray(Charsets.UTF_8))
 
     LaunchedEffect(host.id, reconnectTick) {
-        shellHandle?.close()
+        val prevHandle = shellHandle
         shellHandle = null
+        if (prevHandle != null) {
+            withContext(Dispatchers.IO) { runCatching { prevHandle.close() } }
+        }
         connecting = true
         errorMsg = null
         emulator.clearAll()
         emulator.feed("Connecting to ${host.loginTarget}...\r\n".toByteArray(Charsets.UTF_8))
+        var openedHandle: InteractiveShellHandle? = null
         try {
             val handle = viewModel.sshManager.openInteractiveShell(
                 host = host,
@@ -458,6 +465,13 @@ fun TerminalScreen(
                 cols = emulator.cols,
                 rows = emulator.rows
             )
+            if (!isActive) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { handle.close() }
+                }
+                return@LaunchedEffect
+            }
+            openedHandle = handle
             shellHandle = handle
             connecting = false
             emulator.clearAll()
@@ -474,15 +488,32 @@ fun TerminalScreen(
                 emulator.feed("\r\n[Session closed]\r\n".toByteArray(Charsets.UTF_8))
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             connecting = false
             errorMsg = t.message ?: "Connection failed"
             emulator.feed("\r\nError: $errorMsg\r\n".toByteArray(Charsets.UTF_8))
+        } finally {
+            val h = openedHandle
+            if (h != null && !isActive) {
+                if (shellHandle === h) {
+                    shellHandle = null
+                }
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { h.close() }
+                }
+            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            shellHandle?.close()
+            val h = shellHandle
+            shellHandle = null
+            if (h != null) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { h.close() }
+                }
+            }
         }
     }
 

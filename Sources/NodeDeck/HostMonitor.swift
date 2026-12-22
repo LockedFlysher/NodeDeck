@@ -90,9 +90,12 @@ final class HostMonitor: ObservableObject {
     // Unified Account & Built-in Mesh state
     @Published var accountSession: AccountSession = AccountSession()
     @Published var accountDevices: [ControlPlaneDevice] = []
+    @Published var syncedAccountDevices: [SyncedDeviceRef] = []
     @Published var meshPeerTransports: [MeshPeerTransport] = []
     @Published var pendingHostAccessRequest: HostAccessAuthRequest? = nil
     @Published var pendingStreamConflictPrompt: StreamConflictPrompt? = nil
+    var revokingDeviceIds: Set<String> = []
+    var revokingVirtualIPs: Set<String> = []
     let controlPlaneClient = ControlPlaneClient()
 
     // One-click GitHub Release Auto-Updater state
@@ -152,6 +155,13 @@ final class HostMonitor: ObservableObject {
                 activeCollabEphemeralCertPem = pem
             }
         } else if let oldPem = activeCollabEphemeralCertPem {
+            activeCollabEphemeralCertPem = nil
+            SunshineHostManager.shared.revokeClientCertificates(matchingCertPem: oldPem)
+        }
+    }
+
+    func revokeActiveCollabEphemeralCertIfNeeded() {
+        if let oldPem = activeCollabEphemeralCertPem {
             activeCollabEphemeralCertPem = nil
             SunshineHostManager.shared.revokeClientCertificates(matchingCertPem: oldPem)
         }
@@ -274,6 +284,7 @@ final class HostMonitor: ObservableObject {
         } else {
             self.silentStart = self.launchAtLogin && LaunchAtLoginManager.isSilentEnabled()
         }
+        self.syncedAccountDevices = EmbeddedEasyTierManager.loadSyncedAccountDevices()
     }
 
     var selectedSnapshot: HostSnapshot? {
@@ -480,8 +491,11 @@ final class HostMonitor: ObservableObject {
         feedbackDismissTask = nil
         updateCheckLoopTask = nil
         updateInstallTask = nil
+        RoomVoiceManager.shared.leaveVoice()
         PortForwardManager.shared.stopAll()
-        MoonlightStreamWindowController.shared.closeCurrentWindow()
+        MoonlightStreamWindowController.shared.closeCurrentWindow(synchronousCancel: true)
+        FileTransferWindowController.shared.closeAll(synchronousRevoke: true)
+        revokeActiveCollabEphemeralCertIfNeeded()
         syncPortForwardSnapshots()
         hasStarted = false
     }
@@ -603,18 +617,6 @@ final class HostMonitor: ObservableObject {
 
     // MARK: - Remote Desktop Targets
 
-    var allMoonlightTargets: [MoonlightTarget] {
-        sunshineHostConfigs.map { cfg in
-            MoonlightTarget(
-                hostAlias: cfg.hostAlias,
-                title: cfg.hostAlias,
-                subtitle: "\(cfg.address):\(cfg.httpPort)",
-                streamEndpoint: "\(cfg.address):\(cfg.httpPort)",
-                webURLString: cfg.webUIURLString
-            )
-        }
-    }
-
     func launchMoonlightDesktop(for host: SSHHost) {
         if let cfg = sunshineConfig(for: host) {
             launchNativeMoonlightStream(
@@ -623,30 +625,18 @@ final class HostMonitor: ObservableObject {
                 httpPort: cfg.httpPort
             )
         } else {
-            presentPairSunshine(for: host)
-        }
-    }
-
-    func launchMoonlight(target: MoonlightTarget) {
-        if let cfg = sunshineHostConfigs.first(where: {
-            $0.hostAlias.caseInsensitiveCompare(target.hostAlias) == .orderedSame
-        }) {
-            launchNativeMoonlightStream(
-                hostAlias: target.hostAlias,
-                address: cfg.address,
-                httpPort: cfg.httpPort
-            )
-            return
-        }
-
-        let parts = target.streamEndpoint.split(separator: ":", maxSplits: 1).map(String.init)
-        if parts.count == 2, let port = Int(parts[1]) {
-            launchNativeMoonlightStream(hostAlias: target.hostAlias, address: parts[0], httpPort: port)
-        } else if let url = URL(string: target.webURLString), let host = url.host {
-            let httpPort = (url.port ?? 47990) - 1
-            launchNativeMoonlightStream(hostAlias: target.hostAlias, address: host, httpPort: httpPort)
-        } else {
-            showFeedback(.error, "No paired Sunshine endpoint found for \(target.hostAlias). Pair it in Remote Desktop first.")
+            let acctDev = accountDevice(for: host)
+            let targetAddr = (acctDev?.virtualIp.isEmpty == false ? acctDev!.virtualIp : host.hostName)
+            let targetPort = (acctDev?.sunshineHttpPort ?? 0) > 0 ? acctDev!.sunshineHttpPort : 47989
+            if !currentPeerFileAuthToken.isEmpty && !targetAddr.isEmpty {
+                launchNativeMoonlightStream(
+                    hostAlias: host.alias,
+                    address: targetAddr,
+                    httpPort: targetPort
+                )
+            } else {
+                presentPairSunshine(for: host)
+            }
         }
     }
 
@@ -1067,8 +1057,23 @@ final class HostMonitor: ObservableObject {
     // MARK: - Device Identity & Capabilities
 
     func accountDevice(for host: SSHHost) -> ControlPlaneDevice? {
-        accountDevices.first { dev in
-            (!dev.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame) ||
+        let hostIp = host.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostIp.isEmpty,
+           let byIp = accountDevices.first(where: { !$0.virtualIp.isEmpty && $0.virtualIp.caseInsensitiveCompare(hostIp) == .orderedSame }) {
+            return byIp
+        }
+        let tracked = loadSyncedAccountAliases()
+        if let ref = SyncedDeviceRef.match(host: host, in: syncedAccountDevices, syncedAliases: tracked),
+           let byId = accountDevices.first(where: { !$0.deviceId.isEmpty && $0.deviceId == ref.deviceId }) {
+            return byId
+        }
+        let trackedLower = Set(tracked.map { $0.lowercased() })
+        let hostAliasesLower = Set(host.allAliases.map { $0.lowercased() })
+        guard !trackedLower.isDisjoint(with: hostAliasesLower) else {
+            return nil
+        }
+        return accountDevices.first { dev in
+            !dev.deviceName.isEmpty &&
             host.allAliases.contains { $0.caseInsensitiveCompare(dev.deviceName) == .orderedSame }
         }
     }

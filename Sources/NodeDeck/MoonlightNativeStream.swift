@@ -766,6 +766,7 @@ final class MoonlightStreamSession: ObservableObject {
 
     var onStreamConfigChanged: ((Int, Int, Int) -> Void)?
     var onWindowTitleUpdate: ((String) -> Void)?
+    var onStreamTerminated: (() -> Void)?
 
     private let pipeline = MoonlightMediaPipeline()
     var displayLayer: AVSampleBufferDisplayLayer { pipeline.displayLayer }
@@ -775,9 +776,14 @@ final class MoonlightStreamSession: ObservableObject {
     private var currentAddress: String = ""
     private var currentHTTPPort: Int = 47989
     private var currentAppTitle: String = "Desktop"
+    private var currentVirtualDisplayMode: VirtualDisplayMode = .isolated
     private var peerClientToken: String = ""
     private var isEphemeralAuth: Bool = false
     private var hasRememberedThisSession: Bool = false
+    private var virtualDisplayRequested: Bool = false
+    private var privacyScreenRequested: Bool = false
+    private var hasCompletedStop: Bool = false
+    private var hasFiredCancelForCurrentSession: Bool = false
     private var isStopping = false
     private var launchTask: Task<Void, Never>?
     private var activeGeneration: UInt64 = 0
@@ -942,6 +948,14 @@ final class MoonlightStreamSession: ObservableObject {
         let myGen = LimelightLifecycle.shared.nextGeneration()
         activeGeneration = myGen
         isStopping = false
+        hasCompletedStop = false
+        hasFiredCancelForCurrentSession = false
+        if !enablePrivacyScreen {
+            privacyScreenRequested = false
+        }
+        if !enableVirtualDisplay {
+            virtualDisplayRequested = false
+        }
         sshHostAlias = hostAlias
         currentAddress = address
         currentHTTPPort = httpPort
@@ -958,6 +972,7 @@ final class MoonlightStreamSession: ObservableObject {
         isPrivacyScreenEnabled = false
         privacyStatusMessage = nil
         isVirtualDisplaySession = false
+        currentVirtualDisplayMode = virtualDisplayMode
         isExtendedSecondaryDisplay = enableVirtualDisplay && virtualDisplayMode == .extend
         self.virtualDisplayPlacement = virtualDisplayPlacement
         self.virtualDisplayHiDPI = StreamResolutionPreset.detectNativeScreenMetrics().hiDPI
@@ -976,22 +991,33 @@ final class MoonlightStreamSession: ObservableObject {
         state = .connecting("Negotiating with Sunshine (\(address):\(httpPort))…")
         startMeshRoutePolling()
 
+        let sessionMeshTok = self.peerAuthToken
+        let sessionClientTok = self.peerClientToken
+        let sessionSshAlias = hostAlias
+
         launchTask = Task { [weak self] in
             guard let self else { return }
             await LimelightLifecycle.shared.stopConnection()
             guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
 
             do {
-                if enableVirtualDisplay && self.hasPeerClipboardEndpoint {
-                    let modeText = virtualDisplayMode == .extend
-                        ? "扩展无线副屏（主屏\(virtualDisplayPlacement.zhLabel)）"
-                        : "独立虚拟显示器"
+                if enableVirtualDisplay && !address.isEmpty && !sessionMeshTok.isEmpty {
+                    let modeText: String
+                    switch virtualDisplayMode {
+                    case .extend:
+                        modeText = "扩展无线副屏（主屏\(virtualDisplayPlacement.zhLabel)）"
+                    case .matchClient:
+                        modeText = "客户端比例匹配虚拟屏（\(width)×\(height)）"
+                    case .isolated:
+                        modeText = "独立虚拟显示器"
+                    }
                     self.state = .connecting("正在 \(hostAlias ?? address) 创建\(modeText)…")
+                    self.virtualDisplayRequested = true
                     do {
                         let vd = try await PeerFileTransferClient.setVirtualDisplay(
                             host: address,
-                            authToken: self.peerAuthToken,
-                            clientToken: self.peerClientToken,
+                            authToken: sessionMeshTok,
+                            clientToken: sessionClientTok,
                             enabled: true,
                             width: width,
                             height: height,
@@ -1000,6 +1026,19 @@ final class MoonlightStreamSession: ObservableObject {
                             mode: virtualDisplayMode,
                             placement: virtualDisplayPlacement
                         )
+                        if Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                            self.isVirtualDisplaySession = false
+                            self.virtualDisplayRequested = false
+                            Task.detached(priority: .userInitiated) {
+                                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                    host: address,
+                                    authToken: sessionMeshTok,
+                                    clientToken: sessionClientTok,
+                                    enabled: false
+                                )
+                            }
+                            return
+                        }
                         self.isVirtualDisplaySession = vd.virtualDisplayActive
                         self.isExtendedSecondaryDisplay = vd.virtualDisplayActive && virtualDisplayMode == .extend
                         if !vd.message.isEmpty {
@@ -1015,6 +1054,7 @@ final class MoonlightStreamSession: ObservableObject {
                             // Wait briefly for host Sunshine process to rebind to the virtual display
                             try? await Task.sleep(nanoseconds: 1_100_000_000)
                         } else {
+                            self.virtualDisplayRequested = false
                             let reason = vd.message.isEmpty ? "远端未能开启无线扩展副屏" : vd.message
                             self.showStreamNotice(reason, autoDismissSeconds: 6.0)
                             if virtualDisplayMode == .extend {
@@ -1023,15 +1063,52 @@ final class MoonlightStreamSession: ObservableObject {
                             }
                         }
                     } catch {
+                        if Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                            self.isVirtualDisplaySession = false
+                            self.virtualDisplayRequested = false
+                            Task.detached(priority: .userInitiated) {
+                                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                    host: address,
+                                    authToken: sessionMeshTok,
+                                    clientToken: sessionClientTok,
+                                    enabled: false
+                                )
+                            }
+                            return
+                        }
                         let msg = "无线副屏启动失败：\(error.localizedDescription)"
                         self.privacyStatusMessage = msg
                         self.showStreamNotice(msg, autoDismissSeconds: 6.0)
                         if virtualDisplayMode == .extend {
+                            self.isVirtualDisplaySession = false
+                            self.virtualDisplayRequested = false
+                            Task.detached(priority: .utility) {
+                                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                    host: address,
+                                    authToken: sessionMeshTok,
+                                    clientToken: sessionClientTok,
+                                    enabled: false
+                                )
+                            }
                             self.state = .disconnected(msg)
                             return
                         }
                     }
-                    guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                    if Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                        if self.isVirtualDisplaySession || self.virtualDisplayRequested {
+                            self.isVirtualDisplaySession = false
+                            self.virtualDisplayRequested = false
+                            Task.detached(priority: .userInitiated) {
+                                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                    host: address,
+                                    authToken: sessionMeshTok,
+                                    clientToken: sessionClientTok,
+                                    enabled: false
+                                )
+                            }
+                        }
+                        return
+                    }
                 }
 
                 let launched = try await SunshineClient.shared.launchStream(
@@ -1042,7 +1119,23 @@ final class MoonlightStreamSession: ObservableObject {
                     height: height,
                     fps: fps
                 )
-                guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                if Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                    let shouldDisableVD = self.isVirtualDisplaySession || self.virtualDisplayRequested
+                    self.isVirtualDisplaySession = false
+                    self.virtualDisplayRequested = false
+                    Task.detached(priority: .userInitiated) {
+                        await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
+                        if shouldDisableVD && !address.isEmpty && !sessionMeshTok.isEmpty {
+                            _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                host: address,
+                                authToken: sessionMeshTok,
+                                clientToken: sessionClientTok,
+                                enabled: false
+                            )
+                        }
+                    }
+                    return
+                }
 
                 self.activeLaunchSession = launched
                 self.streamTitle = "\(hostAlias ?? address) · \(launched.appTitle)"
@@ -1094,7 +1187,24 @@ final class MoonlightStreamSession: ObservableObject {
                     fps: fps,
                     bitrateKbps: effectiveBitrateKbps
                 )
-                guard started, !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
+                if !started || Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                    let shouldDisableVD = self.isVirtualDisplaySession || self.virtualDisplayRequested
+                    self.activeLaunchSession = nil
+                    self.isVirtualDisplaySession = false
+                    self.virtualDisplayRequested = false
+                    Task.detached(priority: .userInitiated) {
+                        await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
+                        if shouldDisableVD && !address.isEmpty && !sessionMeshTok.isEmpty {
+                            _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                host: address,
+                                authToken: sessionMeshTok,
+                                clientToken: sessionClientTok,
+                                enabled: false
+                            )
+                        }
+                    }
+                    return
+                }
 
                 self.updateClipboardAutoSyncTask()
                 if self.isEphemeralAuth && !self.hasRememberedThisSession && !self.peerClientToken.isEmpty {
@@ -1102,20 +1212,85 @@ final class MoonlightStreamSession: ObservableObject {
                 }
 
                 if enablePrivacyScreen {
+                    self.privacyScreenRequested = true
                     await setPrivacyScreen(enabled: true)
-                }
-            } catch {
-                guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
-                // Clean up virtual display if launch failed after enabling it so host is never left stuck!
-                if self.isVirtualDisplaySession && self.hasPeerClipboardEndpoint {
-                    self.isVirtualDisplaySession = false
-                    let h = address, tok = self.peerAuthToken, ctok = self.peerClientToken
-                    Task.detached(priority: .utility) {
-                        _ = try? await PeerFileTransferClient.setVirtualDisplay(host: h, authToken: tok, clientToken: ctok, enabled: false)
+                    if Task.isCancelled || !LimelightLifecycle.shared.isCurrent(generation: myGen) {
+                        let shouldDisablePrivacy = self.isPrivacyScreenEnabled || self.privacyScreenRequested
+                        let shouldDisableVD = self.isVirtualDisplaySession || self.virtualDisplayRequested
+                        self.isPrivacyScreenEnabled = false
+                        self.privacyScreenRequested = false
+                        self.isVirtualDisplaySession = false
+                        self.virtualDisplayRequested = false
+                        let activeLaunched = self.activeLaunchSession ?? launched
+                        self.activeLaunchSession = nil
+                        Task.detached(priority: .userInitiated) {
+                            await SunshineClient.shared.cancelSession(address: activeLaunched.address, httpsPort: activeLaunched.httpsPort)
+                            if shouldDisablePrivacy {
+                                if !address.isEmpty && !sessionMeshTok.isEmpty {
+                                    _ = try? await PeerFileTransferClient.setPrivacyScreen(
+                                        host: address,
+                                        authToken: sessionMeshTok,
+                                        clientToken: sessionClientTok,
+                                        enabled: false
+                                    )
+                                } else if let alias = sessionSshAlias, !alias.isEmpty {
+                                    _ = ProcessRunner.run(
+                                        executable: "/usr/bin/ssh",
+                                        arguments: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ControlMaster=no", alias, "brightnessctl -r >/dev/null 2>&1 || true"],
+                                        timeout: 5
+                                    )
+                                }
+                            }
+                            if shouldDisableVD && !address.isEmpty && !sessionMeshTok.isEmpty {
+                                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                    host: address,
+                                    authToken: sessionMeshTok,
+                                    clientToken: sessionClientTok,
+                                    enabled: false
+                                )
+                            }
+                        }
+                        return
                     }
                 }
+            } catch {
+                // Always clean up any remote session / privacy / virtual display that was already requested
+                // even if this task was cancelled or superseded right as the error occurred.
+                let launchedToCancel = self.activeLaunchSession
+                self.activeLaunchSession = nil
+                let shouldDisablePrivacy = self.isPrivacyScreenEnabled || self.privacyScreenRequested
+                let shouldDisableVD = self.isVirtualDisplaySession || self.virtualDisplayRequested
+                self.isPrivacyScreenEnabled = false
+                self.privacyScreenRequested = false
+                self.isVirtualDisplaySession = false
+                self.virtualDisplayRequested = false
+                if launchedToCancel != nil || shouldDisablePrivacy || shouldDisableVD {
+                    Task.detached(priority: .userInitiated) {
+                        if let launchedToCancel {
+                            await SunshineClient.shared.cancelSession(address: launchedToCancel.address, httpsPort: launchedToCancel.httpsPort)
+                        }
+                        if shouldDisablePrivacy && !address.isEmpty && !sessionMeshTok.isEmpty {
+                            _ = try? await PeerFileTransferClient.setPrivacyScreen(
+                                host: address,
+                                authToken: sessionMeshTok,
+                                clientToken: sessionClientTok,
+                                enabled: false
+                            )
+                        }
+                        if shouldDisableVD && !address.isEmpty && !sessionMeshTok.isEmpty {
+                            _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                                host: address,
+                                authToken: sessionMeshTok,
+                                clientToken: sessionClientTok,
+                                enabled: false
+                            )
+                        }
+                    }
+                }
+                guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.state = .disconnected(msg)
+                self.onStreamTerminated?()
             }
         }
     }
@@ -1146,6 +1321,8 @@ final class MoonlightStreamSession: ObservableObject {
             bitrateKbps: fullKbps,
             enablePrivacyScreen: isPrivacyScreenEnabled,
             enableVirtualDisplay: isVirtualDisplaySession,
+            virtualDisplayMode: currentVirtualDisplayMode,
+            virtualDisplayPlacement: virtualDisplayPlacement,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
             remotePlatform: remotePlatform
@@ -1164,6 +1341,8 @@ final class MoonlightStreamSession: ObservableObject {
             fps: targetFPS,
             enablePrivacyScreen: isPrivacyScreenEnabled,
             enableVirtualDisplay: isVirtualDisplaySession,
+            virtualDisplayMode: currentVirtualDisplayMode,
+            virtualDisplayPlacement: virtualDisplayPlacement,
             peerClientToken: peerClientToken,
             isEphemeralAuth: isEphemeralAuth,
             remotePlatform: remotePlatform
@@ -1181,7 +1360,9 @@ final class MoonlightStreamSession: ObservableObject {
             height: height,
             fps: fps,
             enablePrivacyScreen: isPrivacyScreenEnabled,
-            enableVirtualDisplay: isVirtualDisplaySession
+            enableVirtualDisplay: isVirtualDisplaySession,
+            virtualDisplayMode: currentVirtualDisplayMode,
+            virtualDisplayPlacement: virtualDisplayPlacement
         )
     }
 
@@ -1206,6 +1387,10 @@ final class MoonlightStreamSession: ObservableObject {
         isTogglingPrivacyScreen = true
         defer { isTogglingPrivacyScreen = false }
 
+        if enabled {
+            privacyScreenRequested = true
+        }
+
         // Primary path: Zero-SSH authenticated PeerFS (:48025) — supports Windows (WDA_EXCLUDEFROMCAPTURE),
         // macOS (DisplayServices backlight + virtual display curtain), and Linux (hardware backlight / :99).
         if hasPeerClipboardEndpoint {
@@ -1217,6 +1402,9 @@ final class MoonlightStreamSession: ObservableObject {
                     enabled: enabled
                 )
                 isPrivacyScreenEnabled = st.privacyActive
+                if !enabled || !st.privacyActive {
+                    privacyScreenRequested = false
+                }
                 privacyStatusMessage = st.message.isEmpty ? nil : st.message
                 return
             } catch {
@@ -1226,6 +1414,9 @@ final class MoonlightStreamSession: ObservableObject {
 
         // Legacy fallback only when PeerFS is unavailable on an older SSH-only Linux host
         guard let alias = sshHostAlias, !alias.isEmpty else {
+            if !enabled {
+                privacyScreenRequested = false
+            }
             if privacyStatusMessage == nil {
                 privacyStatusMessage = "被控端未开启 PeerFS 通道，请升级被控端至最新版本"
             }
@@ -1245,9 +1436,17 @@ final class MoonlightStreamSession: ObservableObject {
 
         if ok {
             isPrivacyScreenEnabled = enabled
+            if !enabled {
+                privacyScreenRequested = false
+            }
             privacyStatusMessage = enabled ? "隐私屏已开启（SSH 硬件背光）" : "隐私屏已关闭"
-        } else if privacyStatusMessage == nil {
-            privacyStatusMessage = "被控端不支持隐私屏或版本过旧，请升级至最新版本"
+        } else {
+            if !enabled {
+                privacyScreenRequested = false
+            }
+            if privacyStatusMessage == nil {
+                privacyStatusMessage = "被控端不支持隐私屏或版本过旧，请升级至最新版本"
+            }
         }
     }
 
@@ -1501,10 +1700,17 @@ final class MoonlightStreamSession: ObservableObject {
         quitRemoteApp: Bool,
         restorePrivacyScreen: Bool = true,
         restoreVirtualDisplay: Bool = true,
-        revokeEphemeralAuth: Bool = true
+        revokeEphemeralAuth: Bool = true,
+        synchronousCancel: Bool = false
     ) {
         guard !isStopping else { return }
+        if quitRemoteApp && hasCompletedStop { return }
         isStopping = true
+        let shouldCancelRemote = quitRemoteApp && !hasFiredCancelForCurrentSession
+        if quitRemoteApp {
+            hasCompletedStop = true
+            hasFiredCancelForCurrentSession = true
+        }
         _ = LimelightLifecycle.shared.nextGeneration()
         LimelightLifecycle.shared.interruptAndDisableInput()
         launchTask?.cancel()
@@ -1518,9 +1724,10 @@ final class MoonlightStreamSession: ObservableObject {
         showRememberPasswordPrompt = false
 
         let launched = activeLaunchSession
-        let shouldRestorePrivacy = restorePrivacyScreen && isPrivacyScreenEnabled
-        let shouldRestoreVirtual = restoreVirtualDisplay && isVirtualDisplaySession
+        let shouldRestorePrivacy = restorePrivacyScreen && (isPrivacyScreenEnabled || privacyScreenRequested)
+        let shouldRestoreVirtual = restoreVirtualDisplay && (isVirtualDisplaySession || virtualDisplayRequested)
         let restoreHost = currentAddress
+        let restoreHttpPort = currentHTTPPort
         let restoreMeshTok = peerAuthToken
         let restoreClientTok = peerClientToken
         let restoreAlias = shouldRestorePrivacy ? sshHostAlias : nil
@@ -1528,14 +1735,23 @@ final class MoonlightStreamSession: ObservableObject {
         isPrivacyScreenEnabled = false
         privacyStatusMessage = nil
         isVirtualDisplaySession = false
+        if restorePrivacyScreen {
+            privacyScreenRequested = false
+        }
+        if restoreVirtualDisplay {
+            virtualDisplayRequested = false
+        }
 
-        let shouldRevoke = revokeEphemeralAuth && isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !currentAddress.isEmpty
-        let revokeHost = currentAddress
-        let revokeMeshTok = peerAuthToken
-        let revokeClientTok = peerClientToken
+        let shouldRevoke = revokeEphemeralAuth && isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !restoreHost.isEmpty
+        let revokeHost = restoreHost
+        let revokeMeshTok = restoreMeshTok
+        let revokeClientTok = restoreClientTok
         if shouldRevoke {
             peerClientToken = ""
             isEphemeralAuth = false
+        }
+        if quitRemoteApp {
+            currentAddress = ""
         }
 
         ActiveMoonlightBridge.shared.lock.withLock {
@@ -1545,8 +1761,68 @@ final class MoonlightStreamSession: ObservableObject {
             }
         }
 
+        // Always identify the target host for HTTPS /cancel when quitting the stream session
+        // so the remote Sunshine host immediately transitions from BUSY back to FREE!
+        let cancelTarget: (address: String, httpsPort: Int)? = {
+            guard shouldCancelRemote else { return nil }
+            if let launched {
+                return (launched.address, launched.httpsPort)
+            }
+            if !restoreHost.isEmpty && restoreHttpPort > 5 {
+                return (restoreHost, restoreHttpPort - 5)
+            }
+            return nil
+        }()
+
+        if synchronousCancel {
+            // Exact synchronous teardown order on app quit / SIGTERM / SIGINT / logout:
+            // /cancel -> privacy(false) -> virtualDisplay(false) -> revokeSelf
+            if let target = cancelTarget {
+                SunshineClient.shared.cancelSessionSync(address: target.address, httpsPort: target.httpsPort, timeout: 1.5)
+            }
+            if shouldRestorePrivacy {
+                if !restoreHost.isEmpty && !restoreMeshTok.isEmpty {
+                    PeerFileTransferClient.setPrivacyScreenSync(
+                        host: restoreHost,
+                        authToken: restoreMeshTok,
+                        clientToken: restoreClientTok,
+                        enabled: false,
+                        timeout: 1.5
+                    )
+                } else if let alias = restoreAlias {
+                    _ = ProcessRunner.run(
+                        executable: "/usr/bin/ssh",
+                        arguments: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "ControlMaster=no", alias, "brightnessctl -r >/dev/null 2>&1 || true"],
+                        timeout: 2.0
+                    )
+                }
+            }
+            if shouldRestoreVirtual && !restoreHost.isEmpty && !restoreMeshTok.isEmpty {
+                PeerFileTransferClient.setVirtualDisplaySync(
+                    host: restoreHost,
+                    authToken: restoreMeshTok,
+                    clientToken: restoreClientTok,
+                    enabled: false,
+                    timeout: 1.5
+                )
+            }
+            if shouldRevoke {
+                PeerFileTransferClient.revokeSelfSync(
+                    host: revokeHost,
+                    authToken: revokeMeshTok,
+                    clientToken: revokeClientTok,
+                    timeout: 1.5
+                )
+            }
+        }
+
         Task.detached(priority: .userInitiated) {
             await LimelightLifecycle.shared.stopConnection()
+            guard !synchronousCancel else { return }
+            // Send HTTPS mTLS /cancel BEFORE restoring privacy/virtual-display and BEFORE revoking ephemeral client cert!
+            if let target = cancelTarget {
+                await SunshineClient.shared.cancelSession(address: target.address, httpsPort: target.httpsPort)
+            }
             if shouldRestorePrivacy {
                 if !restoreHost.isEmpty && !restoreMeshTok.isEmpty {
                     _ = try? await PeerFileTransferClient.setPrivacyScreen(
@@ -1577,9 +1853,6 @@ final class MoonlightStreamSession: ObservableObject {
                     authToken: revokeMeshTok,
                     clientToken: revokeClientTok
                 )
-            }
-            if quitRemoteApp, let launched {
-                await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
             }
         }
 
@@ -1638,10 +1911,59 @@ final class MoonlightStreamSession: ObservableObject {
         let gen = activeGeneration
         guard LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
         LimelightLifecycle.shared.setInputAllowed(false)
+        let launched = activeLaunchSession
+        activeLaunchSession = nil
+
+        // errorCode == 0 (ML_ERROR_GRACEFUL_TERMINATION) usually indicates the host stopped the stream
+        // or another controller preempted the session; do NOT tear down a preempting controller's display/privacy.
+        let isUnexpectedTermination = (errorCode != 0)
+        let shouldRestorePrivacy = isUnexpectedTermination && (isPrivacyScreenEnabled || privacyScreenRequested)
+        let shouldRestoreVirtual = isUnexpectedTermination && (isVirtualDisplaySession || virtualDisplayRequested)
+        let restoreHost = currentAddress
+        let restoreMeshTok = peerAuthToken
+        let restoreClientTok = peerClientToken
+        let restoreAlias = shouldRestorePrivacy ? sshHostAlias : nil
+
+        isPrivacyScreenEnabled = false
+        privacyScreenRequested = false
+        isVirtualDisplaySession = false
+        virtualDisplayRequested = false
+        hasFiredCancelForCurrentSession = true
+
         let msg = Self.explainTerminationReason(errorCode: errorCode)
         state = .disconnected(msg)
+        onStreamTerminated?()
         Task.detached(priority: .userInitiated) {
             await LimelightLifecycle.shared.stopConnection()
+            // On unexpected error/network drop (errorCode != 0), cancel the orphaned remote session
+            // and restore privacy screen + virtual display so the remote host never stays stuck.
+            if isUnexpectedTermination, let launched {
+                await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
+            }
+            if shouldRestorePrivacy {
+                if !restoreHost.isEmpty && !restoreMeshTok.isEmpty {
+                    _ = try? await PeerFileTransferClient.setPrivacyScreen(
+                        host: restoreHost,
+                        authToken: restoreMeshTok,
+                        clientToken: restoreClientTok,
+                        enabled: false
+                    )
+                } else if let alias = restoreAlias {
+                    _ = ProcessRunner.run(
+                        executable: "/usr/bin/ssh",
+                        arguments: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ControlMaster=no", alias, "brightnessctl -r >/dev/null 2>&1 || true"],
+                        timeout: 5
+                    )
+                }
+            }
+            if shouldRestoreVirtual && !restoreHost.isEmpty && !restoreMeshTok.isEmpty {
+                _ = try? await PeerFileTransferClient.setVirtualDisplay(
+                    host: restoreHost,
+                    authToken: restoreMeshTok,
+                    clientToken: restoreClientTok,
+                    enabled: false
+                )
+            }
         }
     }
 
@@ -2471,7 +2793,6 @@ private struct MoonlightStreamContentView: View {
     }()
     @State private var dragOffset: CGSize = .zero
     @State private var didDragOrb = false
-    @State private var showQuitAppConfirm = false
 
     private let orbSize: CGFloat = 44
 
@@ -2509,6 +2830,13 @@ private struct MoonlightStreamContentView: View {
                         Text(msg)
                             .font(.callout)
                             .foregroundStyle(.white)
+                        Button(l10n.t("取消连接", "Cancel")) {
+                            session.stop(quitRemoteApp: true)
+                            onClose()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(.top, 4)
                     }
                     .padding(24)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -2910,25 +3238,10 @@ private struct MoonlightStreamContentView: View {
                 .controlSize(.small)
                 .disabled(session.state != .streaming)
 
-                Button(l10n.t("结束远端应用", "Quit App")) {
-                    showQuitAppConfirm = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .alert(l10n.t("确认结束远端应用？", "Quit Remote App?"), isPresented: $showQuitAppConfirm) {
-                    Button(l10n.t("结束并断开", "Quit & Disconnect"), role: .destructive) {
-                        session.stop(quitRemoteApp: true)
-                        onClose()
-                    }
-                    Button(l10n.t("取消", "Cancel"), role: .cancel) {}
-                } message: {
-                    Text(l10n.t("将向被控主机发送结束会话指令，未保存的工作可能丢失。若只想退出窗口请点「断开」。", "This terminates the remote Sunshine session. Use Disconnect to keep the remote desktop running."))
-                }
-
                 Spacer()
 
-                Button(l10n.t("断开", "Disconnect")) {
-                    session.stop(quitRemoteApp: false)
+                Button(l10n.t("断开连接", "Disconnect")) {
+                    session.stop(quitRemoteApp: true)
                     onClose()
                 }
                 .buttonStyle(.borderedProminent)
@@ -3042,6 +3355,7 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         isEphemeralAuth: Bool = false,
         remotePlatform: String = "",
         onStreamConfigChanged: ((Int, Int, Int) -> Void)? = nil,
+        onStreamTerminated: (() -> Void)? = nil,
         onSessionClosed: (() -> Void)? = nil
     ) {
         closeCurrentWindow()
@@ -3051,6 +3365,7 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
 
         let newSession = MoonlightStreamSession()
         newSession.onStreamConfigChanged = onStreamConfigChanged
+        newSession.onStreamTerminated = onStreamTerminated
         self.session = newSession
 
         let win = NSWindow(
@@ -3108,12 +3423,12 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         )
     }
 
-    func closeCurrentWindow() {
+    func closeCurrentWindow(synchronousCancel: Bool = false) {
         let cb = onSessionClosed
         onSessionClosed = nil
         activeHostDisplayName = nil
         activeAddress = nil
-        session?.stop(quitRemoteApp: false)
+        session?.stop(quitRemoteApp: true, synchronousCancel: synchronousCancel)
         session = nil
         window?.delegate = nil
         window?.close()
@@ -3134,7 +3449,7 @@ final class MoonlightStreamWindowController: NSObject, NSWindowDelegate {
         onSessionClosed = nil
         activeHostDisplayName = nil
         activeAddress = nil
-        session?.stop(quitRemoteApp: false)
+        session?.stop(quitRemoteApp: true)
         session = nil
         window = nil
         cb?()

@@ -65,6 +65,7 @@ function renderMain() {
     activeTab = 'remote';
   }
 
+  const showHeroWake = !!(host.device_id && (!p?.online || !p?.sunshine_reachable));
   let primaryBtns = '';
   if (caps.isSelf) {
     primaryBtns = `<button class="btn prominent" onclick="navigateView('settings', 'host')">${ICO.sliders} ${lang()==='zh'?'本机被控设置':'Local Host Settings'}</button>`;
@@ -72,13 +73,15 @@ function renderMain() {
     primaryBtns = '';
   } else if (!caps.supportsSSH) {
     primaryBtns = `<button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+      ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
       ${caps.supportsFileTransfer ? `<button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>` : ''}
-      ${host.device_id ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+      ${showHeroWake ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${lang()==='zh'?'唤醒远端主机（WoL / 启动被控服务）':'Wake remote host (WoL / activate host service)'}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   } else {
     primaryBtns = `<button class="btn prominent" onclick="runBtnAction(this, () => openTerminalNow('${esc(host.id)}'))">${ICO.terminal} ${t('openTerminal')}</button>
       <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
+      ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
       <button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>
-      ${host.device_id ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${t('wake')}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
+      ${showHeroWake ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${lang()==='zh'?'唤醒远端主机（WoL / 启动被控服务）':'Wake remote host (WoL / activate host service)'}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   }
 
   let html = `<div class="detail-wrap">
@@ -386,7 +389,6 @@ function renderInfoPanels(host, p, m) {
 // Tab 2: Desktop & Network (1:1 RemoteDesktopSectionView.swift + PortForwardSectionView.swift)
 function renderRemoteTab(host, p, fwds, caps) {
   caps = caps || getHostCaps(host, p);
-  const apps = p.sunshine_apps || [];
   const addr = p.active_address || host.virtual_ip || host.hostname;
   const estMbps = host.auto_bitrate ? recommendedMbps(host.resolution, host.fps) : Math.round((host.custom_bitrate_kbps || 20000) / 1000);
 
@@ -395,7 +397,7 @@ function renderRemoteTab(host, p, fwds, caps) {
       <div class="section-hdr">
         <div class="section-title-group">
           <span class="section-title">${t('remoteDesktop')}</span>
-          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : (lang()==='zh' ? '点击连接，首次输入对方配对码（本机访问密码）即可自动配对' : 'Click Stream; first connect auto-pairs with host pairing code')}</span>
+          <span class="section-detail">${p.sunshine_paired ? t('readyConnect') : (lang()==='zh' ? '同账号设备默认免密一键直连；若对方开启二次密码验证则首次输入配对码' : 'Same-account devices connect in 1 click; if host requires a secondary password, enter its pairing code once')}</span>
         </div>
         <div style="display:flex;gap:6px;">
           ${caps.platform === 'linux' && caps.supportsSSH ? `<button class="btn sm" onclick="openEncoderModal('${esc(host.id)}')">${ICO.sliders} ${t('hostSettings')}</button>` : ''}
@@ -417,6 +419,7 @@ function renderRemoteTab(host, p, fwds, caps) {
           <div style="display:flex;gap:7px;">
             <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchSecondaryDisplayNow('${esc(host.id)}')" title="${lang()==='zh'?'将本机作为远端主机的无线扩展副屏（自动匹配本屏分辨率与全屏）':'Use this device as a wireless extended secondary display'}">${lang()==='zh'?'无线副屏':'Side Display'}</button>
             <button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('streamDesktop')}</button>
+            ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
           </div>
         </div>
 
@@ -479,6 +482,10 @@ function renderRemoteTab(host, p, fwds, caps) {
             <input type="checkbox" ${host.virtual_display?'checked':''} onchange="updateHostPref('${esc(host.id)}',{virtual_display:this.checked})" />
             <span>${t('virtualDisplay')}</span>
           </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="${lang()==='zh'?'连接 Mac 或异形屏主机时自动按本机 16:9 等屏幕比例创建虚拟屏，全屏无黑边，断开自动还原':'Automatically match local monitor aspect ratio (e.g. 16:9 on macOS via virtual display) with zero black bars; auto-restores on disconnect'}">
+            <input type="checkbox" ${host.match_client_aspect !== false ? 'checked' : ''} onchange="updateHostPref('${esc(host.id)}',{match_client_aspect:this.checked})" />
+            <span>${t('matchClientAspect')}</span>
+          </label>
           <div class="rd-seg-group" style="margin-left:auto;">
             <span class="rd-seg-label">${lang()==='zh'?'副屏方位':'Side'}</span>
             <div class="seg-picker">
@@ -488,11 +495,6 @@ function renderRemoteTab(host, p, fwds, caps) {
             </div>
           </div>
         </div>
-
-        ${apps.length > 0 ? `<div class="rd-extra" style="gap:7px;">
-          <span class="muted">${t('remoteApps')}:</span>
-          ${apps.map(a => `<button class="btn sm ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}','${esc(a.title)}')">${ICO.playDisplay} ${esc(a.title)}</button>`).join('')}
-        </div>` : ''}
       </div>
     </div>
 
@@ -625,7 +627,7 @@ async function togglePinHost(hostId) {
   renderSidebar(); renderMain();
 }
 let _pendingHostAuthCallback = null;
-let _hostAccessCache = { password: '', authorized_count: 0, revealed: false };
+let _hostAccessCache = { password: '', authorized_count: 0, revealed: false, require_same_account_password: false };
 
 function openHostAccessPromptModal(hostId, onAuthorized) {
   const host = (S.hosts || []).find(x => x.id === hostId);
@@ -729,10 +731,23 @@ function openStreamBusyModal(hostId, appTitle, secondaryDisplay = false) {
   `);
 }
 
+let _streamCancelRequested = false;
+
+async function cancelStreamConnect() {
+  _streamCancelRequested = true;
+  showBanner(lang() === 'zh' ? '正在取消连接并恢复远端状态…' : 'Cancelling connection…', 'info');
+  try {
+    await api('/api/stream/stop', {});
+  } catch (_) {}
+  setBtnBusy('stream', false);
+  renderMain();
+}
+
 async function launchSecondaryDisplayNow(hostId, forceTakeover = false) {
   if (busyActions['stream']) return;
   const h = (S?.hosts || []).find(x => x.id === hostId);
   const placement = h?.extend_placement || 'right';
+  _streamCancelRequested = false;
   setBtnBusy('stream', true);
   renderMain();
   showBanner(lang() === 'zh' ? '正在启动无线扩展副屏…' : 'Launching wireless secondary display…', 'info');
@@ -761,13 +776,18 @@ async function launchSecondaryDisplayNow(hostId, forceTakeover = false) {
       openStreamBusyModal(hostId, 'Desktop', true);
       return;
     }
-    showBanner(e.message, 'err');
+    if (_streamCancelRequested || (e.message && e.message.includes('已取消连接'))) {
+      showBanner(lang() === 'zh' ? '已取消连接' : 'Connection cancelled', 'info');
+    } else {
+      showBanner(e.message, 'err');
+    }
   }
-  finally { setBtnBusy('stream', false); renderMain(); }
+  finally { _streamCancelRequested = false; setBtnBusy('stream', false); renderMain(); }
 }
 
 async function launchStreamNow(hostId, appTitle = null, forceTakeover = false) {
   if (busyActions['stream']) return;
+  _streamCancelRequested = false;
   setBtnBusy('stream', true);
   renderMain();
   showBanner(lang() === 'zh' ? '正在启动远程桌面…' : 'Launching remote desktop…', 'info');
@@ -790,9 +810,13 @@ async function launchStreamNow(hostId, appTitle = null, forceTakeover = false) {
       openStreamBusyModal(hostId, appTitle);
       return;
     }
-    showBanner(e.message, 'err');
+    if (_streamCancelRequested || (e.message && e.message.includes('已取消连接'))) {
+      showBanner(lang() === 'zh' ? '已取消连接' : 'Connection cancelled', 'info');
+    } else {
+      showBanner(e.message, 'err');
+    }
   }
-  finally { setBtnBusy('stream', false); renderMain(); }
+  finally { _streamCancelRequested = false; setBtnBusy('stream', false); renderMain(); }
 }
 async function wakeHostNow(hostId) {
   if (busyActions['wake']) return;

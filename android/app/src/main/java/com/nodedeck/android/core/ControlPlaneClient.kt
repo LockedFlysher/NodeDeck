@@ -61,31 +61,10 @@ data class ControlPlaneMeshInfo(
     @SerialName("listen_port") val listenPort: Int = 28443
 )
 
-@Serializable
-data class ControlPlaneActivateResponse(
-    val ok: Boolean = false,
-    @SerialName("command_id") val commandId: Int = 0,
-    val status: String = "pending",
-    @SerialName("target_device") val targetDevice: ControlPlaneDevice = ControlPlaneDevice()
-)
-
-@Serializable
-data class ControlPlaneCommandResult(
-    @SerialName("sunshine_enabled") val sunshineEnabled: Boolean? = null,
-    @SerialName("sunshine_http_port") val sunshineHttpPort: Int? = null,
-    @SerialName("sunshine_https_port") val sunshineHttpsPort: Int? = null,
-    val error: String? = null
-)
-
-@Serializable
-data class ControlPlaneCommandStatus(
-    val id: Int = 0,
-    @SerialName("target_device_id") val targetDeviceId: String = "",
-    val action: String = "",
-    val status: String = "pending",
-    val result: ControlPlaneCommandResult = ControlPlaneCommandResult(),
-    @SerialName("updated_at") val updatedAt: Long = 0L
-)
+class ControlPlaneHttpException(
+    val statusCode: Int,
+    message: String
+) : IllegalStateException(message)
 
 @Serializable
 data class ControlPlaneStateResponse(
@@ -131,14 +110,6 @@ class ControlPlaneClient {
         val platform: String = "android",
         val role: String = "controller",
         @SerialName("lan_ips") val lanIps: List<String> = emptyList()
-    )
-
-    @Serializable
-    private data class ActivateDeviceBody(
-        @SerialName("target_device_id") val targetDeviceId: String = "",
-        @SerialName("target_ip") val targetIp: String = "",
-        @SerialName("target_name") val targetName: String = "",
-        val action: String = "activate_host"
     )
 
     @Serializable
@@ -192,58 +163,6 @@ class ControlPlaneClient {
         postJson(serverUrl, "/api/v1/devices/heartbeat", body, token = token)
     }
 
-    suspend fun activateDevice(
-        serverUrl: String,
-        token: String,
-        targetDeviceId: String = "",
-        targetIp: String = "",
-        targetName: String = "",
-        action: String = "activate_host"
-    ): ControlPlaneActivateResponse = withContext(Dispatchers.IO) {
-        val body = json.encodeToString(
-            ActivateDeviceBody(
-                targetDeviceId = targetDeviceId.trim(),
-                targetIp = targetIp.trim(),
-                targetName = targetName.trim(),
-                action = action
-            )
-        )
-        val base = serverUrl.trimEnd('/')
-        val conn = (URL("$base/api/v1/devices/activate").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            requestMethod = "POST"
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Authorization", "Bearer $token")
-        }
-        try {
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            parseTypedResponse(conn)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    suspend fun getCommandStatus(
-        serverUrl: String,
-        token: String,
-        commandId: Int
-    ): ControlPlaneCommandStatus = withContext(Dispatchers.IO) {
-        val base = serverUrl.trimEnd('/')
-        val conn = (URL("$base/api/v1/commands/$commandId").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            requestMethod = "GET"
-            setRequestProperty("Authorization", "Bearer $token")
-        }
-        try {
-            parseTypedResponse(conn)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     @Serializable
     private data class RevokeDeviceBody(
         @SerialName("device_id") val deviceId: String = "",
@@ -271,9 +190,14 @@ class ControlPlaneClient {
         try {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
+            // Treat HTTP 404 as idempotent success (device already deleted on cloud)
+            if (code == HttpURLConnection.HTTP_NOT_FOUND) return@withContext
             if (code !in 200..299) {
-                val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
-                throw IllegalStateException("Revoke HTTP $code: $err")
+                val raw = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                val errMsg = runCatching { json.decodeFromString<ErrorBody>(raw).error }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Revoke HTTP $code: ${raw.take(140)}"
+                throw ControlPlaneHttpException(code, errMsg)
             }
         } finally {
             conn.disconnect()
@@ -331,16 +255,10 @@ class ControlPlaneClient {
             val errMsg = runCatching { json.decodeFromString<ErrorBody>(raw).error }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: "HTTP $code: ${raw.take(140)}"
-            throw IllegalStateException(errMsg)
+            throw ControlPlaneHttpException(code, errMsg)
         }
         return json.decodeFromString(raw)
     }
-
-    fun decodeActivateResponse(raw: String): ControlPlaneActivateResponse =
-        json.decodeFromString(raw)
-
-    fun decodeCommandStatus(raw: String): ControlPlaneCommandStatus =
-        json.decodeFromString(raw)
 
     companion object {
         const val DEFAULT_SERVER_URL = "https://lockedflysher.duckdns.org:8443/nodedeck-api"

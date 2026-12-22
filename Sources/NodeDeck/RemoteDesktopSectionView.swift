@@ -109,6 +109,22 @@ struct RemoteDesktopSectionView: View {
                             }
                         }
                         Button(l10n.t(
+                            "\(activeRes.label) @ \(activeRate.label) + 匹配客户端比例（铺满屏幕）",
+                            "Stream \(activeRes.label) @ \(activeRate.label) + Match Client Aspect (Fill)"
+                        )) {
+                            store.launchNativeMoonlightStream(
+                                hostAlias: snapshot.host.alias,
+                                address: config.address,
+                                httpPort: config.httpPort,
+                                width: activeRes.width,
+                                height: activeRes.height,
+                                fps: activeRate.fps,
+                                enablePrivacyScreen: false,
+                                enableVirtualDisplay: true,
+                                virtualDisplayMode: .matchClient
+                            )
+                        }
+                        Button(l10n.t(
                             "\(activeRes.label) @ \(activeRate.label) + 隐私屏模式",
                             "Stream \(activeRes.label) @ \(activeRate.label) + Privacy Screen"
                         )) {
@@ -239,7 +255,7 @@ struct RemoteDesktopSectionView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(maxWidth: 170)
+                    .frame(maxWidth: 268)
                 }
 
                 HStack(spacing: 6) {
@@ -297,11 +313,11 @@ struct RemoteDesktopSectionView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.t("首次连接需验证主机密码", "Host Password Required on First Connect"))
+                Text(l10n.t("同账号设备一键直连", "One-Click Direct Connect"))
                     .font(.system(size: 12.5, weight: .medium))
                 Text(l10n.t(
-                    "点击「连接桌面」并输入对方本机访问密码，即可完成加密自动配对（无需 OpenSSH 或手动 PIN）。",
-                    "Click Stream Desktop and enter the host's local access password to pair automatically (no OpenSSH or manual PIN)."
+                    "点击「连接桌面」自动完成加密证书配对并直连（若对方开启了二级访问密码，将自动提示验证）。",
+                    "Click Stream Desktop to pair and connect automatically (prompts only if the host enabled a secondary password)."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)

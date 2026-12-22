@@ -16,9 +16,9 @@ use std::time::Duration;
 use nodedeck_core::host_access::{HostAccessStore, HostAccessVerifyResult};
 use nodedeck_core::peer_protocol::derive_auth_token;
 #[cfg(target_os = "linux")]
-use nodedeck_core::peer_protocol::{
-    constant_time_eq, is_allowed_mesh_or_loopback_ip, PEER_FILE_AGENT_PORT,
-};
+use nodedeck_core::peer_protocol::{is_allowed_mesh_or_loopback_ip, PEER_FILE_AGENT_PORT};
+#[cfg(target_os = "linux")]
+use nodedeck_core::platform::constant_time_eq;
 #[cfg(target_os = "linux")]
 use nodedeck_core::sunshine::{
     resolve_state_file_path, revoke_client_certs_from_state, sync_client_certs_to_state,
@@ -52,6 +52,7 @@ impl HeadlessPeerHandle {
         };
         #[cfg(target_os = "linux")]
         {
+            nodedeck_core::warm_local_metrics_cache();
             let h = handle.clone();
             tokio::spawn(async move {
                 run_headless_peer_loop(state_dir, h).await;
@@ -250,7 +251,7 @@ async fn handle_conn(
     }
 
     let expected_tok = handle.auth_token.lock().map(|g| g.clone()).unwrap_or_default();
-    if expected_tok.is_empty() || !constant_time_eq(&expected_tok, &mesh_hdr) {
+    if expected_tok.is_empty() || !constant_time_eq(expected_tok.as_bytes(), mesh_hdr.as_bytes()) {
         let _ = write_json(&mut stream, 401, "Unauthorized", json!({"ok": false, "error": "Invalid mesh auth token"})).await;
         return Ok(());
     }
@@ -288,8 +289,20 @@ async fn handle_conn(
         }
     };
 
+    let require_pwd = store.require_same_account_password();
+    let same_account_auto_trust = !require_pwd;
+
+    if method == "GET" && path == "/peer/v1/metrics" {
+        let metrics = tokio::task::spawn_blocking(nodedeck_core::collect_local_metrics_json)
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "error": "metrics task failed"}));
+        write_json(&mut stream, 200, "OK", metrics).await?;
+        return Ok(());
+    }
+
     if method == "GET" && path == "/peer/v1/ping" {
-        let authorized = !client_token.is_empty() && store.is_authorized(&client_token);
+        let authorized = same_account_auto_trust
+            || (!client_token.is_empty() && store.is_authorized(&client_token));
         let host_name = hostname::get().ok().and_then(|s| s.into_string().ok()).unwrap_or_default();
         write_json(
             &mut stream,
@@ -299,8 +312,9 @@ async fn handle_conn(
                 "ok": true,
                 "platform": "linux",
                 "hostname": host_name,
-                "auth_required": true,
+                "auth_required": require_pwd,
                 "authorized": authorized,
+                "same_account_auto_trust": same_account_auto_trust,
                 "headless": true
             }),
         )
@@ -317,7 +331,13 @@ async fn handle_conn(
         let cert_pem = v["cert_pem"].as_str().unwrap_or("").trim().to_string();
         let remember = v["remember"].as_bool().unwrap_or(false);
 
-        match store.verify_password(pwd, &peer_addr.ip().to_string()) {
+        let verify_res = if same_account_auto_trust {
+            HostAccessVerifyResult::Ok
+        } else {
+            store.verify_password(pwd, &peer_addr.ip().to_string())
+        };
+
+        match verify_res {
             HostAccessVerifyResult::Ok => {
                 let issued = store.issue_client_token(
                     if client_id.is_empty() { &device_name } else { &client_id },
@@ -365,7 +385,8 @@ async fn handle_conn(
                         "ok": true,
                         "client_token": issued,
                         "remembered": remember,
-                        "sunshine_paired": sunshine_paired
+                        "sunshine_paired": sunshine_paired,
+                        "same_account_auto_trust": same_account_auto_trust
                     }),
                 )
                 .await?;
@@ -386,7 +407,7 @@ async fn handle_conn(
         return Ok(());
     }
 
-    if client_token.is_empty() || !store.is_authorized(&client_token) {
+    if require_pwd && (client_token.is_empty() || !store.is_authorized(&client_token)) {
         write_json(
             &mut stream,
             403,
@@ -554,6 +575,108 @@ fn headless_vd_state() -> &'static std::sync::Mutex<HeadlessVdState> {
 }
 
 #[cfg(target_os = "linux")]
+fn headless_vd_marker_path(user_dir: &Path) -> PathBuf {
+    user_dir.join("active_virtual_display.json")
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_conf_output_name(user_dir: &Path) -> Option<String> {
+    for conf_path in [user_dir.join("host").join("host.conf"), user_dir.join("host.conf")] {
+        let Ok(raw) = std::fs::read_to_string(&conf_path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("output_name") {
+                if let Some((_, val)) = rest.split_once('=') {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn force_disable_headless_vdisplay(state_dir: &Path, hint_user: &str) {
+    let (user_dir, owner_user) = resolve_user_nodedeck_dir(state_dir, hint_user);
+    let has_active = headless_vd_state()
+        .lock()
+        .map(|g| !g.active_output.is_empty())
+        .unwrap_or(false);
+    let has_marker = headless_vd_marker_path(&user_dir).exists();
+    if has_active || has_marker {
+        let _ = headless_linux_set_virtual_display(
+            &user_dir,
+            owner_user.as_deref(),
+            false,
+            "extend",
+            "right",
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+pub fn cleanup_orphaned_vdisplay_on_boot(state_dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let hint_user = load_session(state_dir)
+            .map(|s| s.ssh_user)
+            .unwrap_or_default();
+        let (user_dir, owner_user) = resolve_user_nodedeck_dir(state_dir, &hint_user);
+        let conf_path = if user_dir.join("host").join("host.conf").exists() {
+            user_dir.join("host").join("host.conf")
+        } else {
+            user_dir.join("host.conf")
+        };
+        let port = read_host_conf_port(&conf_path);
+        if nodedeck_core::platform::linux::has_active_stream_session(port) {
+            return;
+        }
+        let has_marker = headless_vd_marker_path(&user_dir).exists();
+        let has_output_name = read_host_conf_output_name(&user_dir).is_some();
+        if has_marker || has_output_name {
+            println!(
+                "[nodedeck-mesh-daemon] boot self-healing: cleaning up orphaned Linux virtual display (marker={has_marker}, output_name={has_output_name})"
+            );
+            let _ = headless_linux_set_virtual_display(
+                &user_dir,
+                owner_user.as_deref(),
+                false,
+                "extend",
+                "right",
+                0,
+                0,
+                0,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_dir;
+    }
+}
+
+pub fn restore_on_shutdown(state_dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let hint_user = load_session(state_dir)
+            .map(|s| s.ssh_user)
+            .unwrap_or_default();
+        force_disable_headless_vdisplay(state_dir, &hint_user);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_dir;
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn watchdog_tick_headless_vdisplay(state_dir: &Path, hint_user: &str, has_active_stream: bool) {
     let should_teardown = {
         let mut g = headless_vd_state().lock().unwrap();
@@ -659,21 +782,30 @@ fn headless_linux_set_virtual_display(
     };
     let sunshine_port = read_host_conf_port(&conf_path);
     let set_conf_output = |out_name: Option<&str>| {
-        let existing = std::fs::read_to_string(&conf_path).unwrap_or_default();
-        let mut lines: Vec<String> = existing
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("output_name"))
-            .map(|s| s.to_string())
-            .collect();
-        while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-            lines.pop();
+        let mut targets = vec![conf_path.clone()];
+        if out_name.is_none() {
+            let alt = user_dir.join("host.conf");
+            if alt != conf_path && alt.is_file() {
+                targets.push(alt);
+            }
         }
-        if let Some(n) = out_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            lines.push(format!("output_name = {n}"));
+        for target_conf in targets {
+            let existing = std::fs::read_to_string(&target_conf).unwrap_or_default();
+            let mut lines: Vec<String> = existing
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("output_name"))
+                .map(|s| s.to_string())
+                .collect();
+            while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+                lines.pop();
+            }
+            if let Some(n) = out_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                lines.push(format!("output_name = {n}"));
+            }
+            let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+            let _ = std::fs::write(&target_conf, body);
+            preserve_owner(&target_conf, owner_user);
         }
-        let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
-        let _ = std::fs::write(&conf_path, body);
-        preserve_owner(&conf_path, owner_user);
     };
 
     let run_xrandr_as_user = |args: &str| -> std::io::Result<std::process::Output> {
@@ -753,12 +885,29 @@ fn headless_linux_set_virtual_display(
             prev
         };
         let (virt_opt, _) = find_virt_and_primary();
-        let target_off = if !tracked.is_empty() { Some(tracked) } else { virt_opt.map(|(n, _, _)| n) };
+        let marker_virt = std::fs::read_to_string(headless_vd_marker_path(user_dir))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["device_id"].as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty());
+        let had_output_name = read_host_conf_output_name(user_dir).is_some();
+        let target_off = if !tracked.is_empty() {
+            Some(tracked)
+        } else if marker_virt.is_some() {
+            marker_virt
+        } else {
+            virt_opt.map(|(n, _, _)| n)
+        };
+        let mut disabled_any = false;
         if let Some(v) = target_off {
             let _ = run_xrandr_as_user(&format!("--output {v} --off"));
+            disabled_any = true;
         }
         set_conf_output(None);
-        reload_user_sunshine_for(owner_user);
+        let _ = std::fs::remove_file(headless_vd_marker_path(user_dir));
+        if (disabled_any || had_output_name) && nodedeck_core::platform::linux::is_local_port_open(sunshine_port) {
+            reload_user_sunshine_for(owner_user);
+        }
         return json!({
             "ok": true,
             "os": "linux",
@@ -864,6 +1013,16 @@ fn headless_linux_set_virtual_display(
                     // XRandR output index (e.g. `5`), NOT by string name (`Virtual-2-1`).
                     let idx_str = virt_idx.to_string();
                     set_conf_output(Some(&idx_str));
+                    let mp = headless_vd_marker_path(user_dir);
+                    if let Ok(marker_json) = serde_json::to_string_pretty(&json!({
+                        "os": "linux",
+                        "device_id": virt,
+                        "mode": "extend",
+                        "output_name": idx_str,
+                    })) {
+                        let _ = std::fs::write(&mp, marker_json);
+                        preserve_owner(&mp, owner_user);
+                    }
                     reload_user_sunshine_for(owner_user);
                     wait_sunshine_ready(sunshine_port, Duration::from_secs(8));
                 }

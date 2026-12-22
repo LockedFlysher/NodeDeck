@@ -108,7 +108,7 @@ def start_backend(deeplink: str | None = None) -> tuple[subprocess.Popen, str]:
         if proc.poll() is None:
             try:
                 proc.terminate()
-                proc.wait(timeout=3)
+                proc.wait(timeout=8)
             except Exception:
                 try:
                     proc.kill()
@@ -581,7 +581,7 @@ def main() -> int:
         if proc.poll() is None:
             try:
                 proc.terminate()
-                proc.wait(timeout=3)
+                proc.wait(timeout=8)
             except Exception:
                 try:
                     proc.kill()

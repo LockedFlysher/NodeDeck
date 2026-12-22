@@ -518,7 +518,7 @@ public struct HostSnapshot: Identifiable, Sendable {
     public var supportsSSH: Bool {
         guard !isCurrentDevice, !platform.isMobile else { return false }
         if platform == .windows {
-            return sshReachable || metrics != nil
+            return sshReachable
         }
         return true
     }
@@ -831,31 +831,6 @@ public struct FolderMountItem: Identifiable, Hashable, Sendable {
 
     public var isBusy: Bool {
         state == .mounting || state == .unmounting
-    }
-}
-
-// MARK: - Remote Desktop Models
-
-public struct MoonlightTarget: Identifiable, Hashable, Sendable {
-    public var id: String { "\(hostAlias.lowercased())-\(streamEndpoint)" }
-    public let hostAlias: String
-    public let title: String
-    public let subtitle: String
-    public let streamEndpoint: String
-    public let webURLString: String
-
-    public init(
-        hostAlias: String,
-        title: String,
-        subtitle: String,
-        streamEndpoint: String,
-        webURLString: String
-    ) {
-        self.hostAlias = hostAlias
-        self.title = title
-        self.subtitle = subtitle
-        self.streamEndpoint = streamEndpoint
-        self.webURLString = webURLString
     }
 }
 

@@ -6,11 +6,14 @@ import Foundation
 public enum VirtualDisplayMode: String, Codable, CaseIterable, Equatable, Sendable {
     case extend
     case isolated
+    case matchClient = "match_client"
 
     public static func parse(_ raw: String?) -> VirtualDisplayMode {
         switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "extend", "secondary", "wireless_secondary":
             return .extend
+        case "match_client", "match-client", "matchclient", "fit_client", "fill":
+            return .matchClient
         default:
             return .isolated
         }
@@ -202,8 +205,12 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     public static let shared = DisplayPrivacyManager()
 
     private let lock = NSLock()
+    private let opsQueue = DispatchQueue(label: "io.nodedeck.displayprivacy.ops")
     private let watchdogQueue = DispatchQueue(label: "io.nodedeck.display-watchdog", qos: .utility)
     private var localWatchdogTimer: DispatchSourceTimer?
+    private var operationGeneration: UInt64 = 0
+    private var desiredVirtualDisplayEnabled: Bool = false
+    private var hostBoundToVirtualDisplay: Bool = false
     private var savedBrightness: [UInt32: Float] = [:]
     private var privacyActive: Bool = false
     private var privacyMethod: String = "none"
@@ -218,6 +225,18 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     private var watchdogIdleTicks: Int = 0
 
     private init() {}
+
+    internal var currentOperationGeneration: UInt64 {
+        lock.withLock { operationGeneration }
+    }
+
+    public var isPrivacyActive: Bool {
+        lock.withLock { privacyActive }
+    }
+
+    public var hasActivePrivacyOrVirtualDisplay: Bool {
+        lock.withLock { privacyActive || desiredVirtualDisplayEnabled } || nd_vdisplay_current_id() != 0
+    }
 
     /// Startup self-healing: if a prior crash left `output_name = <dead CGDirectDisplayID>` in `host.conf`,
     /// clear it immediately so `nodedeck-host` does not fail capture on next launch.
@@ -238,7 +257,7 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     private func ensureLocalWatchdogRunningLocked() {
         guard localWatchdogTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
-        timer.schedule(deadline: .now() + .seconds(8), repeating: .seconds(8), leeway: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(400))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let port = Self.configuredHostPort()
@@ -257,7 +276,7 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
         }
     }
 
-    private static func configuredHostPort() -> UInt16 {
+    public static func configuredHostPort() -> UInt16 {
         guard let raw = try? String(contentsOf: SunshineHostManager.hostConfigFileURL, encoding: .utf8) else {
             return 47989
         }
@@ -362,6 +381,13 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     /// - External non-Apple monitors when Isolated Virtual Display is active: places a click-through pure black curtain
     ///   over every physical screen while Sunshine captures only the isolated virtual display.
     public func setPrivacyScreen(enabled: Bool) -> DisplayPrivacyStatus {
+        let outcome = opsQueue.sync {
+            setPrivacyScreenOnOpsQueue(enabled: enabled)
+        }
+        return currentStatus(ok: outcome.ok, message: outcome.message)
+    }
+
+    private func setPrivacyScreenOnOpsQueue(enabled: Bool) -> (ok: Bool, message: String) {
         if !enabled {
             let toRestore: [UInt32: Float] = lock.withLock {
                 let copy = savedBrightness
@@ -375,17 +401,24 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 _ = nd_display_set_brightness(did, level)
             }
             nd_privacy_curtain_hide()
-            return currentStatus(ok: true, message: "隐私屏已关闭，显示器已恢复")
+            return (true, "隐私屏已关闭，显示器已恢复")
         }
 
         let activeVirtualId = nd_vdisplay_current_id()
-        let displays = listDisplays()
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        let physicalIds: [UInt32]
+        if CGGetActiveDisplayList(16, &ids, &count) == .success {
+            physicalIds = ids.prefix(Int(count)).filter { activeVirtualId == 0 || $0 != activeVirtualId }
+        } else {
+            physicalIds = []
+        }
+
         var dimmedCount = 0
         var undimmedExternalCount = 0
         var newlySaved: [UInt32: Float] = [:]
 
-        for d in displays {
-            guard !d.isVirtual, let did = UInt32(d.id) else { continue }
+        for did in physicalIds {
             var currentVal: Float = 0.75
             if nd_display_get_brightness(did, &currentVal) == 0 {
                 newlySaved[did] = max(0.05, currentVal)
@@ -435,15 +468,38 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             } else {
                 msg = "隐私屏已开启（已关闭本机物理背光，串流画面不受影响）"
             }
-            return currentStatus(ok: true, message: msg)
+            return (true, msg)
         }
 
         // Honest error on external-only Macs when virtual display is NOT active:
         // macOS 15+ ScreenCaptureKit ignores NSWindow.sharingType=.none on the captured display itself.
-        return currentStatus(
-            ok: false,
-            message: "当前 Mac 仅连接了不支持硬件背光控制的外接显示器；请先开启「独立虚拟显示器」模式，即可彻底隔离并黑屏物理显示器。"
+        return (
+            false,
+            "当前 Mac 仅连接了不支持硬件背光控制的外接显示器；请先开启「独立虚拟显示器」模式，即可彻底隔离并黑屏物理显示器。"
         )
+    }
+
+    private func isVirtualDisplayEnableStale(generation: UInt64) -> Bool {
+        lock.withLock {
+            operationGeneration != generation || !desiredVirtualDisplayEnabled
+        }
+    }
+
+    private func abortStaleVirtualDisplayOnOpsQueue(rebindHost: Bool) {
+        if rebindHost {
+            try? SunshineHostManager.shared.setOutputName(nil, restartIfRunning: false)
+        }
+        if nd_vdisplay_current_id() != 0 {
+            nd_vdisplay_destroy()
+        }
+        lock.withLock {
+            virtualDisplayName = ""
+            virtualDisplayMode = "none"
+            virtualDisplayWidth = 0
+            virtualDisplayHeight = 0
+            virtualDisplayFps = 0
+            stopLocalWatchdogIfIdleLocked()
+        }
     }
 
     /// Creates, repositions, or destroys a native macOS `CGVirtualDisplay` and binds `nodedeck-host` to it.
@@ -466,17 +522,51 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             return currentStatus(ok: false, message: "当前 macOS 版本不支持 CGVirtualDisplay")
         }
 
+        // Immediately bump generation and desired state BEFORE waiting on `opsQueue.sync`,
+        // so any in-flight `enabled: true` operation mid-create / mid-sleep / mid-port-poll
+        // detects staleness and tears down cleanly instead of leaving a zombie virtual display.
+        let myGen: UInt64 = lock.withLock {
+            operationGeneration &+= 1
+            desiredVirtualDisplayEnabled = enabled
+            return operationGeneration
+        }
+
+        let outcome = opsQueue.sync {
+            setVirtualDisplayOnOpsQueue(
+                generation: myGen,
+                enabled: enabled,
+                width: width,
+                height: height,
+                fps: fps,
+                hiDPI: hiDPI,
+                mode: mode,
+                placement: placement,
+                rebindHost: rebindHost
+            )
+        }
+        return currentStatus(ok: outcome.ok, message: outcome.message)
+    }
+
+    private func setVirtualDisplayOnOpsQueue(
+        generation myGen: UInt64,
+        enabled: Bool,
+        width: Int,
+        height: Int,
+        fps: Int,
+        hiDPI: Bool,
+        mode: VirtualDisplayMode,
+        placement: VirtualDisplayPlacement,
+        rebindHost: Bool
+    ) -> (ok: Bool, message: String) {
         if !enabled {
-            let hadCurtain = nd_privacy_curtain_is_active()
-            if hadCurtain {
-                nd_privacy_curtain_hide()
-                lock.withLock {
-                    if privacyMethod == "virtual_curtain" {
-                        privacyActive = false
-                        privacyMethod = "none"
-                    }
-                }
+            let shouldRestorePrivacy = lock.withLock { privacyActive } || nd_privacy_curtain_is_active()
+            if shouldRestorePrivacy {
+                _ = setPrivacyScreenOnOpsQueue(enabled: false)
             }
+            let hadVirtual = nd_vdisplay_current_id() != 0
+            let hadOutputName = rebindHost && SunshineHostManager.shared.currentOutputName() != nil
+            let wasHostBound = lock.withLock { hostBoundToVirtualDisplay }
+
             if rebindHost {
                 try? SunshineHostManager.shared.setOutputName(nil, restartIfRunning: false)
             }
@@ -489,12 +579,20 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 virtualDisplayFps = 0
                 stopLocalWatchdogIfIdleLocked()
             }
-            if rebindHost && SunshineHostManager.shared.currentState() == .running {
-                SunshineHostManager.shared.stopHost()
-                usleep(350_000)
-                _ = try? SunshineHostManager.shared.startHost()
+            let hostPort = Self.configuredHostPort()
+            if rebindHost && (hadVirtual || hadOutputName || wasHostBound) {
+                if SunshineHostManager.shared.currentState() == .running || SunshineHostManager.isLocalPortOpen(hostPort) {
+                    SunshineHostManager.shared.stopHost()
+                    usleep(350_000)
+                    _ = try? SunshineHostManager.shared.startHost()
+                }
+                lock.withLock { hostBoundToVirtualDisplay = false }
             }
-            return currentStatus(ok: true, message: "虚拟副屏已关闭，已切回默认物理显示器")
+            return (true, "虚拟副屏已关闭，已切回默认物理显示器")
+        }
+
+        guard !isVirtualDisplayEnableStale(generation: myGen) else {
+            return (false, "虚拟副屏开启请求已被取消")
         }
 
         let clampedW = max(800, min(width, 3840))
@@ -511,26 +609,50 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 && virtualDisplayHiDPI == hiDPI
         }
         if sameGeometry {
-            let posErr = nd_vdisplay_position(existingId, placement.cPlacement)
+            let posErr: Int32 = (mode == .matchClient)
+                ? nd_vdisplay_mirror_primary(existingId)
+                : nd_vdisplay_position(existingId, placement.cPlacement)
+            if isVirtualDisplayEnableStale(generation: myGen) {
+                abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+                return (false, "虚拟副屏开启请求已被取消")
+            }
             lock.withLock {
                 virtualDisplayMode = mode.rawValue
                 virtualDisplayPlacement = placement
                 ensureLocalWatchdogRunningLocked()
             }
-            if mode == .extend && nd_privacy_curtain_is_active() {
+            if (mode == .extend || mode == .matchClient) && nd_privacy_curtain_is_active() {
                 nd_privacy_curtain_hide()
             }
-            let msg = posErr == 0
-                ? "无线副屏已实时调整至主屏\(placement.zhLabel) (\(clampedW)×\(clampedH)@\(clampedFps)Hz)"
-                : "虚拟副屏保持运行，但更新位置返回错误码 \(posErr)"
-            return currentStatus(ok: posErr == 0, message: msg)
+            let msg: String
+            if posErr == 0 {
+                switch mode {
+                case .extend:
+                    msg = "无线副屏已实时调整至主屏\(placement.zhLabel) (\(clampedW)×\(clampedH)@\(clampedFps)Hz)"
+                case .matchClient:
+                    msg = "已匹配客户端比例 (\(clampedW)×\(clampedH)@\(clampedFps)Hz)"
+                case .isolated:
+                    msg = "独立虚拟显示器已更新 (\(clampedW)×\(clampedH)@\(clampedFps)Hz)"
+                }
+            } else {
+                msg = "虚拟副屏保持运行，但更新位置返回错误码 \(posErr)"
+            }
+            return (posErr == 0, msg)
         }
 
-        if mode == .extend && nd_privacy_curtain_is_active() {
+        if (mode == .extend || mode == .matchClient) && nd_privacy_curtain_is_active() {
             nd_privacy_curtain_hide()
         }
 
-        let name = mode == .extend ? "NodeDeck SideDisplay" : "NodeDeck Virtual"
+        let name: String
+        switch mode {
+        case .extend:
+            name = "NodeDeck SideDisplay"
+        case .matchClient:
+            name = "NodeDeck MatchDisplay"
+        case .isolated:
+            name = "NodeDeck Virtual"
+        }
         let did = nd_vdisplay_create(
             name,
             UInt32(clampedW),
@@ -539,12 +661,34 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             hiDPI
         )
         guard did != 0 else {
-            return currentStatus(ok: false, message: "创建 macOS 虚拟副屏失败")
+            return (false, "创建 macOS 虚拟副屏失败")
         }
 
-        // Wait briefly for WindowServer to publish the new display before arranging & binding
-        usleep(350_000)
-        _ = nd_vdisplay_position(did, placement.cPlacement)
+        if isVirtualDisplayEnableStale(generation: myGen) {
+            abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+            return (false, "虚拟副屏开启请求已被取消")
+        }
+
+        // Wait briefly for WindowServer to publish the new display before arranging & binding,
+        // checking staleness at short slices so a racing disable aborts promptly.
+        for _ in 0..<7 {
+            usleep(50_000)
+            if isVirtualDisplayEnableStale(generation: myGen) {
+                abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+                return (false, "虚拟副屏开启请求已被取消")
+            }
+        }
+
+        if mode == .matchClient {
+            _ = nd_vdisplay_mirror_primary(did)
+        } else {
+            _ = nd_vdisplay_position(did, placement.cPlacement)
+        }
+
+        if isVirtualDisplayEnableStale(generation: myGen) {
+            abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+            return (false, "虚拟副屏开启请求已被取消")
+        }
 
         lock.withLock {
             virtualDisplayName = name
@@ -560,23 +704,44 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
         }
 
         if rebindHost {
+            if isVirtualDisplayEnableStale(generation: myGen) {
+                abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+                return (false, "虚拟副屏开启请求已被取消")
+            }
+            lock.withLock { hostBoundToVirtualDisplay = true }
             do {
                 try SunshineHostManager.shared.setOutputName(String(did), restartIfRunning: true)
             } catch {
-                return currentStatus(ok: false, message: "虚拟副屏已创建 (ID \(did))，但更新主机配置失败: \(error.localizedDescription)")
+                return (false, "虚拟副屏已创建 (ID \(did))，但更新主机配置失败: \(error.localizedDescription)")
             }
 
             let port = Self.configuredHostPort()
             for _ in 0..<18 {
+                if isVirtualDisplayEnableStale(generation: myGen) {
+                    abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+                    return (false, "虚拟副屏开启请求已被取消")
+                }
                 if SunshineHostManager.isLocalPortOpen(port) {
                     break
                 }
                 usleep(250_000)
             }
+            if isVirtualDisplayEnableStale(generation: myGen) {
+                abortStaleVirtualDisplayOnOpsQueue(rebindHost: rebindHost)
+                return (false, "虚拟副屏开启请求已被取消")
+            }
         }
 
-        let modeDesc = mode == .extend ? "无线扩展副屏（主屏\(placement.zhLabel)）" : "独立虚拟显示器"
-        return currentStatus(ok: true, message: "\(modeDesc)已开启 (ID \(did), \(clampedW)×\(clampedH)@\(clampedFps)Hz)")
+        let modeDesc: String
+        switch mode {
+        case .extend:
+            modeDesc = "无线扩展副屏（主屏\(placement.zhLabel)）"
+        case .matchClient:
+            modeDesc = "客户端比例匹配虚拟屏"
+        case .isolated:
+            modeDesc = "独立虚拟显示器"
+        }
+        return (true, "\(modeDesc)已开启 (ID \(did), \(clampedW)×\(clampedH)@\(clampedFps)Hz)")
     }
 
     /// Host-side safety watchdog: automatically restores physical brightness / curtain and
@@ -596,7 +761,7 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 return false
             }
             watchdogIdleTicks += 1
-            let threshold = watchdogSawStream ? 2 : 6
+            let threshold = watchdogSawStream ? 2 : 5
             if watchdogIdleTicks >= threshold {
                 watchdogSawStream = false
                 watchdogIdleTicks = 0
@@ -614,17 +779,33 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
 
     /// Always restores physical brightness and removes virtual displays / curtains on app quit.
     public func restoreAllOnTerminate() {
-        _ = setPrivacyScreen(enabled: false)
-        if nd_vdisplay_current_id() != 0 {
-            try? SunshineHostManager.shared.setOutputName(nil, restartIfRunning: false)
-            nd_vdisplay_destroy()
-            lock.withLock {
-                virtualDisplayName = ""
-                virtualDisplayMode = "none"
-                virtualDisplayWidth = 0
-                virtualDisplayHeight = 0
-                virtualDisplayFps = 0
-                stopLocalWatchdogIfIdleLocked()
+        lock.withLock {
+            operationGeneration &+= 1
+            desiredVirtualDisplayEnabled = false
+        }
+        opsQueue.sync {
+            _ = setPrivacyScreenOnOpsQueue(enabled: false)
+            let hadVirtual = nd_vdisplay_current_id() != 0
+            let hadOutputName = SunshineHostManager.shared.currentOutputName() != nil
+            let wasHostBound = lock.withLock { hostBoundToVirtualDisplay }
+            if hadVirtual || hadOutputName || wasHostBound {
+                try? SunshineHostManager.shared.setOutputName(nil, restartIfRunning: false)
+                nd_vdisplay_destroy()
+                lock.withLock {
+                    virtualDisplayName = ""
+                    virtualDisplayMode = "none"
+                    virtualDisplayWidth = 0
+                    virtualDisplayHeight = 0
+                    virtualDisplayFps = 0
+                    hostBoundToVirtualDisplay = false
+                    stopLocalWatchdogIfIdleLocked()
+                }
+                let hostPort = Self.configuredHostPort()
+                if SunshineHostManager.shared.currentState() == .running || SunshineHostManager.isLocalPortOpen(hostPort) {
+                    SunshineHostManager.shared.stopHost()
+                    usleep(350_000)
+                    _ = try? SunshineHostManager.shared.startHost()
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ struct StreamView: View {
     let onDismiss: () -> Void
 
     @EnvironmentObject var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session = MoonlightStreamSession()
     @State private var isPanelOpen = false
     @State private var showShortcutBar = false
@@ -42,6 +43,14 @@ struct StreamView: View {
         return remoteIsMacOS ? false : store.swapCmdToCtrl
     }
 
+    private func performFinalStop() {
+        let hostForRevoke = target.host
+        store.clearLocalSunshineBusy(for: hostForRevoke.id)
+        session.stop(quitRemoteApp: true) { [store] in
+            await store.revokeEphemeralHostAuthAsync(for: hostForRevoke)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -59,17 +68,6 @@ struct StreamView: View {
                     showSoftwareKeyboard: $showSoftwareKeyboard
                 )
                 .ignoresSafeArea()
-
-                // Connection / Disconnection center overlay
-                if case .connecting(let message) = session.state {
-                    statusOverlay(isError: false, title: session.streamTitle, message: message)
-                } else if case .disconnected(let message) = session.state {
-                    statusOverlay(
-                        isError: true,
-                        title: L("Disconnected", "已断开连接"),
-                        message: message ?? L("Stream ended.", "串流已结束。")
-                    )
-                }
 
                 // Clean forehead: optional pinned HUD (off by default), transient latency-first toast, and bottom shortcut bar
                 VStack(spacing: 0) {
@@ -203,6 +201,17 @@ struct StreamView: View {
                 }
                 .animation(.easeOut(duration: 0.22), value: session.adaptiveQualityNotice)
 
+                // Connection / Disconnection center overlay (above HUD VStack so Cancel/Retry/Close are always interactive)
+                if case .connecting(let message) = session.state {
+                    statusOverlay(isError: false, title: session.streamTitle, message: message)
+                } else if case .disconnected(let message) = session.state {
+                    statusOverlay(
+                        isError: true,
+                        title: L("Disconnected", "已断开连接"),
+                        message: message ?? L("Stream ended.", "串流已结束。")
+                    )
+                }
+
                 // Edge-docked draggable floating orb
                 floatingEdgeOrb(in: geo.size)
             }
@@ -211,15 +220,28 @@ struct StreamView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            store.activeStreamSession = session
             session.swapCmdToCtrl = resolvedSwapCmdToCtrl()
             session.start(target: target)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            let hostForRevoke = target.host
-            session.stop(quitRemoteApp: false) {
-                Task { @MainActor in
-                    store.revokeEphemeralHostAuth(for: hostForRevoke)
+            if store.activeStreamSession === session {
+                store.activeStreamSession = nil
+            }
+            performFinalStop()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                let shouldTeardown: Bool
+                switch session.state {
+                case .streaming, .connecting:
+                    shouldTeardown = true
+                case .idle, .disconnected:
+                    shouldTeardown = session.hasPendingDisplayOrSessionTeardown
+                }
+                if shouldTeardown {
+                    performFinalStop()
                 }
             }
         }
@@ -245,27 +267,13 @@ struct StreamView: View {
             L("End Stream Session", "结束串流"),
             isPresented: $showDisconnectConfirm
         ) {
-            Button(L("Disconnect", "仅断开")) {
-                let hostForRevoke = target.host
-                session.stop(quitRemoteApp: false) {
-                    Task { @MainActor in
-                        store.revokeEphemeralHostAuth(for: hostForRevoke)
-                    }
-                }
-                onDismiss()
-            }
-            Button(L("Disconnect & Quit App", "断开并结束远端应用"), role: .destructive) {
-                let hostForRevoke = target.host
-                session.stop(quitRemoteApp: true) {
-                    Task { @MainActor in
-                        store.revokeEphemeralHostAuth(for: hostForRevoke)
-                    }
-                }
+            Button(L("Disconnect", "断开连接"), role: .destructive) {
+                performFinalStop()
                 onDismiss()
             }
             Button(L("Cancel", "取消"), role: .cancel) {}
         } message: {
-            Text(L("Disconnect keeps the remote desktop running; Disconnect & Quit App closes the remote Sunshine session.", "「仅断开」会保持远端桌面运行；「断开并结束远端应用」会关闭远端当前会话。"))
+            Text(L("Disconnects the remote stream and releases the Sunshine host session cleanly so other devices can connect immediately.", "断开当前远程桌面连接并自动释放远端 Sunshine 会话，避免主机残留占用状态。"))
         }
     }
 
@@ -736,10 +744,10 @@ struct StreamView: View {
                     .tint(AppTheme.accent)
                 }
                 Button(role: .cancel) {
-                    session.stop(quitRemoteApp: false)
+                    performFinalStop()
                     onDismiss()
                 } label: {
-                    Text(L("Close", "关闭"))
+                    Text(isError ? L("Close", "关闭") : L("Cancel", "取消"))
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)

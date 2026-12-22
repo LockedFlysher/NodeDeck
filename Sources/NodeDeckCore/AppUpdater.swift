@@ -145,11 +145,6 @@ public enum AppUpdaterCore {
         return s
     }
 
-    public static func parseVersionComponents(_ raw: String) -> [Int] {
-        let cleaned = normalizeVersion(raw).split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
-        return cleaned.split(separator: ".").map { Int($0) ?? 0 }
-    }
-
     /// Returns `true` strictly when `candidate` is semantically newer than `current` (e.g. `2.3.10 > 2.3.9`).
     /// Delegated to shared Rust `nodedeck-core` via UniFFI.
     public static func isNewerVersion(_ candidate: String, than current: String) -> Bool {

@@ -416,6 +416,9 @@ final class RoomVoiceManager: ObservableObject {
         src.setEventHandler { [weak self] in
             self?.drainIncomingUDP(fd: fd)
         }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
         src.resume()
         rxSource = src
 
@@ -476,9 +479,11 @@ final class RoomVoiceManager: ObservableObject {
 
     private func closeUDPSocket() {
         txState.setSocket(-1)
-        rxSource?.cancel()
-        rxSource = nil
-        if udpFD >= 0 {
+        if let src = rxSource {
+            rxSource = nil
+            udpFD = -1
+            src.cancel()
+        } else if udpFD >= 0 {
             Darwin.close(udpFD)
             udpFD = -1
         }

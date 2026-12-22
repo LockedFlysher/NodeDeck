@@ -85,6 +85,8 @@ final class AppStore: ObservableObject {
     }
 
     @Published var activeStream: ActiveStreamTarget?
+    weak var activeStreamSession: MoonlightStreamSession?
+    private var prepareStreamTask: Task<Void, Never>?
     @Published var pendingHostAccessRequest: HostAccessPromptRequest?
     @Published var pendingStreamBusyPrompt: StreamBusyPrompt?
     @Published var isPreparingStream = false
@@ -121,11 +123,14 @@ final class AppStore: ObservableObject {
     private var updateDownloadTask: Task<Void, Never>?
     private var meshTriggeredHostIds = Set<String>()
     private var inFlightProbeIds = Set<String>()
+    private var revokingDeviceIds: Set<String> = []
+    private var revokingVirtualIPs: Set<String> = []
     private var consecutiveOfflineMisses: [String: Int] = [:]
     private var consecutiveSshMisses: [String: Int] = [:]
     private var consecutiveFileAgentMisses: [String: Int] = [:]
     private var consecutiveSunshineMisses: [String: Int] = [:]
     private var pendingConfirmTasks: [String: Task<Void, Never>] = [:]
+    private var lastAutoPairAttempt: [String: Date] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     private static var hostsFileURL: URL {
@@ -225,16 +230,36 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func revokeEphemeralHostAuth(for host: HostRecord) {
-        guard isEphemeralAuth(for: host) else { return }
+    private func takeEphemeralHostAuthForRevoke(for host: HostRecord) -> (host: String, port: Int, token: String, clientToken: String)? {
+        guard isEphemeralAuth(for: host) else { return nil }
         let cTok = clientToken(for: host)
         for k in hostAuthKeys(for: host) {
             ephemeralHostTokens.removeValue(forKey: k)
         }
-        guard !cTok.isEmpty, let ep = resolvedPeerFileEndpoint(for: host) else { return }
+        guard !cTok.isEmpty, let ep = resolvedPeerFileEndpoint(for: host) else { return nil }
+        return (ep.host, ep.port, ep.token, cTok)
+    }
+
+    func revokeEphemeralHostAuth(for host: HostRecord) {
+        guard let pending = takeEphemeralHostAuthForRevoke(for: host) else { return }
         Task.detached(priority: .utility) {
-            _ = await PeerFileClient.shared.revokeSelf(host: ep.host, port: ep.port, token: ep.token, clientToken: cTok)
+            _ = await PeerFileClient.shared.revokeSelf(
+                host: pending.host,
+                port: pending.port,
+                token: pending.token,
+                clientToken: pending.clientToken
+            )
         }
+    }
+
+    func revokeEphemeralHostAuthAsync(for host: HostRecord) async {
+        guard let pending = takeEphemeralHostAuthForRevoke(for: host) else { return }
+        _ = await PeerFileClient.shared.revokeSelf(
+            host: pending.host,
+            port: pending.port,
+            token: pending.token,
+            clientToken: pending.clientToken
+        )
     }
 
     func verifyHostAccessPassword(_ password: String, for request: HostAccessPromptRequest, remember: Bool = true) async -> String? {
@@ -299,7 +324,7 @@ final class AppStore: ObservableObject {
             throw NSError(domain: "NodeDeck", code: 400, userInfo: [NSLocalizedDescriptionKey: L("Please enter the host pairing code.", "请输入对方主机的配对码（本机访问密码）。")])
         }
         guard let ep = resolvedPeerFileEndpoint(for: host) else {
-            throw NSError(domain: "NodeDeck", code: 503, userInfo: [NSLocalizedDescriptionKey: L("Peer channel (:48025) unavailable. Sign in to the same mesh account or use PIN/SSH fallback below.", "未检测到组网配对通道（:48025），请确认已登录同一账号且对方主机在线，或展开下方备用方式。")])
+            throw NSError(domain: "NodeDeck", code: 503, userInfo: [NSLocalizedDescriptionKey: L("Peer channel (:48025) unavailable. Sign in to the same mesh account or use PIN fallback below.", "未检测到组网配对通道（:48025），请确认已登录同一账号且对方主机在线，或展开下方 PIN 码配对。")])
         }
 
         let identity = try? SunshineClient.shared.getClientIdentitySummary()
@@ -334,6 +359,129 @@ final class AppStore: ObservableObject {
         }
         await probeHost(host)
         return L("Paired with \(host.alias) successfully.", "配对成功！\(host.alias) 已完成证书授权并就绪。")
+    }
+
+    /// Same-Account Zero-Password Auto-Pair:
+    /// When `/peer/v1/ping` reports `auth_required == false` (same-account auto-trust),
+    /// silently calls `POST /peer/v1/authorize` with empty password `""` (sending client cert +
+    /// uniqueId + `X-NodeDeck-Mesh-Auth`) to inject mTLS credentials without popping up any dialog.
+    /// If the host explicitly sets `auth_required == true`, returns `false` so the password sheet runs.
+    @discardableResult
+    func trySameAccountAutoPair(
+        for host: HostRecord,
+        peerHost: String? = nil,
+        peerPort: Int? = nil,
+        meshToken: String? = nil,
+        knownPing: PeerPingResult? = nil
+    ) async -> Bool {
+        let resolvedHost: String
+        let resolvedPort: Int
+        let resolvedToken: String
+        if let ph = peerHost, !ph.isEmpty, let pp = peerPort, pp > 0, let mt = meshToken, !mt.isEmpty {
+            resolvedHost = ph
+            resolvedPort = pp
+            resolvedToken = mt
+        } else if let ep = resolvedPeerFileEndpoint(for: host) {
+            resolvedHost = ep.host
+            resolvedPort = ep.port
+            resolvedToken = ep.token
+        } else {
+            return false
+        }
+
+        let ping: PeerPingResult
+        if let knownPing {
+            ping = knownPing
+        } else if let fetched = await PeerFileClient.shared.ping(
+            host: resolvedHost,
+            port: resolvedPort,
+            token: resolvedToken,
+            clientToken: clientToken(for: host),
+            timeout: 2.0
+        ) {
+            ping = fetched
+        } else {
+            return false
+        }
+
+        // Respect explicit secondary password opt-in on host
+        guard !ping.authRequired else { return false }
+
+        let identity = try? SunshineClient.shared.getClientIdentitySummary()
+        let clientId = localDeviceId()
+        let deviceName = localDeviceName()
+        let resp = await PeerFileClient.shared.authorize(
+            host: resolvedHost,
+            port: resolvedPort,
+            token: resolvedToken,
+            password: "",
+            clientId: clientId,
+            deviceName: deviceName,
+            uniqueId: identity?.uniqueId ?? "",
+            certPem: identity?.certPEM ?? "",
+            remember: true
+        )
+        guard resp.ok else { return false }
+
+        if let token = resp.clientToken, !token.isEmpty {
+            rememberHostAuth(
+                for: host,
+                peerHost: resolvedHost,
+                peerPort: resolvedPort,
+                meshToken: resolvedToken,
+                clientToken: token
+            )
+        }
+        updateHost(id: host.id) { record in
+            record.isPaired = true
+        }
+        if resp.sunshinePaired {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return true
+    }
+
+    /// 1-click connect helper for unpaired same-account hosts:
+    /// attempts silent zero-password mTLS auto-pair and launches the stream immediately if authorized;
+    /// returns `false` if manual password / PIN pairing sheet is needed.
+    func connectOrAutoPairAndStartStream(for host: HostRecord) async -> Bool {
+        guard !isPreparingStream else { return true }
+        isPreparingStream = true
+        streamPrepStatus = L("Auto-pairing with \(host.alias)…", "正在免密自动配对 \(host.alias)…")
+        let ok = await trySameAccountAutoPair(for: host)
+        isPreparingStream = false
+        streamPrepStatus = nil
+        guard ok else { return false }
+        await probeHost(host, allowPortRediscovery: false)
+        let latestHost = hosts.first(where: { $0.id == host.id }) ?? host
+        await prepareAndStartStream(for: latestHost)
+        return true
+    }
+
+    /// Immediately clears local Sunshine busy (`currentGame != 0`) state after disconnect/cancel
+    /// so the UI drops "远控中 / In Use" badges right away without waiting for the next poll.
+    func clearLocalSunshineBusy(for hostId: String) {
+        if var snap = probes[hostId], let info = snap.serverInfo, info.currentGame != 0 {
+            snap.serverInfo = info.clearingBusy()
+            probes[hostId] = snap
+        }
+        if pendingStreamBusyPrompt?.host.id == hostId {
+            pendingStreamBusyPrompt = nil
+        }
+    }
+
+    func endActiveStream(for hostId: String) {
+        if activeStream?.host.id == hostId {
+            activeStream = nil
+        }
+        clearLocalSunshineBusy(for: hostId)
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, self.activeStream == nil,
+                  let latest = self.hosts.first(where: { $0.id == hostId })
+            else { return }
+            await self.probeHost(latest, allowPortRediscovery: false)
+        }
     }
 
     init() {
@@ -658,25 +806,31 @@ final class AppStore: ObservableObject {
     }
 
     func deleteHost(id: String) {
-        let target = hosts.first(where: { $0.id == id })
-        hosts.removeAll(where: { $0.id == id })
-        probes.removeValue(forKey: id)
-        if selectedHostId == id {
-            selectedHostId = sortedHosts.first?.id
-        }
-        saveHosts()
+        guard let target = hosts.first(where: { $0.id == id }) else { return }
+        let isCloudSynced = (target.source == .synced || !(target.deviceId ?? "").isEmpty)
 
-        if let target, (target.source == .synced || !(target.deviceId ?? "").isEmpty), account.isLoggedIn {
+        if isCloudSynced {
+            guard account.isLoggedIn else {
+                showFeedback(
+                    L("Sign in to your account before deleting cloud-synced devices.", "请先登录账号后再删除云端同步设备。"),
+                    isError: true
+                )
+                return
+            }
+
             let devId = target.deviceId ?? ""
             let devIp = target.virtualIP
+            let normIp = devIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let devName = target.alias
             let srv = account.serverUrl
             let tok = account.token
-            accountDevices.removeAll { dev in
-                (!devId.isEmpty && dev.deviceId == devId) ||
-                (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
-                (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+
+            if (!devId.isEmpty && revokingDeviceIds.contains(devId)) || (!normIp.isEmpty && revokingVirtualIPs.contains(normIp)) {
+                return
             }
+            if !devId.isEmpty { revokingDeviceIds.insert(devId) }
+            if !normIp.isEmpty { revokingVirtualIPs.insert(normIp) }
+
             Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -687,12 +841,43 @@ final class AppStore: ObservableObject {
                         virtualIp: devIp,
                         deviceName: devName
                     )
+                    self.hosts.removeAll(where: { $0.id == id })
+                    self.probes.removeValue(forKey: id)
+                    self.accountDevices.removeAll { dev in
+                        (!devId.isEmpty && dev.deviceId == devId) ||
+                        (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
+                        (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+                    }
+                    if self.selectedHostId == id {
+                        self.selectedHostId = self.sortedHosts.first?.id
+                    }
+                    self.saveHosts()
                     self.showFeedback(L("Deleted \"\(devName)\" & synced to Cloud", "已删除「\(devName)」并同步从云端移除"))
+                    // Keep tombstones briefly so any in-flight heartbeat cannot resurrect the deleted device
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 15_000_000_000)
+                        guard let self else { return }
+                        if !devId.isEmpty { self.revokingDeviceIds.remove(devId) }
+                        if !normIp.isEmpty { self.revokingVirtualIPs.remove(normIp) }
+                    }
                 } catch {
-                    self.showFeedback(L("Local removed; cloud delete failed: \(error.localizedDescription)", "本地已移除，云端删除失败：\(error.localizedDescription)"), isError: true)
+                    if !devId.isEmpty { self.revokingDeviceIds.remove(devId) }
+                    if !normIp.isEmpty { self.revokingVirtualIPs.remove(normIp) }
+                    self.showFeedback(
+                        L("Failed to delete \"\(devName)\" on Cloud: \(error.localizedDescription)", "云端删除「\(devName)」失败：\(error.localizedDescription)"),
+                        isError: true
+                    )
                 }
             }
+            return
         }
+
+        hosts.removeAll(where: { $0.id == id })
+        probes.removeValue(forKey: id)
+        if selectedHostId == id {
+            selectedHostId = sortedHosts.first?.id
+        }
+        saveHosts()
     }
 
     func togglePin(id: String) {
@@ -883,6 +1068,7 @@ final class AppStore: ObservableObject {
             let ping: PeerPingResult
         }
         let peerToken = meshPeerAuthToken()
+        let existingClientToken = clientToken(for: host)
         async let fileAgentHitTask: FileAgentHit? = {
             guard !peerToken.isEmpty else { return nil }
             return await withTaskGroup(of: FileAgentHit?.self) { group in
@@ -892,6 +1078,7 @@ final class AppStore: ObservableObject {
                             host: r.address,
                             port: r.fileAgentPort,
                             token: peerToken,
+                            clientToken: existingClientToken,
                             timeout: r.isMeshTunnel ? 3.2 : 1.3
                         ) {
                             return FileAgentHit(route: r, ping: ping)
@@ -914,7 +1101,7 @@ final class AppStore: ObservableObject {
             }
         }()
 
-        let sunshineHit = await sunshineHitTask
+        var sunshineHit = await sunshineHitTask
         let sshHit = await sshHitTask
         let fileAgentHit = await fileAgentHitTask
         let meshPeer = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)
@@ -971,7 +1158,6 @@ final class AppStore: ObservableObject {
                 probeHttpsPort: mesh.probeEndpoints[host.id]?.localHttpsPort,
                 routeTag: "",
                 serverInfo: nil,
-                apps: [],
                 metrics: nil,
                 probeRttMs: nil,
                 lastUpdated: Date()
@@ -1041,17 +1227,38 @@ final class AppStore: ObservableObject {
                 ?? previous?.probeRttMs
         }()
 
-        // Fetch Sunshine app list if paired (or account-enabled)
-        var apps: [SunshineApp] = resolvedSunshineReachable ? (previous?.apps ?? []) : []
-        if let sHit = sunshineHit, (sHit.info.pairStatus || (!sHit.info.pairVerified && (host.isPaired || host.sunshineEnabled))) {
-            let httpsPort = sHit.route.httpsPortOverride ?? sHit.info.httpsPort
-            if let fetched = try? await SunshineClient.shared.fetchAppList(address: sHit.route.address, httpsPort: httpsPort), !fetched.isEmpty {
-                apps = fetched
+        // Same-Account Zero-Password Auto-Pair:
+        // If PeerFS reports auth_required == false and Sunshine mTLS isn't paired yet (or no token saved),
+        // silently call POST /peer/v1/authorize with empty password "" to auto-pair without prompting.
+        if let fa = fileAgentHit, !fa.ping.authRequired {
+            let needsSunshinePair = (sunshineHit?.info.pairVerified == true && sunshineHit?.info.pairStatus == false) || !host.isPaired
+            let needsToken = !fa.ping.authorized && clientToken(for: host).isEmpty
+            let lastAttempt = lastAutoPairAttempt[host.id] ?? .distantPast
+            if (needsSunshinePair || needsToken) && Date().timeIntervalSince(lastAttempt) >= 30 {
+                lastAutoPairAttempt[host.id] = Date()
+                let paired = await trySameAccountAutoPair(
+                    for: host,
+                    peerHost: fa.route.address,
+                    peerPort: fa.route.fileAgentPort,
+                    meshToken: peerToken,
+                    knownPing: fa.ping
+                )
+                if paired, let prevSun = sunshineHit {
+                    if let refreshedInfo = try? await SunshineClient.shared.fetchServerInfo(
+                        address: prevSun.route.address,
+                        httpPort: prevSun.route.httpPort,
+                        httpsPortOverride: prevSun.route.httpsPortOverride,
+                        timeout: prevSun.route.isMeshTunnel ? 4.0 : 2.0
+                    ) {
+                        sunshineHit = SunshineHit(route: prevSun.route, info: refreshedInfo, rttMs: prevSun.rttMs)
+                    }
+                }
             }
         }
 
-        // Collect lightweight SSH metrics + actual running Sunshine process/port if SSH is reachable
+        // Collect live performance metrics (SSH if configured & reachable, otherwise Zero-SSH PeerFS `/peer/v1/metrics`)
         var metrics: HostMetricsSnapshot? = probes[host.id]?.metrics
+        var gotFreshMetrics = false
         if let ssh = sshHit, !host.sshUser.isEmpty {
             if let fresh = await SSHClient.shared.collectMetrics(
                 host: ssh.route.address,
@@ -1062,6 +1269,31 @@ final class AppStore: ObservableObject {
                 keyPassphrase: host.privateKeyPassphrase ?? ""
             ) {
                 metrics = fresh
+                gotFreshMetrics = true
+            }
+        }
+        if !gotFreshMetrics,
+           !peerToken.isEmpty,
+           let peerHost = fileAgentHit?.route.address ?? (resolvedFileAgentReachable ? previous?.fileAgentAddress : nil),
+           let peerPort = fileAgentHit?.route.fileAgentPort ?? (resolvedFileAgentReachable ? previous?.fileAgentPort : nil),
+           !peerHost.isEmpty, peerPort > 0 {
+            if var peerMetrics = await PeerFileClient.shared.getHostMetrics(
+                host: peerHost,
+                port: peerPort,
+                token: peerToken,
+                clientToken: clientToken(for: host),
+                timeout: (fileAgentHit?.route.isMeshTunnel ?? isMesh) ? 4.5 : 2.5
+            ) {
+                if peerMetrics.homeDir.isEmpty, let hd = fileAgentHit?.ping.homeDir {
+                    peerMetrics.homeDir = hd
+                }
+                if peerMetrics.hostname.isEmpty, let hn = fileAgentHit?.ping.hostname, !hn.isEmpty {
+                    peerMetrics.hostname = hn
+                }
+                if resolvedSunshineReachable {
+                    peerMetrics.sunshineRunning = true
+                }
+                metrics = peerMetrics
             }
         }
 
@@ -1103,7 +1335,6 @@ final class AppStore: ObservableObject {
             probeHttpsPort: sunshineHit?.route.httpsPortOverride ?? sunshineHit?.info.httpsPort ?? (resolvedSunshineReachable ? previous?.probeHttpsPort : nil) ?? mesh.probeEndpoints[host.id]?.localHttpsPort,
             routeTag: routeTag,
             serverInfo: sunshineHit?.info ?? (resolvedSunshineReachable ? previous?.serverInfo : nil),
-            apps: apps,
             metrics: metrics,
             probeRttMs: rttMs,
             lastUpdated: Date()
@@ -1113,8 +1344,6 @@ final class AppStore: ObservableObject {
             updateHost(id: host.id) { record in
                 if sHit.info.pairVerified || sHit.info.pairStatus {
                     record.isPaired = sHit.info.pairStatus
-                } else if !apps.isEmpty {
-                    record.isPaired = true
                 }
                 if !sHit.route.isMeshTunnel {
                     record.httpsPort = sHit.info.httpsPort
@@ -1127,54 +1356,6 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - Pairing
-
-    func pairViaSSH(
-        for host: HostRecord,
-        sshHost: String,
-        sshPort: Int,
-        sshUser: String,
-        sshPassword: String,
-        sudoPassword: String,
-        saveSshCredentials: Bool
-    ) async throws -> Int {
-        let result = try await SSHClient.shared.pairSunshineViaSSH(
-            sshHost: sshHost,
-            sshPort: sshPort,
-            sshUser: sshUser,
-            sshPassword: sshPassword,
-            sudoPassword: sudoPassword,
-            privateKeyName: host.privateKeyName,
-            keyPassphrase: host.privateKeyPassphrase ?? "",
-            fallbackHttpPort: host.httpPort,
-            deviceName: localDeviceName()
-        )
-
-        let detectedPort = result.detectedPort
-        let portChanged = detectedPort != host.httpPort
-        updateHost(id: host.id) { record in
-            record.isPaired = true
-            record.httpPort = detectedPort
-            record.httpsPort = max(1, detectedPort - 5)
-            if detectedPort != 47989 {
-                record.hasCustomPort = true
-            }
-            record.sshUser = sshUser
-            if saveSshCredentials && !sshPassword.isEmpty {
-                record.sshPassword = sshPassword
-            }
-        }
-
-        if portChanged && account.isLoggedIn {
-            await mesh.startOrSync(account: account, hosts: hosts, preferredStreamHost: selectedHost)
-        }
-
-        // Wait briefly for Sunshine to finish restarting and re-probe
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        if let updated = hosts.first(where: { $0.id == host.id }) {
-            await probeHost(updated)
-        }
-        return detectedPort
-    }
 
     func unpairHost(id: String) {
         updateHost(id: id) { $0.isPaired = false }
@@ -1369,6 +1550,11 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func stopAllPortForwards() {
+        SSHClient.shared.stopAllPortForwards()
+        activeForwardIds.removeAll()
+    }
+
     // MARK: - Stream Launch
 
     func startWirelessSecondaryDisplay(for host: HostRecord, placement: SecondaryDisplayPlacement? = nil, forceTakeover: Bool = false) {
@@ -1393,8 +1579,10 @@ final class AppStore: ObservableObject {
         virtualDisplayPlacement: SecondaryDisplayPlacement = .right,
         forceTakeover: Bool = false
     ) {
-        Task {
-            await prepareAndStartStream(
+        guard !isPreparingStream else { return }
+        prepareStreamTask = Task { [weak self] in
+            guard let self else { return }
+            await self.prepareAndStartStream(
                 for: host,
                 appTitle: appTitle,
                 enablePrivacyScreen: enablePrivacyScreen,
@@ -1416,6 +1604,11 @@ final class AppStore: ObservableObject {
         forceTakeover: Bool = false
     ) async {
         guard !isPreparingStream else { return }
+        isPreparingStream = true
+        defer {
+            isPreparingStream = false
+            streamPrepStatus = nil
+        }
         let probe = probes[host.id]
 
         // Prefer Direct LAN whenever reachable to avoid EasyTier userspace UDP proxy overhead
@@ -1458,12 +1651,10 @@ final class AppStore: ObservableObject {
 
         if chosenAddress.isEmpty {
             if !host.virtualIP.isEmpty && account.isLoggedIn {
-                isPreparingStream = true
                 streamPrepStatus = L("Preparing Mesh tunnel to \(host.alias)…", "正在建立组网串流通道…")
                 let ok = await mesh.ensureStreamTunnel(account: account, hosts: hosts, targetHost: host)
-                isPreparingStream = false
                 streamPrepStatus = nil
-                guard ok else { return }
+                guard ok, !Task.isCancelled else { return }
                 chosenAddress = "127.0.0.1"
                 useMeshTunnel = true
                 routeLabel = mesh.peer(forVirtualIP: host.virtualIP, alias: host.alias)?.shortBadge ?? "Mesh"
@@ -1510,12 +1701,14 @@ final class AppStore: ObservableObject {
         let profile = hostProfile(for: host)
         let prefDisplay = (profile.mode == .isolatedVirtualDesktop) ? profile.display : nil
         let peerEp = resolvedPeerFileEndpoint(for: host)
-        let clientTok = clientToken(for: host)
+        var clientTok = clientToken(for: host)
         let isEphem = isEphemeralAuth(for: host)
 
-        // Zero-Trust Host Access Gate:
-        // If remote host enforces per-host local access password and this iPad/iPhone is not yet
-        // authorized, block launch and pop up the password verification sheet!
+        // Zero-Trust Host Access Gate & Same-Account Silent Auto-Pair:
+        // - If host explicitly enforces a secondary access password (`auth_required == true`) and
+        //   this device isn't authorized yet, pop up the password verification sheet.
+        // - If `auth_required == false` (same-account auto-trust), silently auto-authorize & inject
+        //   mTLS client cert via POST /peer/v1/authorize with empty password "" in 1 click!
         if let peerEp {
             if let ping = await PeerFileClient.shared.ping(
                 host: peerEp.host,
@@ -1523,25 +1716,39 @@ final class AppStore: ObservableObject {
                 token: peerEp.token,
                 clientToken: clientTok,
                 timeout: 1.8
-            ), ping.authRequired, !ping.authorized {
-                if !clientTok.isEmpty {
-                    clearHostTokens(for: host)
-                }
-                pendingHostAccessRequest = HostAccessPromptRequest(
-                    host: host,
-                    peerHost: peerEp.host,
-                    peerPort: peerEp.port,
-                    meshToken: peerEp.token,
-                    action: .stream(
+            ) {
+                if ping.authRequired, !ping.authorized {
+                    if !clientTok.isEmpty {
+                        clearHostTokens(for: host)
+                    }
+                    pendingHostAccessRequest = HostAccessPromptRequest(
                         host: host,
-                        appTitle: appTitle,
-                        enablePrivacyScreen: enablePrivacyScreen,
-                        enableVirtualDisplay: enableVirtualDisplay,
-                        virtualDisplayMode: virtualDisplayMode,
-                        virtualDisplayPlacement: virtualDisplayPlacement
+                        peerHost: peerEp.host,
+                        peerPort: peerEp.port,
+                        meshToken: peerEp.token,
+                        action: .stream(
+                            host: host,
+                            appTitle: appTitle,
+                            enablePrivacyScreen: enablePrivacyScreen,
+                            enableVirtualDisplay: enableVirtualDisplay,
+                            virtualDisplayMode: virtualDisplayMode,
+                            virtualDisplayPlacement: virtualDisplayPlacement
+                        )
                     )
-                )
-                return
+                    return
+                } else if !ping.authRequired {
+                    let knownPaired = probes[host.id]?.serverInfo?.pairVerified == true && probes[host.id]?.serverInfo?.pairStatus == true
+                    if !knownPaired || !ping.authorized {
+                        _ = await trySameAccountAutoPair(
+                            for: host,
+                            peerHost: peerEp.host,
+                            peerPort: peerEp.port,
+                            meshToken: peerEp.token,
+                            knownPing: ping
+                        )
+                        clientTok = clientToken(for: host)
+                    }
+                }
             }
         }
 
@@ -1573,7 +1780,37 @@ final class AppStore: ObservableObject {
             }
         }
 
+        guard !Task.isCancelled else { return }
+
         var virtualDisplayActivated = false
+        var virtualDisplayCleanedUp = false
+        var presentedStream = false
+        let cleanupVirtualDisplay: @Sendable () async -> Void = { [peerEp, clientTok] in
+            guard let peerEp else { return }
+            let pHost = peerEp.host
+            let pPort = peerEp.port
+            let pTok = peerEp.token
+            let cTok = clientTok
+            await Task.detached(priority: .userInitiated) {
+                _ = try? await PeerFileClient.shared.setVirtualDisplay(
+                    host: pHost,
+                    port: pPort,
+                    token: pTok,
+                    clientToken: cTok,
+                    enabled: false,
+                    timeout: 8.0
+                )
+            }.value
+        }
+        defer {
+            if virtualDisplayActivated && !presentedStream && !virtualDisplayCleanedUp {
+                virtualDisplayCleanedUp = true
+                Task.detached(priority: .userInitiated) {
+                    await cleanupVirtualDisplay()
+                }
+            }
+        }
+
         if enableVirtualDisplay, let peerEp {
             do {
                 let vd = try await PeerFileClient.shared.setVirtualDisplay(
@@ -1591,7 +1828,17 @@ final class AppStore: ObservableObject {
                 )
                 if vd.virtualDisplayActive {
                     virtualDisplayActivated = true
-                    try? await Task.sleep(nanoseconds: 1_100_000_000)
+                    if Task.isCancelled {
+                        virtualDisplayCleanedUp = true
+                        await cleanupVirtualDisplay()
+                        return
+                    }
+                    try await Task.sleep(nanoseconds: 1_100_000_000)
+                    if Task.isCancelled {
+                        virtualDisplayCleanedUp = true
+                        await cleanupVirtualDisplay()
+                        return
+                    }
                 } else {
                     let msg = vd.message.isEmpty ? L("Remote host could not enable virtual display.", "远端未能开启虚拟显示器") : vd.message
                     showFeedback(msg, isError: true)
@@ -1599,12 +1846,30 @@ final class AppStore: ObservableObject {
                         return
                     }
                 }
+            } catch is CancellationError {
+                if virtualDisplayActivated {
+                    virtualDisplayCleanedUp = true
+                    await cleanupVirtualDisplay()
+                }
+                return
             } catch {
+                if virtualDisplayActivated {
+                    virtualDisplayCleanedUp = true
+                    await cleanupVirtualDisplay()
+                }
                 showFeedback(L("Virtual display error: \(error.localizedDescription)", "虚拟显示器请求失败：\(error.localizedDescription)"), isError: true)
                 if isExtendSecondary {
                     return
                 }
             }
+        }
+
+        guard !Task.isCancelled else {
+            if virtualDisplayActivated {
+                virtualDisplayCleanedUp = true
+                await cleanupVirtualDisplay()
+            }
+            return
         }
 
         activeStream = ActiveStreamTarget(
@@ -1640,6 +1905,7 @@ final class AppStore: ObservableObject {
             peerClientToken: clientTok,
             isEphemeralAuth: isEphem
         )
+        presentedStream = true
     }
 
     private func restartMetricsAutoRefresh() {
@@ -1758,6 +2024,14 @@ final class AppStore: ObservableObject {
                 accountStatusMessage = L("Synced \(resp.devices.count) devices", "已同步 \(resp.devices.count) 台设备")
             }
         } catch {
+            guard account.token == expectedToken else { return }
+            if let cpErr = error as? ControlPlaneError, cpErr.httpStatusCode == 401 {
+                await logout()
+                let msg = L("This device was removed from your account. Signed out automatically.", "当前设备已被其他设备移除，已自动退出登录。")
+                accountErrorMessage = msg
+                showFeedback(msg, isError: true)
+                return
+            }
             if !silent {
                 accountErrorMessage = error.localizedDescription
             }
@@ -1774,9 +2048,48 @@ final class AppStore: ObservableObject {
     }
 
     func logout() async {
+        // 1. Cancel any in-flight stream preparation (tearing down any newly activated virtual display)
+        if let prepTask = prepareStreamTask {
+            prepTask.cancel()
+            await prepTask.value
+            prepareStreamTask = nil
+        }
+
+        // 2. Stop any active stream FIRST while mesh tunnel & PeerFS tokens are still intact
+        let currentTarget = activeStream
+        let currentSession = activeStreamSession
+        if let currentSession {
+            await currentSession.stopAndWait(quitRemoteApp: true) { [weak self] in
+                if let host = currentTarget?.host {
+                    await self?.revokeEphemeralHostAuthAsync(for: host)
+                }
+            }
+            activeStreamSession = nil
+        } else if let currentTarget, currentTarget.enableVirtualDisplay,
+                  let pHost = currentTarget.peerClipboardHost, !pHost.isEmpty, !currentTarget.peerClipboardToken.isEmpty {
+            _ = try? await PeerFileClient.shared.setVirtualDisplay(
+                host: pHost,
+                port: currentTarget.peerClipboardPort,
+                token: currentTarget.peerClipboardToken,
+                clientToken: currentTarget.peerClientToken,
+                enabled: false,
+                timeout: 8.0
+            )
+        }
+        if let hostId = currentTarget?.host.id {
+            clearLocalSunshineBusy(for: hostId)
+        }
+        activeStream = nil
+
+        // 3. Stop all active SSH port forwards
+        stopAllPortForwards()
+
+        // 4. Stop mesh and clear credentials / synced hosts
         mesh.stop()
         let serverUrl = account.serverUrl
         let token = account.token
+        revokingDeviceIds.removeAll()
+        revokingVirtualIPs.removeAll()
         account = AccountSession(serverUrl: serverUrl)
         accountDevices = []
         accountStatusMessage = nil
@@ -1799,7 +2112,7 @@ final class AppStore: ObservableObject {
 
     func activateRemoteHost(_ host: HostRecord) async throws -> String {
         guard account.isLoggedIn else {
-            throw ControlPlaneError.serverError(L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
+            throw ControlPlaneError.serverError(message: L("Please sign in to Control Plane first.", "请先登录控制面账号。"))
         }
 
         // 1. Fire LAN Wake-on-LAN magic packets for S3/Modern-Standby hosts on the same Wi-Fi/LAN
@@ -1847,7 +2160,7 @@ final class AppStore: ObservableObject {
                         ? L("Host woken (WoL + display) & ready!", "主机已唤醒（WoL + 亮屏）并就绪！")
                         : L("Remote host activated & paired!", "远端被控端已激活并完成配对！")
                 } else if status.status == "failed" || status.status == "error" {
-                    throw ControlPlaneError.serverError(status.error ?? "Activation failed")
+                    throw ControlPlaneError.serverError(message: status.error ?? "Activation failed")
                 }
             }
         }
@@ -1862,6 +2175,8 @@ final class AppStore: ObservableObject {
         let token = (resp.token?.isEmpty == false) ? resp.token! : fallbackToken
         let switchedUser = prevAccount.isLoggedIn && prevAccount.username.caseInsensitiveCompare(resp.user.username) != .orderedSame
         if switchedUser {
+            revokingDeviceIds.removeAll()
+            revokingVirtualIPs.removeAll()
             clearAllRememberedHostTokens()
             hosts.removeAll(where: { $0.source == .synced })
             probes.removeAll()
@@ -1883,14 +2198,24 @@ final class AppStore: ObservableObject {
             virtualCidr: resp.device.virtualCidr,
             mesh: resp.mesh
         )
-        accountDevices = resp.devices
+        let isRevoking: (String, String) -> Bool = { devId, vip in
+            if !devId.isEmpty && self.revokingDeviceIds.contains(devId) { return true }
+            let normVip = vip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normVip.isEmpty && self.revokingVirtualIPs.contains(normVip) { return true }
+            return false
+        }
+        accountDevices = resp.devices.filter { !isRevoking($0.deviceId, $0.virtualIp) }
         saveAccount()
 
         let myId = resp.device.deviceId
-        let peerDevices = resp.devices.filter { $0.deviceId != myId }
+        let peerDevices = resp.devices.filter { $0.deviceId != myId && !isRevoking($0.deviceId, $0.virtualIp) }
         let peerIds = Set(peerDevices.map(\.deviceId))
 
-        hosts.removeAll { $0.source == .synced && ($0.deviceId.map { !peerIds.contains($0) } ?? true) }
+        hosts.removeAll { host in
+            guard host.source == .synced else { return false }
+            if isRevoking(host.deviceId ?? "", host.virtualIP) { return false }
+            return host.deviceId.map { !peerIds.contains($0) } ?? true
+        }
 
         for dev in peerDevices {
             let syncedId = "cp-\(dev.deviceId)"

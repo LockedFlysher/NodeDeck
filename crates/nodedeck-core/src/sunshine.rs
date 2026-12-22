@@ -563,9 +563,276 @@ pub async fn unpair_all_clients_live(state_dir: &Path, api_port: u16) -> Option<
     }
 }
 
+/// Closes any currently active/orphaned Sunshine app session (`currentgame != 0`) via Sunshine's
+/// local Web API (`POST https://127.0.0.1:<api_port>/api/apps/close`) using `sunshine_api_auth.json`.
+pub async fn close_active_app_live(state_dir: &Path, api_port: u16) -> bool {
+    let Some((user, pass)) = ensure_sunshine_api_creds(state_dir, api_port).await else {
+        return false;
+    };
+    let Some(client) = local_sunshine_https_client() else {
+        return false;
+    };
+    let close_url = format!("https://127.0.0.1:{api_port}/api/apps/close");
+    match client
+        .post(&close_url)
+        .basic_auth(&user, Some(&pass))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// Fallback local session cancel via Sunshine HTTPS mTLS `/cancel` using this machine's own
+/// `client.pem` + `client.key` + `uniqueid.txt` if locally paired.
+pub async fn cancel_local_session_via_mtls(state_dir: &Path, https_port: u16) -> bool {
+    let cert_path = [state_dir.join("client.pem"), state_dir.join("moonlight").join("client.crt")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let key_path = [state_dir.join("client.key"), state_dir.join("moonlight").join("client.key")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let (Some(cp), Some(kp)) = (cert_path, key_path) else {
+        return false;
+    };
+    let (Ok(cert_pem), Ok(key_pem)) = (fs::read_to_string(cp), fs::read_to_string(kp)) else {
+        return false;
+    };
+    let uid = fs::read_to_string(state_dir.join("uniqueid.txt"))
+        .or_else(|_| fs::read_to_string(state_dir.join("moonlight").join("uniqueid.txt")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0123456789abcdef".to_string());
+    let mut combined = String::with_capacity(cert_pem.len() + key_pem.len() + 2);
+    combined.push_str(&cert_pem);
+    if !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(&key_pem);
+    let Ok(identity) = reqwest::Identity::from_pem(combined.as_bytes()) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .danger_accept_invalid_certs(true)
+        .max_tls_version(reqwest::tls::Version::TLS_1_2)
+        .identity(identity)
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    else {
+        return false;
+    };
+    let uuid = crate::platform::generate_secure_hex_token(16);
+    let url = format!("https://127.0.0.1:{https_port}/cancel?uniqueid={uid}&uuid={uuid}");
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(txt) = resp.text().await {
+                txt.contains("status_code=\"200\"") || txt.contains("<cancel>1</cancel>")
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the active Sunshine `log_path` from `host.conf` (falling back to `host.log`).
+pub fn resolve_log_file_path(conf_dir: &Path) -> Option<PathBuf> {
+    for cand in [conf_dir.join("host").join("host.conf"), conf_dir.join("host.conf")] {
+        if cand.exists() {
+            if let Ok(txt) = fs::read_to_string(&cand) {
+                let cfg = parse_host_conf(&txt);
+                if let Some(lp) = cfg.get("log_path") {
+                    if !lp.is_empty() && !is_corrupted_shell_path(lp) {
+                        let p = expand_home_path(lp);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fallback in [
+        conf_dir.join("host.log"),
+        conf_dir.join("host").join("host.log"),
+        conf_dir.join("sunshine.log"),
+    ] {
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        let _ = f.seek(SeekFrom::Start(start));
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Inspects Sunshine log lines (oldest -> newest) to determine whether the most recent streaming
+/// client has ALREADY disconnected, leaving an orphaned `currentgame != 0` Desktop session.
+pub fn is_log_showing_disconnected_after_connect(log_text: &str) -> bool {
+    let mut last_conn: Option<usize> = None;
+    let mut last_disc: Option<usize> = None;
+    for (idx, line) in log_text.lines().enumerate() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("CLIENT CONNECTED") {
+            last_conn = Some(idx);
+        }
+        if upper.contains("CLIENT DISCONNECTED")
+            || upper.contains("SESSION TERMINATED")
+            || upper.contains("APPLICATION TERMINATED")
+        {
+            last_disc = Some(idx);
+        }
+    }
+    match (last_conn, last_disc) {
+        (Some(c), Some(d)) => d > c,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn read_local_sunshine_log_tail(state_dir: &Path, linux_user: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out_text = String::new();
+        let jctl = if let Some(u) = linux_user.filter(|s| !s.is_empty() && *s != "root") {
+            let script = format!(
+                "UID_NUM=$(id -u {u} 2>/dev/null || echo 1000); \
+                 sudo -u {u} XDG_RUNTIME_DIR=/run/user/$UID_NUM journalctl --user -u nodedeck-host.service -n 200 --no-pager 2>/dev/null || true"
+            );
+            std::process::Command::new("sh").args(["-c", &script]).output().ok()
+        } else {
+            std::process::Command::new("journalctl")
+                .args(["--user", "-u", "nodedeck-host.service", "-n", "200", "--no-pager"])
+                .output()
+                .ok()
+        };
+        if let Some(o) = jctl {
+            if o.status.success() {
+                let s = String::from_utf8_lossy(&o.stdout);
+                if !s.trim().is_empty() {
+                    out_text = s.into_owned();
+                }
+            }
+        }
+        if !out_text.is_empty() {
+            return Some(out_text);
+        }
+        if let Some(lp) = resolve_log_file_path(state_dir) {
+            return read_file_tail(&lp, 65_536);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = linux_user;
+        resolve_log_file_path(state_dir).and_then(|lp| read_file_tail(&lp, 65_536))
+    }
+}
+
+/// Host-side watchdog that automatically clears orphaned Sunshine `currentgame != 0` sessions
+/// when the client has already disconnected (`CLIENT DISCONNECTED` after `CLIENT CONNECTED`),
+/// preventing hosts from staying permanently stuck in "控制中 / In-Use".
+#[derive(Default)]
+pub struct StaleSessionReaper {
+    orphaned_ticks: u32,
+    last_reap_at: Option<std::time::Instant>,
+}
+
+impl StaleSessionReaper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Call every ~5s from the host watchdog loop. Requires 2 consecutive busy+disconnected
+    /// observations (~5–10s) before auto-closing the orphaned session, preventing races with
+    /// newly launched streams whose RTSP handshake hasn't logged `CLIENT CONNECTED` yet.
+    pub async fn tick(
+        &mut self,
+        state_dir: &Path,
+        http_port: u16,
+        linux_user: Option<&str>,
+        is_busy: bool,
+    ) -> bool {
+        if !is_busy {
+            self.orphaned_ticks = 0;
+            return false;
+        }
+        let sd = state_dir.to_path_buf();
+        let lu = linux_user.map(ToString::to_string);
+        let tail = tokio::task::spawn_blocking(move || read_local_sunshine_log_tail(&sd, lu.as_deref()))
+            .await
+            .ok()
+            .flatten();
+        let orphaned = tail
+            .as_deref()
+            .map(is_log_showing_disconnected_after_connect)
+            .unwrap_or(false);
+        if !orphaned {
+            self.orphaned_ticks = 0;
+            return false;
+        }
+        self.orphaned_ticks = self.orphaned_ticks.saturating_add(1);
+        if self.orphaned_ticks < 2 {
+            return false;
+        }
+        if let Some(prev) = self.last_reap_at {
+            if prev.elapsed() < std::time::Duration::from_secs(10) {
+                return false;
+            }
+        }
+        let api_port = http_port.saturating_add(1);
+        let https_port = http_port.saturating_sub(5).max(1);
+        let mut closed = close_active_app_live(state_dir, api_port).await;
+        if !closed {
+            closed = cancel_local_session_via_mtls(state_dir, https_port).await;
+        }
+        if closed {
+            println!(
+                "[nodedeck] auto-cancelled orphaned Sunshine session on 127.0.0.1:{http_port} (client already disconnected)"
+            );
+            self.orphaned_ticks = 0;
+            self.last_reap_at = Some(std::time::Instant::now());
+        }
+        closed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_session_log_detector_handles_connect_and_disconnect_order() {
+        assert!(!is_log_showing_disconnected_after_connect(""));
+        assert!(!is_log_showing_disconnected_after_connect(
+            "[2026:12:22:10:00:00]: Info: CLIENT CONNECTED\n[2026:12:22:10:01:00]: Info: streaming ok\n"
+        ));
+        assert!(is_log_showing_disconnected_after_connect(
+            "[2026:12:22:10:00:00]: Info: CLIENT CONNECTED\n[2026:12:22:10:05:00]: Info: CLIENT DISCONNECTED\n"
+        ));
+        assert!(!is_log_showing_disconnected_after_connect(
+            "[2026:12:22:10:00:00]: Info: CLIENT CONNECTED\n[2026:12:22:10:05:00]: Info: CLIENT DISCONNECTED\n[2026:12:22:10:06:00]: Info: CLIENT CONNECTED\n"
+        ));
+        assert!(is_log_showing_disconnected_after_connect(
+            "[2026:12:22:10:05:00]: Info: CLIENT DISCONNECTED\n"
+        ));
+    }
 
     #[test]
     fn write_host_conf_repairs_corrupted_bash_paths_and_preserves_wayland() {

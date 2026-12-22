@@ -1,39 +1,3 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum StreamResolutionPreset {
-    Fhd1080p,
-    Qhd1440p,
-    Uhd4k,
-}
-
-impl StreamResolutionPreset {
-    pub fn dimensions(self) -> (u32, u32) {
-        match self {
-            Self::Fhd1080p => (1920, 1080),
-            Self::Qhd1440p => (2560, 1440),
-            Self::Uhd4k => (3840, 2160),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Fhd1080p => "1080p",
-            Self::Qhd1440p => "1440p",
-            Self::Uhd4k => "4K",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum StreamRefreshRate {
-    Hz30 = 30,
-    Hz60 = 60,
-    Hz120 = 120,
-    Hz144 = 144,
-    Hz165 = 165,
-}
-
 /// Computes recommended Moonlight video bitrate (kbps), scaled smoothly by
 /// pixel area and frame rate, rounded to nearest 2 Mbps step (4..120 Mbps).
 /// Supports 30Hz low-bandwidth presets (e.g. 1080p@30Hz = 12 Mbps, 720p@30Hz = 6 Mbps).

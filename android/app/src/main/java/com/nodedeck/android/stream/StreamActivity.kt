@@ -330,7 +330,11 @@ class StreamActivity : ComponentActivity() {
                             httpPort = launchHttpPort,
                             width = session.targetWidth.value,
                             height = session.targetHeight.value,
-                            fps = session.targetFps.value
+                            fps = session.targetFps.value,
+                            enableVirtualDisplay = enableVirtualDisplay,
+                            vdMode = vdMode,
+                            vdPlacement = vdPlacement,
+                            isInternalRestart = true
                         )
                     },
                     onDisconnect = { quitApp ->
@@ -356,6 +360,20 @@ class StreamActivity : ComponentActivity() {
             }
         } else {
             MoonlightNative.releaseAllRemoteModifiers()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !isFinishing && ::session.isInitialized) {
+            val st = session.state.value
+            if (session.hasPendingRemoteDisplayTeardown()) {
+                when (st) {
+                    is StreamConnectionState.Connecting -> session.cancelPendingLaunchAndRestoreDisplay()
+                    is StreamConnectionState.Disconnected -> session.restoreRemoteDisplayAndPrivacyIfNeeded()
+                    else -> Unit
+                }
+            }
         }
     }
 
@@ -895,6 +913,7 @@ private fun StreamScreen(
 
     BackHandler {
         when {
+            state is StreamConnectionState.Connecting || state is StreamConnectionState.Disconnected -> onDisconnect(false)
             showSidebar -> showSidebar = false
             showKeyboardDock -> showKeyboardDock = false
             else -> showSidebar = true

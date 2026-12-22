@@ -199,10 +199,6 @@ final class StreamInputContainerView: UIView, UIKeyInput, UIGestureRecognizerDel
         pointerInteraction?.invalidate()
     }
 
-    func invalidatePointerInteraction() {
-        pointerInteraction?.invalidate()
-    }
-
     private func installKeyboardFrameObservers() {
         NotificationCenter.default.addObserver(
             self,

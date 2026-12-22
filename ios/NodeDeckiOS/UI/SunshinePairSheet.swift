@@ -7,8 +7,6 @@ struct SunshinePairSheet: View {
 
     let host: HostRecord
     let displayAddress: String
-    let sshConnectAddress: String
-    let sshConnectPort: Int
     let pinConnectAddress: String
     let pinHttpPort: Int
     let pinHttpsPortOverride: Int?
@@ -21,18 +19,9 @@ struct SunshinePairSheet: View {
     @State private var pin: String = SunshineClient.generateRandomPin()
     @State private var isPairingPin = false
 
-    @State private var sshUser: String = ""
-    @State private var sshPassword: String = ""
-    @State private var saveSshPassword: Bool = true
-    @State private var isPairingSSH = false
-
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var didSucceed = false
-
-    private var isWindowsHost: Bool {
-        host.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("win")
-    }
 
     private var pinWebURL: URL? {
         URL(string: "https://\(displayAddress):\(host.httpPort + 1)/pin")
@@ -111,101 +100,58 @@ struct SunshinePairSheet: View {
                     }
                 }
 
-                // Collapsed Fallback Methods (only for standalone Sunshine / non-PeerFS hosts)
+                // Collapsed Fallback Method (only for standalone Sunshine / non-PeerFS hosts)
                 Section {
-                    DisclosureGroup(L("Fallback Methods (PIN / SSH)", "更多配对方式（PIN 码 / 备用）"), isExpanded: $showFallbackMethods) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            VStack(spacing: 10) {
-                                Text(L("4-Digit Sunshine PIN", "4 位 Sunshine PIN 码"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    DisclosureGroup(L("Fallback Method (4-Digit PIN)", "备用配对方式（4 位 PIN 码）"), isExpanded: $showFallbackMethods) {
+                        VStack(spacing: 10) {
+                            Text(L("4-Digit Sunshine PIN", "4 位 Sunshine PIN 码"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                                HStack(spacing: 10) {
-                                    ForEach(Array(pin.enumerated()), id: \.offset) { _, ch in
-                                        Text(String(ch))
-                                            .font(.system(size: 24, weight: .bold, design: .monospaced))
-                                            .frame(width: 42, height: 48)
-                                            .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                            .foregroundStyle(AppTheme.accent)
-                                    }
+                            HStack(spacing: 10) {
+                                ForEach(Array(pin.enumerated()), id: \.offset) { _, ch in
+                                    Text(String(ch))
+                                        .font(.system(size: 24, weight: .bold, design: .monospaced))
+                                        .frame(width: 42, height: 48)
+                                        .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .foregroundStyle(AppTheme.accent)
                                 }
-                                HStack(spacing: 16) {
-                                    Button {
-                                        UIPasteboard.general.string = pin
-                                        statusMessage = L("PIN copied", "已复制 PIN 码")
-                                    } label: {
-                                        Label(L("Copy", "复制"), systemImage: "doc.on.doc")
-                                            .font(.caption)
-                                    }
-                                    Button {
-                                        pin = SunshineClient.generateRandomPin()
-                                    } label: {
-                                        Label(L("Refresh", "更换"), systemImage: "arrow.triangle.2.circlepath")
-                                            .font(.caption)
-                                    }
-                                    .disabled(isBusy)
-                                    if let pinWebURL {
-                                        Link(destination: pinWebURL) {
-                                            Label("WebUI", systemImage: "safari")
-                                                .font(.caption)
-                                        }
-                                    }
+                            }
+                            HStack(spacing: 16) {
+                                Button {
+                                    UIPasteboard.general.string = pin
+                                    statusMessage = L("PIN copied", "已复制 PIN 码")
+                                } label: {
+                                    Label(L("Copy", "复制"), systemImage: "doc.on.doc")
+                                        .font(.caption)
                                 }
                                 Button {
-                                    Task { await runPinPairing() }
+                                    pin = SunshineClient.generateRandomPin()
                                 } label: {
-                                    HStack {
-                                        Spacer()
-                                        if isPairingPin { ProgressView() }
-                                        Text(isPairingPin ? L("Waiting for Host…", "等待主机确认…") : L("Start PIN Pairing", "开始 PIN 配对"))
-                                        Spacer()
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(isBusy)
-                            }
-
-                            if !isWindowsHost {
-                                Divider()
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(L("SSH Certificate Injection (Linux / macOS)", "SSH 证书注入（Linux / macOS 备用）"))
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-
-                                    HStack {
-                                        Text(L("Address", "地址")).font(.caption).foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text("\(displayAddress):\(host.sshPort > 0 ? host.sshPort : 22)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    TextField(L("SSH Username", "SSH 用户名"), text: $sshUser)
-                                        .textFieldStyle(.roundedBorder)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-
-                                    SecureField(L("SSH Password (leave empty for key)", "SSH 密码（留空使用密钥）"), text: $sshPassword)
-                                        .textFieldStyle(.roundedBorder)
-
-                                    Toggle(L("Remember SSH Password", "记住 SSH 密码"), isOn: $saveSshPassword)
+                                    Label(L("Refresh", "更换"), systemImage: "arrow.triangle.2.circlepath")
                                         .font(.caption)
-
-                                    Button {
-                                        Task { await runSSHPairing() }
-                                    } label: {
-                                        HStack {
-                                            Spacer()
-                                            if isPairingSSH { ProgressView() }
-                                            Text(isPairingSSH ? L("Pairing via SSH…", "正在通过 SSH 配对…") : L("Pair via SSH", "SSH 注入配对"))
-                                            Spacer()
-                                        }
+                                }
+                                .disabled(isBusy)
+                                if let pinWebURL {
+                                    Link(destination: pinWebURL) {
+                                        Label("WebUI", systemImage: "safari")
+                                            .font(.caption)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .disabled(isBusy || sshUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
                             }
+                            Button {
+                                Task { await runPinPairing() }
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    if isPairingPin { ProgressView() }
+                                    Text(isPairingPin ? L("Waiting for Host…", "等待主机确认…") : L("Start PIN Pairing", "开始 PIN 配对"))
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isBusy)
                         }
                         .padding(.vertical, 6)
                     }
@@ -218,15 +164,11 @@ struct SunshinePairSheet: View {
                     Button(L("Close", "关闭")) { dismiss() }
                 }
             }
-            .onAppear {
-                sshUser = host.sshUser
-                sshPassword = host.sshPassword ?? ""
-            }
         }
     }
 
     private var isBusy: Bool {
-        isPairingByCode || isPairingSSH || isPairingPin
+        isPairingByCode || isPairingPin
     }
 
     private func runAccessCodePairing() async {
@@ -243,33 +185,6 @@ struct SunshinePairSheet: View {
             statusMessage = msg
             try? await Task.sleep(nanoseconds: 650_000_000)
             dismiss()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            statusMessage = nil
-        }
-    }
-
-    private func runSSHPairing() async {
-        let user = sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !user.isEmpty else { return }
-
-        isPairingSSH = true
-        errorMessage = nil
-        statusMessage = L("Connecting to \(displayAddress)…", "正在连接 \(displayAddress)…")
-        defer { isPairingSSH = false }
-
-        do {
-            let detectedPort = try await store.pairViaSSH(
-                for: host,
-                sshHost: sshConnectAddress,
-                sshPort: sshConnectPort,
-                sshUser: user,
-                sshPassword: sshPassword,
-                sudoPassword: "",
-                saveSshCredentials: saveSshPassword
-            )
-            didSucceed = true
-            statusMessage = L("Paired successfully (port \(detectedPort)).", "配对成功，端口 \(detectedPort) 已就绪。")
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             statusMessage = nil

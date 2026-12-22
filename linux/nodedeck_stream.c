@@ -38,6 +38,7 @@
 
 /* ---- Runtime state ---- */
 static volatile bool g_running = true;
+static volatile bool g_connecting = false;
 static SDL_Window *g_window = NULL;
 static SDL_Renderer *g_renderer = NULL;
 static SDL_Texture *g_texture = NULL;
@@ -100,6 +101,7 @@ static PressedKey g_pressed_keys[MAX_PRESSED_KEYS];
 static int g_pressed_count = 0;
 static bool g_relative_mouse = false;
 static bool g_fullscreen = false;
+static bool g_fill_screen = false;
 static bool g_show_stats_title = true;
 static bool g_remote_is_macos = false;
 static bool g_swap_ctrl_cmd = false;
@@ -143,6 +145,7 @@ typedef enum {
     HUD_BTN_MOUSE,
     HUD_BTN_SWAP_CMD,
     HUD_BTN_CAPS_IME,
+    HUD_BTN_FILL_SCREEN,
     HUD_BTN_CAD,
     HUD_BTN_SUPER,
     HUD_BTN_DISC
@@ -169,6 +172,7 @@ static SDL_Rect g_btn_fs_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_mouse_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_swap_cmd_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_caps_ime_rect = {0, 0, 0, 0};
+static SDL_Rect g_btn_fill_screen_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_cad_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_super_rect = {0, 0, 0, 0};
 static SDL_Rect g_btn_disc_rect = {0, 0, 0, 0};
@@ -214,9 +218,8 @@ static void set_live_route(const char *label, RouteKind kind) {
 
 static int route_poll_thread(void *userdata) {
     (void)userdata;
-#ifdef _WIN32
-    while (g_running) {
-        if (g_route_file[0]) {
+    if (g_route_file[0] != '\0') {
+        while (g_running) {
             FILE *fp = fopen(g_route_file, "r");
             if (fp) {
                 char line[128] = {0};
@@ -231,11 +234,13 @@ static int route_poll_thread(void *userdata) {
                 }
                 fclose(fp);
             }
+            for (int i = 0; i < 20 && g_running; i++) {
+                SDL_Delay(100);
+            }
         }
-        for (int i = 0; i < 20 && g_running; i++) {
-            SDL_Delay(100);
-        }
+        return 0;
     }
+#ifdef _WIN32
     return 0;
 #else
     const char *py_probe =
@@ -548,7 +553,7 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     int row_h = (int)(28 * sc);
     int gap = (int)(10 * sc);
     int toast_h = toast_active ? (int)(20 * sc) : 0;
-    int ph = pad + (int)(22 * sc) + gap + card_h + gap + btn_h + gap + row_h + (int)(6 * sc) + row_h + gap + (int)(1 * sc) + gap + btn_h + toast_h + pad;
+    int ph = pad + (int)(22 * sc) + gap + card_h + gap + btn_h + gap + row_h + (int)(6 * sc) + row_h + (int)(6 * sc) + row_h + gap + (int)(1 * sc) + gap + btn_h + toast_h + pad;
 
     int px = g_orb_docked_right
         ? (g_orb_rect.x - pw - (int)(10 * sc))
@@ -650,6 +655,17 @@ static void render_hud_overlay(int out_w, int out_h, bool hud_dirty) {
     }
     hud_draw_text(g_renderer, ix + (int)(4 * sc), cur_y + (row_h - text_h) / 2, "Caps -> macOS IME", ts, white);
     draw_macos_toggle(ix + iw - sw_w - (int)(2 * sc), cur_y + (row_h - sw_h) / 2, sw_w, sw_h, g_caps_to_ime, cap_hov, cap_prs);
+    cur_y += row_h + (int)(6 * sc);
+
+    /* Fill Screen (no black bars) Switch Row */
+    g_btn_fill_screen_rect = (SDL_Rect){ ix, cur_y, iw, row_h };
+    bool fl_hov = hud_pt_in_rect(g_mouse_px, g_mouse_py, g_btn_fill_screen_rect);
+    bool fl_prs = (g_pressed_btn == HUD_BTN_FILL_SCREEN) && fl_hov;
+    if (fl_hov) {
+        hud_fill_rounded_rect(g_renderer, g_btn_fill_screen_rect, (int)(6 * sc), (SDL_Color){ 255, 255, 255, 16 });
+    }
+    hud_draw_text(g_renderer, ix + (int)(4 * sc), cur_y + (row_h - text_h) / 2, "Fill Screen", ts, white);
+    draw_macos_toggle(ix + iw - sw_w - (int)(2 * sc), cur_y + (row_h - sw_h) / 2, sw_w, sw_h, g_fill_screen, fl_hov, fl_prs);
     cur_y += row_h + gap;
 
     /* Divider */
@@ -693,6 +709,7 @@ static void send_moonlight_key(uint16_t vk, bool down, char mods, bool extended)
 static void raise_all_keys(void);
 static void set_relative_mouse(bool enabled);
 static void toggle_fullscreen(void);
+static void toggle_fill_screen(void);
 
 static void send_ctrl_alt_del(void) {
     send_moonlight_key(0x11, true, MODIFIER_CTRL, false);
@@ -804,6 +821,7 @@ static HudBtnId hit_test_hud(int px, int py) {
         if (hud_pt_in_rect(px, py, g_btn_mouse_rect))    return HUD_BTN_MOUSE;
         if (hud_pt_in_rect(px, py, g_btn_swap_cmd_rect)) return HUD_BTN_SWAP_CMD;
         if (hud_pt_in_rect(px, py, g_btn_caps_ime_rect)) return HUD_BTN_CAPS_IME;
+        if (hud_pt_in_rect(px, py, g_btn_fill_screen_rect)) return HUD_BTN_FILL_SCREEN;
         if (hud_pt_in_rect(px, py, g_btn_cad_rect))      return HUD_BTN_CAD;
         if (hud_pt_in_rect(px, py, g_btn_super_rect))    return HUD_BTN_SUPER;
         if (hud_pt_in_rect(px, py, g_btn_disc_rect))     return HUD_BTN_DISC;
@@ -942,6 +960,9 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
             show_hud_toast(g_caps_to_ime ? "Caps -> IME: ON" : "Caps -> IME: OFF");
 #endif
             break;
+        case HUD_BTN_FILL_SCREEN:
+            toggle_fill_screen();
+            break;
         case HUD_BTN_CAD:
             if (g_remote_is_macos) {
                 send_ctrl_c();
@@ -988,6 +1009,9 @@ static void handle_hud_mouse_up(int wx, int wy, Uint8 button) {
 static void handle_sigint(int sig) {
     (void)sig;
     g_running = false;
+    if (g_connecting) {
+        LiInterruptConnection();
+    }
 }
 
 /* ---- FFmpeg HW decode selection ---- */
@@ -1772,10 +1796,10 @@ static void raise_all_keys(void) {
     g_pressed_count = 0;
 }
 
-/* ---- Aspect-ratio letterbox geometry ---- */
+/* ---- Aspect-ratio letterbox / fill-screen geometry ---- */
 static SDL_Rect compute_letterbox_rect(int container_w, int container_h, int video_w, int video_h) {
     SDL_Rect r = {0, 0, container_w, container_h};
-    if (container_w <= 0 || container_h <= 0 || video_w <= 0 || video_h <= 0) {
+    if (g_fill_screen || container_w <= 0 || container_h <= 0 || video_w <= 0 || video_h <= 0) {
         return r;
     }
     double win_aspect = (double)container_w / (double)container_h;
@@ -1835,6 +1859,18 @@ static void toggle_fullscreen(void) {
     g_fullscreen = !g_fullscreen;
     SDL_SetWindowFullscreen(g_window, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     raise_all_keys();
+}
+
+static void toggle_fill_screen(void) {
+    g_fill_screen = !g_fill_screen;
+#ifdef _WIN32
+    show_hud_toast(g_lang_zh
+        ? (g_fill_screen ? "铺满屏幕 · 开（无黑边）" : "原始比例 · 已恢复")
+        : (g_fill_screen ? "Fill Screen: ON (No Black Bars)" : "Aspect Fit Restored"));
+#else
+    show_hud_toast(g_fill_screen ? "Fill Screen: ON" : "Aspect Fit Restored");
+#endif
+    g_hud_dirty = true;
 }
 
 /* ---- Direct texture upload (NV12 via SDL_UpdateNVTexture with automatic IYUV fallback) ---- */
@@ -1940,10 +1976,11 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("NodeDeck Native Hardware Streamer (SDL2 + FFmpeg + Moonlight)\n");
-            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH --fullscreen --secondary-display]\n");
+            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH --fullscreen --fill-screen --secondary-display]\n");
             return 0;
         }
         if (strcmp(argv[i], "--fullscreen") == 0) { start_fullscreen = true; continue; }
+        if (strcmp(argv[i], "--fill-screen") == 0) { g_fill_screen = true; continue; }
         if (strcmp(argv[i], "--secondary-display") == 0) { secondary_display_mode = true; continue; }
         if (i + 1 >= argc) break;
         if (strcmp(argv[i], "--host") == 0) { host = argv[++i]; }
@@ -2015,7 +2052,6 @@ int main(int argc, char **argv) {
     } else if (strncmp(host, "10.99.", 6) == 0 || strncmp(host, "10.100.", 7) == 0) {
         set_live_route(strncmp(host, "10.100.", 7) == 0 ? "Room Mesh" : "Mesh", ROUTE_DIRECT);
     }
-    SDL_Thread *route_thr = SDL_CreateThread(route_poll_thread, "nd-route-poll", NULL);
     char title[256];
     if (secondary_display_mode) {
         snprintf(title, sizeof(title), g_lang_zh ? "NodeDeck 无线副屏 — %s" : "NodeDeck Side Display — %s",
@@ -2120,13 +2156,26 @@ int main(int argc, char **argv) {
     cl.stageFailed = stage_failed;
     cl.logMessage = conn_log_message;
 
+    g_connecting = true;
     int rc = LiStartConnection(&serverInfo, &streamConfig, &cl, &dr, &ar, NULL, 0, NULL, 0);
+    g_connecting = false;
     if (rc != 0) {
         fprintf(stderr, "LiStartConnection failed: %d\n", rc);
         fflush(stderr);
+        if (g_renderer) SDL_DestroyRenderer(g_renderer);
+        if (g_window) SDL_DestroyWindow(g_window);
+        if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
+        if (g_route_mutex) SDL_DestroyMutex(g_route_mutex);
         SDL_Quit();
+#ifdef _WIN32
+        WSACleanup();
+#endif
         return 3;
     }
+
+    SDL_Thread *route_thr = g_running
+        ? SDL_CreateThread(route_poll_thread, "nd-route-poll", NULL)
+        : NULL;
 
     Uint32 last_stats_tick = SDL_GetTicks();
     int zero_frame_secs = 0;
@@ -2252,6 +2301,10 @@ int main(int argc, char **argv) {
                     }
                     if (combo && ev.key.keysym.scancode == SDL_SCANCODE_K) {
                         toggle_swap_ctrl_cmd();
+                        continue;
+                    }
+                    if (combo && ev.key.keysym.scancode == SDL_SCANCODE_A) {
+                        toggle_fill_screen();
                         continue;
                     }
                     if (combo && ev.key.keysym.scancode == SDL_SCANCODE_S) {
@@ -2459,11 +2512,12 @@ int main(int argc, char **argv) {
             fclose(ef);
         }
     }
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    raise_all_keys();
+    LiStopConnection();
     if (route_thr) {
         SDL_WaitThread(route_thr, NULL);
     }
-    raise_all_keys();
-    LiStopConnection();
 #ifdef _WIN32
     nd_win_hud_shutdown();
 #endif

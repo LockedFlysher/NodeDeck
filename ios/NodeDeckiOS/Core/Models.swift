@@ -391,7 +391,6 @@ struct SlurmInfo: Equatable, Sendable {
     var idleNodeCount: Int { nodes.filter { $0.category == .idle }.count }
     var allocatedNodeCount: Int { nodes.filter { $0.category == .allocated }.count }
     var mixedNodeCount: Int { nodes.filter { $0.category == .mixed }.count }
-    var occupiedNodeCount: Int { allocatedNodeCount + mixedNodeCount }
     var idleCPUs: Int { nodes.reduce(0) { $0 + $1.idleCPUs } }
     var totalCPUs: Int { nodes.reduce(0) { $0 + $1.totalCPUs } }
 }
@@ -408,6 +407,7 @@ struct HostMetricsSnapshot: Equatable, Sendable {
     var load5: Double = 0
     var load15: Double = 0
     var uptimeSeconds: UInt64 = 0
+    var uptimeText: String = ""
     var memTotalBytes: UInt64 = 0
     var memAvailableBytes: UInt64 = 0
     var swapTotalBytes: UInt64 = 0
@@ -746,10 +746,14 @@ struct HostProbeSnapshot: Equatable, Sendable {
     var probeHttpsPort: Int?
     var routeTag: String = ""
     var serverInfo: SunshineServerInfo?
-    var apps: [SunshineApp] = []
     var metrics: HostMetricsSnapshot?
     var probeRttMs: Int?
     var lastUpdated: Date?
+
+    var isOnline: Bool {
+        if case .online = state { return true }
+        return false
+    }
 }
 
 enum SecondaryDisplayPlacement: String, CaseIterable, Identifiable, Codable, Sendable {

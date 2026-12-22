@@ -1710,7 +1710,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM sessions WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
                 conn.execute("DELETE FROM client_certs WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
                 conn.execute("DELETE FROM ssh_keys WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
-                conn.execute("DELETE FROM device_commands WHERE user_id = ? AND target_device_id = ?", (user["id"], resolved_id))
+                conn.execute(
+                    "DELETE FROM device_commands WHERE user_id = ? AND (target_device_id = ? OR sender_device_id = ?)",
+                    (user["id"], resolved_id, resolved_id),
+                )
                 conn.execute("DELETE FROM room_members WHERE user_id = ? AND device_id = ?", (user["id"], resolved_id))
                 conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (target["id"], user["id"]))
                 conn.commit()

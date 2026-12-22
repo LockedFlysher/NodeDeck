@@ -41,11 +41,13 @@ public final class HostAccessManager: @unchecked Sendable {
     private struct DiskPayload: Codable {
         var password: String
         var authorizedClients: [AuthorizedPeerClient]
+        var requirePasswordForSameAccount: Bool?
     }
 
     private struct State {
         var password: String
         var authorizedClients: [AuthorizedPeerClient]
+        var requirePasswordForSameAccount: Bool = false
         var ephemeralClients: [String: AuthorizedPeerClient] = [:]
         var failedAttemptsByIP: [String: [TimeInterval]] = [:]
     }
@@ -62,7 +64,8 @@ public final class HostAccessManager: @unchecked Sendable {
            !decoded.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return DiskPayload(
                 password: decoded.password.trimmingCharacters(in: .whitespacesAndNewlines),
-                authorizedClients: decoded.authorizedClients
+                authorizedClients: decoded.authorizedClients,
+                requirePasswordForSameAccount: decoded.requirePasswordForSameAccount ?? false
             )
         }
         // Tolerant JSON fallback so schema updates never regenerate or wipe the user's password
@@ -72,6 +75,9 @@ public final class HostAccessManager: @unchecked Sendable {
         }
         let pwd = rawPwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pwd.isEmpty else { return nil }
+        let requireSameAcct = (obj["requirePasswordForSameAccount"] as? Bool)
+            ?? (obj["require_password_for_same_account"] as? Bool)
+            ?? false
         let rawList = (obj["authorizedClients"] as? [[String: Any]])
             ?? (obj["authorized_clients"] as? [[String: Any]])
             ?? []
@@ -90,7 +96,11 @@ public final class HostAccessManager: @unchecked Sendable {
                 authorizedAt: ts
             )
         }
-        return DiskPayload(password: pwd, authorizedClients: clients)
+        return DiskPayload(
+            password: pwd,
+            authorizedClients: clients,
+            requirePasswordForSameAccount: requireSameAcct
+        )
     }
 
     public init(fileURL: URL? = nil) {
@@ -102,7 +112,8 @@ public final class HostAccessManager: @unchecked Sendable {
            let decoded = Self.decodePayloadTolerant(from: data) {
             self.lock = OSAllocatedUnfairLock(initialState: State(
                 password: decoded.password,
-                authorizedClients: decoded.authorizedClients
+                authorizedClients: decoded.authorizedClients,
+                requirePasswordForSameAccount: decoded.requirePasswordForSameAccount ?? false
             ))
             if !FileManager.default.fileExists(atPath: bakURL.path) {
                 Self.persistSingle(decoded, to: bakURL)
@@ -111,14 +122,15 @@ public final class HostAccessManager: @unchecked Sendable {
                   let decoded = Self.decodePayloadTolerant(from: data) {
             self.lock = OSAllocatedUnfairLock(initialState: State(
                 password: decoded.password,
-                authorizedClients: decoded.authorizedClients
+                authorizedClients: decoded.authorizedClients,
+                requirePasswordForSameAccount: decoded.requirePasswordForSameAccount ?? false
             ))
             Self.persistSingle(decoded, to: resolvedURL)
         } else {
             let generated = Self.generateAccessCode()
-            let initial = State(password: generated, authorizedClients: [])
+            let initial = State(password: generated, authorizedClients: [], requirePasswordForSameAccount: false)
             self.lock = OSAllocatedUnfairLock(initialState: initial)
-            Self.persist(DiskPayload(password: generated, authorizedClients: []), to: resolvedURL)
+            Self.persist(DiskPayload(password: generated, authorizedClients: [], requirePasswordForSameAccount: false), to: resolvedURL)
         }
     }
 
@@ -168,6 +180,26 @@ public final class HostAccessManager: @unchecked Sendable {
         lock.withLock { $0.authorizedClients }
     }
 
+    /// When `false` (default), same-account devices authenticating with a valid `X-NodeDeck-Mesh-Auth`
+    /// over the private mesh (`10.99.x.x` / loopback) can connect directly without a secondary password.
+    /// When `true`, even same-account devices must enter this host's local access password first.
+    public var requirePasswordForSameAccount: Bool {
+        get { lock.withLock { $0.requirePasswordForSameAccount } }
+        set { setRequirePasswordForSameAccount(newValue) }
+    }
+
+    public func setRequirePasswordForSameAccount(_ required: Bool) {
+        let payload: DiskPayload = lock.withLock { st in
+            st.requirePasswordForSameAccount = required
+            return DiskPayload(
+                password: st.password,
+                authorizedClients: st.authorizedClients,
+                requirePasswordForSameAccount: st.requirePasswordForSameAccount
+            )
+        }
+        Self.persist(payload, to: fileURL)
+    }
+
     public func setPassword(_ newPassword: String, revokeExisting: Bool = true) -> Bool {
         let trimmed = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 4, trimmed.count <= 64 else { return false }
@@ -177,7 +209,11 @@ public final class HostAccessManager: @unchecked Sendable {
                 st.authorizedClients.removeAll()
                 st.ephemeralClients.removeAll()
             }
-            return DiskPayload(password: st.password, authorizedClients: st.authorizedClients)
+            return DiskPayload(
+                password: st.password,
+                authorizedClients: st.authorizedClients,
+                requirePasswordForSameAccount: st.requirePasswordForSameAccount
+            )
         }
         Self.persist(payload, to: fileURL)
         return true
@@ -194,7 +230,11 @@ public final class HostAccessManager: @unchecked Sendable {
         let payload: DiskPayload = lock.withLock { st in
             st.authorizedClients.removeAll()
             st.ephemeralClients.removeAll()
-            return DiskPayload(password: st.password, authorizedClients: [])
+            return DiskPayload(
+                password: st.password,
+                authorizedClients: [],
+                requirePasswordForSameAccount: st.requirePasswordForSameAccount
+            )
         }
         Self.persist(payload, to: fileURL)
     }
@@ -219,7 +259,7 @@ public final class HostAccessManager: @unchecked Sendable {
         }
     }
 
-    /// Issues a client token after password verification.
+    /// Issues a client token after password verification (or same-account auto-trust).
     /// When `remember == false`, token is held strictly in memory for the current session only.
     public func issueClientToken(
         clientId: String,
@@ -240,7 +280,11 @@ public final class HostAccessManager: @unchecked Sendable {
                     st.authorizedClients.removeAll { $0.clientId == entry.clientId }
                 }
                 st.authorizedClients.append(entry)
-                return DiskPayload(password: st.password, authorizedClients: st.authorizedClients)
+                return DiskPayload(
+                    password: st.password,
+                    authorizedClients: st.authorizedClients,
+                    requirePasswordForSameAccount: st.requirePasswordForSameAccount
+                )
             } else {
                 st.ephemeralClients[token] = entry
                 return nil
@@ -270,7 +314,11 @@ public final class HostAccessManager: @unchecked Sendable {
         guard !trimmed.isEmpty else { return false }
         let payload: DiskPayload? = lock.withLock { st in
             if st.authorizedClients.contains(where: { PeerFileAgentProtocol.constantTimeEquals($0.clientToken, trimmed) }) {
-                return DiskPayload(password: st.password, authorizedClients: st.authorizedClients)
+                return DiskPayload(
+                    password: st.password,
+                    authorizedClients: st.authorizedClients,
+                    requirePasswordForSameAccount: st.requirePasswordForSameAccount
+                )
             }
             guard let key = st.ephemeralClients.keys.first(where: { PeerFileAgentProtocol.constantTimeEquals($0, trimmed) }),
                   let entry = st.ephemeralClients.removeValue(forKey: key) else {
@@ -280,7 +328,11 @@ public final class HostAccessManager: @unchecked Sendable {
                 st.authorizedClients.removeAll { $0.clientId == entry.clientId }
             }
             st.authorizedClients.append(entry)
-            return DiskPayload(password: st.password, authorizedClients: st.authorizedClients)
+            return DiskPayload(
+                password: st.password,
+                authorizedClients: st.authorizedClients,
+                requirePasswordForSameAccount: st.requirePasswordForSameAccount
+            )
         }
         if let payload {
             Self.persist(payload, to: fileURL)
@@ -303,7 +355,11 @@ public final class HostAccessManager: @unchecked Sendable {
                 let removed = st.authorizedClients.remove(at: idx)
                 return (
                     removed.certPem.isEmpty ? nil : removed.certPem,
-                    DiskPayload(password: st.password, authorizedClients: st.authorizedClients)
+                    DiskPayload(
+                        password: st.password,
+                        authorizedClients: st.authorizedClients,
+                        requirePasswordForSameAccount: st.requirePasswordForSameAccount
+                    )
                 )
             }
             return (nil, nil)

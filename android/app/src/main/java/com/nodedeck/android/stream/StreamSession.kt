@@ -3,6 +3,8 @@ package com.nodedeck.android.stream
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.ClipboardSyncManager
@@ -17,9 +19,11 @@ import com.nodedeck.android.core.StreamResolutionPreset
 import com.nodedeck.android.core.SunshineClient
 import com.nodedeck.android.core.SunshineLaunchSession
 import com.nodedeck.android.mesh.MeshRuntimeController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -30,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 sealed class StreamConnectionState {
     data object Idle : StreamConnectionState()
@@ -123,8 +128,229 @@ class StreamSession(
     private var allHosts: List<SSHHost> = emptyList()
     private var currentAddress = ""
     private var currentHttpPort = 47989
-    private var activeLaunch: SunshineLaunchSession? = null
+    @Volatile private var activeLaunch: SunshineLaunchSession? = null
+    private val pendingCancelTarget = AtomicReference<Pair<String, Int>?>(null)
     private val clipboardSyncInFlight = AtomicBoolean(false)
+
+    companion object {
+        // Independent IO teardown scope so cancelling StreamSession.scope in destroy()
+        // never drops Sunshine HTTPS /cancel or virtual-display / privacy restoration.
+        private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
+    private fun cancelSessionDetached(address: String, httpsPort: Int) {
+        if (address.isBlank() || httpsPort <= 0) return
+        teardownScope.launch {
+            withContext(NonCancellable) {
+                runCatching { sunshineClient.cancelSession(address, httpsPort) }
+            }
+        }
+    }
+
+    private fun cancelActiveSessionIfNeeded() {
+        val target = pendingCancelTarget.getAndSet(null)
+        val launched = activeLaunch
+        activeLaunch = null
+        val addr = launched?.address ?: target?.first.orEmpty()
+        val httpsPort = launched?.httpsPort ?: target?.second ?: 0
+        if (addr.isNotBlank() && httpsPort > 0) {
+            cancelSessionDetached(addr, httpsPort)
+        }
+    }
+
+    private suspend fun disableVirtualDisplayWithRetry(
+        address: String,
+        authToken: String,
+        mode: String,
+        placement: String,
+        clientToken: String
+    ) {
+        if (address.isBlank() || authToken.isBlank()) return
+        val firstAttempt = runCatching {
+            peerFileClient.setVirtualDisplay(
+                host = address,
+                authToken = authToken,
+                enabled = false,
+                mode = mode,
+                placement = placement,
+                clientToken = clientToken
+            )
+        }
+        if (firstAttempt.isFailure || firstAttempt.getOrNull()?.ok == false) {
+            delay(350L)
+            runCatching {
+                peerFileClient.setVirtualDisplay(
+                    host = address,
+                    authToken = authToken,
+                    enabled = false,
+                    mode = mode,
+                    placement = placement,
+                    clientToken = clientToken
+                )
+            }
+        }
+    }
+
+    private fun teardownVirtualDisplayDetached(
+        address: String,
+        authToken: String,
+        mode: String,
+        placement: String,
+        clientToken: String
+    ) {
+        if (address.isBlank() || authToken.isBlank()) return
+        teardownScope.launch {
+            withContext(NonCancellable) {
+                disableVirtualDisplayWithRetry(
+                    address = address,
+                    authToken = authToken,
+                    mode = mode,
+                    placement = placement,
+                    clientToken = clientToken
+                )
+            }
+        }
+    }
+
+    private fun teardownPrivacyDetached(
+        address: String,
+        authToken: String,
+        clientToken: String,
+        hostToRestore: SSHHost?,
+        hostsSnapshot: List<SSHHost>
+    ) {
+        if ((address.isBlank() || authToken.isBlank()) && hostToRestore == null) return
+        teardownScope.launch {
+            withContext(NonCancellable) {
+                if (address.isNotBlank() && authToken.isNotBlank()) {
+                    runCatching {
+                        peerFileClient.setPrivacyScreen(address, authToken, false, clientToken = clientToken)
+                    }
+                } else if (hostToRestore != null) {
+                    runCatching {
+                        sshManager.exec(
+                            hostToRestore,
+                            hostsSnapshot,
+                            "brightnessctl -r >/dev/null 2>&1 || true",
+                            timeoutMs = 5_000
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun hasPendingRemoteDisplayTeardown(): Boolean =
+        virtualDisplaySessionActive ||
+            virtualDisplayRequested.get() ||
+            _privacyScreenEnabled.value ||
+            privacyScreenRequested.get()
+
+    private fun cancelAndRestoreRemoteStateIfNeeded(cancelSunshine: Boolean = true) {
+        val target = if (cancelSunshine) pendingCancelTarget.getAndSet(null) else null
+        val launched = if (cancelSunshine) activeLaunch else null
+        if (cancelSunshine) activeLaunch = null
+        val cancelAddr = launched?.address ?: target?.first.orEmpty()
+        val cancelHttpsPort = launched?.httpsPort ?: target?.second ?: 0
+
+        val restorePrivacy = _privacyScreenEnabled.value || privacyScreenRequested.getAndSet(false)
+        val restoreVirtual = virtualDisplaySessionActive || virtualDisplayRequested.getAndSet(false)
+
+        val shouldCancel = cancelAddr.isNotBlank() && cancelHttpsPort > 0
+        if (!shouldCancel && !restorePrivacy && !restoreVirtual) return
+
+        val hostToRestore = if (restorePrivacy) currentHost else null
+        val hostsSnapshot = allHosts
+        val addr = currentAddress
+        val meshTok = currentPeerAuthToken()
+        val clientTok = currentPeerClientToken()
+        val vdModeToRestore = virtualDisplayMode
+        val vdPlacementToRestore = virtualDisplayPlacement
+
+        if (restorePrivacy) _privacyScreenEnabled.value = false
+        if (restoreVirtual) virtualDisplaySessionActive = false
+
+        teardownScope.launch {
+            withContext(NonCancellable) {
+                if (shouldCancel) {
+                    runCatching { sunshineClient.cancelSession(cancelAddr, cancelHttpsPort) }
+                }
+                if (restorePrivacy) {
+                    if (addr.isNotBlank() && meshTok.isNotBlank()) {
+                        runCatching {
+                            peerFileClient.setPrivacyScreen(addr, meshTok, false, clientToken = clientTok)
+                        }
+                    } else if (hostToRestore != null) {
+                        runCatching {
+                            sshManager.exec(
+                                hostToRestore,
+                                hostsSnapshot,
+                                "brightnessctl -r >/dev/null 2>&1 || true",
+                                timeoutMs = 5_000
+                            )
+                        }
+                    }
+                }
+                if (restoreVirtual && addr.isNotBlank() && meshTok.isNotBlank()) {
+                    disableVirtualDisplayWithRetry(
+                        address = addr,
+                        authToken = meshTok,
+                        mode = vdModeToRestore,
+                        placement = vdPlacementToRestore,
+                        clientToken = clientTok
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreRemoteDisplayAndPrivacyIfNeeded() {
+        cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = false)
+    }
+
+    fun cancelPendingLaunchAndRestoreDisplay() {
+        sessionStopped = true
+        MoonlightNative.nextGeneration()
+        MoonlightNative.interruptAndDisableInput()
+        launchJob?.cancel()
+        launchJob = null
+        clipboardSyncJob?.cancel()
+        clipboardSyncJob = null
+        unregisterClipListener()
+        cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+        videoDecoder.cleanup()
+        audioPlayer.cleanup()
+        _state.value = StreamConnectionState.Disconnected(null)
+    }
+
+    private suspend fun trySilentSameAccountAutoPair(address: String, forceCertSync: Boolean): Boolean {
+        val meshTok = currentPeerAuthToken()
+        if (meshTok.isBlank() || address.isBlank()) return false
+        val keys = currentHostAuthKeys()
+        val savedTok = store.getHostClientToken(keys)
+        val acct = store.loadAccountSession()
+        val clientId = acct.deviceId.ifBlank { android.os.Build.MODEL }
+        val deviceName = acct.deviceName.ifBlank { android.os.Build.MODEL }
+        val (uid, certPem) = runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+        val resp = peerFileClient.trySilentSameAccountAuthorize(
+            host = address,
+            authToken = meshTok,
+            clientId = clientId,
+            deviceName = deviceName,
+            uniqueId = uid,
+            certPem = certPem,
+            existingClientToken = savedTok,
+            forceCertSync = forceCertSync
+        ) ?: return false
+        if (!resp.ok) return false
+        resp.clientToken?.takeIf { it.isNotBlank() }?.let { tok ->
+            store.saveRememberedHostToken(tok, keys)
+        }
+        if (resp.sunshinePaired) {
+            delay(450L)
+        }
+        return true
+    }
     @Volatile private var lastSyncedClipHash: String = ""
     @Volatile private var lastRemoteClipHash: String = ""
     @Volatile private var hasInitializedRemoteClipBaseline: Boolean = false
@@ -211,7 +437,11 @@ class StreamSession(
             width = _targetWidth.value,
             height = _targetHeight.value,
             fps = _targetFps.value,
-            bitrateOverrideKbps = full
+            bitrateOverrideKbps = full,
+            enableVirtualDisplay = currentEnableVirtualDisplay,
+            vdMode = currentVdMode,
+            vdPlacement = currentVdPlacement,
+            isInternalRestart = true
         )
     }
 
@@ -243,9 +473,15 @@ class StreamSession(
         audioPlayer.setMuted(muted)
     }
 
-    private var virtualDisplaySessionActive: Boolean = false
-    private var virtualDisplayMode: String = "isolated"
-    private var virtualDisplayPlacement: String = "right"
+    @Volatile private var virtualDisplaySessionActive: Boolean = false
+    private val virtualDisplayRequested = AtomicBoolean(false)
+    private val privacyScreenRequested = AtomicBoolean(false)
+    @Volatile private var virtualDisplayMode: String = "isolated"
+    @Volatile private var virtualDisplayPlacement: String = "right"
+    @Volatile private var currentEnableVirtualDisplay: Boolean = false
+    @Volatile private var currentVdMode: String = "extend"
+    @Volatile private var currentVdPlacement: String = "right"
+    @Volatile private var sessionStopped: Boolean = false
 
     fun start(
         host: SSHHost?,
@@ -258,11 +494,40 @@ class StreamSession(
         bitrateOverrideKbps: Int? = null,
         enableVirtualDisplay: Boolean = false,
         vdMode: String = "extend",
-        vdPlacement: String = "right"
+        vdPlacement: String = "right",
+        isInternalRestart: Boolean = false
     ) {
+        val prevAddr = currentAddress
+        val prevVdMode = virtualDisplayMode
+        val prevVdPlacement = virtualDisplayPlacement
+        val prevPeerTok = currentPeerAuthToken()
+        val prevClientTok = currentPeerClientToken()
+
+        sessionStopped = false
         launchJob?.cancel()
         val gen = MoonlightNative.nextGeneration()
         MoonlightNative.interruptAndDisableInput()
+
+        if (!isInternalRestart) {
+            val hadVirtual = virtualDisplaySessionActive || virtualDisplayRequested.getAndSet(false)
+            if (hadVirtual && (!enableVirtualDisplay || prevAddr != address)) {
+                virtualDisplaySessionActive = false
+                if (prevAddr.isNotBlank() && prevPeerTok.isNotBlank()) {
+                    teardownVirtualDisplayDetached(
+                        address = prevAddr,
+                        authToken = prevPeerTok,
+                        mode = prevVdMode,
+                        placement = prevVdPlacement,
+                        clientToken = prevClientTok
+                    )
+                }
+            } else if (hadVirtual && enableVirtualDisplay && prevAddr == address) {
+                virtualDisplaySessionActive = true
+                virtualDisplayRequested.set(true)
+            } else {
+                virtualDisplaySessionActive = false
+            }
+        }
 
         currentHost = host
         allHosts = hosts
@@ -271,7 +536,9 @@ class StreamSession(
         _targetWidth.value = width
         _targetHeight.value = height
         _targetFps.value = fps
-        virtualDisplaySessionActive = false
+        currentEnableVirtualDisplay = enableVirtualDisplay
+        currentVdMode = vdMode
+        currentVdPlacement = vdPlacement
         virtualDisplayMode = vdMode
         virtualDisplayPlacement = vdPlacement
         _streamTitle.value = if (enableVirtualDisplay && vdMode == "extend") {
@@ -332,9 +599,12 @@ class StreamSession(
         }
 
         launchJob = scope.launch(Dispatchers.IO) {
+            var issuedVirtualDisplayEnable = false
+            var vdPeerTok = ""
+            var vdClientTok = ""
             try {
                 MoonlightNative.stopConnectionBlocking()
-                if (!MoonlightNative.isCurrent(gen)) return@launch
+                if (!isActive || !MoonlightNative.isCurrent(gen)) return@launch
 
                 if (enableVirtualDisplay) {
                     val peerTok = currentPeerAuthToken()
@@ -343,6 +613,10 @@ class StreamSession(
                         _state.value = StreamConnectionState.Connecting(
                             AppLocalization.t("正在远端创建无线扩展副屏…", "Creating wireless secondary display…")
                         )
+                        vdPeerTok = peerTok
+                        vdClientTok = clientTok
+                        virtualDisplayRequested.set(true)
+                        issuedVirtualDisplayEnable = true
                         val vd = peerFileClient.setVirtualDisplay(
                             host = address,
                             authToken = peerTok,
@@ -355,10 +629,34 @@ class StreamSession(
                             placement = vdPlacement,
                             clientToken = clientTok
                         )
+                        if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                            if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                                virtualDisplaySessionActive = false
+                                virtualDisplayRequested.set(false)
+                                teardownVirtualDisplayDetached(
+                                    address = address,
+                                    authToken = peerTok,
+                                    mode = vdMode,
+                                    placement = vdPlacement,
+                                    clientToken = clientTok
+                                )
+                            } else if (vd.virtualDisplayActive) {
+                                virtualDisplaySessionActive = true
+                            }
+                            return@launch
+                        }
                         if (vd.virtualDisplayActive) {
                             virtualDisplaySessionActive = true
                             delay(1_100L)
+                            if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                                if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                                    restoreRemoteDisplayAndPrivacyIfNeeded()
+                                }
+                                return@launch
+                            }
                         } else {
+                            virtualDisplayRequested.set(false)
+                            virtualDisplaySessionActive = false
                             val errMsg = vd.message.ifBlank {
                                 AppLocalization.t("远端未能开启无线扩展副屏", "Remote host could not enable secondary display")
                             }
@@ -368,18 +666,98 @@ class StreamSession(
                             }
                         }
                     }
-                    if (!MoonlightNative.isCurrent(gen)) return@launch
+                    if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                        if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                            restoreRemoteDisplayAndPrivacyIfNeeded()
+                        }
+                        return@launch
+                    }
                 }
 
-                val launched = sunshineClient.launchStream(
-                    address = address,
-                    httpPort = httpPort,
-                    width = width,
-                    height = height,
-                    fps = fps
-                )
-                if (!MoonlightNative.isCurrent(gen)) return@launch
+                // Issue 7: If remote Sunshine does not yet recognize our mTLS cert and host allows
+                // same-account auto-trust (`auth_required == false`), silently auto-pair before launch.
+                val preflightInfo = runCatching { sunshineClient.fetchServerInfo(address, httpPort) }.getOrNull()
+                if (preflightInfo != null && !preflightInfo.pairStatus) {
+                    trySilentSameAccountAutoPair(address, forceCertSync = true)
+                    if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                        if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                            restoreRemoteDisplayAndPrivacyIfNeeded()
+                        }
+                        return@launch
+                    }
+                }
+
+                val guessedHttpsPort = preflightInfo?.httpsPort ?: (httpPort - 5).coerceAtLeast(1)
+                pendingCancelTarget.set(address to guessedHttpsPort)
+
+                val launched = try {
+                    sunshineClient.launchStream(
+                        address = address,
+                        httpPort = httpPort,
+                        width = width,
+                        height = height,
+                        fps = fps
+                    )
+                } catch (launchErr: Throwable) {
+                    if (launchErr is CancellationException) throw launchErr
+                    val msg = launchErr.message.orEmpty()
+                    val looksUnpaired = launchErr is javax.net.ssl.SSLException ||
+                        msg.contains("401", ignoreCase = true) ||
+                        msg.contains("Unauthorized", ignoreCase = true) ||
+                        msg.contains("pair", ignoreCase = true) ||
+                        msg.contains("certificate", ignoreCase = true)
+                    if (looksUnpaired && trySilentSameAccountAutoPair(address, forceCertSync = true)) {
+                        if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                            if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                                restoreRemoteDisplayAndPrivacyIfNeeded()
+                            }
+                            return@launch
+                        }
+                        sunshineClient.launchStream(
+                            address = address,
+                            httpPort = httpPort,
+                            width = width,
+                            height = height,
+                            fps = fps
+                        )
+                    } else {
+                        throw launchErr
+                    }
+                }
+                if (!isActive || !MoonlightNative.isCurrent(gen)) {
+                    pendingCancelTarget.set(null)
+                    activeLaunch = null
+                    if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                        val restorePrivacy = _privacyScreenEnabled.value || privacyScreenRequested.getAndSet(false)
+                        val restoreVirtual = virtualDisplaySessionActive || virtualDisplayRequested.getAndSet(false)
+                        if (restorePrivacy) _privacyScreenEnabled.value = false
+                        if (restoreVirtual) virtualDisplaySessionActive = false
+                        val peerTok = vdPeerTok.ifBlank { currentPeerAuthToken() }
+                        val clientTok = vdClientTok.ifBlank { currentPeerClientToken() }
+                        val hostToRestore = if (restorePrivacy) currentHost else null
+                        val hostsSnapshot = allHosts
+                        teardownScope.launch {
+                            withContext(NonCancellable) {
+                                runCatching { sunshineClient.cancelSession(launched.address, launched.httpsPort) }
+                                if (restorePrivacy) {
+                                    if (address.isNotBlank() && peerTok.isNotBlank()) {
+                                        runCatching { peerFileClient.setPrivacyScreen(address, peerTok, false, clientToken = clientTok) }
+                                    } else if (hostToRestore != null) {
+                                        runCatching { sshManager.exec(hostToRestore, hostsSnapshot, "brightnessctl -r >/dev/null 2>&1 || true", timeoutMs = 5_000) }
+                                    }
+                                }
+                                if (restoreVirtual && address.isNotBlank() && peerTok.isNotBlank()) {
+                                    disableVirtualDisplayWithRetry(address, peerTok, vdMode, vdPlacement, clientTok)
+                                }
+                            }
+                        }
+                    } else {
+                        cancelSessionDetached(launched.address, launched.httpsPort)
+                    }
+                    return@launch
+                }
                 activeLaunch = launched
+                pendingCancelTarget.set(launched.address to launched.httpsPort)
                 _streamTitle.value = "${host?.alias ?: address} · ${launched.appTitle}"
                 _state.value = StreamConnectionState.Connecting("Starting ${width}×${height} @ ${fps}Hz…")
 
@@ -398,14 +776,43 @@ class StreamSession(
                     rikey = launched.rikey,
                     rikeyId = launched.rikeyId,
                     enableHevc = true
-                ) ?: return@launch
+                )
+                if (rc == null) {
+                    if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                        cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+                    } else {
+                        cancelActiveSessionIfNeeded()
+                    }
+                    return@launch
+                }
 
-                if (rc != 0 && MoonlightNative.isCurrent(gen)) {
-                    _state.value = StreamConnectionState.Disconnected("LiStartConnection failed ($rc)")
+                if (rc != 0) {
+                    cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+                    if (MoonlightNative.isCurrent(gen)) {
+                        _state.value = StreamConnectionState.Disconnected("LiStartConnection failed ($rc)")
+                    }
                 }
             } catch (t: Throwable) {
-                if (MoonlightNative.isCurrent(gen)) {
-                    _state.value = StreamConnectionState.Disconnected(t.message ?: "Connection failed")
+                if (t is CancellationException) {
+                    if (sessionStopped || !currentEnableVirtualDisplay || currentAddress != address) {
+                        cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+                        if (issuedVirtualDisplayEnable && vdPeerTok.isNotBlank() && address.isNotBlank()) {
+                            teardownVirtualDisplayDetached(
+                                address = address,
+                                authToken = vdPeerTok,
+                                mode = vdMode,
+                                placement = vdPlacement,
+                                clientToken = vdClientTok
+                            )
+                        }
+                    } else {
+                        cancelActiveSessionIfNeeded()
+                    }
+                } else {
+                    cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+                    if (MoonlightNative.isCurrent(gen)) {
+                        _state.value = StreamConnectionState.Disconnected(t.message ?: "Connection failed")
+                    }
                 }
             }
         }
@@ -414,13 +821,37 @@ class StreamSession(
     fun switchResolution(preset: StreamResolutionPreset) {
         if (preset.width == _targetWidth.value && preset.height == _targetHeight.value) return
         if (currentAddress.isBlank()) return
-        start(currentHost, allHosts, currentAddress, currentHttpPort, preset.width, preset.height, _targetFps.value)
+        start(
+            host = currentHost,
+            hosts = allHosts,
+            address = currentAddress,
+            httpPort = currentHttpPort,
+            width = preset.width,
+            height = preset.height,
+            fps = _targetFps.value,
+            enableVirtualDisplay = currentEnableVirtualDisplay,
+            vdMode = currentVdMode,
+            vdPlacement = currentVdPlacement,
+            isInternalRestart = true
+        )
     }
 
     fun switchRefreshRate(rate: StreamRefreshRate) {
         if (rate.fps == _targetFps.value) return
         if (currentAddress.isBlank()) return
-        start(currentHost, allHosts, currentAddress, currentHttpPort, _targetWidth.value, _targetHeight.value, rate.fps)
+        start(
+            host = currentHost,
+            hosts = allHosts,
+            address = currentAddress,
+            httpPort = currentHttpPort,
+            width = _targetWidth.value,
+            height = _targetHeight.value,
+            fps = rate.fps,
+            enableVirtualDisplay = currentEnableVirtualDisplay,
+            vdMode = currentVdMode,
+            vdPlacement = currentVdPlacement,
+            isInternalRestart = true
+        )
     }
 
     fun loadRemoteDisplays() {
@@ -535,6 +966,7 @@ class StreamSession(
         scope.launch(Dispatchers.IO) {
             try {
                 MoonlightNative.stopConnectionBlocking()
+                cancelActiveSessionIfNeeded()
                 videoDecoder.cleanup()
                 audioPlayer.cleanup()
 
@@ -676,39 +1108,89 @@ class StreamSession(
         val token = currentPeerAuthToken()
         val clientTok = currentPeerClientToken()
         val host = currentHost
+        val hostsSnapshot = allHosts
         scope.launch(Dispatchers.IO) {
             var peerError: String? = null
-            if (addr.isNotBlank() && token.isNotBlank()) {
-                val res = runCatching {
-                    peerFileClient.setPrivacyScreen(addr, token, next, clientToken = clientTok)
-                }
-                res.onSuccess { st ->
-                    _privacyScreenEnabled.value = st.privacyActive
-                    _privacyStatus.value = st.message.ifBlank {
-                        if (st.privacyActive) AppLocalization.t("隐私屏已开启", "Privacy Screen On")
-                        else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
+            var issuedPeerEnable = false
+            var issuedSshEnable = false
+            try {
+                if (addr.isNotBlank() && token.isNotBlank()) {
+                    if (next) {
+                        privacyScreenRequested.set(true)
+                        issuedPeerEnable = true
                     }
-                    return@launch
-                }.onFailure { err ->
-                    peerError = err.message
+                    val res = runCatching {
+                        peerFileClient.setPrivacyScreen(addr, token, next, clientToken = clientTok)
+                    }
+                    if (next && (!isActive || sessionStopped || _state.value is StreamConnectionState.Disconnected)) {
+                        _privacyScreenEnabled.value = false
+                        privacyScreenRequested.set(false)
+                        teardownPrivacyDetached(addr, token, clientTok, null, hostsSnapshot)
+                        return@launch
+                    }
+                    res.onSuccess { st ->
+                        _privacyScreenEnabled.value = st.privacyActive
+                        if (!st.privacyActive) {
+                            privacyScreenRequested.set(false)
+                        }
+                        _privacyStatus.value = st.message.ifBlank {
+                            if (st.privacyActive) AppLocalization.t("隐私屏已开启", "Privacy Screen On")
+                            else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
+                        }
+                        return@launch
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        peerError = err.message
+                    }
                 }
+                if (host != null && host.user.isNotBlank()) {
+                    if (next) {
+                        privacyScreenRequested.set(true)
+                        issuedSshEnable = true
+                    }
+                    val cmd = if (next) {
+                        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
+                    } else {
+                        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
+                    }
+                    val res = runCatching { sshManager.exec(host, hostsSnapshot, cmd, timeoutMs = 6_000) }
+                        .onFailure { err -> if (err is CancellationException) throw err }
+                        .getOrNull()
+                    if (next && (!isActive || sessionStopped || _state.value is StreamConnectionState.Disconnected)) {
+                        _privacyScreenEnabled.value = false
+                        privacyScreenRequested.set(false)
+                        teardownPrivacyDetached("", "", "", host, hostsSnapshot)
+                        return@launch
+                    }
+                    if (res != null && res.exitCode == 0) {
+                        _privacyScreenEnabled.value = next
+                        if (!next) {
+                            privacyScreenRequested.set(false)
+                        }
+                        _privacyStatus.value = if (next) AppLocalization.t("隐私屏已开启（SSH 背光）", "Privacy Screen On (SSH)")
+                        else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
+                        return@launch
+                    }
+                }
+                if (!next && !_privacyScreenEnabled.value) {
+                    privacyScreenRequested.set(false)
+                }
+                _privacyStatus.value = peerError?.takeIf { it.isNotBlank() }
+                    ?: AppLocalization.t("远端暂不支持隐私屏控制或通道未就绪", "Remote host privacy screen unavailable")
+            } catch (ce: CancellationException) {
+                if (next && (issuedPeerEnable || issuedSshEnable)) {
+                    _privacyScreenEnabled.value = false
+                    privacyScreenRequested.set(false)
+                    teardownPrivacyDetached(
+                        address = if (issuedPeerEnable) addr else "",
+                        authToken = if (issuedPeerEnable) token else "",
+                        clientToken = clientTok,
+                        hostToRestore = if (issuedSshEnable) host else null,
+                        hostsSnapshot = hostsSnapshot
+                    )
+                }
+                throw ce
             }
-            if (host != null && host.user.isNotBlank()) {
-                val cmd = if (next) {
-                    "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
-                } else {
-                    "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
-                }
-                val res = runCatching { sshManager.exec(host, allHosts, cmd, timeoutMs = 6_000) }.getOrNull()
-                if (res != null && res.exitCode == 0) {
-                    _privacyScreenEnabled.value = next
-                    _privacyStatus.value = if (next) AppLocalization.t("隐私屏已开启（SSH 背光）", "Privacy Screen On (SSH)")
-                    else AppLocalization.t("隐私屏已关闭", "Privacy Screen Off")
-                    return@launch
-                }
-            }
-            _privacyStatus.value = peerError?.takeIf { it.isNotBlank() }
-                ?: AppLocalization.t("远端暂不支持隐私屏控制或通道未就绪", "Remote host privacy screen unavailable")
         }
     }
 
@@ -851,9 +1333,9 @@ class StreamSession(
     }
 
     private fun registerClipListenerIfNeeded() {
-        if (clipListenerRegistered) return
+        if (clipListenerRegistered || sessionStopped) return
         scope.launch(Dispatchers.Main) {
-            if (!clipListenerRegistered) {
+            if (!clipListenerRegistered && !sessionStopped && isActive) {
                 runCatching {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.addPrimaryClipChangedListener(primaryClipListener)
@@ -866,11 +1348,16 @@ class StreamSession(
     private fun unregisterClipListener() {
         if (!clipListenerRegistered) return
         clipListenerRegistered = false
-        scope.launch(Dispatchers.Main) {
+        val unregisterAction = {
             runCatching {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.removePrimaryClipChangedListener(primaryClipListener)
             }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            unregisterAction()
+        } else {
+            Handler(Looper.getMainLooper()).post { unregisterAction() }
         }
     }
 
@@ -911,7 +1398,8 @@ class StreamSession(
         }
     }
 
-    fun stop(quitRemoteApp: Boolean) {
+    fun stop(quitRemoteApp: Boolean = true) {
+        sessionStopped = true
         MoonlightNative.nextGeneration()
         MoonlightNative.interruptAndDisableInput()
         launchJob?.cancel()
@@ -919,11 +1407,15 @@ class StreamSession(
         clipboardSyncJob?.cancel()
         clipboardSyncJob = null
         unregisterClipListener()
+        val target = pendingCancelTarget.getAndSet(null)
         val launched = activeLaunch
         activeLaunch = null
-        val restorePrivacy = _privacyScreenEnabled.value
-        val restoreVirtual = virtualDisplaySessionActive
+        val cancelAddr = launched?.address ?: target?.first.orEmpty()
+        val cancelHttpsPort = launched?.httpsPort ?: target?.second ?: 0
+        val restorePrivacy = _privacyScreenEnabled.value || privacyScreenRequested.getAndSet(false)
+        val restoreVirtual = virtualDisplaySessionActive || virtualDisplayRequested.getAndSet(false)
         val hostToRestore = if (restorePrivacy) currentHost else null
+        val hostsSnapshot = allHosts
         _privacyScreenEnabled.value = false
         virtualDisplaySessionActive = false
         _showRememberPasswordPrompt.value = false
@@ -933,40 +1425,47 @@ class StreamSession(
         val revokeAddr = currentAddress
         val revokeMeshTok = currentPeerAuthToken()
         val revokeClientTok = store.getHostClientToken(keys)
+        val vdModeToRestore = virtualDisplayMode
+        val vdPlacementToRestore = virtualDisplayPlacement
         if (shouldRevoke) {
             store.clearHostTokens(keys)
         }
 
-        scope.launch(Dispatchers.IO) {
-            MoonlightNative.stopConnectionBlocking()
-            if (restorePrivacy) {
-                if (revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
-                    runCatching {
-                        peerFileClient.setPrivacyScreen(revokeAddr, revokeMeshTok, false, clientToken = revokeClientTok)
-                    }
-                } else if (hostToRestore != null) {
-                    runCatching {
-                        sshManager.exec(hostToRestore, allHosts, "brightnessctl -r >/dev/null 2>&1 || true", timeoutMs = 5_000)
+        // Issue 8: Run teardown & Sunshine HTTPS /cancel on an independent scope inside NonCancellable
+        // so cancelling StreamSession.scope (e.g., destroy() / back-press / finish()) NEVER drops /cancel.
+        teardownScope.launch {
+            withContext(NonCancellable) {
+                MoonlightNative.stopConnectionBlocking()
+                // 1. Always invoke Sunshine HTTPS /cancel BEFORE privacy/virtual-display restoration and revokeSelf
+                if (cancelAddr.isNotBlank() && cancelHttpsPort > 0) {
+                    runCatching { sunshineClient.cancelSession(cancelAddr, cancelHttpsPort) }
+                }
+                // 2. Restore remote privacy screen
+                if (restorePrivacy) {
+                    if (revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
+                        runCatching {
+                            peerFileClient.setPrivacyScreen(revokeAddr, revokeMeshTok, false, clientToken = revokeClientTok)
+                        }
+                    } else if (hostToRestore != null) {
+                        runCatching {
+                            sshManager.exec(hostToRestore, hostsSnapshot, "brightnessctl -r >/dev/null 2>&1 || true", timeoutMs = 5_000)
+                        }
                     }
                 }
-            }
-            if (restoreVirtual && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
-                runCatching {
-                    peerFileClient.setVirtualDisplay(
-                        host = revokeAddr,
+                // 3. Disable remote virtual display (with 1 retry)
+                if (restoreVirtual && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank()) {
+                    disableVirtualDisplayWithRetry(
+                        address = revokeAddr,
                         authToken = revokeMeshTok,
-                        enabled = false,
-                        mode = virtualDisplayMode,
-                        placement = virtualDisplayPlacement,
+                        mode = vdModeToRestore,
+                        placement = vdPlacementToRestore,
                         clientToken = revokeClientTok
                     )
                 }
-            }
-            if (shouldRevoke && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank() && revokeClientTok.isNotBlank()) {
-                runCatching { peerFileClient.revokeSelf(revokeAddr, revokeMeshTok, revokeClientTok) }
-            }
-            if (quitRemoteApp && launched != null) {
-                sunshineClient.cancelSession(launched.address, launched.httpsPort)
+                // 4. Revoke ephemeral host auth LAST
+                if (shouldRevoke && revokeAddr.isNotBlank() && revokeMeshTok.isNotBlank() && revokeClientTok.isNotBlank()) {
+                    runCatching { peerFileClient.revokeSelf(revokeAddr, revokeMeshTok, revokeClientTok) }
+                }
             }
         }
         videoDecoder.cleanup()
@@ -975,7 +1474,7 @@ class StreamSession(
     }
 
     fun destroy() {
-        stop(quitRemoteApp = false)
+        stop(quitRemoteApp = true)
         scope.cancel()
     }
 
@@ -1002,6 +1501,7 @@ class StreamSession(
 
     override fun onStageFailed(stageName: String, errorCode: Int) {
         if (_switchingDisplay.value) return
+        cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
         _state.value = StreamConnectionState.Disconnected("$stageName failed (error $errorCode)")
     }
 
@@ -1015,6 +1515,13 @@ class StreamSession(
 
     override fun onConnectionTerminated(errorCode: Int) {
         if (_switchingDisplay.value) return
+        if (errorCode != 0) {
+            cancelAndRestoreRemoteStateIfNeeded(cancelSunshine = true)
+        } else {
+            pendingCancelTarget.set(null)
+            activeLaunch = null
+            restoreRemoteDisplayAndPrivacyIfNeeded()
+        }
         val lang = com.nodedeck.android.core.AppLocalization.language.value
         val reason = when (errorCode) {
             0 -> com.nodedeck.android.core.AppLocalization.t(

@@ -65,10 +65,6 @@ pub fn derive_auth_token(network_name: &str, network_secret: &str) -> String {
     sha256_hex(material.as_bytes())
 }
 
-pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    !a.is_empty() && crate::platform::constant_time_eq(a.as_bytes(), b.as_bytes())
-}
-
 /// Tailscale PeerAPI boundary: TCP 48025 MUST ONLY accept connections over the encrypted
 /// private personal EasyTier mesh (`10.99.0.0/16`) or local loopback (`127.0.0.0/8`, `::1`).
 pub fn is_allowed_mesh_or_loopback_ip(ip: IpAddr) -> bool {

@@ -120,16 +120,6 @@ final class SSHShellSession: @unchecked Sendable {
         }
     }
 
-    func resize(cols: Int, rows: Int) {
-        lock.lock()
-        guard let h = handle else {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-        _ = nd_ssh_shell_resize(h, Int32(cols), Int32(rows))
-    }
-
     func close() {
         lock.lock()
         let h = handle
@@ -1293,6 +1283,18 @@ printf 'NODEDECK_END\n'
         }
     }
 
+    func stopAllPortForwards() {
+        lock.lock()
+        let all = activeForwards
+        activeForwards.removeAll()
+        lock.unlock()
+        for (_, h) in all {
+            Task.detached(priority: .utility) {
+                nd_ssh_forward_stop(h)
+            }
+        }
+    }
+
     func isForwardActive(id: UUID) -> Bool {
         lock.lock()
         let h = activeForwards[id]
@@ -1526,224 +1528,5 @@ printf 'NODEDECK_END\n'
             if let errPtr { nd_ssh_free(errPtr) }
             if rc != 0 { throw SSHError.authOrTransportFailed(errStr.isEmpty ? "Delete failed." : errStr) }
         }.value
-    }
-
-    // MARK: - Zero-PIN Sunshine Pairing via SSH (Process-Aware)
-
-    func pairSunshineViaSSH(
-        sshHost: String,
-        sshPort: Int,
-        sshUser: String,
-        sshPassword: String,
-        sudoPassword: String,
-        privateKeyName: String? = nil,
-        keyPassphrase: String = "",
-        fallbackHttpPort: Int = 47989,
-        deviceName: String
-    ) async throws -> (detectedPort: Int, restarted: Bool) {
-        let (certPEM, uniqueId) = try SunshineClient.shared.getClientIdentitySummary()
-        let certB64 = Data(certPEM.utf8).base64EncodedString()
-        let sudoB64 = Data(sudoPassword.utf8).base64EncodedString()
-        let sshPub = (try? ensureKeyPair(deviceName: deviceName).publicKey) ?? ""
-        let sshPubB64 = Data(sshPub.utf8).base64EncodedString()
-        let safeDevice = "NodeDeck-\(deviceName)"
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "'", with: "")
-
-        let remotePy = """
-        import base64, json, os, re, shlex, shutil, signal, subprocess, sys, time, uuid
-
-        pwd = base64.b64decode("\(sudoB64)").decode("utf-8", errors="ignore")
-        cert_pem = base64.b64decode("\(certB64)").decode("utf-8")
-        ssh_pub = base64.b64decode("\(sshPubB64)").decode("utf-8", errors="ignore").strip()
-        client_name = "\(safeDevice)"
-        client_uid = "\(uniqueId)"
-
-        if ssh_pub:
-            try:
-                ssh_dir = os.path.expanduser("~/.ssh")
-                os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
-                auth_path = os.path.join(ssh_dir, "authorized_keys")
-                existing = open(auth_path, "r", encoding="utf-8", errors="ignore").read().splitlines() if os.path.exists(auth_path) else []
-                if ssh_pub not in existing:
-                    with open(auth_path, "a", encoding="utf-8") as af:
-                        if existing and not open(auth_path, "rb").read().endswith(b"\\n"):
-                            af.write("\\n")
-                        af.write(ssh_pub + "\\n")
-                    os.chmod(auth_path, 0o600)
-            except Exception:
-                pass
-
-        if pwd:
-            p = subprocess.run(["sudo", "-S", "-k", "-v"], input=(pwd + "\\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if p.returncode != 0:
-                print("ERR:SUDO_AUTH_FAILED", file=sys.stderr)
-                sys.exit(11)
-
-        running_pid = None
-        running_cmdline = None
-        running_conf = None
-        try:
-            ps_out = subprocess.run(["ps", "-eo", "pid=,uid=,args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
-            my_uid = str(os.getuid())
-            matched = []
-            for line in ps_out.splitlines():
-                parts = line.strip().split(None, 2)
-                if len(parts) < 3:
-                    continue
-                pid_s, uid_s, cmd = parts
-                if "python" in cmd or "grep" in cmd or "sshd" in cmd:
-                    continue
-                if re.search(r"(^|/)(nodedeck-host|sunshine)(\\s|$)", cmd):
-                    matched.append((uid_s == my_uid, int(pid_s), cmd))
-            matched.sort(key=lambda x: (not x[0], x[1]))
-            if matched:
-                _, running_pid, running_cmdline = matched[0]
-                try:
-                    toks = shlex.split(running_cmdline)
-                except Exception:
-                    toks = running_cmdline.split()
-                for tok in toks[1:]:
-                    if tok.endswith(".conf") and os.path.exists(os.path.expanduser(tok)):
-                        running_conf = os.path.expanduser(tok)
-                        break
-        except Exception:
-            pass
-
-        candidates = [
-            (os.path.expanduser("~/.config/nodedeck/host"), "host.conf", "sunshine_state.json"),
-            (os.path.expanduser("~/.config/nodedeck"), "host.conf", "host_state.json"),
-            (os.path.expanduser("~/Library/Application Support/NodeDeck/host"), "host.conf", "host_state.json"),
-            (os.path.expanduser("~/.config/sunshine"), "sunshine.conf", "sunshine_state.json"),
-        ]
-        if running_conf:
-            conf_dir = os.path.dirname(running_conf) or "."
-            conf_name = os.path.basename(running_conf)
-            default_state = "host_state.json" if conf_name == "host.conf" else "sunshine_state.json"
-        else:
-            conf_dir, conf_name, default_state = candidates[1]
-            for c_dir, c_name, d_state in candidates:
-                if os.path.exists(os.path.join(c_dir, c_name)):
-                    conf_dir, conf_name, default_state = c_dir, c_name, d_state
-                    break
-            else:
-                if not os.path.exists("/opt/nodedeck/host/bin/nodedeck-host") and not os.path.exists(os.path.expanduser("~/Library/Application Support/NodeDeck")):
-                    conf_dir, conf_name, default_state = candidates[3]
-
-        os.makedirs(conf_dir, exist_ok=True)
-        conf_path = os.path.join(conf_dir, conf_name)
-        state_path = os.path.join(conf_dir, default_state)
-
-        detected_port = \(fallbackHttpPort)
-        if os.path.exists(conf_path):
-            txt = open(conf_path, "r", encoding="utf-8", errors="ignore").read()
-            m = re.search(r"^\\s*port\\s*=\\s*(\\d+)", txt, re.M)
-            if m:
-                detected_port = int(m.group(1))
-            ms = re.search(r"^\\s*file_state\\s*=\\s*(.+)$", txt, re.M)
-            if ms:
-                raw_st = ms.group(1).strip().replace("$HOME", os.path.expanduser("~"))
-                if not re.match(r"^/bin/(ba|z|da)?sh/", raw_st):
-                    state_path = raw_st if os.path.isabs(raw_st) else os.path.join(conf_dir, raw_st)
-        os.makedirs(os.path.dirname(state_path), exist_ok=True)
-
-        state = {}
-        if os.path.exists(state_path):
-            try:
-                state = json.load(open(state_path, "r", encoding="utf-8"))
-            except Exception:
-                state = {}
-
-        root = state.setdefault("root", {})
-        if not root.get("uniqueid"):
-            root["uniqueid"] = str(uuid.uuid4()).upper()
-        devices = root.setdefault("named_devices", [])
-        devices = [d for d in devices if d.get("cert") != cert_pem and d.get("name") != client_name]
-        devices.append({
-            "name": client_name,
-            "uuid": str(uuid.uuid5(uuid.NAMESPACE_DNS, "nodedeck-" + client_uid)).upper(),
-            "cert": cert_pem
-        })
-        root["named_devices"] = devices
-
-        with open(state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-
-        restarted = False
-        uid = os.getuid()
-        sc_env = os.environ.copy()
-        sc_env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-        sc_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
-
-        if shutil.which("systemctl"):
-            for svc in ["nodedeck-host", "foundation-sunshine", "sunshine"]:
-                if subprocess.run(["systemctl", "--user", "is-active", "--quiet", svc], env=sc_env).returncode == 0:
-                    subprocess.run(["systemctl", "--user", "restart", svc], env=sc_env, check=False)
-                    restarted = True
-                    break
-            if not restarted:
-                for svc in ["sunshine", "nodedeck-host"]:
-                    if subprocess.run(["systemctl", "is-active", "--quiet", svc]).returncode == 0:
-                        if pwd:
-                            subprocess.run(["sudo", "-S", "systemctl", "restart", svc], input=(pwd + "\\n").encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                            restarted = True
-                        elif subprocess.run(["sudo", "-n", "systemctl", "restart", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                            restarted = True
-                        break
-            if not restarted and not running_pid:
-                for svc in ["nodedeck-host", "sunshine"]:
-                    if subprocess.run(["systemctl", "--user", "start", svc], env=sc_env).returncode == 0:
-                        restarted = True
-                        break
-
-        if not restarted and running_pid and running_cmdline:
-            try:
-                os.kill(running_pid, signal.SIGTERM)
-                time.sleep(1.2)
-                chk = subprocess.run(["ps", "-eo", "args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
-                still_up = any(re.search(r"(^|/)(nodedeck-host|sunshine)(\\s|$)", ln) and "python" not in ln for ln in chk.splitlines())
-                if not still_up:
-                    run_env = sc_env.copy()
-                    run_env.setdefault("DISPLAY", ":0")
-                    subprocess.Popen(running_cmdline, shell=True, env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                restarted = True
-            except Exception:
-                pass
-
-        print(f"OK:{detected_port}:{int(restarted)}")
-        """
-
-        let res = try await exec(
-            host: sshHost,
-            port: sshPort,
-            username: sshUser,
-            password: sshPassword,
-            privateKeyName: privateKeyName,
-            keyPassphrase: keyPassphrase,
-            command: "python3 -",
-            stdinData: Data(remotePy.utf8),
-            timeoutSec: 25
-        )
-
-        if res.exitCode != 0 {
-            if res.stderr.contains("ERR:SUDO_AUTH_FAILED") {
-                throw SunshineError.pairingFailed("远端主机 sudo 密码校验失败，请检查密码。")
-            }
-            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw SunshineError.pairingFailed(msg.isEmpty ? "SSH 自动注入配对证书失败 (exit \(res.exitCode))" : msg)
-        }
-
-        var detectedPort = fallbackHttpPort
-        var restarted = false
-        if let okLine = res.stdout.split(whereSeparator: \.isNewline).last(where: { $0.hasPrefix("OK:") }) {
-            let parts = okLine.split(separator: ":")
-            if parts.count >= 2, let p = Int(parts[1]) {
-                detectedPort = p
-            }
-            if parts.count >= 3 {
-                restarted = parts[2] == "1"
-            }
-        }
-        return (detectedPort, restarted)
     }
 }

@@ -2,9 +2,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::PlatformPaths;
+
+static LAST_INHIBIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn default_paths() -> PlatformPaths {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -171,21 +174,42 @@ pub fn wake_display_and_prevent_sleep(seconds: u32) {
             .status();
     }
 
-    // 3. Keep system + idle sleep inhibited briefly while remote client connects (detached)
-    let _ = Command::new("systemd-inhibit")
-        .args([
-            "--what=idle:sleep",
-            "--who=NodeDeck",
-            "--why=Remote desktop wake",
-            "--mode=block",
-            "sleep",
-            &clamped.to_string(),
-        ])
-        .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // 3. Keep system + idle sleep inhibited briefly while remote client connects (rate-limited to
+    //    at most once every 25s and reaped in a lightweight background thread to prevent <defunct> zombies).
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let should_spawn_inhibit = LAST_INHIBIT_EPOCH
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+            if now_epoch == 0 || prev == 0 || now_epoch.saturating_sub(prev) >= 25 {
+                Some(now_epoch.max(1))
+            } else {
+                None
+            }
+        })
+        .is_ok();
+    if should_spawn_inhibit {
+        if let Ok(mut child) = Command::new("systemd-inhibit")
+            .args([
+                "--what=idle:sleep",
+                "--who=NodeDeck",
+                "--why=Remote desktop wake",
+                "--mode=block",
+                "sleep",
+                &clamped.to_string(),
+            ])
+            .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
 }
 
 pub fn reload_user_sunshine(start_if_stopped: bool) -> bool {

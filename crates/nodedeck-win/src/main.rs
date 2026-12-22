@@ -179,6 +179,10 @@ fn main() {
 
     state.ensure_mesh_daemon_running();
 
+    // Boot self-healing: synchronously clean up any orphaned virtual display / host.conf output_name
+    // left by a prior crash BEFORE auto-starting the local Sunshine host!
+    display_privacy::cleanup_orphaned_virtual_output_on_boot(&state.state_dir);
+
     // Auto-resume local remote-desktop host if the user had enabled it before reboot/exit
     if state.settings.lock().unwrap().auto_start_host {
         let bg_host = Arc::clone(&state);
@@ -221,14 +225,8 @@ fn main() {
                 }
             });
 
-            // Boot self-healing: clear any orphaned virtual display output_name left by a prior crash
-            let boot_sd = bg.state_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                display_privacy::cleanup_orphaned_virtual_output_on_boot(&boot_sd);
-            })
-            .await;
-
             let mut tick: u64 = 0;
+            let mut stale_reaper = nodedeck_core::StaleSessionReaper::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 if bg.is_shutting_down() {
@@ -236,19 +234,37 @@ fn main() {
                 }
                 tick += 1;
                 let bg_mesh = Arc::clone(&bg);
-                let _ = tokio::task::spawn_blocking(move || {
+                let (local_busy, local_port) = tokio::task::spawn_blocking(move || {
                     bg_mesh.refresh_mesh_peers();
                     bg_mesh.refresh_local_status_cache();
+                    let lh_port = bg_mesh.inspect_local_host().port;
+                    let port = if lh_port >= 1024 { lh_port } else { 47989 };
                     // Decoupled local display/privacy safety watchdog (runs even offline or if cloud heartbeat fails)
                     #[cfg(target_os = "windows")]
-                    let busy = nodedeck_core::platform::windows::has_active_stream_session(47989);
+                    let busy = nodedeck_core::platform::windows::has_active_stream_session(port);
                     #[cfg(target_os = "linux")]
-                    let busy = nodedeck_core::platform::linux::has_active_stream_session(47989);
+                    let busy = nodedeck_core::platform::linux::has_active_stream_session(port);
                     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                     let busy = false;
                     display_privacy::watchdog_tick(&bg_mesh.state_dir, busy);
+                    (busy, port)
                 })
-                .await;
+                .await
+                .unwrap_or((false, 47989));
+                // Auto-cancel orphaned Sunshine Desktop sessions (`currentgame != 0` after CLIENT DISCONNECTED)
+                // so this host never gets stuck in "控制中 / In-Use" after a client crash or network drop.
+                if stale_reaper
+                    .tick(&bg.state_dir, local_port, None, local_busy)
+                    .await
+                {
+                    let bg_reap = Arc::clone(&bg);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // Immediately restore privacy screen & virtual display (0 extra watchdog wait!)
+                        display_privacy::restore_all_on_exit(&bg_reap.state_dir);
+                        bg_reap.refresh_local_status_cache();
+                    })
+                    .await;
+                }
                 if bg.is_shutting_down() {
                     break;
                 }
@@ -661,7 +677,8 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
                 ..
             } => {
                 if state_ref.settings.lock().unwrap().silent_start {
-                    // Release WebView2 completely when minimized to tray -> 0 MB VRAM & ~12 MB RAM while idling.
+                    // Release WebView2 & room voice UDP thread completely when minimized to tray -> 0 MB VRAM & ~12 MB RAM while idling.
+                    state_ref.room_voice.stop();
                     webview = None;
                     window.set_visible(false);
                 } else {

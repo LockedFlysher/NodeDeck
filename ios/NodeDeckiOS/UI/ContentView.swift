@@ -4,14 +4,19 @@ struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject private var i18n = LocalizationStore.shared
 
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showingAddHost = false
     @State private var showingAccountSheet = false
+    @State private var showingSettingsSheet = false
+    @State private var showingUpdateSheet = false
 
     private enum ActiveSheet: String, Identifiable {
         case userAgreement
         case hostAccess
         case account
         case addHost
+        case settings
+        case update
         case coopRooms
         case remoteAssist
         var id: String { rawValue }
@@ -24,6 +29,8 @@ struct ContentView: View {
                 if store.pendingHostAccessRequest != nil { return .hostAccess }
                 if showingAccountSheet { return .account }
                 if showingAddHost { return .addHost }
+                if showingSettingsSheet { return .settings }
+                if showingUpdateSheet { return .update }
                 if store.isShowingCoopRooms { return .coopRooms }
                 if store.isShowingRemoteAssist { return .remoteAssist }
                 return nil
@@ -38,6 +45,8 @@ struct ContentView: View {
                 }
                 showingAccountSheet = false
                 showingAddHost = false
+                showingSettingsSheet = false
+                showingUpdateSheet = false
                 store.isShowingCoopRooms = false
                 store.isShowingRemoteAssist = false
             }
@@ -45,10 +54,12 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             HostListView(
                 showingAddHost: $showingAddHost,
-                showingAccountSheet: $showingAccountSheet
+                showingAccountSheet: $showingAccountSheet,
+                showingSettingsSheet: $showingSettingsSheet,
+                showingUpdateSheet: $showingUpdateSheet
             )
         } detail: {
             if let host = store.selectedHost {
@@ -74,6 +85,12 @@ struct ContentView: View {
                     .environmentObject(store)
             case .addHost:
                 HostEditorSheet(existingHost: nil)
+                    .environmentObject(store)
+            case .settings:
+                SettingsAndUpdatesSheet()
+                    .environmentObject(store)
+            case .update:
+                UpdateSheet()
                     .environmentObject(store)
             case .coopRooms:
                 IOSCoopRoomsSheet(isAssistOnly: false)
@@ -114,7 +131,7 @@ struct ContentView: View {
         }
         .fullScreenCover(item: $store.activeStream) { target in
             StreamView(target: target) {
-                store.activeStream = nil
+                store.endActiveStream(for: target.host.id)
             }
             .environmentObject(store)
         }
@@ -155,6 +172,8 @@ struct ContentView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppTheme.groupedBackground)
+        .navigationTitle("NodeDeck")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -258,7 +277,28 @@ struct IOSUserAgreementSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            IOSUserAgreementContentView(requireAcceptance: requireAcceptance)
+                .environmentObject(store)
+                .toolbar {
+                    if !requireAcceptance {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L("Close", "关闭")) {
+                                store.isShowingUserAgreement = false
+                            }
+                        }
+                    }
+                }
+        }
+        .interactiveDismissDisabled(requireAcceptance)
+    }
+}
+
+struct IOSUserAgreementContentView: View {
+    @EnvironmentObject var store: AppStore
+    let requireAcceptance: Bool
+
+    var body: some View {
+        List {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(L("Open-Source Acknowledgments", "一、开源软件借用与合规致谢"))
@@ -312,28 +352,24 @@ struct IOSUserAgreementSheet: View {
                     .foregroundStyle(.secondary)
                 }
 
-                Section {
-                    Button {
-                        if requireAcceptance {
+                if requireAcceptance {
+                    Section {
+                        Button {
                             store.acceptUserAgreement()
-                        } else {
-                            store.isShowingUserAgreement = false
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(L("I Agree & Continue", "我已阅读并同意"))
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
                         }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Text(requireAcceptance ? L("I Agree & Continue", "我已阅读并同意") : L("Close", "关闭"))
-                                .fontWeight(.semibold)
-                            Spacer()
-                        }
+                        .tint(AppTheme.accent)
                     }
-                    .tint(AppTheme.accent)
                 }
             }
             .navigationTitle(L("Terms & Open-Source", "用户须知与开源致谢"))
             .navigationBarTitleDisplayMode(.inline)
-        }
-        .interactiveDismissDisabled(requireAcceptance)
     }
 
     private func creditItem(title: String, badge: String, subtitle: String) -> some View {

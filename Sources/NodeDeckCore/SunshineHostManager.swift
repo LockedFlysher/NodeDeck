@@ -343,6 +343,142 @@ public final class SunshineHostManager: @unchecked Sendable {
         return active
     }
 
+    /// Parses Sunshine's leading `[YYYY-MM-DD HH:MM:SS.mmm]` log timestamp (local timezone).
+    public static func parseLogTimestamp(_ line: String) -> Date? {
+        guard let open = line.firstIndex(of: "["),
+              let close = line.firstIndex(of: "]"),
+              open < close else {
+            return nil
+        }
+        let raw = String(line[line.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
+        guard raw.count >= 19 else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone.current
+        df.dateFormat = raw.contains(".") ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
+        return df.date(from: raw)
+    }
+
+    /// Inspects `nodedeck-host.log` contents to determine whether 0 clients are currently connected
+    /// (i.e., the latest `CLIENT DISCONNECTED` line is newer than the latest `CLIENT CONNECTED` line
+    /// since the last host startup, and at least `minGraceSeconds` have elapsed since disconnect).
+    public static func isLogShowingAllClientsDisconnected(
+        _ logContent: String,
+        minGraceSeconds: TimeInterval = 2.0,
+        now: Date = Date()
+    ) -> Bool {
+        var lastConnectedLineIdx: Int? = nil
+        var lastDisconnectedLineIdx: Int? = nil
+        var lastDisconnectedDate: Date? = nil
+
+        let lines = logContent.components(separatedBy: .newlines)
+        for (idx, line) in lines.enumerated() {
+            if line.contains("Configuration UI available at") {
+                lastConnectedLineIdx = nil
+                lastDisconnectedLineIdx = nil
+                lastDisconnectedDate = nil
+                continue
+            }
+            if line.localizedCaseInsensitiveContains("CLIENT DISCONNECTED") {
+                lastDisconnectedLineIdx = idx
+                lastDisconnectedDate = parseLogTimestamp(line)
+            } else if line.localizedCaseInsensitiveContains("CLIENT CONNECTED") {
+                lastConnectedLineIdx = idx
+            }
+        }
+
+        guard let discIdx = lastDisconnectedLineIdx else {
+            return false
+        }
+        if let connIdx = lastConnectedLineIdx, connIdx > discIdx {
+            return false
+        }
+        if let discDate = lastDisconnectedDate, now.timeIntervalSince(discDate) < minGraceSeconds {
+            return false
+        }
+        return true
+    }
+
+    /// Attempts to close an orphaned Sunshine app via localhost Web API (`POST /api/apps/close`)
+    /// using credentials from `sunshine_api_auth.json` if present (zero restart).
+    private static func closeLocalAppViaWebAPI(webPort: UInt16) -> Bool {
+        let authURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/NodeDeck/sunshine_api_auth.json")
+        guard let data = try? Data(contentsOf: authURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let user = obj["username"] as? String, !user.isEmpty,
+              let pass = obj["password"] as? String, !pass.isEmpty else {
+            return false
+        }
+        let res = ProcessRunner.run(
+            executable: "/usr/bin/curl",
+            arguments: [
+                "-sS", "-k", "--noproxy", "*",
+                "--connect-timeout", "1",
+                "--max-time", "2",
+                "-u", "\(user):\(pass)",
+                "-X", "POST",
+                "-H", "Content-Type: application/json",
+                "-d", "{}",
+                "-w", "\n__ND_HTTP_CODE__:%{http_code}",
+                "https://127.0.0.1:\(webPort)/api/apps/close"
+            ],
+            timeout: 3
+        )
+        guard !res.timedOut, res.status == 0,
+              let marker = res.stdout.range(of: "\n__ND_HTTP_CODE__:", options: .backwards) else {
+            return false
+        }
+        let codeStr = String(res.stdout[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (Int(codeStr) ?? 0) == 200
+    }
+
+    /// Host-side stale-session auto-clear check:
+    /// If `/serverinfo` reports `currentgame != 0` (`SUNSHINE_SERVER_BUSY`), BUT `nodedeck-host.log`
+    /// shows `CLIENT DISCONNECTED` is newer than `CLIENT CONNECTED` (meaning 0 clients are actually
+    /// connected, just an orphaned Desktop app), immediately clears the stale session via local
+    /// `/cancel` -> local Web API `/api/apps/close` -> idle host restart fallback so the host
+    /// transitions back to `FREE` within ~2-3s.
+    @discardableResult
+    public func cleanupStaleBusySessionIfIdle(port: UInt16 = 47989) -> Bool {
+        guard currentState() == .running else { return false }
+        guard hasActiveStreamSession(port: port) else { return false }
+        guard let logData = try? Data(contentsOf: Self.hostLogFileURL),
+              let logStr = String(data: logData.suffix(128 * 1024), encoding: .utf8),
+              Self.isLogShowingAllClientsDisconnected(logStr, minGraceSeconds: 2.0) else {
+            return false
+        }
+
+        // 1. Fast path: local HTTPS mTLS /cancel
+        let httpsPort = Int(port) > 5 ? Int(port) - 5 : 47984
+        if SunshineClient.shared.cancelSessionSync(address: "127.0.0.1", httpsPort: httpsPort, timeout: 2.0) {
+            usleep(400_000)
+            if !hasActiveStreamSession(port: port) {
+                return true
+            }
+        }
+
+        // 2. Zero-restart fallback: local Sunshine Web API /api/apps/close
+        if Self.closeLocalAppViaWebAPI(webPort: port &+ 1) {
+            usleep(400_000)
+            if !hasActiveStreamSession(port: port) {
+                return true
+            }
+        }
+
+        // 3. Re-verify log before restarting idle host so we never interrupt a freshly reconnected client
+        if let freshData = try? Data(contentsOf: Self.hostLogFileURL),
+           let freshStr = String(data: freshData.suffix(128 * 1024), encoding: .utf8),
+           Self.isLogShowingAllClientsDisconnected(freshStr, minGraceSeconds: 2.0),
+           hasActiveStreamSession(port: port) {
+            stopHost()
+            usleep(350_000)
+            _ = try? startHost()
+            return true
+        }
+        return false
+    }
+
     /// Returns the process start time of the currently running `nodedeck-host` (even if spawned
     /// before this NodeDeck.app instance launched) using `sysctl` `KERN_PROC_PID`.
     private func runningHostStartDate() -> Date? {

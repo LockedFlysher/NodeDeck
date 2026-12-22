@@ -39,210 +39,157 @@ struct SFTPBrowserView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if store.isEphemeralAuth(for: host), let peer = peerEndpoint {
-                    Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "key.fill")
-                                .foregroundStyle(AppTheme.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L("Remember access password?", "是否记住此主机访问密码？"))
-                                    .font(.caption.weight(.semibold))
-                                Text(L("Skip password next time.", "记住后下次将无感直连。"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button(L("Remember", "记住密码")) {
-                                store.rememberHostAuth(
-                                    for: host,
-                                    peerHost: peer.host,
-                                    peerPort: peer.port,
-                                    meshToken: peer.token,
-                                    clientToken: store.clientToken(for: host)
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                    }
-                }
+            VStack(spacing: 0) {
+                stickyPathHeaderBar
+                Divider()
 
-                // Path + Transport Badge Header
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder.fill")
-                                .foregroundStyle(AppTheme.accent)
-                            Text(currentPath)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                            Spacer()
-                            if canNavigateUp {
-                                Button {
-                                    navigateUp()
-                                } label: {
-                                    Label(L("Up", "上级"), systemImage: "arrow.up.to.line")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(activeTransportIsPeer ? AppTheme.online : AppTheme.accent)
-                                    .frame(width: 6, height: 6)
-                                Text(activeTransportIsPeer
-                                    ? L("Mesh Direct (Zero-SSH)", "Mesh 直传（免 SSH）")
-                                    : L("SSH / SFTP", "SSH / SFTP"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(activeTransportIsPeer ? AppTheme.online : .secondary)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background((activeTransportIsPeer ? AppTheme.online : Color.secondary).opacity(0.14), in: Capsule())
-
-                            Spacer()
-
-                            Menu {
-                                Picker(L("Upload Conflict", "上传冲突策略"), selection: $conflictPolicy) {
-                                    Text(L("Auto Rename", "自动重命名")).tag(FileConflictPolicy.rename)
-                                    Text(L("Overwrite", "直接覆盖")).tag(FileConflictPolicy.overwrite)
-                                    Text(L("Skip Existing", "跳过同名")).tag(FileConflictPolicy.skip)
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.on.doc")
-                                    Text(conflictLabel(conflictPolicy))
-                                }
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-
-                // Active Streaming Transfer Progress Card
-                if let transferTitle = activeTransferTitle {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: activeTransferIsUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                List {
+                    if store.isEphemeralAuth(for: host), let peer = peerEndpoint {
+                        Section {
+                            HStack(spacing: 10) {
+                                Image(systemName: "key.fill")
                                     .foregroundStyle(AppTheme.accent)
-                                Text(transferTitle)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    cancelActiveTransfer()
-                                } label: {
-                                    Text(L("Cancel", "取消"))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("Remember access password?", "是否记住此主机访问密码？"))
                                         .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-
-                            if activeTransferProgress.totalBytes > 0 {
-                                ProgressView(value: activeTransferProgress.fraction)
-                                    .tint(AppTheme.accent)
-                            } else {
-                                ProgressView()
-                            }
-
-                            HStack {
-                                if activeTransferProgress.totalBytes > 0 {
-                                    let pct = Int((activeTransferProgress.fraction * 100.0).rounded())
-                                    Text("\(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.bytesTransferred)))) / \(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.totalBytes)))) (\(pct)%)")
-                                } else {
-                                    Text(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.bytesTransferred))))
+                                    Text(L("Skip password next time.", "记住后下次将无感直连。"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if activeTransferProgress.speedBytesPerSec > 0 {
-                                    Text("\(DisplayFormat.bytes(UInt64(activeTransferProgress.speedBytesPerSec)))/s")
-                                        .foregroundStyle(AppTheme.accent)
+                                Button(L("Remember", "记住密码")) {
+                                    store.rememberHostAuth(
+                                        for: host,
+                                        peerHost: peer.host,
+                                        peerPort: peer.port,
+                                        meshToken: peer.token,
+                                        clientToken: store.clientToken(for: host)
+                                    )
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 4)
                     }
-                }
 
-                if let statusMessage {
-                    Section {
-                        Label(statusMessage, systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.online)
-                    }
-                }
-
-                if let errorMessage {
-                    Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.offline)
-                    }
-                }
-
-                Section {
-                    if isLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                            Spacer()
-                        }
-                        .padding(.vertical, 20)
-                    } else if entries.isEmpty {
-                        Text(L("Empty directory", "空目录"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(entries) { entry in
-                            Button {
-                                if entry.isDir {
-                                    loadDirectory(entry.path)
-                                } else {
-                                    downloadEntry(entry)
+                    // Active Streaming Transfer Progress Card
+                    if let transferTitle = activeTransferTitle {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: activeTransferIsUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                        .foregroundStyle(AppTheme.accent)
+                                    Text(transferTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        cancelActiveTransfer()
+                                    } label: {
+                                        Text(L("Cancel", "取消"))
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
                                 }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: entry.isDir ? "folder.fill" : "doc.text")
-                                        .foregroundStyle(entry.isDir ? AppTheme.accent : .secondary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.name)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if !entry.isDir {
-                                            Text(DisplayFormat.bytes(entry.size))
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                        }
+
+                                if activeTransferProgress.totalBytes > 0 {
+                                    ProgressView(value: activeTransferProgress.fraction)
+                                        .tint(AppTheme.accent)
+                                } else {
+                                    ProgressView()
+                                }
+
+                                HStack {
+                                    if activeTransferProgress.totalBytes > 0 {
+                                        let pct = Int((activeTransferProgress.fraction * 100.0).rounded())
+                                        Text("\(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.bytesTransferred)))) / \(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.totalBytes)))) (\(pct)%)")
+                                    } else {
+                                        Text(DisplayFormat.bytes(UInt64(max(0, activeTransferProgress.bytesTransferred))))
                                     }
                                     Spacer()
-                                    if entry.isDir {
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption)
-                                            .foregroundStyle(.tertiary)
-                                    } else {
-                                        Image(systemName: "arrow.down.circle")
+                                    if activeTransferProgress.speedBytesPerSec > 0 {
+                                        Text("\(DisplayFormat.bytes(UInt64(activeTransferProgress.speedBytesPerSec)))/s")
                                             .foregroundStyle(AppTheme.accent)
                                     }
                                 }
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
                             }
-                            .disabled(activeTransferTitle != nil)
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    deleteEntry(entry)
+                            .padding(.vertical, 4)
+                        }
+                    }
+
+                    if let statusMessage {
+                        Section {
+                            Label(statusMessage, systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.online)
+                        }
+                    }
+
+                    if let errorMessage {
+                        Section {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.offline)
+                        }
+                    }
+
+                    Section {
+                        if isLoading {
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                Spacer()
+                            }
+                            .padding(.vertical, 20)
+                        } else if entries.isEmpty {
+                            Text(L("Empty directory", "空目录"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(entries) { entry in
+                                Button {
+                                    if entry.isDir {
+                                        loadDirectory(entry.path)
+                                    } else {
+                                        downloadEntry(entry)
+                                    }
                                 } label: {
-                                    Label(L("Delete", "删除"), systemImage: "trash")
+                                    HStack(spacing: 12) {
+                                        Image(systemName: entry.isDir ? "folder.fill" : "doc.text")
+                                            .foregroundStyle(entry.isDir ? AppTheme.accent : .secondary)
+                                            .frame(width: 22)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name)
+                                                .font(.subheadline)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if !entry.isDir {
+                                                Text(DisplayFormat.bytes(entry.size))
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if entry.isDir {
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption)
+                                                .foregroundStyle(.tertiary)
+                                        } else {
+                                            Image(systemName: "arrow.down.circle")
+                                                .foregroundStyle(AppTheme.accent)
+                                        }
+                                    }
+                                }
+                                .disabled(activeTransferTitle != nil)
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        deleteEntry(entry)
+                                    } label: {
+                                        Label(L("Delete", "删除"), systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -303,6 +250,86 @@ struct SFTPBrowserView: View {
         }
     }
 
+    /// Sticky / pinned path breadcrumb + "返回上一级" + quick action bar outside the scrolling List.
+    private var stickyPathHeaderBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    navigateUp()
+                } label: {
+                    Label(L("Up", "返回上一级"), systemImage: "arrow.turn.up.left")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canNavigateUp || isLoading)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.accent)
+                    Text(currentPath)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(AppTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Button {
+                    loadDirectory(currentPath)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isLoading)
+                .accessibilityLabel(L("Refresh", "刷新目录"))
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(activeTransportIsPeer ? AppTheme.online : AppTheme.accent)
+                        .frame(width: 6, height: 6)
+                    Text(activeTransportIsPeer
+                        ? L("Mesh Direct (Zero-SSH)", "Mesh 直传（免 SSH）")
+                        : L("SSH / SFTP", "SSH / SFTP"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(activeTransportIsPeer ? AppTheme.online : .secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background((activeTransportIsPeer ? AppTheme.online : Color.secondary).opacity(0.14), in: Capsule())
+
+                Spacer()
+
+                Menu {
+                    Picker(L("Upload Conflict", "上传冲突策略"), selection: $conflictPolicy) {
+                        Text(L("Auto Rename", "自动重命名")).tag(FileConflictPolicy.rename)
+                        Text(L("Overwrite", "直接覆盖")).tag(FileConflictPolicy.overwrite)
+                        Text(L("Skip Existing", "跳过同名")).tag(FileConflictPolicy.skip)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.doc")
+                        Text(conflictLabel(conflictPolicy))
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(AppTheme.cardBackground)
+    }
+
     private func conflictLabel(_ policy: FileConflictPolicy) -> String {
         switch policy {
         case .rename: return L("Rename", "重命名")
@@ -331,6 +358,9 @@ struct SFTPBrowserView: View {
             return stripped
         }
         let parent = (path as NSString).deletingLastPathComponent
+        if parent.count == 2 && parent.hasSuffix(":") {
+            return parent + "/"
+        }
         return parent.isEmpty ? "/" : parent
     }
 

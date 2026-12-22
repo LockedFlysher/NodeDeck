@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
-    discover_lan_ips, fetch_live_peer_transports, lookup_arp_mac_for_ips,
+    delete_ssh_host, discover_lan_ips, fetch_live_peer_transports, lookup_arp_mac_for_ips,
     match_peer_transport, normalize_mac_list, parse_host_conf, parse_ssh_config,
     recommended_bitrate_kbps, resolve_state_file_path, send_wol_magic_packets,
     upsert_ssh_host, write_host_conf, AccountSession,
@@ -14,7 +14,7 @@ use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use crate::ssh_ops::{
     self, FullHostMetrics, PortForwardRule, PortForwardSupervisor, RemoteEncoderProfile,
     RemoteEncoderStatus, SshTarget,
 };
-use crate::sunshine::{self, SunshineAppItem};
+use crate::sunshine;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -83,6 +83,8 @@ pub struct HostRecord {
     pub privacy_screen: bool,
     #[serde(default)]
     pub virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub match_client_aspect: bool,
     #[serde(default = "default_extend_placement")]
     pub extend_placement: String, // "right" | "left" | "top" | "bottom"
     #[serde(default)]
@@ -169,6 +171,30 @@ impl HostRecord {
     }
 }
 
+fn fit_dims_to_monitor_aspect(req_w: u32, req_h: u32, mon_w: u32, mon_h: u32) -> (u32, u32) {
+    if req_w < 800 || req_h < 600 || mon_w < 800 || mon_h < 600 {
+        return (req_w, req_h);
+    }
+    let req_aspect = req_w as f64 / req_h as f64;
+    let mon_aspect = mon_w as f64 / mon_h as f64;
+    if ((req_aspect - mon_aspect) / mon_aspect).abs() < 0.02 {
+        return (req_w, req_h);
+    }
+    let mut w = (req_h as f64 * mon_aspect).round() as u32;
+    let mut h = req_h;
+    if w > 3840 {
+        w = 3840;
+        h = (3840.0 / mon_aspect).round() as u32;
+    }
+    if h > 2160 {
+        h = 2160;
+        w = (2160.0 * mon_aspect).round() as u32;
+    }
+    let w_aligned = ((w.clamp(800, 3840) + 8) & !15).clamp(800, 3840);
+    let h_aligned = ((h.clamp(600, 2160) + 8) & !15).clamp(600, 2160);
+    (w_aligned, h_aligned)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostProbeSnapshot {
     pub host_id: String,
@@ -191,8 +217,6 @@ pub struct HostProbeSnapshot {
     #[serde(default)]
     pub sunshine_busy: bool,
     pub sunshine_paired: bool,
-    pub sunshine_pair_verified: bool,
-    pub sunshine_apps: Vec<SunshineAppItem>,
     pub metrics: Option<FullHostMetrics>,
     pub last_checked_epoch: i64,
     pub last_error: String,
@@ -212,8 +236,6 @@ pub struct LocalHostStatus {
     #[serde(default)]
     pub ssh_running: bool,
     #[serde(default)]
-    pub ssh_keys_synced: usize,
-    #[serde(default)]
     pub mesh_running: bool,
     #[serde(default)]
     pub full_ready: bool,
@@ -225,8 +247,6 @@ pub struct LocalHostStatus {
 pub struct AppSettings {
     #[serde(default = "default_lang")]
     pub language: String, // "zh" | "en"
-    #[serde(default = "default_refresh")]
-    pub refresh_interval_secs: u64,
     #[serde(default = "default_routing_mode")]
     pub mesh_routing_mode: String, // "latency" | "quality"
     #[serde(default = "default_theme")]
@@ -242,7 +262,6 @@ pub struct AppSettings {
 }
 
 fn default_lang() -> String { "zh".into() }
-fn default_refresh() -> u64 { 12 }
 fn default_routing_mode() -> String { "latency".into() }
 fn default_theme() -> String { "system".into() }
 
@@ -250,7 +269,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: default_lang(),
-            refresh_interval_secs: default_refresh(),
             mesh_routing_mode: default_routing_mode(),
             theme: default_theme(),
             launch_at_login: false,
@@ -378,15 +396,38 @@ pub fn apply_probe_hysteresis(
                 candidate.sunshine_reachable = true;
                 candidate.sunshine_busy = p.sunshine_busy;
                 candidate.sunshine_paired = p.sunshine_paired;
-                candidate.sunshine_pair_verified = p.sunshine_pair_verified;
-                if candidate.sunshine_apps.is_empty() {
-                    candidate.sunshine_apps = p.sunshine_apps.clone();
-                }
             }
         }
     }
 
     (candidate, false)
+}
+
+#[derive(Clone)]
+pub struct ActiveStreamTeardown {
+    pub session_id: u64,
+    pub pid: Option<u32>,
+    pub host_id: String,
+    pub addr: String,
+    pub https_port: u16,
+    pub peer_tok: String,
+    pub client_tok: String,
+    pub ephemeral: bool,
+    pub enabled_vd: bool,
+    pub vd_mode: String,
+    pub vd_placement: String,
+    pub vd_width: u32,
+    pub vd_height: u32,
+    pub vd_fps: u32,
+    pub enabled_privacy: bool,
+    pub ssh_target: Option<SshTarget>,
+    pub collab_room_id: Option<String>,
+    pub collab_server_url: Option<String>,
+    pub collab_bearer_token: Option<String>,
+    pub collab_guest_token: Option<String>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub replaced_by_newer: Arc<AtomicBool>,
+    pub teardown_done: Arc<AtomicBool>,
 }
 
 pub struct AppState {
@@ -399,12 +440,15 @@ pub struct AppState {
     pub pending_confirm_reprobes: Mutex<HashSet<String>>,
     pub probing_all: AtomicBool,
     pub account: Mutex<Option<AccountSession>>,
+    pub revoking_device_ids: Mutex<HashSet<String>>,
     pub mesh_peers: Mutex<Vec<MeshPeerTransport>>,
     pub port_forwards: Mutex<Vec<PortForwardRule>>,
     pub settings: Mutex<AppSettings>,
     pub forwards_sup: PortForwardSupervisor,
     pub mesh_daemon_pid: Mutex<Option<u32>>,
     pub active_stream_pid: Mutex<Option<u32>>,
+    pub stream_session_seq: AtomicU64,
+    pub active_stream_session: Mutex<Option<ActiveStreamTeardown>>,
     pub local_host_child: Mutex<Option<std::process::Child>>,
     pub last_stream_notice: Mutex<Option<StreamExitNotice>>,
     pub pending_window_show: AtomicBool,
@@ -461,9 +505,8 @@ impl AppState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        // Merge hosts from ~/.ssh/config and legacy Linux sunshine-hosts.json
-        merge_ssh_config_hosts(&mut hosts);
-        merge_legacy_sunshine_hosts(&state_dir, &mut hosts);
+        // Merge cloud-synced account devices FIRST so local ~/.ssh/config entries targeting the same
+        // mesh virtual IP enrich the cloud host instead of creating duplicate ssh-* rows.
         if let Some(ref acct) = account {
             merge_account_devices(&mut hosts, acct);
         } else {
@@ -476,6 +519,9 @@ impl AppState {
                 }
             }
         }
+        // Merge hosts from ~/.ssh/config and legacy Linux sunshine-hosts.json
+        merge_ssh_config_hosts(&mut hosts);
+        merge_legacy_sunshine_hosts(&state_dir, &mut hosts);
 
         let host_access = Arc::new(crate::host_access::HostAccessStore::load_or_create(
             state_dir.join("host_access.json"),
@@ -494,12 +540,15 @@ impl AppState {
             pending_confirm_reprobes: Mutex::new(HashSet::new()),
             probing_all: AtomicBool::new(false),
             account: Mutex::new(account),
+            revoking_device_ids: Mutex::new(HashSet::new()),
             mesh_peers: Mutex::new(Vec::new()),
             port_forwards: Mutex::new(port_forwards),
             settings: Mutex::new(settings),
             forwards_sup: PortForwardSupervisor::default(),
             mesh_daemon_pid: Mutex::new(None),
             active_stream_pid: Mutex::new(None),
+            stream_session_seq: AtomicU64::new(0),
+            active_stream_session: Mutex::new(None),
             local_host_child: Mutex::new(None),
             last_stream_notice: Mutex::new(None),
             pending_window_show: AtomicBool::new(false),
@@ -1137,7 +1186,7 @@ impl AppState {
         }
 
         let pending_commands = resp.pending_commands.clone();
-        let updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
+        let mut updated = AccountSession::from_response(&acct.server_url, &acct.token, &acct.ssh_user, resp);
 
         // Ensure this device's active Moonlight client certificate is registered with Control Plane
         // so all peer hosts automatically trust it for zero-PIN streaming (including after upgrades).
@@ -1166,6 +1215,13 @@ impl AppState {
                 return Ok(());
             }
         }
+        // Filter out any cloud device currently being revoked so an in-flight heartbeat never resurrects it.
+        {
+            let revoking = self.revoking_device_ids.lock().unwrap();
+            if !revoking.is_empty() {
+                updated.devices.retain(|d| !revoking.contains(&d.device_id));
+            }
+        }
         {
             let mut h = self.hosts.lock().unwrap();
             merge_account_devices(&mut h, &updated);
@@ -1176,23 +1232,19 @@ impl AppState {
         self.refresh_peer_file_server_auth();
         self.refresh_mesh_peers();
 
-        // Keep local display awake while an active remote stream is running so monitor power-off doesn't stall capture,
-        // and run host-side privacy/virtual-display watchdog so abnormal client disconnects never leave host stuck black.
+        // Keep local display awake while an active remote stream is running so monitor power-off doesn't stall capture
+        // (`main.rs` runs the single 5s `display_privacy::watchdog_tick` loop).
         #[cfg(target_os = "windows")]
         {
-            let active = lh.running && nodedeck_core::platform::windows::has_active_stream_session(lh.port);
-            if active {
+            if lh.running && nodedeck_core::platform::windows::has_active_stream_session(lh.port) {
                 nodedeck_core::platform::windows::pulse_keep_display_awake();
             }
-            crate::display_privacy::watchdog_tick(&self.state_dir, active);
         }
         #[cfg(target_os = "linux")]
         {
-            let active = lh.running && nodedeck_core::platform::linux::has_active_stream_session(lh.port);
-            if active {
+            if lh.running && nodedeck_core::platform::linux::has_active_stream_session(lh.port) {
                 nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
             }
-            crate::display_privacy::watchdog_tick(&self.state_dir, active);
         }
 
         // Execute pending remote `activate_host` / `sync_certs` directly in the interactive GUI session
@@ -1250,6 +1302,15 @@ impl AppState {
     }
 
     pub async fn logout(&self) {
+        // FIRST: tear down any active remote stream (cancel_session -> privacy(false) -> vd(false)
+        // -> end_collab -> revoke_self) while EasyTier & account tokens are STILL alive!
+        let _ = tokio::time::timeout(Duration::from_millis(3500), self.stop_active_stream()).await;
+        self.room_voice.stop();
+        self.transfers.cancel_all();
+        self.forwards_sup.stop_all();
+        crate::display_privacy::restore_all_on_exit(&self.state_dir);
+        self.clear_guest_room();
+
         let prev = self.account.lock().unwrap().take();
         *self.mesh_peers.lock().unwrap() = Vec::new();
         {
@@ -1270,12 +1331,13 @@ impl AppState {
         {
             let _ = fs::remove_file("/etc/nodedeck/account.json");
         }
-        self.stop_mesh_daemon();
         if let Some(p) = prev {
             if !p.token.is_empty() {
                 let _ = self.cp.logout(&p.server_url, &p.token).await;
             }
         }
+        // LAST: stop mesh daemon after all remote teardown & cloud logout calls finished.
+        self.stop_mesh_daemon();
     }
 
     pub async fn wake_remote_host(&self, host_id: &str) -> Result<String> {
@@ -1345,6 +1407,7 @@ impl AppState {
             .activate_device(
                 &acct.server_url,
                 &acct.token,
+                &host.device_id,
                 &host.alias,
                 &host.virtual_ip,
                 "activate_host",
@@ -1463,7 +1526,6 @@ impl AppState {
         } else {
             false
         };
-        let ssh_keys_synced = if ssh_installed { count_synced_windows_ssh_keys() } else { 0 };
         let ssh_user = std::env::var("USERNAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_default();
@@ -1479,7 +1541,6 @@ impl AppState {
             paired_clients_count,
             ssh_installed,
             ssh_running,
-            ssh_keys_synced,
             mesh_running,
             full_ready,
             ssh_user,
@@ -1932,11 +1993,7 @@ $out = @{{
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/IM", "sunshine.exe", "/IM", "nodedeck-host.exe"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let _ = nodedeck_core::platform::windows::stop_local_sunshine();
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1948,6 +2005,7 @@ $out = @{{
                 .status();
         }
         std::thread::sleep(Duration::from_millis(250));
+        crate::display_privacy::restore_all_on_exit(&self.state_dir);
         self.inspect_local_host()
     }
 
@@ -2090,8 +2148,6 @@ $out = @{{
                 sunshine_reachable: local_st.running,
                 sunshine_busy: local_busy,
                 sunshine_paired: false,
-                sunshine_pair_verified: false,
-                sunshine_apps: Vec::new(),
                 metrics: None,
                 last_checked_epoch: now_epoch,
                 last_error: String::new(),
@@ -2165,8 +2221,6 @@ $out = @{{
                 sunshine_reachable: false,
                 sunshine_busy: false,
                 sunshine_paired: false,
-                sunshine_pair_verified: false,
-                sunshine_apps: Vec::new(),
                 metrics: None,
                 last_checked_epoch: now_epoch,
                 last_error: if online { String::new() } else { "Mobile device unreachable".to_string() },
@@ -2233,36 +2287,46 @@ $out = @{{
 
         let sunshine_reachable = sun_info.is_some();
         let ssh_reachable = ssh_metrics.is_some();
-        let (sunshine_paired, sunshine_pair_verified) = if let Some(ref si) = sun_info {
+        let mut sunshine_paired = if let Some(ref si) = sun_info {
             if si.pair_verified {
-                (si.pair_status, true)
+                si.pair_status
             } else {
-                (prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false), false)
+                prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false)
             }
         } else {
-            (prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false), false)
-        };
-
-        let sunshine_apps = if let Some(ref si) = sun_info {
-            if sunshine_paired {
-                sunshine::fetch_app_list(&self.identity, &active_addr, si.https_port)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
+            prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false)
         };
 
         let peer_auth_tok = self.current_peer_auth_token();
-        let file_agent_reachable = if !active_addr.is_empty() && !peer_auth_tok.is_empty() {
-            crate::peer_fs::peer_ping_status(&active_addr, &peer_auth_tok, "")
-                .await
-                .reachable
+        let client_tok = self.client_token_for_host(&host.id, &active_addr);
+        let peer_ping = if !active_addr.is_empty() && !peer_auth_tok.is_empty() {
+            crate::peer_fs::peer_ping_status(&active_addr, &peer_auth_tok, &client_tok).await
         } else {
-            false
+            crate::peer_fs::PeerPingStatus::default()
         };
+        let file_agent_reachable = peer_ping.reachable;
+
+        // Same-account zero-password auto-trust: silently pair our Sunshine mTLS cert on probe
+        // when the remote host has `auth_required == false`, so the host immediately shows Ready!
+        if file_agent_reachable && !peer_ping.auth_required && sunshine_reachable && !sunshine_paired {
+            if let Some((_, paired_now)) = self
+                .ensure_same_account_auto_auth(&host.id, &active_addr, &peer_auth_tok)
+                .await
+            {
+                if paired_now {
+                    sunshine_paired = true;
+                }
+            }
+        }
+
+        // Fetch Zero-SSH telemetry via PeerFS `GET /peer/v1/metrics` whenever SSH metrics are unavailable
+        // (e.g. Windows / macOS hosts without sshd) so Overview performance bars populate everywhere!
+        let mut host_metrics = ssh_metrics;
+        if host_metrics.is_none() && file_agent_reachable && !active_addr.is_empty() && !peer_auth_tok.is_empty() {
+            if let Ok(pm) = crate::peer_fs::peer_get_metrics(&active_addr, &peer_auth_tok).await {
+                host_metrics = Some(pm);
+            }
+        }
 
         // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability
         let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !file_agent_reachable && !active_addr.is_empty() {
@@ -2295,13 +2359,57 @@ $out = @{{
             sunshine_reachable,
             sunshine_busy: sun_info.as_ref().map(|si| si.current_game != 0).unwrap_or(false),
             sunshine_paired,
-            sunshine_pair_verified,
-            sunshine_apps,
-            metrics: ssh_metrics,
+            metrics: host_metrics,
             last_checked_epoch: now_epoch,
             last_error,
         };
         Ok(self.commit_probe_snapshot(host_id, snap))
+    }
+
+    pub fn current_client_device_identity(&self) -> (String, String) {
+        let acct = self.account.lock().unwrap();
+        if let Some(ref a) = *acct {
+            (a.device.device_id.clone(), a.device.device_name.clone())
+        } else {
+            let hn = hostname::get()
+                .ok()
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_else(|| "NodeDeck".into());
+            (hn.clone(), hn)
+        }
+    }
+
+    /// Silently authorizes against a same-account peer whose `GET /peer/v1/ping` reports
+    /// `auth_required == false` (empty password, `remember: true`), saving the issued
+    /// `client_token` and injecting our Sunshine mTLS certificate in 1 round-trip.
+    pub async fn ensure_same_account_auto_auth(
+        &self,
+        host_id: &str,
+        peer_ip: &str,
+        peer_tok: &str,
+    ) -> Option<(String, bool)> {
+        if peer_ip.trim().is_empty() || peer_tok.is_empty() {
+            return None;
+        }
+        let (client_id, device_name) = self.current_client_device_identity();
+        let res = crate::peer_fs::peer_authorize(
+            peer_ip,
+            peer_tok,
+            "",
+            &client_id,
+            &device_name,
+            &self.identity.unique_id,
+            &self.identity.cert_pem,
+            true,
+        )
+        .await;
+        if res.ok && !res.client_token.is_empty() {
+            let keys = self.host_auth_keys(host_id, peer_ip);
+            let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            self.remembered_auth.save_remembered(&res.client_token, &refs);
+            return Some((res.client_token, res.sunshine_paired));
+        }
+        None
     }
 
     // ---- Stream Launch (Spawns 100% Native Hardware-Accelerated `nodedeck-stream.exe`) ----
@@ -2342,12 +2450,35 @@ $out = @{{
             .map(|p| p.route_badge.clone())
             .unwrap_or_else(|| "Direct".to_string());
 
+        let (mon_w, mon_h) = crate::display_privacy::detect_primary_monitor_dims();
         let (mut width, mut height) = if secondary_display {
-            crate::display_privacy::detect_primary_monitor_dims()
+            (mon_w, mon_h)
         } else {
-            host.resolution_dims()
+            let (rw, rh) = host.resolution_dims();
+            if host.match_client_aspect {
+                fit_dims_to_monitor_aspect(rw, rh, mon_w, mon_h)
+            } else {
+                (rw, rh)
+            }
         };
-        let vd_mode = if secondary_display { "extend" } else { "isolated" };
+        let remote_os_hint = if !host.platform.trim().is_empty() && !host.platform.eq_ignore_ascii_case("unknown") {
+            host.platform.to_ascii_lowercase()
+        } else {
+            probe
+                .as_ref()
+                .and_then(|p| p.metrics.as_ref())
+                .map(|m| m.os_name.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let remote_is_macos = remote_os_hint.contains("mac") || remote_os_hint.contains("darwin");
+        let auto_match_mac_vdisplay = !secondary_display && !host.virtual_display && host.match_client_aspect && remote_is_macos;
+        let vd_mode = if secondary_display {
+            "extend"
+        } else if auto_match_mac_vdisplay {
+            "match_client"
+        } else {
+            "isolated"
+        };
         let vd_placement = placement_override
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(if host.extend_placement.is_empty() { "right" } else { &host.extend_placement })
@@ -2414,18 +2545,47 @@ $out = @{{
         let exit_file = self.state_dir.join("stream_exit.json");
         let stream_log_path = self.state_dir.join("stream-last.log");
 
-        // Zero-Trust Host Access Gate:
-        // If target runs Peer Agent (48025) with `auth_required: true`, client MUST hold a valid
-        // password-authorized `client_token` before streaming!
+        // Host Access Gate (Same-Account Auto-Trust when `auth_required == false`, Password Gate when `true`):
         let gate_peer_tok = self.current_peer_auth_token();
-        let gate_client_tok = self.client_token_for_host(&host.id, &addr);
+        let mut gate_client_tok = self.client_token_for_host(&host.id, &addr);
         if !gate_peer_tok.is_empty() && !addr.is_empty() {
             let st = crate::peer_fs::peer_ping_status(&addr, &gate_peer_tok, &gate_client_tok).await;
-            if st.reachable && st.auth_required && !st.authorized {
-                let keys = self.host_auth_keys(&host.id, &addr);
-                let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                self.remembered_auth.remove_all(&refs);
-                bail!("HOST_AUTH_REQUIRED");
+            if st.reachable {
+                if !st.auth_required {
+                    let already_paired = probe.as_ref().map(|p| p.sunshine_paired).unwrap_or(false);
+                    if gate_client_tok.is_empty() || !already_paired {
+                        if let Some((tok, paired_now)) = self
+                            .ensure_same_account_auto_auth(&host.id, &addr, &gate_peer_tok)
+                            .await
+                        {
+                            gate_client_tok = tok;
+                            if paired_now {
+                                // Wait briefly for remote Sunshine to accept the freshly injected mTLS cert.
+                                for _ in 0..8 {
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    if let Ok(info) = sunshine::fetch_server_info(
+                                        &self.identity,
+                                        &addr,
+                                        host.http_port,
+                                        2,
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        if info.pair_status {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !st.authorized {
+                    let keys = self.host_auth_keys(&host.id, &addr);
+                    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                    self.remembered_auth.remove_all(&refs);
+                    bail!("HOST_AUTH_REQUIRED");
+                }
             }
         }
 
@@ -2444,11 +2604,75 @@ $out = @{{
             }
         }
 
-        // Optional virtual display before Sunshine launch (Wireless Secondary Display extend mode OR isolated privacy mode)
-        let want_virtual_display = secondary_display || host.virtual_display;
+        // Register tracked active stream session BEFORE touching remote virtual display / privacy
+        // so Cancel during connect, errors, logout, or shutdown ALWAYS tear down remote state cleanly.
+        let session_id = self.stream_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let replaced_by_newer = Arc::new(AtomicBool::new(false));
+        let teardown_done = Arc::new(AtomicBool::new(false));
+        let auth_keys = self.host_auth_keys(&host.id, &addr);
+        let auth_key_refs: Vec<&str> = auth_keys.iter().map(|s| s.as_str()).collect();
+        let is_ephemeral_init = self.remembered_auth.is_ephemeral_only(&auth_key_refs);
+        let ssh_target = host.ssh_target(Some(&addr));
+
+        let prev_session = {
+            let mut active = self.active_stream_session.lock().unwrap();
+            let prev = active.take();
+            if let Some(ref old) = prev {
+                old.cancel_flag.store(true, Ordering::SeqCst);
+                if old.host_id == host.id || (!old.addr.is_empty() && old.addr == addr) {
+                    old.replaced_by_newer.store(true, Ordering::SeqCst);
+                }
+            }
+            *active = Some(ActiveStreamTeardown {
+                session_id,
+                pid: None,
+                host_id: host.id.clone(),
+                addr: addr.clone(),
+                https_port: host.https_port,
+                peer_tok: gate_peer_tok.clone(),
+                client_tok: gate_client_tok.clone(),
+                ephemeral: is_ephemeral_init,
+                enabled_vd: false,
+                vd_mode: vd_mode.to_string(),
+                vd_placement: vd_placement.clone(),
+                vd_width: width,
+                vd_height: height,
+                vd_fps: fps,
+                enabled_privacy: false,
+                ssh_target: Some(ssh_target.clone()),
+                collab_room_id: None,
+                collab_server_url: None,
+                collab_bearer_token: None,
+                collab_guest_token: None,
+                cancel_flag: Arc::clone(&cancel_flag),
+                replaced_by_newer: Arc::clone(&replaced_by_newer),
+                teardown_done: Arc::clone(&teardown_done),
+            });
+            prev
+        };
+        if let Some(old) = prev_session {
+            if let Some(old_pid) = old.pid {
+                let _ = tokio::task::spawn_blocking(move || terminate_stream_pid_gracefully(old_pid)).await;
+            }
+        }
+
+        // Virtual display before Sunshine launch:
+        // - Wireless Secondary Display (`extend` mode)
+        // - Explicit `host.virtual_display` (`isolated` mode)
+        // - Auto-Match Client Aspect Ratio on macOS (`match_client` Mirror-Master mode with client's exact
+        //   16:9 / monitor aspect resolution so 16:9 Windows/Linux clients get ALL Mac windows full-screen
+        //   with ZERO black bars!)
+        let want_virtual_display = secondary_display || host.virtual_display || auto_match_mac_vdisplay;
         let mut enabled_remote_virtual_display = false;
         let mut launch_warnings: Vec<String> = Vec::new();
-        if want_virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
+        let mut pre_launch_err: Option<String> = None;
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            pre_launch_err = Some("已取消连接".to_string());
+        }
+
+        if pre_launch_err.is_none() && want_virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
             match crate::peer_fs::peer_set_virtual_display(
                 &addr,
                 &gate_peer_tok,
@@ -2465,14 +2689,25 @@ $out = @{{
             {
                 Ok(vd) if vd.virtual_display_active => {
                     enabled_remote_virtual_display = true;
-                    if secondary_display
+                    if (secondary_display || auto_match_mac_vdisplay)
                         && vd.virtual_display_width >= 800
                         && vd.virtual_display_height >= 600
                     {
                         width = vd.virtual_display_width;
                         height = vd.virtual_display_height;
                     }
-                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                    self.update_active_stream(session_id, |s| {
+                        s.enabled_vd = true;
+                        s.vd_width = width;
+                        s.vd_height = height;
+                    });
+                    for _ in 0..11 {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            pre_launch_err = Some("已取消连接".to_string());
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
                 Ok(vd) => {
                     let msg = if vd.message.trim().is_empty() {
@@ -2481,23 +2716,28 @@ $out = @{{
                         vd.message
                     };
                     if secondary_display {
-                        bail!("无线副屏启动失败：{}", msg);
+                        pre_launch_err = Some(format!("无线副屏启动失败：{}", msg));
+                    } else if !auto_match_mac_vdisplay {
+                        launch_warnings.push(format!("虚拟屏未生效：{}", msg));
                     }
-                    launch_warnings.push(format!("虚拟屏未生效：{}", msg));
                 }
                 Err(e) => {
                     if secondary_display {
-                        bail!("无线副屏请求失败：{}", e);
+                        pre_launch_err = Some(format!("无线副屏请求失败：{}", e));
+                    } else if !auto_match_mac_vdisplay {
+                        launch_warnings.push(format!("虚拟屏请求失败：{}", e));
                     }
-                    launch_warnings.push(format!("虚拟屏请求失败：{}", e));
                 }
             }
         }
 
+        if pre_launch_err.is_none() && cancel_flag.load(Ordering::SeqCst) {
+            pre_launch_err = Some("已取消连接".to_string());
+        }
+
         // Optional real privacy screen before launch (disabled in wireless secondary display extend mode!)
-        let ssh_target = host.ssh_target(Some(&addr));
         let mut enabled_remote_privacy = false;
-        if !secondary_display && host.privacy_screen {
+        if pre_launch_err.is_none() && !secondary_display && host.privacy_screen {
             let mut peer_privacy_err: Option<String> = None;
             if !gate_peer_tok.is_empty() && !addr.is_empty() {
                 match crate::peer_fs::peer_set_privacy_screen(
@@ -2522,7 +2762,11 @@ $out = @{{
             if !enabled_remote_privacy && !ssh_target.user.is_empty() {
                 enabled_remote_privacy = ssh_ops::set_privacy_screen(&ssh_target, true).await;
             }
-            if !enabled_remote_privacy {
+            if enabled_remote_privacy {
+                self.update_active_stream(session_id, |s| {
+                    s.enabled_privacy = true;
+                });
+            } else {
                 let reason = peer_privacy_err
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "远端被控未支持或未响应隐私屏请求".to_string());
@@ -2530,247 +2774,305 @@ $out = @{{
             }
         }
 
+        if pre_launch_err.is_none() && cancel_flag.load(Ordering::SeqCst) {
+            pre_launch_err = Some("已取消连接".to_string());
+        }
+
         let ui_lang = self.settings.lock().unwrap().language.clone();
 
         // Real verification guard (ZERO FAKE SUCCESS!):
-        // Attempt up to 2 launches: if attempt 1 exits early or receives 0 decoded frames within 5.5s
+        // Attempt up to 2 launches: if attempt 1 exits early or receives 0 decoded frames within 8.5s
         // (e.g. remote host had a preemption/ENet race), cleanly cancel & retry once before failing.
+        // User cancel (`cancel_flag == true`) aborts immediately and NEVER retries attempt 1!
         let mut verified_child: Option<(std::process::Child, u32)> = None;
-        let mut last_attempt_err: Option<String> = None;
+        let mut last_attempt_err: Option<String> = pre_launch_err;
+        let mut launched_https_port: u16 = host.https_port;
 
-        for attempt in 0..2 {
-            if attempt > 0 {
-                sunshine::cancel_session(&self.identity, &addr, host.https_port).await;
-                tokio::time::sleep(Duration::from_millis(900)).await;
-            }
-            let launched = match sunshine::launch_stream(
-                &self.identity,
-                &addr,
-                host.http_port,
-                chosen_app,
-                width,
-                height,
-                fps,
-            )
-            .await
-            {
-                Ok(l) => l,
-                Err(e) => {
-                    let raw = e.to_string();
-                    let low = raw.to_lowercase();
-                    if low.contains("no valid sunshine /serverinfo")
-                        || low.contains("timed out")
-                        || low.contains("connection refused")
-                    {
-                        let is_win = host.platform.to_lowercase().contains("win");
-                        if is_win {
-                            bail!(
-                                "无法连接 {} ({}:{})：目标 Windows 主机的远程桌面服务未启动，或 Windows 防火墙拦截了 47989/47984 端口。请在目标 Windows 电脑的 NodeDeck 中点击「一键激活 Windows 全功能」。",
-                                host.alias, addr, host.http_port
-                            );
-                        } else {
-                            bail!(
-                                "无法连接 {} ({}:{})：目标主机的远程桌面服务（nodedeck-host / Sunshine）未响应或端口被拦截。",
-                                host.alias, addr, host.http_port
-                            );
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-
-            let effective_remote_os = if !host.platform.trim().is_empty() && !host.platform.eq_ignore_ascii_case("unknown") {
-                host.platform.clone()
-            } else {
-                probe
-                    .as_ref()
-                    .and_then(|p| p.metrics.as_ref())
-                    .map(|m| m.os_name.clone())
-                    .unwrap_or_default()
-            };
-            let _ = fs::remove_file(&exit_file);
-            let mut cmd = std::process::Command::new(&stream_bin);
-            cmd.args([
-                "--host", &launched.address,
-                "--alias", &host.alias,
-                "--appver", &launched.app_version,
-                "--gfever", &launched.gfe_version,
-                "--rtsp", &launched.rtsp_session_url,
-                "--rikey", &launched.rikey_hex,
-                "--rikeyid", &launched.rikey_id.to_string(),
-                "--width", &width.to_string(),
-                "--height", &height.to_string(),
-                "--fps", &fps.to_string(),
-                "--bitrate", &bitrate.to_string(),
-                "--codec-support", &launched.server_codec_mode_support.to_string(),
-                "--codec", &host.codec,
-                "--hwaccel", &host.hwaccel,
-                "--remote-os", &effective_remote_os,
-                "--lang", &ui_lang,
-                "--route", &route_badge,
-                "--route-file", &route_file.to_string_lossy(),
-                "--exit-file", &exit_file.to_string_lossy(),
-            ]);
-            if secondary_display {
-                cmd.args(["--fullscreen", "--secondary-display"]);
-            }
-            let log_file_out = fs::File::create(&stream_log_path).ok();
-            let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
-            cmd.stdin(Stdio::null());
-            if let Some(f) = log_file_out {
-                cmd.stdout(Stdio::from(f));
-            } else {
-                cmd.stdout(Stdio::null());
-            }
-            if let Some(f) = log_file_err {
-                cmd.stderr(Stdio::from(f));
-            } else {
-                cmd.stderr(Stdio::null());
-            }
-            if let Some(dir) = stream_bin.parent() {
-                cmd.current_dir(dir);
-            }
-            let mut child = cmd.spawn().context("launch nodedeck-stream")?;
-            let pid = child.id();
-            *self.active_stream_pid.lock().unwrap() = Some(pid);
-
-            let mut decoded_first_frame = false;
-            let mut exited_early: Option<std::process::ExitStatus> = None;
-            let deadline = std::time::Instant::now() + Duration::from_millis(8500);
-            while std::time::Instant::now() < deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    exited_early = Some(status);
+        if last_attempt_err.is_none() {
+            for attempt in 0..2 {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    last_attempt_err = Some("已取消连接".to_string());
                     break;
                 }
-                if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
-                    if log_txt.contains("FIRST_FRAME_DECODED") {
-                        decoded_first_frame = true;
-                        break;
+                if attempt > 0 {
+                    sunshine::cancel_session(&self.identity, &addr, launched_https_port).await;
+                    for _ in 0..9 {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    // If decoder is open but 4+ consecutive 1s ticks received 0 frames (e.g.
-                    // Sunshine logged a delayed CLIENT DISCONNECTED right after takeover), fail
-                    // fast instead of waiting out ENet's full 10s timeout so attempt 1 can recover.
-                    let zero_stats = log_txt
-                        .lines()
-                        .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
-                        .count();
-                    if zero_stats >= 4 || log_txt.contains("Stream terminated by remote/network") {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        last_attempt_err = Some("已取消连接".to_string());
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+                let launched = match sunshine::launch_stream(
+                    &self.identity,
+                    &addr,
+                    host.http_port,
+                    chosen_app,
+                    width,
+                    height,
+                    fps,
+                )
+                .await
+                {
+                    Ok(l) => {
+                        launched_https_port = l.https_port;
+                        self.update_active_stream(session_id, |s| {
+                            s.https_port = l.https_port;
+                        });
+                        l
+                    }
+                    Err(e) => {
+                        let raw = e.to_string();
+                        let low = raw.to_lowercase();
+                        if low.contains("no valid sunshine /serverinfo")
+                            || low.contains("timed out")
+                            || low.contains("connection refused")
+                        {
+                            let is_win = host.platform.to_lowercase().contains("win");
+                            if is_win {
+                                last_attempt_err = Some(format!(
+                                    "无法连接 {} ({}:{})：目标 Windows 主机的远程桌面服务未启动，或 Windows 防火墙拦截了 47989/47984 端口。请在目标 Windows 电脑的 NodeDeck 中点击「一键激活 Windows 全功能」。",
+                                    host.alias, addr, host.http_port
+                                ));
+                            } else {
+                                last_attempt_err = Some(format!(
+                                    "无法连接 {} ({}:{})：目标主机的远程桌面服务（nodedeck-host / Sunshine）未响应或端口被拦截。",
+                                    host.alias, addr, host.http_port
+                                ));
+                            }
+                        } else {
+                            last_attempt_err = Some(raw);
+                        }
+                        break;
+                    }
+                };
 
-            // When taking over an active session, verify the stream survives the initial ~2.4s window
-            // without suffering a delayed Sunshine ENet disconnect (fps=0 stall or early exit) from
-            // the preempted peer's teardown before reporting success.
-            let mut takeover_stalled = false;
-            if decoded_first_frame && force_takeover {
-                let settle_deadline = std::time::Instant::now() + Duration::from_millis(2400);
-                while std::time::Instant::now() < settle_deadline {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    last_attempt_err = Some("已取消连接".to_string());
+                    break;
+                }
+
+                let effective_remote_os = if !host.platform.trim().is_empty() && !host.platform.eq_ignore_ascii_case("unknown") {
+                    host.platform.clone()
+                } else {
+                    probe
+                        .as_ref()
+                        .and_then(|p| p.metrics.as_ref())
+                        .map(|m| m.os_name.clone())
+                        .unwrap_or_default()
+                };
+                let _ = fs::remove_file(&exit_file);
+                let mut cmd = std::process::Command::new(&stream_bin);
+                cmd.args([
+                    "--host", &launched.address,
+                    "--alias", &host.alias,
+                    "--appver", &launched.app_version,
+                    "--gfever", &launched.gfe_version,
+                    "--rtsp", &launched.rtsp_session_url,
+                    "--rikey", &launched.rikey_hex,
+                    "--rikeyid", &launched.rikey_id.to_string(),
+                    "--width", &width.to_string(),
+                    "--height", &height.to_string(),
+                    "--fps", &fps.to_string(),
+                    "--bitrate", &bitrate.to_string(),
+                    "--codec-support", &launched.server_codec_mode_support.to_string(),
+                    "--codec", &host.codec,
+                    "--hwaccel", &host.hwaccel,
+                    "--remote-os", &effective_remote_os,
+                    "--lang", &ui_lang,
+                    "--route", &route_badge,
+                    "--route-file", &route_file.to_string_lossy(),
+                    "--exit-file", &exit_file.to_string_lossy(),
+                ]);
+                if secondary_display {
+                    cmd.args(["--fullscreen", "--secondary-display"]);
+                }
+                let log_file_out = fs::File::create(&stream_log_path).ok();
+                let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
+                cmd.stdin(Stdio::null());
+                if let Some(f) = log_file_out {
+                    cmd.stdout(Stdio::from(f));
+                } else {
+                    cmd.stdout(Stdio::null());
+                }
+                if let Some(f) = log_file_err {
+                    cmd.stderr(Stdio::from(f));
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
+                if let Some(dir) = stream_bin.parent() {
+                    cmd.current_dir(dir);
+                }
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_attempt_err = Some(format!("launch nodedeck-stream: {e}"));
+                        break;
+                    }
+                };
+                let pid = child.id();
+                *self.active_stream_pid.lock().unwrap() = Some(pid);
+                self.update_active_stream(session_id, |s| {
+                    s.pid = Some(pid);
+                });
+
+                let mut decoded_first_frame = false;
+                let mut exited_early: Option<std::process::ExitStatus> = None;
+                let deadline = std::time::Instant::now() + Duration::from_millis(8500);
+                while std::time::Instant::now() < deadline {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if let Ok(Some(status)) = child.try_wait() {
                         exited_early = Some(status);
-                        takeover_stalled = true;
                         break;
                     }
                     if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
+                        if log_txt.contains("FIRST_FRAME_DECODED") {
+                            decoded_first_frame = true;
+                            break;
+                        }
+                        // If decoder is open but 4+ consecutive 1s ticks received 0 frames (e.g.
+                        // Sunshine logged a delayed CLIENT DISCONNECTED right after takeover), fail
+                        // fast instead of waiting out ENet's full 10s timeout so attempt 1 can recover.
                         let zero_stats = log_txt
                             .lines()
                             .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
                             .count();
-                        if zero_stats >= 2 || log_txt.contains("Stream terminated by remote/network") {
-                            takeover_stalled = true;
+                        if zero_stats >= 4 || log_txt.contains("Stream terminated by remote/network") {
                             break;
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-            }
 
-            // ZERO FAKE SUCCESS: require a real decoded first frame (and clean post-takeover stability)
-            // before accepting the stream. If attempt 0 hit a Sunshine ENet disconnect race during
-            // takeover, clean it up and let attempt 1 establish a fresh healthy stream.
-            if decoded_first_frame && !takeover_stalled && exited_early.is_none() {
-                verified_child = Some((child, pid));
-                break;
-            }
-
-            // Failed to decode any video frame — clean up this wedged/exited process before retry or error
-            if exited_early.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if *self.active_stream_pid.lock().unwrap() == Some(pid) {
-                *self.active_stream_pid.lock().unwrap() = None;
-            }
-
-            if let Ok(raw) = fs::read_to_string(&exit_file) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if v.get("remote_terminated").and_then(|b| b.as_bool()).unwrap_or(false) {
-                        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
-                        let (zh, en) = explain_stream_termination(code, &host.alias);
-                        last_attempt_err = Some(if ui_lang == "en" { en } else { zh });
-                        continue;
+                // When taking over an active session, verify the stream survives the initial ~2.4s window
+                // without suffering a delayed Sunshine ENet disconnect (fps=0 stall or early exit) from
+                // the preempted peer's teardown before reporting success.
+                let mut takeover_stalled = false;
+                if decoded_first_frame && force_takeover && !cancel_flag.load(Ordering::SeqCst) {
+                    let settle_deadline = std::time::Instant::now() + Duration::from_millis(2400);
+                    while std::time::Instant::now() < settle_deadline {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(Some(status)) = child.try_wait() {
+                            exited_early = Some(status);
+                            takeover_stalled = true;
+                            break;
+                        }
+                        if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
+                            let zero_stats = log_txt
+                                .lines()
+                                .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
+                                .count();
+                            if zero_stats >= 2 || log_txt.contains("Stream terminated by remote/network") {
+                                takeover_stalled = true;
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
-            }
-            let tail = fs::read_to_string(&stream_log_path)
-                .ok()
-                .map(|s| {
-                    s.lines()
-                        .rev()
-                        .take(5)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
-                .unwrap_or_default();
-            if let Some(status) = exited_early {
-                last_attempt_err = Some(format!(
-                    "远程桌面启动失败（进程退出 {}）{}",
-                    status,
-                    if tail.is_empty() { String::new() } else { format!(": {tail}") }
-                ));
-            } else {
-                last_attempt_err = Some(format!(
-                    "远程桌面（{}）已建立连接但未收到任何视频帧（UDP 47998 受阻或远端会话冲突）{}",
-                    host.alias,
-                    if tail.is_empty() { String::new() } else { format!(" [{tail}]") }
-                ));
+
+                // ZERO FAKE SUCCESS: require a real decoded first frame (and clean post-takeover stability)
+                // before accepting the stream. If attempt 0 hit a Sunshine ENet disconnect race during
+                // takeover, clean it up and let attempt 1 establish a fresh healthy stream.
+                if !cancel_flag.load(Ordering::SeqCst) && decoded_first_frame && !takeover_stalled && exited_early.is_none() {
+                    verified_child = Some((child, pid));
+                    break;
+                }
+
+                // Failed to decode any video frame or user cancelled — clean up this wedged/exited process
+                if exited_early.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if *self.active_stream_pid.lock().unwrap() == Some(pid) {
+                    *self.active_stream_pid.lock().unwrap() = None;
+                }
+                self.update_active_stream(session_id, |s| {
+                    if s.pid == Some(pid) {
+                        s.pid = None;
+                    }
+                });
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    last_attempt_err = Some("已取消连接".to_string());
+                    break;
+                }
+
+                if let Ok(raw) = fs::read_to_string(&exit_file) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v.get("remote_terminated").and_then(|b| b.as_bool()).unwrap_or(false) {
+                            let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
+                            let (zh, en) = explain_stream_termination(code, &host.alias);
+                            last_attempt_err = Some(if ui_lang == "en" { en } else { zh });
+                            continue;
+                        }
+                    }
+                }
+                let tail = fs::read_to_string(&stream_log_path)
+                    .ok()
+                    .map(|s| {
+                        s.lines()
+                            .rev()
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                if let Some(status) = exited_early {
+                    last_attempt_err = Some(format!(
+                        "远程桌面启动失败（进程退出 {}）{}",
+                        status,
+                        if tail.is_empty() { String::new() } else { format!(": {tail}") }
+                    ));
+                } else {
+                    last_attempt_err = Some(format!(
+                        "远程桌面（{}）已建立连接但未收到任何视频帧（UDP 47998 受阻或远端会话冲突）{}",
+                        host.alias,
+                        if tail.is_empty() { String::new() } else { format!(" [{tail}]") }
+                    ));
+                }
             }
         }
 
         let Some((mut child, pid)) = verified_child else {
-            if enabled_remote_privacy {
-                if !gate_peer_tok.is_empty() && !addr.is_empty() {
-                    let _ = crate::peer_fs::peer_set_privacy_screen(
-                        &addr,
-                        &gate_peer_tok,
-                        &gate_client_tok,
-                        false,
-                    )
-                    .await;
-                } else if !ssh_target.user.is_empty() {
-                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
-                }
-            }
-            if enabled_remote_virtual_display && !gate_peer_tok.is_empty() && !addr.is_empty() {
-                let _ = crate::peer_fs::peer_set_virtual_display(
-                    &addr,
-                    &gate_peer_tok,
-                    &gate_client_tok,
-                    false,
-                    width,
-                    height,
-                    fps,
-                    vd_mode,
-                    &vd_placement,
-                    true,
-                )
-                .await;
-            }
+            let td = self.take_active_stream_if(session_id).unwrap_or(ActiveStreamTeardown {
+                session_id,
+                pid: None,
+                host_id: host.id.clone(),
+                addr: addr.clone(),
+                https_port: launched_https_port,
+                peer_tok: gate_peer_tok.clone(),
+                client_tok: gate_client_tok.clone(),
+                ephemeral: is_ephemeral_init,
+                enabled_vd: enabled_remote_virtual_display,
+                vd_mode: vd_mode.to_string(),
+                vd_placement: vd_placement.clone(),
+                vd_width: width,
+                vd_height: height,
+                vd_fps: fps,
+                enabled_privacy: enabled_remote_privacy,
+                ssh_target: Some(ssh_target.clone()),
+                collab_room_id: None,
+                collab_server_url: None,
+                collab_bearer_token: None,
+                collab_guest_token: None,
+                cancel_flag: Arc::clone(&cancel_flag),
+                replaced_by_newer: Arc::clone(&replaced_by_newer),
+                teardown_done: Arc::clone(&teardown_done),
+            });
+            let was_replaced = replaced_by_newer.load(Ordering::SeqCst);
+            self.teardown_stream_session(&td, was_replaced, was_replaced).await;
             bail!(
                 "{}",
                 last_attempt_err.unwrap_or_else(|| format!("远程桌面（{}）未能成功出帧", host.alias))
@@ -2778,11 +3080,18 @@ $out = @{{
         };
 
         // Background task: seamless Zero-SSH + SSH-fallback bidirectional clipboard sync while stream runs,
-        // update route file, surface forced-disconnect reason, and restore privacy screen on exit.
+        // update route file, surface forced-disconnect reason, and restore privacy/virtual display on exit.
         let state_arc = Arc::clone(self);
         let host_clone = host.clone();
         let addr_clone = addr.clone();
         let exit_file_clone = exit_file.clone();
+        let vd_mode_owned = vd_mode.to_string();
+        let vd_placement_clone = vd_placement.clone();
+        let gate_peer_tok_clone = gate_peer_tok.clone();
+        let gate_client_tok_clone = gate_client_tok.clone();
+        let cancel_flag_watch = Arc::clone(&cancel_flag);
+        let replaced_watch = Arc::clone(&replaced_by_newer);
+        let teardown_done_watch = Arc::clone(&teardown_done);
         tokio::spawn(async move {
             let mut last_local_seq = ssh_ops::clipboard_sequence_number();
             let initial_local = tokio::task::spawn_blocking(ssh_ops::get_windows_clipboard_text)
@@ -2986,73 +3295,56 @@ $out = @{{
                 tokio::time::sleep(Duration::from_millis(450)).await;
             }
 
-            let was_current_stream = {
-                let mut active = state_arc.active_stream_pid.lock().unwrap();
-                if *active == Some(pid) {
-                    *active = None;
-                    true
-                } else {
-                    false
+            {
+                let mut active_pid = state_arc.active_stream_pid.lock().unwrap();
+                if *active_pid == Some(pid) {
+                    *active_pid = None;
                 }
-            };
+            }
+            let taken_td = state_arc.take_active_stream_if(session_id);
+            let was_current_stream = taken_td.is_some();
+            let was_replaced = replaced_watch.load(Ordering::SeqCst);
             let was_remote_terminated = fs::read_to_string(&exit_file_clone)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                 .and_then(|v| v.get("remote_terminated").and_then(|b| b.as_bool()))
                 .unwrap_or(false);
-            // If user cleanly closed the active stream (not preempted by another controller or replaced
-            // by a newer local stream), release Sunshine's idle Desktop session via /cancel so the host
-            // immediately returns to FREE instead of staying falsely marked "控制中" for the next connection.
-            if was_current_stream && !was_remote_terminated && !addr_clone.is_empty() {
-                sunshine::cancel_session(&state_arc.identity, &addr_clone, host_clone.https_port).await;
-                if let Ok(mut ps) = state_arc.probes.lock() {
-                    if let Some(p) = ps.get_mut(&host_clone.id) {
-                        p.sunshine_busy = false;
-                    }
-                }
-            }
-            // IMPORTANT: Restore remote privacy screen & virtual display BEFORE revoking one-time ("仅本次")
-            // ephemeral auth token, otherwise PeerFS :48025 returns 401/403 and leaves the host stuck black!
-            if enabled_remote_privacy {
-                let ptok = state_arc.current_peer_auth_token();
-                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                if !ptok.is_empty() && !addr_clone.is_empty() {
-                    let _ = crate::peer_fs::peer_set_privacy_screen(&addr_clone, &ptok, &ctok, false).await;
-                } else if !ssh_target.user.is_empty() {
-                    let _ = ssh_ops::set_privacy_screen(&ssh_target, false).await;
-                }
-            }
-            if enabled_remote_virtual_display {
-                let ptok = state_arc.current_peer_auth_token();
-                let ctok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                if !ptok.is_empty() && !addr_clone.is_empty() {
-                    let _ = crate::peer_fs::peer_set_virtual_display(
-                        &addr_clone,
-                        &ptok,
-                        &ctok,
-                        false,
-                        width,
-                        height,
-                        fps,
-                        "extend",
-                        "right",
-                        true,
-                    )
-                    .await;
-                }
-            }
-            // If this session used a one-time ("仅本次") password auth and was NOT remembered,
-            // now revoke the ephemeral token & its Sunshine certificate on the remote host.
-            let keys = state_arc.host_auth_keys(&host_clone.id, &addr_clone);
-            let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-            if state_arc.remembered_auth.is_ephemeral_only(&key_refs) {
-                let peer_tok = state_arc.current_peer_auth_token();
-                let client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                state_arc.remembered_auth.remove_all(&key_refs);
-                if !peer_tok.is_empty() && !client_tok.is_empty() {
-                    let _ = crate::peer_fs::peer_revoke_self(&addr_clone, &peer_tok, &client_tok).await;
-                }
-            }
+
+            let td = taken_td.unwrap_or(ActiveStreamTeardown {
+                session_id,
+                pid: Some(pid),
+                host_id: host_clone.id.clone(),
+                addr: addr_clone.clone(),
+                https_port: launched_https_port,
+                peer_tok: gate_peer_tok_clone,
+                client_tok: gate_client_tok_clone,
+                ephemeral: is_ephemeral_init,
+                enabled_vd: enabled_remote_virtual_display,
+                vd_mode: vd_mode_owned,
+                vd_placement: vd_placement_clone,
+                vd_width: width,
+                vd_height: height,
+                vd_fps: fps,
+                enabled_privacy: enabled_remote_privacy,
+                ssh_target: Some(ssh_target),
+                collab_room_id: None,
+                collab_server_url: None,
+                collab_bearer_token: None,
+                collab_guest_token: None,
+                cancel_flag: cancel_flag_watch,
+                replaced_by_newer: replaced_watch,
+                teardown_done: teardown_done_watch,
+            });
+
+            // P0-7 Preempt Guard: gate Sunshine /cancel, privacy(false), AND virtual_display(false)
+            // on `was_current_stream && !was_replaced && !was_remote_terminated` so a preempted client
+            // NEVER destroys a newer controller's virtual display or active stream!
+            let skip_remote_display_restore = !was_current_stream || was_replaced || was_remote_terminated;
+            let skip_ephemeral_revoke = was_replaced;
+            state_arc
+                .teardown_stream_session(&td, skip_remote_display_restore, skip_ephemeral_revoke)
+                .await;
+
             // Check whether the stream was terminated by remote/network rather than user close
             if let Ok(raw) = fs::read_to_string(&exit_file_clone) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -3073,7 +3365,7 @@ $out = @{{
                     }
                 }
             } else if let Some(st) = exit_status {
-                if !st.success() {
+                if !st.success() && !td.cancel_flag.load(Ordering::SeqCst) {
                     let code = st.code().unwrap_or(-1);
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -3176,22 +3468,199 @@ $out = @{{
         if st2.port > 0 { st2.port } else { 47989 }
     }
 
+    pub fn has_active_stream_for_host(&self, host_id: &str) -> bool {
+        if host_id.trim().is_empty() {
+            return false;
+        }
+        self.active_stream_session
+            .lock()
+            .map(|g| g.as_ref().map(|s| s.host_id == host_id).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    fn update_active_stream<F>(&self, session_id: u64, f: F)
+    where
+        F: FnOnce(&mut ActiveStreamTeardown),
+    {
+        if let Ok(mut g) = self.active_stream_session.lock() {
+            if let Some(ref mut s) = *g {
+                if s.session_id == session_id {
+                    f(s);
+                }
+            }
+        }
+    }
+
+    fn take_active_stream_if(&self, session_id: u64) -> Option<ActiveStreamTeardown> {
+        let mut g = self.active_stream_session.lock().unwrap();
+        if g.as_ref().map(|s| s.session_id) == Some(session_id) {
+            g.take()
+        } else {
+            None
+        }
+    }
+
+    async fn teardown_stream_session(
+        &self,
+        td: &ActiveStreamTeardown,
+        skip_remote_display_restore: bool,
+        skip_ephemeral_revoke: bool,
+    ) {
+        if td.teardown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        // 1. Cancel Sunshine session first so host transitions to FREE immediately.
+        if !skip_remote_display_restore && !td.addr.is_empty() {
+            sunshine::cancel_session(&self.identity, &td.addr, td.https_port).await;
+            if !td.host_id.is_empty() {
+                if let Ok(mut ps) = self.probes.lock() {
+                    if let Some(p) = ps.get_mut(&td.host_id) {
+                        p.sunshine_busy = false;
+                    }
+                }
+            }
+        }
+
+        // Resolve latest tokens (falling back to captured session tokens for logout/shutdown safety).
+        let live_ptok = self.current_peer_auth_token();
+        let ptok = if !live_ptok.is_empty() {
+            live_ptok
+        } else {
+            td.peer_tok.clone()
+        };
+        let live_ctok = if !td.host_id.is_empty() {
+            self.client_token_for_host(&td.host_id, &td.addr)
+        } else {
+            String::new()
+        };
+        let ctok = if !live_ctok.is_empty() {
+            live_ctok
+        } else {
+            td.client_tok.clone()
+        };
+
+        // 2. Restore remote privacy screen BEFORE revoking ephemeral auth token.
+        if !skip_remote_display_restore && td.enabled_privacy {
+            let mut restored = false;
+            if !ptok.is_empty() && !td.addr.is_empty() {
+                restored = crate::peer_fs::peer_set_privacy_screen(&td.addr, &ptok, &ctok, false)
+                    .await
+                    .is_ok();
+            }
+            if !restored {
+                if let Some(ref ssh_target) = td.ssh_target {
+                    if !ssh_target.user.is_empty() {
+                        let _ = ssh_ops::set_privacy_screen(ssh_target, false).await;
+                    }
+                }
+            }
+        }
+
+        // 3. Restore remote virtual display with 2 retries (up to 3 total attempts) BEFORE revoking token.
+        if !skip_remote_display_restore && td.enabled_vd && !ptok.is_empty() && !td.addr.is_empty() {
+            let vd_mode = if td.vd_mode.is_empty() { "isolated" } else { td.vd_mode.as_str() };
+            let vd_place = if td.vd_placement.is_empty() { "right" } else { td.vd_placement.as_str() };
+            for retry in 0..3 {
+                if retry > 0 {
+                    tokio::time::sleep(Duration::from_millis(500 * retry as u64)).await;
+                }
+                if crate::peer_fs::peer_set_virtual_display(
+                    &td.addr,
+                    &ptok,
+                    &ctok,
+                    false,
+                    td.vd_width,
+                    td.vd_height,
+                    td.vd_fps,
+                    vd_mode,
+                    vd_place,
+                    true,
+                )
+                .await
+                .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+
+        // 4. End collab session AFTER Sunshine /cancel while collab EasyTier tunnel is still up.
+        if let Some(ref room_id) = td.collab_room_id {
+            if let Some(ref srv) = td.collab_server_url {
+                let _ = self
+                    .cp
+                    .end_collab(
+                        srv,
+                        td.collab_bearer_token.as_deref(),
+                        td.collab_guest_token.as_deref(),
+                        room_id,
+                    )
+                    .await;
+            }
+            self.clear_guest_room();
+        }
+
+        // 5. Revoke one-time ("仅本次") ephemeral token last (skip if replaced or active transfer exists).
+        if !skip_ephemeral_revoke && !td.host_id.is_empty() {
+            let keys = self.host_auth_keys(&td.host_id, &td.addr);
+            let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+            let still_ephemeral = td.ephemeral || self.remembered_auth.is_ephemeral_only(&key_refs);
+            if still_ephemeral
+                && self.remembered_auth.is_ephemeral_only(&key_refs)
+                && !self.transfers.has_active_transfers_for_host(&td.host_id)
+            {
+                self.remembered_auth.remove_all(&key_refs);
+                if !ptok.is_empty() && !ctok.is_empty() && !td.addr.is_empty() {
+                    let _ = crate::peer_fs::peer_revoke_self(&td.addr, &ptok, &ctok).await;
+                }
+            }
+        }
+    }
+
+    /// Gracefully stops any connecting or running stream, terminates `nodedeck-stream`,
+    /// and immediately runs unified remote teardown (`cancel_session` -> `privacy(false)`
+    /// -> `virtual_display(false)` -> `end_collab` -> `revoke_self`).
+    pub async fn stop_active_stream(&self) {
+        let (td_opt, pid_opt) = {
+            let mut active = self.active_stream_session.lock().unwrap();
+            let td = active.take();
+            if let Some(ref s) = td {
+                s.cancel_flag.store(true, Ordering::SeqCst);
+            }
+            let pid_from_td = td.as_ref().and_then(|s| s.pid);
+            let pid_from_slot = *self.active_stream_pid.lock().unwrap();
+            (td, pid_from_td.or(pid_from_slot))
+        };
+
+        if let Some(pid) = pid_opt {
+            let _ = tokio::task::spawn_blocking(move || terminate_stream_pid_gracefully(pid)).await;
+            let mut active_pid = self.active_stream_pid.lock().unwrap();
+            if *active_pid == Some(pid) {
+                *active_pid = None;
+            }
+        }
+
+        if let Some(td) = td_opt {
+            self.teardown_stream_session(&td, false, false).await;
+        }
+    }
+
     pub fn kill_active_stream(&self) {
-        if let Some(pid) = self.active_stream_pid.lock().unwrap().take() {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/PID", &pid.to_string()])
-                    .creation_flags(0x0800_0000)
-                    .output();
+        // Mark cancel_flag without prematurely wiping active_stream_pid/session ownership
+        // so the stream watcher still distinguishes user-stop from replaced-by-newer-session
+        // and runs Sunshine /cancel + display restore cleanly.
+        let pid_opt = {
+            let active = self.active_stream_session.lock().unwrap();
+            if let Some(ref s) = *active {
+                s.cancel_flag.store(true, Ordering::SeqCst);
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .output();
-            }
+            let p1 = active.as_ref().and_then(|s| s.pid);
+            let p2 = *self.active_stream_pid.lock().unwrap();
+            p1.or(p2)
+        };
+        if let Some(pid) = pid_opt {
+            terminate_stream_pid_gracefully(pid);
         }
     }
 
@@ -3227,7 +3696,7 @@ $out = @{{
         } else {
             47989
         };
-        let https_port = http_port.saturating_sub(5).max(1);
+        let initial_https_port = http_port.saturating_sub(5).max(1);
         let host_alias = room
             .host
             .as_ref()
@@ -3238,6 +3707,53 @@ $out = @{{
             .as_ref()
             .map(|h| h.platform.clone())
             .unwrap_or_else(|| "macos".to_string());
+
+        let session_id = self.stream_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let replaced_by_newer = Arc::new(AtomicBool::new(false));
+        let teardown_done = Arc::new(AtomicBool::new(false));
+
+        let prev_session = {
+            let mut active = self.active_stream_session.lock().unwrap();
+            let prev = active.take();
+            if let Some(ref old) = prev {
+                old.cancel_flag.store(true, Ordering::SeqCst);
+                if old.addr == host_ip {
+                    old.replaced_by_newer.store(true, Ordering::SeqCst);
+                }
+            }
+            *active = Some(ActiveStreamTeardown {
+                session_id,
+                pid: None,
+                host_id: String::new(),
+                addr: host_ip.clone(),
+                https_port: initial_https_port,
+                peer_tok: String::new(),
+                client_tok: String::new(),
+                ephemeral: false,
+                enabled_vd: false,
+                vd_mode: "none".to_string(),
+                vd_placement: "right".to_string(),
+                vd_width: 0,
+                vd_height: 0,
+                vd_fps: 0,
+                enabled_privacy: false,
+                ssh_target: None,
+                collab_room_id: Some(room.id.clone()),
+                collab_server_url: Some(server_url.clone()),
+                collab_bearer_token: bearer_token.clone(),
+                collab_guest_token: guest_token.clone(),
+                cancel_flag: Arc::clone(&cancel_flag),
+                replaced_by_newer: Arc::clone(&replaced_by_newer),
+                teardown_done: Arc::clone(&teardown_done),
+            });
+            prev
+        };
+        if let Some(old) = prev_session {
+            if let Some(old_pid) = old.pid {
+                let _ = tokio::task::spawn_blocking(move || terminate_stream_pid_gracefully(old_pid)).await;
+            }
+        }
 
         let width: u32 = 1920;
         let height: u32 = 1080;
@@ -3267,14 +3783,28 @@ $out = @{{
         let mut last_err = String::new();
         let mut pin_attempts = 0u8;
         for attempt in 0..15 {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                for _ in 0..6 {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
             }
             if let Ok(info) = sunshine::fetch_server_info(&self.identity, &host_ip, http_port, 3, true).await {
                 if !info.pair_status && pin_attempts < 3 {
                     pin_attempts += 1;
                     let _ = sunshine::pair_with_pin(&self.identity, &host_ip, http_port, &collab_pin).await;
                 }
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
             }
             match sunshine::launch_stream(
                 &self.identity,
@@ -3288,6 +3818,9 @@ $out = @{{
             .await
             {
                 Ok(l) => {
+                    self.update_active_stream(session_id, |s| {
+                        s.https_port = l.https_port;
+                    });
                     launched_opt = Some(l);
                     break;
                 }
@@ -3296,14 +3829,31 @@ $out = @{{
                 }
             }
         }
-        let launched = launched_opt.ok_or_else(|| {
-            anyhow!(
+        let Some(launched) = launched_opt else {
+            let was_cancelled = cancel_flag.load(Ordering::SeqCst);
+            if let Some(td) = self.take_active_stream_if(session_id) {
+                if was_cancelled {
+                    self.teardown_stream_session(&td, true, true).await;
+                }
+            }
+            if was_cancelled {
+                bail!("已取消远程协助连接");
+            }
+            bail!(
                 "无法连接临时协作桌面 ({}:{})：临时加密通道或发起人端远程桌面正在就绪中，请稍候重试 ({})",
                 host_ip,
                 http_port,
                 last_err
-            )
-        })?;
+            );
+        };
+        let effective_https_port = launched.https_port;
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            if let Some(td) = self.take_active_stream_if(session_id) {
+                self.teardown_stream_session(&td, false, true).await;
+            }
+            bail!("已取消远程协助连接");
+        }
 
         let _ = fs::remove_file(&exit_file);
         let mut cmd = std::process::Command::new(&stream_bin);
@@ -3344,9 +3894,28 @@ $out = @{{
         if let Some(dir) = stream_bin.parent() {
             cmd.current_dir(dir);
         }
-        let mut child = cmd.spawn().context("launch collab nodedeck-stream")?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                // Spawn failed after Sunshine /launch succeeded -> cancel Sunshine, end collab, clear guest room!
+                if let Some(td) = self.take_active_stream_if(session_id) {
+                    self.teardown_stream_session(&td, false, true).await;
+                } else {
+                    sunshine::cancel_session(&self.identity, &host_ip, effective_https_port).await;
+                    let _ = self
+                        .cp
+                        .end_collab(&server_url, bearer_token.as_deref(), guest_token.as_deref(), &room.id)
+                        .await;
+                    self.clear_guest_room();
+                }
+                return Err(e).context("launch collab nodedeck-stream");
+            }
+        };
         let pid = child.id();
         *self.active_stream_pid.lock().unwrap() = Some(pid);
+        self.update_active_stream(session_id, |s| {
+            s.pid = Some(pid);
+        });
 
         // Watch child exit: the INSTANT the stream window closes, permanently end collab & lose control!
         let state_arc = Arc::clone(self);
@@ -3359,20 +3928,39 @@ $out = @{{
                     Ok(None) => tokio::time::sleep(Duration::from_millis(400)).await,
                 }
             }
-            if *state_arc.active_stream_pid.lock().unwrap() == Some(pid) {
-                *state_arc.active_stream_pid.lock().unwrap() = None;
+            {
+                let mut active_pid = state_arc.active_stream_pid.lock().unwrap();
+                if *active_pid == Some(pid) {
+                    *active_pid = None;
+                }
             }
-            sunshine::cancel_session(&state_arc.identity, &host_ip_clone, https_port).await;
-            let _ = state_arc
-                .cp
-                .end_collab(
-                    &server_url,
-                    bearer_token.as_deref(),
-                    guest_token.as_deref(),
-                    &room_id,
-                )
-                .await;
-            state_arc.clear_guest_room();
+            let taken_td = state_arc.take_active_stream_if(session_id);
+            let td = taken_td.unwrap_or(ActiveStreamTeardown {
+                session_id,
+                pid: Some(pid),
+                host_id: String::new(),
+                addr: host_ip_clone,
+                https_port: effective_https_port,
+                peer_tok: String::new(),
+                client_tok: String::new(),
+                ephemeral: false,
+                enabled_vd: false,
+                vd_mode: "none".to_string(),
+                vd_placement: "right".to_string(),
+                vd_width: 0,
+                vd_height: 0,
+                vd_fps: 0,
+                enabled_privacy: false,
+                ssh_target: None,
+                collab_room_id: Some(room_id),
+                collab_server_url: Some(server_url),
+                collab_bearer_token: bearer_token,
+                collab_guest_token: guest_token,
+                cancel_flag,
+                replaced_by_newer,
+                teardown_done,
+            });
+            state_arc.teardown_stream_session(&td, false, true).await;
             let _ = state_arc.sync_account_now().await;
         });
 
@@ -3410,6 +3998,47 @@ $out = @{{
     }
 
     pub fn delete_host_record(&self, host_id: &str) {
+        let target = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned();
+
+        // Remove matching block(s) directly from ~/.ssh/config BEFORE deleting from self.hosts
+        // so neither local SSH hosts nor edited cloud devices resurrect as zombie SSH entries on restart.
+        if let Some(ref t) = target {
+            if let Some(home) = dirs::home_dir() {
+                let cfg_path = home.join(".ssh").join("config");
+                if t.source == "account" {
+                    let _ = delete_ssh_host(&cfg_path, &t.alias, &t.virtual_ip);
+                } else if t.source == "ssh_config" || t.id.starts_with("ssh-") || t.source == "manual" {
+                    let _ = delete_ssh_host(&cfg_path, &t.alias, &t.hostname);
+                }
+            }
+        }
+
+        // Stop and prune any SSH port forwards associated with this deleted host.
+        let orphan_fwd_ids: Vec<String> = {
+            let mut fwds = self.port_forwards.lock().unwrap();
+            let ids: Vec<String> = fwds
+                .iter()
+                .filter(|r| r.host_id == host_id)
+                .map(|r| r.id.clone())
+                .collect();
+            if !ids.is_empty() {
+                fwds.retain(|r| r.host_id != host_id);
+            }
+            ids
+        };
+        if !orphan_fwd_ids.is_empty() {
+            for fid in orphan_fwd_ids {
+                self.forwards_sup.stop(&fid);
+            }
+            self.save_port_forwards();
+        }
+
         self.hosts.lock().unwrap().retain(|h| h.id != host_id);
         self.probes.lock().unwrap().remove(host_id);
         self.save_hosts();
@@ -3418,6 +4047,18 @@ $out = @{{
     /// Deletes a host locally AND, if it is a Cloud-synced device (`source == "account"` or has `device_id`),
     /// also revokes/deletes it from the NodeDeck Control Plane so it NEVER resurrects on next sync!
     pub async fn delete_host_with_cloud_sync(&self, host_id: &str) -> Result<bool> {
+        struct RevokingGuard<'a> {
+            set: &'a Mutex<HashSet<String>>,
+            device_id: Option<String>,
+        }
+        impl Drop for RevokingGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ref did) = self.device_id {
+                    self.set.lock().unwrap().remove(did);
+                }
+            }
+        }
+
         let target = self
             .hosts
             .lock()
@@ -3426,6 +4067,8 @@ $out = @{{
             .find(|h| h.id == host_id)
             .cloned();
         let mut cloud_deleted = false;
+        let mut _revoking_guard: Option<RevokingGuard<'_>> = None;
+
         if let Some(ref h) = target {
             if h.source == "account" || !h.device_id.trim().is_empty() {
                 let acct_opt = {
@@ -3435,6 +4078,14 @@ $out = @{{
                         .map(|a| (a.server_url.clone(), a.token.clone()))
                 };
                 if let Some((server_url, token)) = acct_opt {
+                    if !h.device_id.trim().is_empty() {
+                        let did = h.device_id.clone();
+                        self.revoking_device_ids.lock().unwrap().insert(did.clone());
+                        _revoking_guard = Some(RevokingGuard {
+                            set: &self.revoking_device_ids,
+                            device_id: Some(did),
+                        });
+                    }
                     match self
                         .cp
                         .revoke_device(&server_url, &token, &h.device_id, &h.virtual_ip, &h.alias)
@@ -3443,13 +4094,12 @@ $out = @{{
                         Ok(_) => {
                             cloud_deleted = true;
                         }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            // If already gone on cloud (404), still proceed to remove locally!
-                            if !msg.contains("404") {
-                                return Err(e.into());
-                            }
+                        Err(e) if e.is_not_found() => {
+                            // Already deleted on cloud (HTTP 404) — proceed to remove locally!
                             cloud_deleted = true;
+                        }
+                        Err(e) => {
+                            return Err(e.into());
                         }
                     }
                     // Also scrub from cached account.devices so immediate snapshots don't flash it back
@@ -3469,6 +4119,8 @@ $out = @{{
                             );
                         }
                     }
+                } else if h.source == "account" {
+                    return Err(anyhow!("未登录云端账号，无法同步删除云端设备"));
                 }
             }
         }
@@ -3518,9 +4170,102 @@ $out = @{{
 
     pub fn shutdown_all(&self) {
         self.mark_shutting_down();
-        crate::display_privacy::restore_all_on_exit(&self.state_dir);
+        // FIRST: stop any active stream and wait (bounded ~3.5s) for remote teardown
+        // (cancel_session -> privacy(false) -> virtual_display(false) -> end_collab -> revoke_self)
+        // while EasyTier is STILL alive!
+        let has_stream = self.active_stream_session.lock().unwrap().is_some()
+            || self.active_stream_pid.lock().unwrap().is_some();
+        if has_stream {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        let _ = rt.block_on(tokio::time::timeout(
+                            Duration::from_millis(3500),
+                            self.stop_active_stream(),
+                        ));
+                    } else {
+                        self.kill_active_stream();
+                    }
+                });
+            });
+        }
+        self.room_voice.stop();
+        self.transfers.cancel_all();
         self.forwards_sup.stop_all();
+        crate::display_privacy::restore_all_on_exit(&self.state_dir);
+        self.clear_guest_room();
+        // LAST: stop mesh daemon after all remote teardown calls finished.
         self.stop_mesh_daemon();
+    }
+}
+
+fn terminate_stream_pid_gracefully(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // First send graceful WM_CLOSE (`taskkill /PID` without `/F`) so nodedeck-stream.exe
+        // releases cursor/keys, stops Moonlight connection, and writes exit metadata cleanly.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            let alive = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -3713,13 +4458,21 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
     let Some(home) = dirs::home_dir() else { return };
     let cfg_path = home.join(".ssh").join("config");
     let Ok(raw) = fs::read_to_string(&cfg_path) else { return };
-    for sh in parse_ssh_config(&raw) {
-        if let Some(existing) = hosts
-            .iter_mut()
-            .find(|h| h.alias.eq_ignore_ascii_case(&sh.alias) || (!sh.hostname.is_empty() && h.hostname == sh.hostname))
-        {
+    merge_ssh_config_hosts_from_str(&raw, hosts);
+}
+
+fn merge_ssh_config_hosts_from_str(raw: &str, hosts: &mut Vec<HostRecord>) {
+    for sh in parse_ssh_config(raw) {
+        if let Some(existing) = hosts.iter_mut().find(|h| {
+            h.alias.eq_ignore_ascii_case(&sh.alias)
+                || (!sh.hostname.is_empty()
+                    && (h.hostname == sh.hostname || h.virtual_ip == sh.hostname))
+        }) {
             if existing.ssh_user.is_empty() && !sh.user.is_empty() {
                 existing.ssh_user = sh.user;
+            }
+            if (existing.ssh_port == 0 || existing.ssh_port == 22) && sh.port > 0 && sh.port != 22 {
+                existing.ssh_port = sh.port;
             }
             if existing.identity_file.is_empty() && !sh.identity_file.is_empty() {
                 existing.identity_file = sh.identity_file;
@@ -3757,6 +4510,7 @@ fn merge_ssh_config_hosts(hosts: &mut Vec<HostRecord>) {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                match_client_aspect: true,
                 extend_placement: "right".into(),
                 recent_vscode_paths: Vec::new(),
             });
@@ -3802,16 +4556,23 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
         }
         // Match cloud-synced records STRICTLY by device_id so a reused 10.99.0.x IP in a
         // different account can never inherit another user's hostname/alias.
-        // Local SSH/manual entries may still match by device_id, virtual_ip, or alias.
-        if let Some(existing) = hosts.iter_mut().find(|h| {
-            if h.source == "account" {
-                !dev.device_id.is_empty() && h.device_id == dev.device_id
-            } else {
-                (!dev.device_id.is_empty() && h.device_id == dev.device_id)
-                    || (!dev.virtual_ip.is_empty() && h.virtual_ip == dev.virtual_ip)
-                    || h.alias.eq_ignore_ascii_case(&dev.device_name)
-            }
-        }) {
+        // Non-account (non-ssh_config) entries match by device_id or exact virtual_ip/hostname —
+        // NEVER solely by alias (prevents deleting a local host from accidentally revoking a cloud device).
+        // Duplicate `source == "ssh_config"` entries targeting the same mesh virtual_ip are folded in Step 3.
+        let matched_idx = hosts
+            .iter()
+            .position(|h| h.source == "account" && !dev.device_id.is_empty() && h.device_id == dev.device_id)
+            .or_else(|| {
+                hosts.iter().position(|h| {
+                    h.source != "account"
+                        && h.source != "ssh_config"
+                        && ((!dev.device_id.is_empty() && h.device_id == dev.device_id)
+                            || (!dev.virtual_ip.is_empty()
+                                && (h.virtual_ip == dev.virtual_ip || h.hostname == dev.virtual_ip)))
+                })
+            });
+        if let Some(idx) = matched_idx {
+            let existing = &mut hosts[idx];
             existing.device_id = dev.device_id.clone();
             if existing.source == "account" && !dev.device_name.is_empty() {
                 existing.alias = dev.device_name.clone();
@@ -3879,9 +4640,55 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                match_client_aspect: true,
                 extend_placement: "right".into(),
                 recent_vscode_paths: Vec::new(),
             });
+        }
+    }
+
+    // 3. Fold & remove any duplicate `source == "ssh_config"` host whose hostname matches
+    //    an active `source == "account"` host's `virtual_ip` (e.g. `ssh-mac (10.99.0.10)` folded
+    //    into `mac-primary (10.99.0.10, Dev-MacBook)`), preserving SSH credentials/options.
+    let mut dup_indices: Vec<usize> = Vec::new();
+    let ssh_dups: Vec<(usize, String, String, u16, String, String)> = hosts
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.source == "ssh_config" && !h.hostname.trim().is_empty())
+        .map(|(i, h)| {
+            (
+                i,
+                h.hostname.trim().to_string(),
+                h.ssh_user.clone(),
+                h.ssh_port,
+                h.identity_file.clone(),
+                h.proxy_jump.clone(),
+            )
+        })
+        .collect();
+    for (idx, ssh_host, ssh_user, ssh_port, identity_file, proxy_jump) in ssh_dups {
+        if let Some(acct_host) = hosts.iter_mut().find(|h| {
+            h.source == "account" && !h.virtual_ip.is_empty() && h.virtual_ip == ssh_host
+        }) {
+            if acct_host.ssh_user.is_empty() && !ssh_user.is_empty() {
+                acct_host.ssh_user = ssh_user;
+            }
+            if (acct_host.ssh_port == 0 || acct_host.ssh_port == 22) && ssh_port > 0 && ssh_port != 22 {
+                acct_host.ssh_port = ssh_port;
+            }
+            if acct_host.identity_file.is_empty() && !identity_file.is_empty() {
+                acct_host.identity_file = identity_file;
+            }
+            if acct_host.proxy_jump.is_empty() && !proxy_jump.is_empty() {
+                acct_host.proxy_jump = proxy_jump;
+            }
+            dup_indices.push(idx);
+        }
+    }
+    if !dup_indices.is_empty() {
+        dup_indices.sort_unstable();
+        for idx in dup_indices.into_iter().rev() {
+            hosts.remove(idx);
         }
     }
 }
@@ -4002,27 +4809,6 @@ fn ensure_local_windows_ssh_key() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn count_synced_windows_ssh_keys() -> usize {
-    let mut keys = std::collections::HashSet::new();
-    let mut paths: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "windows")]
-    paths.push(PathBuf::from(r"C:\ProgramData\ssh\administrators_authorized_keys"));
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        paths.push(PathBuf::from(home).join(".ssh").join("authorized_keys"));
-    }
-    for p in paths {
-        if let Ok(raw) = fs::read_to_string(&p) {
-            for line in raw.lines() {
-                let tr = line.trim();
-                if !tr.is_empty() && !tr.starts_with('#') {
-                    keys.insert(tr.to_string());
-                }
-            }
-        }
-    }
-    keys.len()
 }
 
 #[cfg(target_os = "windows")]
@@ -4326,6 +5112,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                match_client_aspect: true,
                 extend_placement: "right".into(),
                 pinned: false,
                 platform: "linux".into(),
@@ -4358,6 +5145,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                match_client_aspect: true,
                 extend_placement: "right".into(),
                 pinned: false,
                 platform: "macos".into(),
@@ -4390,6 +5178,7 @@ mod tests {
                 clipboard_sync: true,
                 privacy_screen: false,
                 virtual_display: false,
+                match_client_aspect: true,
                 extend_placement: "right".into(),
                 pinned: false,
                 platform: "linux".into(),
@@ -4495,6 +5284,7 @@ mod tests {
             clipboard_sync: true,
             privacy_screen: false,
             virtual_display: false,
+            match_client_aspect: true,
             extend_placement: "right".into(),
             pinned: false,
             platform: "windows".into(),
@@ -4510,5 +5300,229 @@ mod tests {
             let cands2 = h.candidate_addresses();
             assert!(!cands2.contains(&own_ip), "must exclude colliding local LAN IP {own_ip}");
         }
+    }
+
+    #[test]
+    fn merge_account_devices_folds_duplicate_mesh_ssh_config_entry() {
+        use nodedeck_core::{ControlPlaneDevice, ControlPlaneMeshInfo, ControlPlaneUser};
+        let mut hosts = vec![
+            HostRecord {
+                id: "ssh-mac".into(),
+                alias: "mac".into(),
+                hostname: "10.99.0.10".into(),
+                virtual_ip: String::new(),
+                lan_ip: String::new(),
+                lan_ips: vec![],
+                mac_addresses: vec![],
+                ssh_user: "macuser".into(),
+                ssh_port: 2222,
+                ssh_password: String::new(),
+                identity_file: "~/.ssh/id_mac".into(),
+                proxy_jump: "bastion".into(),
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                resolution: "1080p".into(),
+                fps: 60,
+                codec: "auto".into(),
+                hwaccel: "auto".into(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: 25000,
+                clipboard_sync: true,
+                privacy_screen: false,
+                virtual_display: false,
+                match_client_aspect: true,
+                extend_placement: "right".into(),
+                pinned: false,
+                platform: "linux".into(),
+                source: "ssh_config".into(),
+                device_id: String::new(),
+                recent_vscode_paths: vec![],
+            },
+            HostRecord {
+                id: "ssh-lan".into(),
+                alias: "lan-server".into(),
+                hostname: "192.168.1.50".into(),
+                virtual_ip: String::new(),
+                lan_ip: String::new(),
+                lan_ips: vec![],
+                mac_addresses: vec![],
+                ssh_user: "admin".into(),
+                ssh_port: 22,
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port: 47989,
+                https_port: 47984,
+                has_custom_port: false,
+                resolution: "1080p".into(),
+                fps: 60,
+                codec: "auto".into(),
+                hwaccel: "auto".into(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: 25000,
+                clipboard_sync: true,
+                privacy_screen: false,
+                virtual_display: false,
+                match_client_aspect: true,
+                extend_placement: "right".into(),
+                pinned: false,
+                platform: "linux".into(),
+                source: "ssh_config".into(),
+                device_id: String::new(),
+                recent_vscode_paths: vec![],
+            },
+        ];
+
+        let self_dev = ControlPlaneDevice {
+            device_id: "win-self".into(),
+            device_name: "WinPC".into(),
+            platform: "windows".into(),
+            role: "both".into(),
+            virtual_ip: "10.99.0.1".into(),
+            virtual_cidr: "10.99.0.1/24".into(),
+            ssh_user: "win".into(),
+            ssh_port: 22,
+            sunshine_http_port: 47989,
+            sunshine_https_port: 47984,
+            sunshine_enabled: true,
+            lan_ips: vec![],
+            mac_addresses: vec![],
+            online: true,
+            last_seen: 0,
+        };
+        let mac_dev = ControlPlaneDevice {
+            device_id: "mac-primary".into(),
+            device_name: "Dev-MacBook".into(),
+            platform: "macos".into(),
+            role: "both".into(),
+            virtual_ip: "10.99.0.10".into(),
+            virtual_cidr: "10.99.0.10/24".into(),
+            ssh_user: String::new(),
+            ssh_port: 22,
+            sunshine_http_port: 47989,
+            sunshine_https_port: 47984,
+            sunshine_enabled: true,
+            lan_ips: vec![],
+            mac_addresses: vec![],
+            online: true,
+            last_seen: 0,
+        };
+        let sess = AccountSession {
+            server_url: "https://example.invalid".into(),
+            token: "tok".into(),
+            ssh_user: "win".into(),
+            user: ControlPlaneUser {
+                id: 1,
+                username: "owner".into(),
+                display_name: "Owner".into(),
+                avatar: String::new(),
+            },
+            device: self_dev.clone(),
+            mesh: ControlPlaneMeshInfo {
+                network_name: "nd-owner".into(),
+                network_secret: "sec".into(),
+                seed_uri: String::new(),
+                subnet: "10.99.0.0/24".into(),
+                listen_port: 28443,
+            },
+            devices: vec![self_dev, mac_dev],
+            client_certs: vec![],
+            ssh_public_keys: vec![],
+            active_room: None,
+        };
+
+        merge_account_devices(&mut hosts, &sess);
+        assert_eq!(hosts.len(), 2, "ssh-mac must fold into mac-primary while lan-server stays");
+        let cloud_mac = hosts.iter().find(|h| h.id == "mac-primary").expect("cloud mac host");
+        assert_eq!(cloud_mac.source, "account");
+        assert_eq!(cloud_mac.alias, "Dev-MacBook");
+        assert_eq!(cloud_mac.virtual_ip, "10.99.0.10");
+        assert_eq!(cloud_mac.ssh_user, "macuser");
+        assert_eq!(cloud_mac.ssh_port, 2222);
+        assert_eq!(cloud_mac.identity_file, "~/.ssh/id_mac");
+        assert_eq!(cloud_mac.proxy_jump, "bastion");
+
+        let lan = hosts.iter().find(|h| h.id == "ssh-lan").expect("non-mesh local ssh host");
+        assert_eq!(lan.hostname, "192.168.1.50");
+        assert_eq!(lan.source, "ssh_config");
+        assert!(lan.device_id.is_empty());
+    }
+
+    #[test]
+    fn direct_ssh_config_deletion_and_mesh_dedup_prevents_resurrection() {
+        let tmp = std::env::temp_dir().join(format!("nd-direct-del-{}.cfg", rand::random::<u64>()));
+        let ssh_cfg = "\
+Host *
+  ServerAliveInterval 30
+
+Host 203.0.113.42
+  HostName 203.0.113.42
+  User testuser
+  Port 6051
+
+Host gpu-node
+  HostName 203.0.113.42
+  Port 6031
+  User devuser
+
+Host mac
+  HostName 10.99.0.10
+  User macuser
+  IdentityFile ~/.ssh/id_mac
+
+Host lab-box
+  HostName 192.168.10.20
+  User dev
+";
+        fs::write(&tmp, ssh_cfg).unwrap();
+        assert!(delete_ssh_host(&tmp, "203.0.113.42", "203.0.113.42").unwrap());
+        let after = fs::read_to_string(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        // Existing cloud host for 10.99.0.10 should absorb `Host mac` instead of duplicating it
+        let mut hosts = vec![HostRecord {
+            id: "mac-primary".into(),
+            alias: "Dev-MacBook".into(),
+            hostname: "10.99.0.10".into(),
+            virtual_ip: "10.99.0.10".into(),
+            lan_ip: String::new(),
+            lan_ips: vec![],
+            mac_addresses: vec![],
+            ssh_user: String::new(),
+            ssh_port: 22,
+            ssh_password: String::new(),
+            identity_file: String::new(),
+            proxy_jump: String::new(),
+            http_port: 47989,
+            https_port: 47984,
+            has_custom_port: false,
+            resolution: "1080p".into(),
+            fps: 60,
+            codec: "auto".into(),
+            hwaccel: "auto".into(),
+            auto_bitrate: true,
+            custom_bitrate_kbps: 25000,
+            clipboard_sync: true,
+            privacy_screen: false,
+            virtual_display: false,
+            match_client_aspect: true,
+            extend_placement: "right".into(),
+            pinned: false,
+            platform: "macos".into(),
+            source: "account".into(),
+            device_id: "mac-primary".into(),
+            recent_vscode_paths: vec![],
+        }];
+        merge_ssh_config_hosts_from_str(&after, &mut hosts);
+        let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert!(!aliases.contains(&"203.0.113.42"), "deleted SSH host must never resurrect: {aliases:?}");
+        assert!(!aliases.contains(&"gpu-node"), "same deleted IP alias must not resurrect: {aliases:?}");
+        assert!(!aliases.contains(&"mac"), "mesh SSH config alias must deduplicate into cloud host: {aliases:?}");
+        assert!(aliases.contains(&"Dev-MacBook"));
+        assert!(aliases.contains(&"lab-box"));
+        let mac_cloud = hosts.iter().find(|h| h.id == "mac-primary").unwrap();
+        assert_eq!(mac_cloud.ssh_user, "macuser");
+        assert_eq!(mac_cloud.identity_file, "~/.ssh/id_mac");
     }
 }

@@ -34,6 +34,11 @@ int32_t nd_vdisplay_position(
     int32_t placement
 );
 
+/// Mirrors the primary physical display onto the virtual display (making the virtual display
+/// the Mirror Master at its exact aspect ratio/resolution, e.g. 16:9 for Windows clients).
+/// Returns 0 on success (kCGErrorSuccess), or a non-zero CGError code on failure.
+int32_t nd_vdisplay_mirror_primary(uint32_t display_id);
+
 /// Destroys the currently managed CGVirtualDisplay, if any.
 void nd_vdisplay_destroy(void);
 

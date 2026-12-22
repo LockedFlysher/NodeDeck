@@ -32,7 +32,7 @@ class NodeDeckApp : Application() {
         store = SecureStore(this)
         AppLocalization.setLanguage(store.getLanguage())
         sshManager = SshManager(store)
-        sunshineClient = SunshineClient(store, sshManager)
+        sunshineClient = SunshineClient(store)
         clipboardSyncManager = ClipboardSyncManager(sshManager)
         peerFileClient = PeerFileClient()
         hostProfileManager = LinuxHostProfileManager(sshManager)

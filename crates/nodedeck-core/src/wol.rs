@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::process::Command;
 
 /// Parses a MAC address in `AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, or `AABBCCDDEEFF` format.
@@ -66,6 +67,13 @@ pub fn normalize_mac_list(macs: &[String]) -> Vec<String> {
 
 /// Discovers physical LAN/Wi-Fi MAC addresses of this machine for Wake-on-LAN registration.
 pub fn discover_local_mac_addresses() -> Vec<String> {
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
     let mut raw = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -134,6 +142,7 @@ pub fn discover_local_mac_addresses() -> Vec<String> {
     }
 
     normalize_mac_list(&raw)
+    }
 }
 
 #[cfg(target_os = "linux")]

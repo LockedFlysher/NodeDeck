@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -123,12 +122,12 @@ fun HostDetailScreen(
     val platform = viewModel.resolvedPlatform(host)
     val isMobile = platform == "ios" || platform == "android"
     val isWindows = platform.contains("win")
-    val supportsSsh = !isSelf && !isMobile && (!isWindows || snapshot.metrics != null)
+    val supportsSsh = !isSelf && !isMobile && (!isWindows || snapshot.sshReachable)
     val supportsFiles = !isSelf && !isMobile && (supportsSsh || snapshot.fileAgentReachable)
 
     val pinnedAliases by viewModel.pinnedAliases.collectAsState()
     val isPinned = pinnedAliases.contains(host.alias.lowercase())
-    var selectedTab by remember(host.id) { mutableIntStateOf(if (isWindows && !supportsSsh) 1 else 0) }
+    var selectedTab by remember(host.id) { mutableIntStateOf(if (isWindows && !supportsSsh && snapshot.metrics == null) 1 else 0) }
     var showPairDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showAddForwardDialog by remember { mutableStateOf(false) }
@@ -297,7 +296,11 @@ fun HostDetailScreen(
                     onSelectRefreshRate = { viewModel.setStreamRefreshRate(it) },
                     onLaunchStream = { cfg -> onLaunchStream(host, cfg, resolution, refreshRate) },
                     onLaunchSecondaryDisplay = { cfg, placement -> onLaunchSecondaryDisplay(host, cfg, placement) },
-                    onOpenPair = { showPairDialog = true },
+                    onOpenPair = {
+                        viewModel.tryAutoPairOrOpenDialog(host, sunshine) {
+                            showPairDialog = true
+                        }
+                    },
                     onUnpair = { viewModel.removeSunshineConfig(host.alias) },
                     onOpenProfile = { showProfileDialog = true },
                     onAddForward = { showAddForwardDialog = true },
@@ -537,12 +540,16 @@ private fun OverviewTab(
         // System summary card
         item {
             SectionCard(title = AppLocalization.t("系统信息", "System Info", lang)) {
-                KeyValueRow(AppLocalization.t("主机名", "Hostname", lang), metrics.hostname)
-                KeyValueRow(AppLocalization.t("系统", "OS", lang), "${metrics.os} (${metrics.arch})")
-                KeyValueRow(AppLocalization.t("内核", "Kernel", lang), metrics.kernel)
-                KeyValueRow(AppLocalization.t("运行时长", "Uptime", lang), DisplayFormat.uptime(metrics.uptimeSeconds))
+                KeyValueRow(AppLocalization.t("主机名", "Hostname", lang), metrics.hostname.ifBlank { snapshot.host.alias })
+                val osLabel = if (metrics.arch.isNotBlank()) "${metrics.os} (${metrics.arch})" else metrics.os
+                KeyValueRow(AppLocalization.t("系统", "OS", lang), osLabel)
+                if (metrics.kernel.isNotBlank()) {
+                    KeyValueRow(AppLocalization.t("内核", "Kernel", lang), metrics.kernel)
+                }
+                val uptimeLabel = metrics.uptimeText.ifBlank { DisplayFormat.uptime(metrics.uptimeSeconds) }
+                KeyValueRow(AppLocalization.t("运行时长", "Uptime", lang), uptimeLabel)
                 snapshot.latencyMs?.let {
-                    KeyValueRow("SSH RTT", DisplayFormat.latency(it))
+                    KeyValueRow(if (snapshot.sshReachable) "SSH RTT" else "Mesh RTT", DisplayFormat.latency(it))
                 }
             }
         }
@@ -550,9 +557,16 @@ private fun OverviewTab(
         // CPU / RAM / Disk
         item {
             SectionCard(title = AppLocalization.t("算力与存储", "Compute & Storage", lang)) {
+                val cpuTitle = if (metrics.cpuCores > 0) "CPU (${metrics.cpuCores} cores)" else "CPU"
+                val hasLoad = metrics.load1 > 0.0 || metrics.load5 > 0.0 || metrics.load15 > 0.0
+                val cpuDetail = if (hasLoad) {
+                    "${metrics.cpuUsage.roundToInt()}% · Load ${String.format("%.2f / %.2f / %.2f", metrics.load1, metrics.load5, metrics.load15)}"
+                } else {
+                    "${metrics.cpuUsage.roundToInt()}%"
+                }
                 MetricProgressRow(
-                    title = "CPU (${metrics.cpuCores} cores)",
-                    detail = "${metrics.cpuUsage.roundToInt()}% · Load ${String.format("%.2f / %.2f / %.2f", metrics.load1, metrics.load5, metrics.load15)}",
+                    title = cpuTitle,
+                    detail = cpuDetail,
                     fraction = (metrics.cpuUsage / 100.0).toFloat().coerceIn(0f, 1f),
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -574,13 +588,20 @@ private fun OverviewTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Spacer(Modifier.height(6.dp))
-                MetricProgressRow(
-                    title = AppLocalization.t("根磁盘 /", "Disk /", lang),
-                    detail = "${DisplayFormat.bytes(metrics.diskUsedBytes)} / ${DisplayFormat.bytes(metrics.diskTotalBytes)}",
-                    fraction = metrics.diskFraction.toFloat(),
-                    color = NodeDeckColors.Warning
-                )
+                if (metrics.diskTotalBytes > 0L) {
+                    Spacer(Modifier.height(6.dp))
+                    val diskTitle = if (metrics.os.contains("win", ignoreCase = true)) {
+                        AppLocalization.t("系统盘", "System Disk", lang)
+                    } else {
+                        AppLocalization.t("根磁盘 /", "Disk /", lang)
+                    }
+                    MetricProgressRow(
+                        title = diskTitle,
+                        detail = "${DisplayFormat.bytes(metrics.diskUsedBytes)} / ${DisplayFormat.bytes(metrics.diskTotalBytes)}",
+                        fraction = metrics.diskFraction.toFloat(),
+                        color = NodeDeckColors.Warning
+                    )
+                }
             }
         }
 

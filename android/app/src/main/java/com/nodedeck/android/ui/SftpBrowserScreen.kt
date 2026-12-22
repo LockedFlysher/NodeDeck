@@ -70,7 +70,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nodedeck.android.core.AppLanguage
 import com.nodedeck.android.core.AppLocalization
 import com.nodedeck.android.core.DisplayFormat
 import com.nodedeck.android.core.PeerPermissionDeniedException
@@ -130,6 +129,10 @@ fun SftpBrowserScreen(
 
     androidx.compose.runtime.DisposableEffect(host.id) {
         onDispose {
+            activeTransfer?.cancelFlag?.set(true)
+            transferJob?.cancel()
+            transferJob = null
+            activeTransfer = null
             viewModel.revokeEphemeralHostAuth(host)
         }
     }
@@ -177,6 +180,7 @@ fun SftpBrowserScreen(
 
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        activeTransfer?.cancelFlag?.set(true)
         transferJob?.cancel()
         val cancelFlag = AtomicBoolean(false)
         transferJob = scope.launch {
@@ -363,35 +367,77 @@ fun SftpBrowserScreen(
                     }
                 }
             }
-            // Compact toolbar: path & conflict policy selector
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Pinned sticky path & "返回上一级" navigation bar above LazyColumn (never scrolls out of view)
+            Surface(
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "${entries.size} ${AppLocalization.t("项", "items", lang)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (usePeerAgent) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { conflictPolicy = conflictPolicy.next() }
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.11f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { loadDirectory(parentRemotePath(currentPath)) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowUpward,
+                                    contentDescription = AppLocalization.t("返回上一级", "Up", lang),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = AppLocalization.t("返回上一级", "Up", lang),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
                         Text(
-                            text = conflictLabel,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            text = "${entries.size} ${AppLocalization.t("项", "items", lang)}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (usePeerAgent) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { conflictPolicy = conflictPolicy.next() }
+                            ) {
+                                Text(
+                                    text = conflictLabel,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
                     }
+                    HorizontalDivider(
+                        thickness = 0.6.dp,
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    )
                 }
             }
 
@@ -553,6 +599,7 @@ fun SftpBrowserScreen(
                                         if (!item.isDirectory) {
                                             IconButton(
                                                 onClick = {
+                                                    activeTransfer?.cancelFlag?.set(true)
                                                     transferJob?.cancel()
                                                     val cancelFlag = AtomicBoolean(false)
                                                     transferJob = scope.launch {

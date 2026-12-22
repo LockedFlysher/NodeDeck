@@ -108,13 +108,16 @@ final class WindowCoordinator: NSObject {
 
     func hideMainWindowToMenuBar() {
         guard !isTerminating else { return }
-        if let mainWindow {
-            mainWindow.orderOut(nil)
+        let target = mainWindow ?? NSApp.windows.first(where: {
+            $0.identifier?.rawValue == "main" || $0.title == "NodeDeck"
+        })
+        target?.orderOut(nil)
+        let hasOtherVisibleWindows = NSApp.windows.contains { win in
+            win !== target && win.isVisible && win.level == .normal && win.styleMask.contains(.closable)
         }
-        for window in NSApp.windows where window.level == .normal && window.styleMask.contains(.closable) {
-            window.orderOut(nil)
+        if !hasOtherVisibleWindows {
+            NSApp.setActivationPolicy(.accessory)
         }
-        NSApp.setActivationPolicy(.accessory)
     }
 
     func showMainWindow(openWindow: OpenWindowAction? = nil) {
@@ -159,6 +162,8 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
     let store = HostMonitor()
     private var statusBarController: StatusBarController?
     private var signalSources: [DispatchSourceSignal] = []
+    private var hostWatchdogTimer: DispatchSourceTimer?
+    private let hostWatchdogQueue = DispatchQueue(label: "io.nodedeck.host-stale-watchdog", qos: .utility)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         raiseOpenFileDescriptorLimit()
@@ -166,6 +171,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .utility).async {
             DisplayPrivacyManager.shared.cleanupOrphanedVirtualOutputOnBoot()
         }
+        startHostStaleSessionWatchdog()
         statusBarController = StatusBarController(store: store)
         store.start()
 
@@ -177,6 +183,25 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             NSApp.setActivationPolicy(.regular)
         }
+    }
+
+    private func startHostStaleSessionWatchdog() {
+        hostWatchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: hostWatchdogQueue)
+        timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(400))
+        timer.setEventHandler {
+            if SunshineHostManager.shared.cleanupStaleBusySessionIfIdle() {
+                _ = DisplayPrivacyManager.shared.setPrivacyScreen(enabled: false)
+                _ = DisplayPrivacyManager.shared.setVirtualDisplay(enabled: false)
+            }
+        }
+        timer.resume()
+        hostWatchdogTimer = timer
+    }
+
+    private func stopHostStaleSessionWatchdog() {
+        hostWatchdogTimer?.cancel()
+        hostWatchdogTimer = nil
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -193,6 +218,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopHostStaleSessionWatchdog()
         WindowCoordinator.shared.prepareForTermination()
         DisplayPrivacyManager.shared.restoreAllOnTerminate()
         store.stop()
@@ -213,6 +239,7 @@ final class NodeDeckAppDelegate: NSObject, NSApplicationDelegate {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler { [weak self] in
+                self?.stopHostStaleSessionWatchdog()
                 WindowCoordinator.shared.prepareForTermination()
                 DisplayPrivacyManager.shared.restoreAllOnTerminate()
                 self?.store.stop()

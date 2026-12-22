@@ -47,7 +47,7 @@ fun SunshinePairDialog(
     onDismiss: () -> Unit
 ) {
     val lang by AppLocalization.language.collectAsState()
-    // 0 = Unified Host Pairing Code (Local Access Password via PeerFS :48025), 1 = SSH Fallback, 2 = 4-digit PIN
+    // 0 = Unified Host Pairing Code (Local Access Password via PeerFS :48025), 1 = 4-digit PIN
     var mode by remember { mutableIntStateOf(0) }
     var accessPassword by remember { mutableStateOf("") }
     var rememberDevice by remember { mutableStateOf(true) }
@@ -74,11 +74,6 @@ fun SunshinePairDialog(
                     FilterChip(
                         selected = mode == 1,
                         onClick = { if (!busy) { mode = 1; errorMsg = null } },
-                        label = { Text(AppLocalization.t("SSH 备用", "SSH", lang), maxLines = 1, softWrap = false) }
-                    )
-                    FilterChip(
-                        selected = mode == 2,
-                        onClick = { if (!busy) { mode = 2; errorMsg = null } },
                         label = { Text(AppLocalization.t("PIN 码", "PIN", lang), maxLines = 1, softWrap = false) }
                     )
                 }
@@ -112,25 +107,6 @@ fun SunshinePairDialog(
                             )
                             Switch(checked = rememberDevice, onCheckedChange = { rememberDevice = it })
                         }
-                    }
-                    1 -> {
-                        Text(
-                            text = AppLocalization.t(
-                                "复用当前 SSH 信任链，自动将本机生成的 RSA-2048 证书注入远端 sunshine_state.json 并重载 nodedeck-host / sunshine。",
-                                "Reuses your trusted SSH session to inject this device's local RSA-2048 certificate into remote sunshine_state.json and reload the host service.",
-                                lang
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = httpPortText,
-                            onValueChange = { httpPortText = it.filter { ch -> ch.isDigit() } },
-                            label = { Text(AppLocalization.t("默认端口 (会自动读取远端 conf 覆盖)", "Default HTTP Port", lang)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
-                        )
                     }
                     else -> {
                         Text(
@@ -186,13 +162,6 @@ fun SunshinePairDialog(
                                     .onFailure { errorMsg = it.message ?: "Pairing code verification failed" }
                             }
                         }
-                        1 -> {
-                            viewModel.pairZeroPinViaSsh(host, port) { res ->
-                                busy = false
-                                res.onSuccess { onDismiss() }
-                                    .onFailure { errorMsg = it.message ?: "Zero-PIN pairing failed" }
-                            }
-                        }
                         else -> {
                             viewModel.pairWithPin(host.alias, address.trim(), port, pin) { res ->
                                 busy = false
@@ -210,7 +179,6 @@ fun SunshinePairDialog(
                 Text(
                     when (mode) {
                         0 -> AppLocalization.t("验证配对码并配对", "Verify & Pair", lang)
-                        1 -> AppLocalization.t("SSH 备用配对", "Pair via SSH", lang)
                         else -> AppLocalization.t("开始 PIN 配对", "Start PIN Pair", lang)
                     }
                 )

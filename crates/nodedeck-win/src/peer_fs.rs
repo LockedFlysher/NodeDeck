@@ -17,10 +17,11 @@ use nodedeck_core::sunshine::{revoke_client_certs_from_state, sync_client_certs_
 use nodedeck_core::ControlPlaneClientCert;
 
 pub use nodedeck_core::peer_protocol::{
-    clipboard_hash, constant_time_eq, derive_auth_token, is_allowed_mesh_or_loopback_ip,
+    clipboard_hash, derive_auth_token, is_allowed_mesh_or_loopback_ip,
     is_protected_security_path, make_non_colliding_name, FileConflictPolicy, MAX_CLIPBOARD_BYTES,
     PEER_FILE_AGENT_PORT,
 };
+pub use nodedeck_core::platform::constant_time_eq;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerClipboardSnapshot {
@@ -177,6 +178,7 @@ pub struct PeerFileServerHandle {
 
 impl PeerFileServerHandle {
     pub fn start(initial_token: String, host_access: Arc<HostAccessStore>, state_dir: PathBuf) -> Self {
+        nodedeck_core::warm_local_metrics_cache();
         let auth_dir = state_dir.clone();
         let rev_dir = state_dir.clone();
         let hooks = PeerServerHooks {
@@ -327,7 +329,7 @@ async fn handle_peer_conn(
     }
 
     let provided = headers.get("x-nodedeck-mesh-auth").map(|s| s.as_str()).unwrap_or("");
-    if !constant_time_eq(provided, &expected) {
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         write_peer_json(
             &mut stream,
             401,
@@ -350,7 +352,18 @@ async fn handle_peer_conn(
         .unwrap_or("");
     let peer_ip_str = peer_addr.ip().to_string();
 
+    let require_pwd = hooks.host_access.require_same_account_password();
+    let same_account_auto_trust = !require_pwd;
+
     // Public (mesh-authenticated) routes that do not require an already-authorized client token:
+    if method == "GET" && path == "/peer/v1/metrics" {
+        let metrics = tokio::task::spawn_blocking(nodedeck_core::collect_local_metrics_json)
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "error": "Failed to collect local metrics"}));
+        write_peer_json(&mut stream, 200, "OK", metrics).await?;
+        return Ok(());
+    }
+
     if method == "GET" && path == "/peer/v1/ping" {
         let platform = if cfg!(target_os = "windows") { "windows" } else { "linux" };
         let host_name = hostname::get()
@@ -360,7 +373,7 @@ async fn handle_peer_conn(
         let home = dirs::home_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
-        let is_auth = hooks.host_access.is_authorized(client_token);
+        let is_auth = same_account_auto_trust || hooks.host_access.is_authorized(client_token);
         write_peer_json(
             &mut stream,
             200,
@@ -372,8 +385,9 @@ async fn handle_peer_conn(
                 "hostname": host_name,
                 "home": home,
                 "clipboard": true,
-                "auth_required": true,
-                "authorized": is_auth
+                "auth_required": require_pwd,
+                "authorized": is_auth,
+                "same_account_auto_trust": same_account_auto_trust
             }),
         )
         .await?;
@@ -390,7 +404,13 @@ async fn handle_peer_conn(
         let cert_pem = v["cert_pem"].as_str().unwrap_or("");
         let remember = v["remember"].as_bool().unwrap_or(false);
 
-        match hooks.host_access.verify_password(password, &peer_ip_str) {
+        let verify_res = if same_account_auto_trust {
+            HostAccessVerifyResult::Ok
+        } else {
+            hooks.host_access.verify_password(password, &peer_ip_str)
+        };
+
+        match verify_res {
             HostAccessVerifyResult::RateLimited => {
                 write_peer_json(
                     &mut stream,
@@ -440,7 +460,8 @@ async fn handle_peer_conn(
                     json!({
                         "ok": true,
                         "client_token": issued,
-                        "sunshine_paired": sunshine_paired
+                        "sunshine_paired": sunshine_paired,
+                        "same_account_auto_trust": same_account_auto_trust
                     }),
                 )
                 .await?;
@@ -449,8 +470,8 @@ async fn handle_peer_conn(
         }
     }
 
-    // ALL other /peer/v1/* endpoints require an authorized client_token obtained via /peer/v1/authorize!
-    if !hooks.host_access.is_authorized(client_token) {
+    // ALL other /peer/v1/* endpoints require an authorized client_token when secondary password is enabled!
+    if require_pwd && !hooks.host_access.is_authorized(client_token) {
         write_peer_json(
             &mut stream,
             403,
@@ -1037,26 +1058,32 @@ async fn peer_json_request_raw(
     }
     stream.flush().await?;
 
+    let read_timeout = Duration::from_millis(timeout_ms.max(3000));
     let (status, cl, mut out) = tokio::time::timeout(
-        Duration::from_millis(timeout_ms.max(3000)),
+        read_timeout,
         read_http_response_headers(&mut stream),
     )
     .await
     .map_err(|_| anyhow::anyhow!("Peer File Agent response timed out"))??;
 
     let mut tmp = [0u8; 16384];
-    loop {
-        if let Some(expected) = cl {
-            if out.len() as u64 >= expected {
+    tokio::time::timeout(read_timeout, async {
+        loop {
+            if let Some(expected) = cl {
+                if out.len() as u64 >= expected {
+                    break;
+                }
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
                 break;
             }
+            out.extend_from_slice(&tmp[..n]);
         }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&tmp[..n]);
-    }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Peer File Agent response body timed out"))??;
 
     let val: Value = serde_json::from_slice(&out).unwrap_or_else(|_| json!({"ok": false}));
     Ok((status, val))
@@ -1079,6 +1106,8 @@ async fn peer_json_request(
         let code = val["code"].as_str().unwrap_or("");
         let err = val["error"]
             .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| val["message"].as_str().filter(|s| !s.trim().is_empty()))
             .unwrap_or("Peer File Agent request failed");
         if code == "MACOS_PERMISSION_DENIED" || code == "PROTECTED_PATH" {
             bail!("[{code}] {err}");
@@ -1105,6 +1134,90 @@ pub async fn peer_ping_status_on_port(
         },
         Err(_) => PeerPingStatus::default(),
     }
+}
+
+pub async fn peer_get_metrics_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+) -> Result<crate::ssh_ops::FullHostMetrics> {
+    let v = peer_json_request(host, port, auth_token, "", "GET", "/peer/v1/metrics", None, 2500).await?;
+    let os_raw = v["os"].as_str().unwrap_or("");
+    let os_ver = v["os_version"].as_str().unwrap_or("");
+    let os_name = if !os_ver.trim().is_empty() {
+        os_ver.trim().to_string()
+    } else if !os_raw.trim().is_empty() {
+        os_raw.trim().to_string()
+    } else {
+        "Unknown".to_string()
+    };
+    let disk_total_gb = v["disk_total_gb"].as_f64().unwrap_or(0.0).max(0.0);
+    let disk_free_gb = v["disk_free_gb"].as_f64().unwrap_or(0.0).max(0.0);
+    let disk_used_gb = (disk_total_gb - disk_free_gb).max(0.0);
+    let gpus = v["gpus"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let name = g["name"].as_str().unwrap_or("GPU").to_string();
+                    let low = name.to_ascii_lowercase();
+                    let vendor = if low.contains("nvidia") || low.contains("geforce") || low.contains("rtx") || low.contains("quadro") {
+                        "NVIDIA"
+                    } else if low.contains("amd") || low.contains("radeon") {
+                        "AMD"
+                    } else if low.contains("apple") {
+                        "Apple"
+                    } else if low.contains("intel") {
+                        "Intel"
+                    } else {
+                        "GPU"
+                    }
+                    .to_string();
+                    crate::ssh_ops::GpuTelemetry {
+                        index: g["index"].as_i64().unwrap_or(i as i64) as i32,
+                        vendor,
+                        name,
+                        utilization_pct: g["util_percent"].as_f64().unwrap_or(0.0),
+                        memory_used_mb: g["mem_used_mb"].as_f64().unwrap_or(0.0),
+                        memory_total_mb: g["mem_total_mb"].as_f64().unwrap_or(0.0),
+                        temperature_c: g["temp_c"].as_f64(),
+                        power_watts: g["power_watts"].as_f64(),
+                        state: "active".to_string(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(crate::ssh_ops::FullHostMetrics {
+        os_name,
+        kernel: v["kernel"].as_str().unwrap_or("").to_string(),
+        arch: v["arch"].as_str().unwrap_or("").to_string(),
+        uptime_text: v["uptime"].as_str().unwrap_or("").to_string(),
+        cpu_model: v["cpu_model"].as_str().unwrap_or("").to_string(),
+        cpu_cores: v["cpu_cores"].as_i64().unwrap_or(0) as i32,
+        cpu_pct: v["cpu_percent"].as_f64().unwrap_or(0.0),
+        load_1m: v["load_1m"].as_f64().unwrap_or(0.0),
+        load_5m: v["load_5m"].as_f64().unwrap_or(0.0),
+        load_15m: v["load_15m"].as_f64().unwrap_or(0.0),
+        mem_used_mb: v["mem_used_mb"].as_f64().unwrap_or(0.0),
+        mem_total_mb: v["mem_total_mb"].as_f64().unwrap_or(0.0),
+        swap_used_mb: 0.0,
+        swap_total_mb: 0.0,
+        disk_used_gb,
+        disk_total_gb,
+        disk_pct: v["disk_used_pct"].as_f64().unwrap_or(0.0),
+        gpus,
+        slurm_nodes: Vec::new(),
+        top_processes: Vec::new(),
+        sunshine_running: false,
+        sunshine_port: 0,
+    })
+}
+
+pub async fn peer_get_metrics(host: &str, auth_token: &str) -> Result<crate::ssh_ops::FullHostMetrics> {
+    peer_get_metrics_on_port(host, PEER_FILE_AGENT_PORT, auth_token).await
 }
 
 pub async fn peer_ping_status(host: &str, auth_token: &str, client_token: &str) -> PeerPingStatus {
@@ -1313,26 +1426,6 @@ pub async fn peer_set_privacy_screen(
     Ok(serde_json::from_value(v)?)
 }
 
-#[allow(dead_code)]
-pub async fn peer_get_display_status(
-    host: &str,
-    auth_token: &str,
-    client_token: &str,
-) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
-    let v = peer_json_request(
-        host,
-        PEER_FILE_AGENT_PORT,
-        auth_token,
-        client_token,
-        "GET",
-        "/peer/v1/display/status",
-        None,
-        4000,
-    )
-    .await?;
-    Ok(serde_json::from_value(v)?)
-}
-
 pub async fn peer_set_virtual_display(
     host: &str,
     auth_token: &str,
@@ -1486,6 +1579,42 @@ impl TransferManager {
             kill_process_by_pid(pid);
         }
         found
+    }
+
+    pub fn has_active_transfers_for_host(&self, host_id: &str) -> bool {
+        if host_id.trim().is_empty() {
+            return false;
+        }
+        self.tasks
+            .lock()
+            .map(|g| {
+                g.iter().any(|t| {
+                    t.snap.host_id == host_id
+                        && (t.snap.status == "queued" || t.snap.status == "transferring")
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_all(&self) {
+        let mut pids: Vec<u32> = Vec::new();
+        if let Ok(mut g) = self.tasks.lock() {
+            for t in g.iter_mut() {
+                if t.snap.status == "queued" || t.snap.status == "transferring" {
+                    t.cancel_flag.store(true, Ordering::SeqCst);
+                    t.snap.status = "cancelled".into();
+                    t.snap.speed_bps = 0.0;
+                    if let Ok(p) = t.child_pid.lock() {
+                        if let Some(pid) = *p {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        for pid in pids {
+            kill_process_by_pid(pid);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2253,8 +2382,8 @@ mod tests {
         // Must match NodeDeckCoreTests.testPeerFileAgentProtocolParity
         let tok = derive_auth_token("nodedeck-demo", "s3cr3t-mesh-key");
         assert_eq!(tok.len(), 64);
-        assert!(constant_time_eq(&tok, &tok));
-        assert!(!constant_time_eq(&tok, "0000"));
+        assert!(constant_time_eq(tok.as_bytes(), tok.as_bytes()));
+        assert!(!constant_time_eq(tok.as_bytes(), b"0000"));
         assert_eq!(derive_auth_token("", "abc"), "");
         assert_eq!(derive_auth_token("abc", ""), "");
     }
@@ -2319,6 +2448,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nd-rust-clip-{}", rand::random::<u64>()));
         let access_file = tmp.join("host_access.json");
         let host_access = Arc::new(HostAccessStore::load_or_create(access_file));
+        host_access.set_require_same_account_password(true);
         let pwd = host_access.current_password();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2393,7 +2523,7 @@ mod tests {
 
         // Restore prior clipboard
         if let Some(prev) = saved_clip {
-            ssh_ops::set_windows_clipboard_text(&prev);
+            let _ = ssh_ops::set_local_clipboard_text_checked(&prev);
         }
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();
@@ -2404,6 +2534,7 @@ mod tests {
         let tok = derive_auth_token("mc-coop-net", "mc-coop-sec");
         let tmp = std::env::temp_dir().join(format!("nd-rust-auth-{}", rand::random::<u64>()));
         let host_access = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        host_access.set_require_same_account_password(true);
         assert!(host_access.set_password("PZ-2026!", true));
         let paired_certs = Arc::new(Mutex::new(Vec::<String>::new()));
         let revoked_certs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2485,5 +2616,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn same_account_auto_trust_and_metrics_work_without_secondary_password() {
+        let tok = derive_auth_token("auto-trust-net", "auto-trust-sec");
+        let tmp = std::env::temp_dir().join(format!("nd-rust-autotrust-{}", rand::random::<u64>()));
+        let host_access = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        assert!(!host_access.require_same_account_password());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tok_srv = Arc::new(Mutex::new(tok.clone()));
+        let hooks = PeerServerHooks {
+            host_access: Arc::clone(&host_access),
+            state_dir: tmp.clone(),
+            cert_authorizer: Some(Arc::new(|_, _, _| true)),
+            cert_revoker: Some(Arc::new(|_| {})),
+        };
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&tok_srv);
+                let hk = hooks.clone();
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(stream, peer_addr, t, hk).await;
+                });
+            }
+        });
+
+        let ping = peer_ping_status_on_port("127.0.0.1", port, &tok, "").await;
+        assert!(ping.reachable);
+        assert!(!ping.auth_required);
+        assert!(ping.authorized);
+
+        // Authorize with EMPTY password succeeds & pairs Sunshine cert
+        let auth = peer_authorize_on_port("127.0.0.1", port, &tok, "", "c-self", "MyWin", "u-self", "PEM_SELF", true).await;
+        assert!(auth.ok);
+        assert!(auth.sunshine_paired);
+        assert!(!auth.client_token.is_empty());
+
+        // GET /peer/v1/metrics works even when secondary password IS enabled (only mesh auth required)
+        host_access.set_require_same_account_password(true);
+        let metrics = peer_get_metrics_on_port("127.0.0.1", port, &tok).await.unwrap();
+        assert!(metrics.cpu_cores >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        srv.abort();
     }
 }

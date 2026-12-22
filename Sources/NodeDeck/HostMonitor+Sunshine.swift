@@ -286,14 +286,47 @@ extension HostMonitor {
                 authToken: meshToken,
                 clientToken: savedToken,
                 timeoutMs: 1200
-            ), ping.ok, ping.auth_required == true, ping.authorized != true {
-                if !savedToken.isEmpty {
-                    RememberedHostAuthStore.shared.remove(forKeys: keys)
-                }
-                self.pendingHostAccessRequest = HostAccessAuthRequest(
-                    displayName: hostAlias ?? address,
-                    address: address,
-                    action: .remoteDesktop(
+            ), ping.ok {
+                if ping.auth_required == false {
+                    // Same-account zero-password direct connect: silently call /peer/v1/authorize
+                    // with empty password to auto-sync this Mac's Sunshine mTLS cert and connect in 1 click!
+                    let clientId = self.accountSession.deviceId.isEmpty ? (Host.current().localizedName ?? "mac") : self.accountSession.deviceId
+                    let deviceName = self.accountSession.deviceName.isEmpty ? (Host.current().localizedName ?? "Mac") : self.accountSession.deviceName
+                    let pub = EmbeddedEasyTierManager.readPublicMoonlightIdentity() ?? SunshineClient.shared.ensurePublicIdentity()
+                    let autoAuth = await PeerFileTransferClient.authorize(
+                        host: address,
+                        authToken: meshToken,
+                        password: "",
+                        clientId: clientId,
+                        deviceName: deviceName,
+                        uniqueId: pub?.uniqueId ?? "",
+                        certPem: pub?.certPem ?? "",
+                        remember: true
+                    )
+                    var effectiveToken = savedToken
+                    if autoAuth.ok, let newTok = autoAuth.client_token, !newTok.isEmpty {
+                        effectiveToken = newTok
+                        RememberedHostAuthStore.shared.save(token: newTok, forKeys: keys)
+                    }
+                    if let alias = hostAlias, self.sunshineHostConfigs.first(where: {
+                        $0.hostAlias.caseInsensitiveCompare(alias) == .orderedSame ||
+                        $0.address.caseInsensitiveCompare(address) == .orderedSame
+                    }) == nil {
+                        let cfg = SunshineHostConfig(
+                            hostAlias: alias,
+                            address: address,
+                            httpPort: httpPort,
+                            httpsPort: max(1, httpPort - 5),
+                            serverName: alias,
+                            isPaired: true
+                        )
+                        self.sunshineHostConfigs.append(cfg)
+                        try? SunshineClient.saveHosts(self.sunshineHostConfigs)
+                    }
+                    if autoAuth.sunshine_paired == true {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                    }
+                    self.openAuthorizedMoonlightStream(
                         hostAlias: hostAlias,
                         address: address,
                         httpPort: httpPort,
@@ -305,10 +338,35 @@ extension HostMonitor {
                         enableVirtualDisplay: enableVirtualDisplay,
                         virtualDisplayMode: virtualDisplayMode,
                         virtualDisplayPlacement: virtualDisplayPlacement,
-                        startFullscreen: startFullscreen
+                        startFullscreen: startFullscreen,
+                        peerClientToken: effectiveToken,
+                        isEphemeralAuth: false
                     )
-                )
-                return
+                    return
+                } else if ping.auth_required == true, ping.authorized != true {
+                    if !savedToken.isEmpty {
+                        RememberedHostAuthStore.shared.remove(forKeys: keys)
+                    }
+                    self.pendingHostAccessRequest = HostAccessAuthRequest(
+                        displayName: hostAlias ?? address,
+                        address: address,
+                        action: .remoteDesktop(
+                            hostAlias: hostAlias,
+                            address: address,
+                            httpPort: httpPort,
+                            appTitle: appTitle,
+                            width: resolvedWidth,
+                            height: resolvedHeight,
+                            fps: resolvedFPS,
+                            enablePrivacyScreen: enablePrivacyScreen,
+                            enableVirtualDisplay: enableVirtualDisplay,
+                            virtualDisplayMode: virtualDisplayMode,
+                            virtualDisplayPlacement: virtualDisplayPlacement,
+                            startFullscreen: startFullscreen
+                        )
+                    )
+                    return
+                }
             }
 
             self.openAuthorizedMoonlightStream(
@@ -482,10 +540,18 @@ extension HostMonitor {
                     self.streamRefreshRate = rate
                 }
             },
+            onStreamTerminated: { [weak self] in
+                guard let self, let alias = hostAlias else { return }
+                Task { @MainActor in
+                    self.setHostSunshineBusy(alias, busy: false)
+                }
+            },
             onSessionClosed: { [weak self] in
                 guard let self, let alias = hostAlias else { return }
                 Task { @MainActor in
                     self.setHostSunshineBusy(alias, busy: false)
+                    // Wait briefly so async HTTPS /cancel lands on the remote host before re-probing /serverinfo.
+                    try? await Task.sleep(nanoseconds: 700_000_000)
                     self.refresh(alias: alias)
                 }
             }

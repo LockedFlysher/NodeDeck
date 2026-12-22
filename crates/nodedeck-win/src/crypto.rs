@@ -27,8 +27,6 @@ extern "C" {
 pub struct ClientIdentity {
     pub cert_pem: String,
     pub key_pem: String,
-    #[allow(dead_code)]
-    pub cert_path: PathBuf,
     pub key_path: PathBuf,
     pub unique_id: String,
 }
@@ -92,7 +90,6 @@ pub fn ensure_client_identity(state_dir: &Path) -> Result<ClientIdentity> {
     Ok(ClientIdentity {
         cert_pem,
         key_pem,
-        cert_path,
         key_path,
         unique_id,
     })

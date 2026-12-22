@@ -1,6 +1,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+#if os(macOS)
+import Metal
+#endif
 import os
 
 public enum FileConflictPolicy: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -173,14 +176,504 @@ public struct PeerFileAgentPing: Decodable, Sendable {
     public let home: String?
     public let auth_required: Bool?
     public let authorized: Bool?
+    public let same_account_auto_trust: Bool?
 }
 
 public struct PeerAuthorizeResponse: Decodable, Sendable {
     public let ok: Bool
     public let client_token: String?
     public let sunshine_paired: Bool?
+    public let same_account_auto_trust: Bool?
     public let error: String?
     public let code: String?
+
+    public init(
+        ok: Bool,
+        client_token: String?,
+        sunshine_paired: Bool?,
+        same_account_auto_trust: Bool? = nil,
+        error: String?,
+        code: String?
+    ) {
+        self.ok = ok
+        self.client_token = client_token
+        self.sunshine_paired = sunshine_paired
+        self.same_account_auto_trust = same_account_auto_trust
+        self.error = error
+        self.code = code
+    }
+}
+
+public struct PeerHostMetricsGPU: Codable, Equatable, Sendable {
+    public let name: String
+    public let utilization: Double?
+    public let memoryUsedMB: Double?
+    public let memoryTotalMB: Double?
+    public let temperatureC: Double?
+    public let powerW: Double?
+    public let isSleeping: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case utilization
+        case utilizationPct = "utilization_pct"
+        case utilPct = "util_pct"
+        case memoryUsedMB = "memory_used_mb"
+        case vramUsedMB = "vram_used_mb"
+        case memoryTotalMB = "memory_total_mb"
+        case vramTotalMB = "vram_total_mb"
+        case temperatureC = "temperature_c"
+        case tempC = "temp_c"
+        case powerW = "power_w"
+        case isSleeping = "is_sleeping"
+    }
+
+    public init(
+        name: String,
+        utilization: Double? = nil,
+        memoryUsedMB: Double? = nil,
+        memoryTotalMB: Double? = nil,
+        temperatureC: Double? = nil,
+        powerW: Double? = nil,
+        isSleeping: Bool = false
+    ) {
+        self.name = name
+        self.utilization = utilization
+        self.memoryUsedMB = memoryUsedMB
+        self.memoryTotalMB = memoryTotalMB
+        self.temperatureC = temperatureC
+        self.powerW = powerW
+        self.isSleeping = isSleeping
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = (try? c.decode(String.self, forKey: .name)) ?? "GPU"
+        self.utilization = (try? c.decodeIfPresent(Double.self, forKey: .utilization))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .utilizationPct))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .utilPct))
+        self.memoryUsedMB = (try? c.decodeIfPresent(Double.self, forKey: .memoryUsedMB))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .vramUsedMB))
+        self.memoryTotalMB = (try? c.decodeIfPresent(Double.self, forKey: .memoryTotalMB))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .vramTotalMB))
+        self.temperatureC = (try? c.decodeIfPresent(Double.self, forKey: .temperatureC))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .tempC))
+        self.powerW = try? c.decodeIfPresent(Double.self, forKey: .powerW)
+        self.isSleeping = (try? c.decodeIfPresent(Bool.self, forKey: .isSleeping)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(utilization, forKey: .utilization)
+        try c.encodeIfPresent(memoryUsedMB, forKey: .memoryUsedMB)
+        try c.encodeIfPresent(memoryTotalMB, forKey: .memoryTotalMB)
+        try c.encodeIfPresent(temperatureC, forKey: .temperatureC)
+        try c.encodeIfPresent(powerW, forKey: .powerW)
+        try c.encode(isSleeping, forKey: .isSleeping)
+    }
+}
+
+public struct PeerHostMetrics: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let os: String
+    public let cpuPercent: Double
+    public let cpuCores: Int
+    public let memUsedMB: Double
+    public let memTotalMB: Double
+    public let diskUsedPct: Double
+    public let diskFreeGB: Double
+    public let diskTotalGB: Double
+    public let load1m: Double
+    public let load5m: Double
+    public let load15m: Double
+    public let uptime: String
+    public let uptimeSeconds: TimeInterval?
+    public let hostname: String
+    public let osVersion: String
+    public let kernel: String
+    public let arch: String
+    public let cpuModel: String
+    public let gpus: [PeerHostMetricsGPU]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, os, uptime, hostname, kernel, arch, gpus
+        case cpuPercent = "cpu_percent"
+        case cpuCores = "cpu_cores"
+        case memUsedMB = "mem_used_mb"
+        case memTotalMB = "mem_total_mb"
+        case diskUsedPct = "disk_used_pct"
+        case diskFreeGB = "disk_free_gb"
+        case diskTotalGB = "disk_total_gb"
+        case load1m = "load_1m"
+        case load5m = "load_5m"
+        case load15m = "load_15m"
+        case uptimeSeconds = "uptime_seconds"
+        case osVersion = "os_version"
+        case cpuModel = "cpu_model"
+    }
+
+    public init(
+        ok: Bool = true,
+        os: String,
+        cpuPercent: Double,
+        cpuCores: Int,
+        memUsedMB: Double,
+        memTotalMB: Double,
+        diskUsedPct: Double,
+        diskFreeGB: Double,
+        diskTotalGB: Double,
+        load1m: Double,
+        load5m: Double,
+        load15m: Double,
+        uptime: String,
+        uptimeSeconds: TimeInterval? = nil,
+        hostname: String,
+        osVersion: String,
+        kernel: String,
+        arch: String,
+        cpuModel: String,
+        gpus: [PeerHostMetricsGPU] = []
+    ) {
+        self.ok = ok
+        self.os = os
+        self.cpuPercent = cpuPercent
+        self.cpuCores = cpuCores
+        self.memUsedMB = memUsedMB
+        self.memTotalMB = memTotalMB
+        self.diskUsedPct = diskUsedPct
+        self.diskFreeGB = diskFreeGB
+        self.diskTotalGB = diskTotalGB
+        self.load1m = load1m
+        self.load5m = load5m
+        self.load15m = load15m
+        self.uptime = uptime
+        self.uptimeSeconds = uptimeSeconds
+        self.hostname = hostname
+        self.osVersion = osVersion
+        self.kernel = kernel
+        self.arch = arch
+        self.cpuModel = cpuModel
+        self.gpus = gpus
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+        self.os = (try? c.decodeIfPresent(String.self, forKey: .os)) ?? ""
+        self.cpuPercent = (try? c.decodeIfPresent(Double.self, forKey: .cpuPercent)) ?? 0
+        self.cpuCores = (try? c.decodeIfPresent(Int.self, forKey: .cpuCores)) ?? 0
+        self.memUsedMB = (try? c.decodeIfPresent(Double.self, forKey: .memUsedMB)) ?? 0
+        self.memTotalMB = (try? c.decodeIfPresent(Double.self, forKey: .memTotalMB)) ?? 0
+        self.diskUsedPct = (try? c.decodeIfPresent(Double.self, forKey: .diskUsedPct)) ?? 0
+        self.diskFreeGB = (try? c.decodeIfPresent(Double.self, forKey: .diskFreeGB)) ?? 0
+        self.diskTotalGB = (try? c.decodeIfPresent(Double.self, forKey: .diskTotalGB)) ?? 0
+        self.load1m = (try? c.decodeIfPresent(Double.self, forKey: .load1m)) ?? 0
+        self.load5m = (try? c.decodeIfPresent(Double.self, forKey: .load5m)) ?? 0
+        self.load15m = (try? c.decodeIfPresent(Double.self, forKey: .load15m)) ?? 0
+        self.uptime = (try? c.decodeIfPresent(String.self, forKey: .uptime)) ?? ""
+        self.uptimeSeconds = try? c.decodeIfPresent(TimeInterval.self, forKey: .uptimeSeconds)
+        self.hostname = (try? c.decodeIfPresent(String.self, forKey: .hostname)) ?? ""
+        self.osVersion = (try? c.decodeIfPresent(String.self, forKey: .osVersion)) ?? ""
+        self.kernel = (try? c.decodeIfPresent(String.self, forKey: .kernel)) ?? ""
+        self.arch = (try? c.decodeIfPresent(String.self, forKey: .arch)) ?? ""
+        self.cpuModel = (try? c.decodeIfPresent(String.self, forKey: .cpuModel)) ?? ""
+        self.gpus = (try? c.decodeIfPresent([PeerHostMetricsGPU].self, forKey: .gpus)) ?? []
+    }
+
+    public static func parseUptimeString(_ raw: String) -> TimeInterval {
+        let lower = raw.lowercased()
+        var total: Double = 0
+        let pattern = #"([0-9]+)\s*([dhms])"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let ns = lower as NSString
+            for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
+                guard match.numberOfRanges >= 3 else { continue }
+                let num = Double(ns.substring(with: match.range(at: 1))) ?? 0
+                let unit = ns.substring(with: match.range(at: 2))
+                switch unit {
+                case "d": total += num * 86_400
+                case "h": total += num * 3_600
+                case "m": total += num * 60
+                case "s": total += num
+                default: break
+                }
+            }
+        }
+        return total
+    }
+
+    public func toHostMetrics(fallbackHostname: String = "", capturedAt: Date = Date()) -> HostMetrics {
+        let memTotalBytes = UInt64(max(0, memTotalMB) * 1_048_576.0)
+        let memUsedBytes = min(memTotalBytes, UInt64(max(0, memUsedMB) * 1_048_576.0))
+        let memAvailBytes = memTotalBytes >= memUsedBytes ? (memTotalBytes - memUsedBytes) : 0
+
+        let diskTotalBytes = UInt64(max(0, diskTotalGB) * 1_073_741_824.0)
+        let diskAvailBytes = min(diskTotalBytes, UInt64(max(0, diskFreeGB) * 1_073_741_824.0))
+        let diskUsedBytes: UInt64
+        if diskTotalBytes > 0 && diskFreeGB > 0 {
+            diskUsedBytes = diskTotalBytes >= diskAvailBytes ? (diskTotalBytes - diskAvailBytes) : 0
+        } else if diskTotalBytes > 0 && diskUsedPct > 0 {
+            diskUsedBytes = UInt64(Double(diskTotalBytes) * min(100.0, max(0.0, diskUsedPct)) / 100.0)
+        } else {
+            diskUsedBytes = 0
+        }
+
+        let resolvedOS: String = {
+            if !osVersion.isEmpty { return osVersion }
+            switch os.lowercased() {
+            case "windows": return "Windows"
+            case "macos", "darwin": return "macOS"
+            case "linux": return "Linux"
+            default: return os.isEmpty ? "Host" : os
+            }
+        }()
+
+        let resolvedUptime = uptimeSeconds ?? Self.parseUptimeString(uptime)
+        let resolvedLoad1 = load1m > 0 ? load1m : (cpuCores > 0 ? (cpuPercent / 100.0) * Double(cpuCores) : 0)
+
+        return HostMetrics(
+            hostname: hostname.isEmpty ? fallbackHostname : hostname,
+            osName: resolvedOS,
+            kernel: kernel,
+            architecture: arch,
+            user: "",
+            cpuModel: cpuModel,
+            cpuCores: cpuCores,
+            cpuUsage: min(100.0, max(0.0, cpuPercent)),
+            load1: resolvedLoad1,
+            load5: load5m,
+            load15: load15m,
+            memoryTotal: memTotalBytes,
+            memoryAvailable: memAvailBytes,
+            swapTotal: 0,
+            swapFree: 0,
+            diskTotal: diskTotalBytes,
+            diskUsed: diskUsedBytes,
+            diskAvailable: diskAvailBytes,
+            uptimeSeconds: resolvedUptime,
+            gpus: gpus.map {
+                GPUInfo(
+                    name: $0.name,
+                    utilization: $0.utilization,
+                    memoryUsedMB: $0.memoryUsedMB,
+                    memoryTotalMB: $0.memoryTotalMB,
+                    temperatureC: $0.temperatureC,
+                    powerW: $0.powerW,
+                    isSleeping: $0.isSleeping
+                )
+            },
+            capturedAt: capturedAt
+        )
+    }
+}
+
+/// Fast zero-subprocess local macOS system metrics collector backing `GET /peer/v1/metrics`.
+public enum LocalMacMetricsCollector {
+    private struct CPUSample {
+        var user: UInt64 = 0
+        var system: UInt64 = 0
+        var nice: UInt64 = 0
+        var idle: UInt64 = 0
+        var timestamp: TimeInterval = 0
+    }
+
+    private static let cpuLock = OSAllocatedUnfairLock(initialState: CPUSample())
+
+    private static func readRawCPUTicks() -> (user: UInt64, system: UInt64, nice: UInt64, idle: UInt64)? {
+        var numCPUs: natural_t = 0
+        var cpuInfo: processor_info_array_t?
+        var numCPUInfo: mach_msg_type_number_t = 0
+        let kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCPUs, &cpuInfo, &numCPUInfo)
+        guard kr == KERN_SUCCESS, let info = cpuInfo else { return nil }
+        defer {
+            let size = vm_size_t(numCPUInfo) * vm_size_t(MemoryLayout<integer_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), size)
+        }
+        var u: UInt64 = 0, s: UInt64 = 0, n: UInt64 = 0, id: UInt64 = 0
+        for i in 0..<Int(numCPUs) {
+            let base = i * Int(CPU_STATE_MAX)
+            u += UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]))
+            s += UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]))
+            n += UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]))
+            id += UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]))
+        }
+        return (u, s, n, id)
+    }
+
+    private static func sampleCPUPercent() -> Double {
+        let now = Date().timeIntervalSince1970
+        guard let cur1 = readRawCPUTicks() else { return 0.0 }
+        let prev = cpuLock.withLock { $0 }
+        if prev.timestamp > 0 && (now - prev.timestamp) >= 0.15 && (now - prev.timestamp) <= 60.0 {
+            let du = cur1.user >= prev.user ? cur1.user - prev.user : 0
+            let ds = cur1.system >= prev.system ? cur1.system - prev.system : 0
+            let dn = cur1.nice >= prev.nice ? cur1.nice - prev.nice : 0
+            let di = cur1.idle >= prev.idle ? cur1.idle - prev.idle : 0
+            let total = du + ds + dn + di
+            cpuLock.withLock {
+                $0 = CPUSample(user: cur1.user, system: cur1.system, nice: cur1.nice, idle: cur1.idle, timestamp: now)
+            }
+            if total > 0 {
+                let pct = (Double(du + ds + dn) / Double(total)) * 100.0
+                return (min(100.0, max(0.0, pct)) * 10.0).rounded() / 10.0
+            }
+        }
+        // First sample or stale baseline: brief 80ms delta for an immediate accurate reading
+        usleep(80_000)
+        guard let cur2 = readRawCPUTicks() else { return 0.0 }
+        let now2 = Date().timeIntervalSince1970
+        cpuLock.withLock {
+            $0 = CPUSample(user: cur2.user, system: cur2.system, nice: cur2.nice, idle: cur2.idle, timestamp: now2)
+        }
+        let du = cur2.user >= cur1.user ? cur2.user - cur1.user : 0
+        let ds = cur2.system >= cur1.system ? cur2.system - cur1.system : 0
+        let dn = cur2.nice >= cur1.nice ? cur2.nice - cur1.nice : 0
+        let di = cur2.idle >= cur1.idle ? cur2.idle - cur1.idle : 0
+        let total = du + ds + dn + di
+        guard total > 0 else { return 0.0 }
+        let pct = (Double(du + ds + dn) / Double(total)) * 100.0
+        return (min(100.0, max(0.0, pct)) * 10.0).rounded() / 10.0
+    }
+
+    private static func sysctlString(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "" }
+        return String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func memoryMB() -> (used: Double, total: Double) {
+        let totalBytes = ProcessInfo.processInfo.physicalMemory
+        let totalMB = (Double(totalBytes) / 1_048_576.0).rounded()
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &stats) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else {
+            return (0, totalMB)
+        }
+        let pageSize = UInt64(vm_kernel_page_size)
+        let usedPages = UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)
+        let usedBytes = min(totalBytes, usedPages * pageSize)
+        let usedMB = (Double(usedBytes) / 1_048_576.0).rounded()
+        return (usedMB, totalMB)
+    }
+
+    private static func diskGB() -> (usedPct: Double, freeGB: Double, totalGB: Double) {
+        let rootURL = URL(fileURLWithPath: "/")
+        if let vals = try? rootURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]),
+           let total = vals.volumeTotalCapacity, total > 0 {
+            let freeBytes: Int64 = vals.volumeAvailableCapacityForImportantUsage
+                ?? vals.volumeAvailableCapacity.map(Int64.init)
+                ?? 0
+            let clampedFree = max(Int64(0), min(Int64(total), freeBytes))
+            let totalGB = ((Double(total) / 1_073_741_824.0) * 10.0).rounded() / 10.0
+            let freeGB = ((Double(clampedFree) / 1_073_741_824.0) * 10.0).rounded() / 10.0
+            let usedPct = (((Double(Int64(total) - clampedFree) / Double(total)) * 100.0) * 10.0).rounded() / 10.0
+            return (usedPct, freeGB, totalGB)
+        }
+        return (0, 0, 0)
+    }
+
+    private static func uptimeInfo() -> (seconds: TimeInterval, formatted: String) {
+        var boottime = timeval()
+        var size = MemoryLayout<timeval>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+        let sec: TimeInterval
+        if sysctl(&mib, 2, &boottime, &size, nil, 0) == 0 && boottime.tv_sec > 0 {
+            sec = max(0, Date().timeIntervalSince1970 - Double(boottime.tv_sec))
+        } else {
+            sec = ProcessInfo.processInfo.systemUptime
+        }
+        let totalMin = Int(sec) / 60
+        let days = totalMin / (60 * 24)
+        let hours = (totalMin % (60 * 24)) / 60
+        let mins = totalMin % 60
+        let formatted: String
+        if days > 0 {
+            formatted = "\(days)d \(hours)h \(mins)m"
+        } else if hours > 0 {
+            formatted = "\(hours)h \(mins)m"
+        } else {
+            formatted = "\(mins)m"
+        }
+        return (sec, formatted)
+    }
+
+    private static func localGPUs() -> [PeerHostMetricsGPU] {
+        #if os(macOS)
+        return MTLCopyAllDevices().map { dev in
+            let maxWorkingMB = dev.recommendedMaxWorkingSetSize > 0
+                ? (Double(dev.recommendedMaxWorkingSetSize) / 1_048_576.0).rounded()
+                : nil
+            return PeerHostMetricsGPU(
+                name: dev.name,
+                utilization: nil,
+                memoryUsedMB: nil,
+                memoryTotalMB: maxWorkingMB,
+                temperatureC: nil,
+                powerW: nil,
+                isSleeping: false
+            )
+        }
+        #else
+        return []
+        #endif
+    }
+
+    public static func collect() -> PeerHostMetrics {
+        let cpuPct = sampleCPUPercent()
+        let cores = ProcessInfo.processInfo.processorCount
+        let mem = memoryMB()
+        let disk = diskGB()
+        var loads: [Double] = [0, 0, 0]
+        _ = getloadavg(&loads, 3)
+        let up = uptimeInfo()
+
+        var u = utsname()
+        uname(&u)
+        let kernelRelease = withUnsafePointer(to: &u.release) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+        }
+        let arch = withUnsafePointer(to: &u.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+        }
+
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osVersionStr = osVer.patchVersion > 0
+            ? "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+            : "macOS \(osVer.majorVersion).\(osVer.minorVersion)"
+        let cpuModel = sysctlString("machdep.cpu.brand_string")
+        let hostname = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+
+        return PeerHostMetrics(
+            ok: true,
+            os: "macos",
+            cpuPercent: cpuPct,
+            cpuCores: cores,
+            memUsedMB: mem.used,
+            memTotalMB: mem.total,
+            diskUsedPct: disk.usedPct,
+            diskFreeGB: disk.freeGB,
+            diskTotalGB: disk.totalGB,
+            load1m: (loads[0] * 100.0).rounded() / 100.0,
+            load5m: (loads[1] * 100.0).rounded() / 100.0,
+            load15m: (loads[2] * 100.0).rounded() / 100.0,
+            uptime: up.formatted,
+            uptimeSeconds: up.seconds.rounded(),
+            hostname: hostname,
+            osVersion: osVersionStr,
+            kernel: "Darwin \(kernelRelease)",
+            arch: arch,
+            cpuModel: cpuModel.isEmpty ? "Apple Silicon" : cpuModel,
+            gpus: localGPUs()
+        )
+    }
 }
 
 public struct PeerClipboardResponse: Decodable, Equatable, Sendable {
@@ -487,9 +980,12 @@ public final class PeerFileTransferServer: @unchecked Sendable {
         }
         let clientToken = headers["x-nodedeck-client-token"] ?? ""
 
+        let requirePwd = accessManager.requirePasswordForSameAccount
+        let sameAccountAutoTrust = !requirePwd
+
         // Public (mesh-authenticated) routes that do not require an already-authorized client token:
         if method == "GET" && path == "/peer/v1/ping" {
-            let isAuth = accessManager.isAuthorized(clientToken: clientToken)
+            let isAuth = sameAccountAutoTrust || accessManager.isAuthorized(clientToken: clientToken)
             Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
                 "ok": true,
                 "protocol": 2,
@@ -498,9 +994,22 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 "home": FileTransferService.localHomeDirectory(),
                 "clipboard": true,
                 "full_disk_access": MacOSProtectedFolderAccess.hasFullDiskAccess(),
-                "auth_required": true,
-                "authorized": isAuth
+                "auth_required": requirePwd,
+                "authorized": isAuth,
+                "same_account_auto_trust": sameAccountAutoTrust
             ])
+            return
+        }
+
+        if method == "GET" && path == "/peer/v1/metrics" {
+            let metrics = LocalMacMetricsCollector.collect()
+            if let data = try? JSONEncoder().encode(metrics) {
+                Self.sendRawJSON(fd: fd, status: 200, reason: "OK", data: data)
+            } else {
+                Self.sendJSON(fd: fd, status: 500, reason: "Internal Server Error", payload: [
+                    "ok": false, "error": "Failed to encode host metrics"
+                ])
+            }
             return
         }
 
@@ -518,7 +1027,27 @@ public final class PeerFileTransferServer: @unchecked Sendable {
             let deviceName = (obj["device_name"] as? String) ?? "NodeDeck Client"
             let uniqueId = (obj["unique_id"] as? String) ?? ""
             let certPem = (obj["cert_pem"] as? String) ?? ""
-            let remember = (obj["remember"] as? Bool) ?? false
+            let remember = (obj["remember"] as? Bool) ?? sameAccountAutoTrust
+
+            if sameAccountAutoTrust {
+                var sunshinePaired = false
+                if !certPem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let authorizer = certAuthorizer {
+                    sunshinePaired = authorizer(uniqueId, deviceName, certPem)
+                }
+                let issued = accessManager.issueClientToken(
+                    clientId: clientId,
+                    deviceName: deviceName,
+                    certPem: certPem,
+                    remember: remember
+                )
+                Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
+                    "ok": true,
+                    "client_token": issued,
+                    "sunshine_paired": sunshinePaired,
+                    "same_account_auto_trust": true
+                ])
+                return
+            }
 
             switch accessManager.verifyPassword(password, peerIP: peerIP) {
             case .rateLimited:
@@ -549,15 +1078,17 @@ public final class PeerFileTransferServer: @unchecked Sendable {
                 Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
                     "ok": true,
                     "client_token": issued,
-                    "sunshine_paired": sunshinePaired
+                    "sunshine_paired": sunshinePaired,
+                    "same_account_auto_trust": false
                 ])
                 return
             }
         }
 
-        // ALL other /peer/v1/* endpoints (clipboard, file transfer, remember, revoke_self)
-        // REQUIRE an authorized per-host client token!
-        guard accessManager.isAuthorized(clientToken: clientToken) else {
+        // ALL other /peer/v1/* endpoints (clipboard, file transfer, privacy, virtual-display, etc.)
+        // allow same-account mesh auth directly when `requirePasswordForSameAccount == false`,
+        // or require an authorized per-host client token when secondary password protection is enabled.
+        guard sameAccountAutoTrust || accessManager.isAuthorized(clientToken: clientToken) else {
             Self.sendJSON(fd: fd, status: 403, reason: "Forbidden", payload: [
                 "ok": false,
                 "code": "HOST_AUTH_REQUIRED",
@@ -568,14 +1099,26 @@ public final class PeerFileTransferServer: @unchecked Sendable {
 
         switch (method, path) {
         case ("POST", "/peer/v1/remember"):
+            if contentLength > 0 && contentLength <= 64 * 1024 {
+                _ = Self.readExactBody(fd: fd, initial: initialBody, length: contentLength)
+            }
             let promoted = accessManager.promoteToRemembered(clientToken: clientToken)
             Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
                 "ok": promoted
             ])
 
         case ("POST", "/peer/v1/revoke_self"):
+            if contentLength > 0 && contentLength <= 64 * 1024 {
+                _ = Self.readExactBody(fd: fd, initial: initialBody, length: contentLength)
+            }
             if let certPem = accessManager.revokeClientToken(clientToken), !certPem.isEmpty {
                 certRevoker?(certPem)
+            }
+            if DisplayPrivacyManager.shared.hasActivePrivacyOrVirtualDisplay,
+               !SunshineHostManager.shared.hasActiveStreamSession(port: DisplayPrivacyManager.configuredHostPort()) {
+                let rebindHost = lock.withLock { $0.virtualDisplayRebindHost }
+                _ = DisplayPrivacyManager.shared.setPrivacyScreen(enabled: false)
+                _ = DisplayPrivacyManager.shared.setVirtualDisplay(enabled: false, rebindHost: rebindHost)
             }
             Self.sendJSON(fd: fd, status: 200, reason: "OK", payload: [
                 "ok": true
@@ -1249,6 +1792,28 @@ public enum PeerFileTransferClient {
         }.value
     }
 
+    /// Queries Zero-SSH system metrics (`GET /peer/v1/metrics`) from any Windows/macOS/Linux PeerFS host (:48025).
+    /// Requires only valid `X-NodeDeck-Mesh-Auth` (no secondary host password needed).
+    public static func getHostMetrics(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        timeoutMs: Int32 = 2200
+    ) async -> PeerHostMetrics? {
+        guard !host.isEmpty, !authToken.isEmpty else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let data = try? jsonRequest(
+                host: host, port: port, authToken: authToken, clientToken: clientToken,
+                method: "GET", path: "/peer/v1/metrics", timeoutMs: timeoutMs
+            ) else { return nil }
+            guard let decoded = try? JSONDecoder().decode(PeerHostMetrics.self, from: data), decoded.ok else {
+                return nil
+            }
+            return decoded
+        }.value
+    }
+
     /// Authenticates this client against a remote host using that host's local Access Password,
     /// pairing ONLY this client's Sunshine certificate and returning a `client_token`.
     public static func authorize(
@@ -1517,6 +2082,130 @@ public enum PeerFileTransferClient {
             )
             return try JSONDecoder().decode(DisplayPrivacyStatus.self, from: data)
         }.value
+    }
+
+    /// Bounded synchronous JSON request over Zero-SSH TCP 48025 for app quit / SIGTERM / logout teardown.
+    @discardableResult
+    private static func syncJSONRequest(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        method: String,
+        path: String,
+        body: [String: Any]? = nil,
+        timeout: TimeInterval = 1.5
+    ) -> Bool {
+        guard !host.isEmpty, port > 0 && port <= 65535, !authToken.isEmpty,
+              let url = URL(string: "http://\(host):\(port)\(path)") else {
+            return false
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue(authToken, forHTTPHeaderField: "X-NodeDeck-Mesh-Auth")
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        if !clientToken.isEmpty {
+            req.setValue(clientToken, forHTTPHeaderField: "X-NodeDeck-Client-Token")
+        }
+        if let body {
+            guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+            req.httpBody = data
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        let sem = DispatchSemaphore(value: 0)
+        let resultLock = OSAllocatedUnfairLock(initialState: false)
+        let task = session.dataTask(with: req) { _, response, error in
+            defer { sem.signal() }
+            if error == nil, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                resultLock.withLock { $0 = true }
+            }
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeout + 0.1)
+        session.invalidateAndCancel()
+        return resultLock.withLock { $0 }
+    }
+
+    @discardableResult
+    public static func setPrivacyScreenSync(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        enabled: Bool,
+        timeout: TimeInterval = 1.5
+    ) -> Bool {
+        syncJSONRequest(
+            host: host,
+            port: port,
+            authToken: authToken,
+            clientToken: clientToken,
+            method: "POST",
+            path: "/peer/v1/privacy",
+            body: ["enabled": enabled],
+            timeout: timeout
+        )
+    }
+
+    @discardableResult
+    public static func setVirtualDisplaySync(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String = "",
+        enabled: Bool,
+        width: Int = 1920,
+        height: Int = 1200,
+        fps: Int = 60,
+        hiDPI: Bool = true,
+        mode: VirtualDisplayMode = .isolated,
+        placement: VirtualDisplayPlacement = .right,
+        timeout: TimeInterval = 1.5
+    ) -> Bool {
+        syncJSONRequest(
+            host: host,
+            port: port,
+            authToken: authToken,
+            clientToken: clientToken,
+            method: "POST",
+            path: "/peer/v1/virtual-display",
+            body: [
+                "enabled": enabled,
+                "mode": mode.rawValue,
+                "placement": placement.rawValue,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "hidpi": hiDPI
+            ],
+            timeout: timeout
+        )
+    }
+
+    @discardableResult
+    public static func revokeSelfSync(
+        host: String,
+        port: Int = PeerFileAgentProtocol.defaultPort,
+        authToken: String,
+        clientToken: String,
+        timeout: TimeInterval = 1.5
+    ) -> Bool {
+        guard !clientToken.isEmpty else { return false }
+        return syncJSONRequest(
+            host: host,
+            port: port,
+            authToken: authToken,
+            clientToken: clientToken,
+            method: "POST",
+            path: "/peer/v1/revoke_self",
+            body: [:],
+            timeout: timeout
+        )
     }
 
     private struct PeerUploadResponse: Decodable {

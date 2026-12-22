@@ -1,17 +1,21 @@
 package com.nodedeck.android
 
 import com.nodedeck.android.core.ControlPlaneClient
+import com.nodedeck.android.core.ControlPlaneHttpException
 import com.nodedeck.android.core.PeerFileClient
 import com.nodedeck.android.core.RemoteMetricsParser
+import com.nodedeck.android.core.SSHHost
 import com.nodedeck.android.core.SshConfigParser
 import com.nodedeck.android.core.StreamQualityMath
 import com.nodedeck.android.core.StreamRefreshRate
 import com.nodedeck.android.core.StreamResolutionPreset
 import com.nodedeck.android.stream.ViewportTransformState
 import com.nodedeck.android.ui.Vt100Emulator
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class NodeDeckCoreTest {
@@ -19,7 +23,6 @@ class NodeDeckCoreTest {
     @Test
     fun testStreamRefreshRatesAndBitrateScaling() {
         assertEquals(listOf(30, 60, 120, 144, 165), StreamRefreshRate.entries.map { it.fps })
-        assertEquals(16500, StreamRefreshRate.HZ_165.clientRefreshRateX100)
 
         val b1080p60 = StreamQualityMath.recommendedBitrateKbps(1920, 1080, 60)
         val b1080p165 = StreamQualityMath.recommendedBitrateKbps(1920, 1080, 165)
@@ -159,53 +162,131 @@ class NodeDeckCoreTest {
     }
 
     @Test
-    fun testControlPlaneActivateAndCommandStatusJson() {
-        val client = ControlPlaneClient()
-        val actJson = """
+    fun testSshHostBackwardCompatibleJsonDecoding() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyJson = """
             {
-              "ok": true,
-              "command_id": 42,
-              "status": "pending",
-              "target_device": {
-                "device_id": "linux-box-1",
-                "device_name": "ubuntu-desktop",
-                "platform": "linux",
-                "role": "both",
-                "virtual_ip": "10.66.0.12",
-                "sunshine_http_port": 47989,
-                "sunshine_https_port": 47984,
-                "sunshine_enabled": false,
-                "online": true
-              }
+              "id": "host-legacy-1",
+              "alias": "lab-server",
+              "hostName": "10.66.0.21",
+              "user": "ubuntu",
+              "port": 2222
             }
         """.trimIndent()
-        val act = client.decodeActivateResponse(actJson)
-        assertTrue(act.ok)
-        assertEquals(42, act.commandId)
-        assertEquals("pending", act.status)
-        assertEquals("10.66.0.12", act.targetDevice.virtualIp)
-        assertEquals(47989, act.targetDevice.sunshineHttpPort)
+        val legacy = json.decodeFromString<SSHHost>(legacyJson)
+        assertEquals("host-legacy-1", legacy.id)
+        assertEquals("lab-server", legacy.alias)
+        assertEquals("10.66.0.21", legacy.hostName)
+        assertEquals("ubuntu", legacy.user)
+        assertEquals(2222, legacy.port)
+        assertEquals("", legacy.deviceId)
+        assertEquals("manual", legacy.source)
 
-        val statusJson = """
+        val cloudJson = """
             {
-              "id": 42,
-              "target_device_id": "linux-box-1",
-              "action": "activate_host",
-              "status": "done",
-              "result": {
-                "sunshine_enabled": true,
-                "sunshine_http_port": 48089,
-                "sunshine_https_port": 48084
-              },
-              "updated_at": 1764300000
+              "id": "host-cloud-1",
+              "alias": "studio-mac",
+              "hostName": "10.66.0.12",
+              "deviceId": "mac-abc123",
+              "source": "account"
             }
         """.trimIndent()
-        val st = client.decodeCommandStatus(statusJson)
-        assertEquals(42, st.id)
-        assertEquals("done", st.status)
-        assertEquals(true, st.result.sunshineEnabled)
-        assertEquals(48089, st.result.sunshineHttpPort)
-        assertEquals(48084, st.result.sunshineHttpsPort)
+        val cloud = json.decodeFromString<SSHHost>(cloudJson)
+        assertEquals("mac-abc123", cloud.deviceId)
+        assertEquals("account", cloud.source)
+    }
+
+    @Test
+    fun testControlPlaneHttpExceptionAndRevokeStatusHandling() = kotlinx.coroutines.runBlocking {
+        val directErr = ControlPlaneHttpException(401, "invalid token")
+        assertEquals(401, directErr.statusCode)
+        assertEquals("invalid token", directErr.message)
+        assertTrue(IllegalStateException::class.java.isInstance(directErr))
+
+        val nextStatus = java.util.concurrent.atomic.AtomicInteger(200)
+        val nextBody = java.util.concurrent.atomic.AtomicReference("""{"ok":true}""")
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                sock.use { s ->
+                    val reader = s.getInputStream().bufferedReader()
+                    var contentLength = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLength > 0) {
+                        val buf = CharArray(contentLength)
+                        var read = 0
+                        while (read < contentLength) {
+                            val n = reader.read(buf, read, contentLength - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                    }
+                    val status = nextStatus.get()
+                    val bodyBytes = nextBody.get().toByteArray(Charsets.UTF_8)
+                    val reason = when (status) {
+                        200 -> "OK"
+                        401 -> "Unauthorized"
+                        404 -> "Not Found"
+                        else -> "Error"
+                    }
+                    val resp = "HTTP/1.1 $status $reason\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${bodyBytes.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                    val out = s.getOutputStream()
+                    out.write(resp.toByteArray(Charsets.US_ASCII))
+                    out.write(bodyBytes)
+                    out.flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val client = ControlPlaneClient()
+        val baseUrl = "http://127.0.0.1:$port"
+        try {
+            // 1. revokeDevice HTTP 200 -> success
+            nextStatus.set(200)
+            nextBody.set("""{"ok":true}""")
+            client.revokeDevice(baseUrl, "tok", deviceId = "dev-1", virtualIp = "10.66.0.12")
+
+            // 2. revokeDevice HTTP 404 -> idempotent success (already deleted on cloud)
+            nextStatus.set(404)
+            nextBody.set("""{"error":"device not found"}""")
+            client.revokeDevice(baseUrl, "tok", deviceId = "dev-1", virtualIp = "10.66.0.12")
+
+            // 3. revokeDevice HTTP 500 -> ControlPlaneHttpException(500)
+            nextStatus.set(500)
+            nextBody.set("""{"error":"database busy"}""")
+            try {
+                client.revokeDevice(baseUrl, "tok", deviceId = "dev-1")
+                fail("Expected ControlPlaneHttpException on HTTP 500")
+            } catch (e: ControlPlaneHttpException) {
+                assertEquals(500, e.statusCode)
+                assertEquals("database busy", e.message)
+            }
+
+            // 4. heartbeat HTTP 401 -> ControlPlaneHttpException(401)
+            nextStatus.set(401)
+            nextBody.set("""{"error":"session expired"}""")
+            try {
+                client.heartbeat(baseUrl, "expired-tok", "android-test", emptyList())
+                fail("Expected ControlPlaneHttpException on HTTP 401")
+            } catch (e: ControlPlaneHttpException) {
+                assertEquals(401, e.statusCode)
+                assertEquals("session expired", e.message)
+            }
+        } finally {
+            server.close()
+            serverThread.join(1000)
+        }
     }
 
     @Test
@@ -244,5 +325,173 @@ class NodeDeckCoreTest {
     @Test
     fun testUserAgreementPolicyVersionParity() {
         assertEquals("2026-12-v1", com.nodedeck.android.ui.MainViewModel.CURRENT_TERMS_VERSION)
+    }
+
+    @Test
+    fun testPeerHostMetricsJsonParsingAndConversion() {
+        val sample = """
+            {
+              "ok": true,
+              "os": "windows",
+              "cpu_percent": 24.5,
+              "cpu_cores": 16,
+              "mem_used_mb": 12400,
+              "mem_total_mb": 32768,
+              "disk_used_pct": 42.1,
+              "disk_free_gb": 512.4,
+              "disk_total_gb": 1000.0,
+              "load_1m": 1.25,
+              "load_5m": 1.10,
+              "load_15m": 0.95,
+              "uptime": "3d 4h 12m",
+              "hostname": "WIN-WORKSTATION",
+              "os_version": "Windows 11 Pro 24H2",
+              "kernel": "10.0.26100",
+              "arch": "x86_64",
+              "cpu_model": "AMD Ryzen 9 7950X",
+              "gpus": [
+                {
+                  "index": 0,
+                  "name": "NVIDIA GeForce RTX 4090",
+                  "util_percent": 12.0,
+                  "mem_used_mb": 1800,
+                  "mem_total_mb": 16384,
+                  "temp_c": 45
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = PeerFileClient.parseHostMetricsJson(sample)
+        assertNotNull(parsed)
+        requireNotNull(parsed)
+        assertEquals("windows", parsed.os)
+        assertEquals(24.5, parsed.cpuPercent, 0.01)
+        assertEquals(16, parsed.cpuCores)
+        assertEquals(12400.0, parsed.memUsedMb, 0.01)
+        assertEquals(32768.0, parsed.memTotalMb, 0.01)
+        assertEquals(1000.0, parsed.diskTotalGb, 0.01)
+        assertEquals(3L * 86400L + 4L * 3600L + 12L * 60L, parsed.uptimeSeconds)
+        assertEquals(1, parsed.gpus.size)
+        assertEquals("NVIDIA GeForce RTX 4090", parsed.gpus[0].name)
+        assertEquals(45.0, parsed.gpus[0].tempC ?: 0.0, 0.01)
+
+        val hostMetrics = parsed.toHostMetrics(fallbackHostname = "fallback", fallbackHome = "C:\\Users\\Dev")
+        assertEquals("WIN-WORKSTATION", hostMetrics.hostname)
+        assertEquals("Windows 11 Pro 24H2", hostMetrics.os)
+        assertEquals("x86_64", hostMetrics.arch)
+        assertEquals("3d 4h 12m", hostMetrics.uptimeText)
+        assertEquals(12400.0 / 32768.0, hostMetrics.memoryFraction, 0.002)
+        assertEquals((1000.0 - 512.4) / 1000.0, hostMetrics.diskFraction, 0.002)
+        assertEquals(1, hostMetrics.gpus.size)
+        assertEquals(12.0, hostMetrics.gpus[0].utilization ?: 0.0, 0.01)
+        assertEquals(1800.0 / 16384.0, hostMetrics.gpus[0].memoryFraction ?: 0.0, 0.002)
+
+        // ok: false must be rejected
+        assertEquals(null, PeerFileClient.parseHostMetricsJson("""{"ok":false,"error":"unauthorized"}"""))
+        assertEquals(7325L, PeerFileClient.parseUptimeStringToSeconds("02:02:05"))
+    }
+
+    @Test
+    fun testAppUpdaterPersistentCacheAndHttpRangeResume() = kotlinx.coroutines.runBlocking {
+        val payload = ByteArray(96 * 1024) { ((it * 31) and 0xFF).toByte() }
+        val expectedSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(payload).joinToString("") { "%02x".format(it) }
+        val tmpDir = java.nio.file.Files.createTempDirectory("nd-updater-test").toFile()
+        try {
+            val requestCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val sawRangeHeader = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val server = java.net.ServerSocket(0)
+            val port = server.localPort
+            val serverThread = Thread {
+                while (!server.isClosed) {
+                    val sock = try { server.accept() } catch (_: Exception) { break }
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", ignoreCase = true)) {
+                                rangeHdr = line.substringAfter(":").trim()
+                            }
+                        }
+                        requestCount.incrementAndGet()
+                        sawRangeHeader.set(rangeHdr)
+                        val start = rangeHdr?.removePrefix("bytes=")?.substringBefore("-")?.toIntOrNull() ?: 0
+                        val slice = payload.copyOfRange(start, payload.size)
+                        val out = s.getOutputStream()
+                        val statusLine = if (start > 0) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n"
+                        val headers = buildString {
+                            append(statusLine)
+                            append("Content-Length: ${slice.size}\r\n")
+                            if (start > 0) {
+                                append("Content-Range: bytes $start-${payload.size - 1}/${payload.size}\r\n")
+                            }
+                            append("Connection: close\r\n\r\n")
+                        }
+                        out.write(headers.toByteArray())
+                        out.write(slice)
+                        out.flush()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            try {
+                val info = com.nodedeck.android.core.ReleaseUpdateInfo(
+                    currentVersion = "3.4.3",
+                    latestVersion = "3.5.1",
+                    releaseTitle = "NodeDeck v3.5.1",
+                    releaseNotes = "Resume test",
+                    releaseUrl = "https://example.test/release",
+                    assetName = "NodeDeck-android-arm64-v3.5.1.apk",
+                    downloadUrl = "http://127.0.0.1:$port/NodeDeck.apk",
+                    assetSizeBytes = payload.size.toLong(),
+                    expectedSha256 = expectedSha
+                )
+
+                // 1. Simulate a 50% downloaded .part file left on disk before app restart
+                val half = payload.size / 2
+                com.nodedeck.android.core.AppUpdater.saveCachedReleaseInfoToDir(tmpDir, info)
+                java.io.File(tmpDir, "${info.assetName}.part").writeBytes(payload.copyOfRange(0, half))
+
+                val restoredInfo = com.nodedeck.android.core.AppUpdater.loadCachedReleaseInfoFromDir(tmpDir, "3.4.3")
+                assertNotNull(restoredInfo)
+                assertEquals("3.5.1", restoredInfo?.latestVersion)
+
+                val partial = com.nodedeck.android.core.AppUpdater.inspectCachedUpdateInDir(tmpDir, info)
+                assertTrue(partial is com.nodedeck.android.core.CachedUpdateStatus.Partial)
+                assertEquals(half.toLong(), (partial as com.nodedeck.android.core.CachedUpdateStatus.Partial).downloadedBytes)
+
+                // 2. Resume download -> must send Range: bytes=<half>- and verify full SHA-256
+                val apk = com.nodedeck.android.core.AppUpdater.downloadAndVerifyApkInDir(
+                    updatesDir = tmpDir,
+                    info = info,
+                    onProgress = { _, _ -> },
+                    onVerifying = {}
+                )
+                assertEquals("bytes=$half-", sawRangeHeader.get())
+                assertEquals(1, requestCount.get())
+                assertEquals(payload.size.toLong(), apk.length())
+                assertEquals(expectedSha, com.nodedeck.android.core.AppUpdater.computeFileSha256(apk))
+
+                // 3. Re-entering after app restart -> Complete cache hit with 0 HTTP requests!
+                val complete = com.nodedeck.android.core.AppUpdater.inspectCachedUpdateInDir(tmpDir, info)
+                assertTrue(complete is com.nodedeck.android.core.CachedUpdateStatus.Complete)
+                val cachedApk = com.nodedeck.android.core.AppUpdater.downloadAndVerifyApkInDir(
+                    updatesDir = tmpDir,
+                    info = info,
+                    onProgress = { _, _ -> },
+                    onVerifying = {}
+                )
+                assertEquals(apk.absolutePath, cachedApk.absolutePath)
+                assertEquals(1, requestCount.get())
+            } finally {
+                server.close()
+                serverThread.join(1000)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

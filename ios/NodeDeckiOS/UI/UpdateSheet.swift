@@ -2,13 +2,26 @@ import SwiftUI
 import UIKit
 
 struct UpdateSheet: View {
-    @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var shareItem: UpdateShareItem?
 
     var body: some View {
         NavigationStack {
-            List {
+            UpdateContentView()
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("Close", "关闭")) { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+struct UpdateContentView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var shareItem: UpdateShareItem?
+
+    var body: some View {
+        List {
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -149,16 +162,10 @@ struct UpdateSheet: View {
                     }
                 }
             }
-            .navigationTitle(L("Update", "软件更新"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L("Close", "关闭")) { dismiss() }
-                }
-            }
-            .sheet(item: $shareItem) { item in
-                UpdateActivitySheet(url: item.url)
-            }
+        .navigationTitle(L("Update", "软件更新"))
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $shareItem) { item in
+            UpdateActivitySheet(url: item.url)
         }
     }
 
@@ -192,4 +199,111 @@ private struct UpdateActivitySheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Dedicated modal Settings & Updates sheet presented from ContentView above NavigationSplitView
+/// so opening Settings/Updates on iPad never collapses or hides the sidebar or top chrome.
+struct SettingsAndUpdatesSheet: View {
+    @EnvironmentObject var store: AppStore
+    @ObservedObject private var i18n = LocalizationStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L("General", "通用设置")) {
+                    Picker(L("Appearance", "外观模式"), selection: $i18n.appearance) {
+                        ForEach(AppAppearance.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    Picker(L("Language", "语言"), selection: $i18n.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                }
+
+                Section(L("Software Update", "软件更新")) {
+                    NavigationLink {
+                        UpdateContentView()
+                            .environmentObject(store)
+                            .onAppear {
+                                if store.updateState.availableInfo == nil && !store.updateState.isBusy {
+                                    store.checkForUpdates(userInitiated: true)
+                                }
+                            }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .foregroundStyle(AppTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("Check for Updates", "检查更新"))
+                                    .font(.subheadline.weight(.medium))
+                                Text(updateSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(store.updateState.availableInfo != nil ? AppTheme.accent : .secondary)
+                            }
+                            Spacer()
+                            Text("v\(AppUpdaterCore.currentAppVersion())")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section(L("Tools & About", "工具与关于")) {
+                    NavigationLink {
+                        SSHKeysAndImportContentView()
+                            .environmentObject(store)
+                    } label: {
+                        Label(L("SSH Keys & Config Import", "SSH 密钥与配置导入"), systemImage: "key.fill")
+                    }
+
+                    NavigationLink {
+                        ArchitectureGuideContentView()
+                    } label: {
+                        Label(L("About NodeDeck", "关于 NodeDeck"), systemImage: "info.circle")
+                    }
+
+                    NavigationLink {
+                        IOSUserAgreementContentView(requireAcceptance: false)
+                            .environmentObject(store)
+                    } label: {
+                        Label(L("Terms & Open-Source Credits", "用户须知与开源致谢"), systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+            }
+            .navigationTitle(L("Settings & Updates", "设置与更新"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Done", "完成")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var updateSubtitle: String {
+        switch store.updateState {
+        case .available(let info):
+            return L("New version v\(info.latestVersion) available", "发现新版本 v\(info.latestVersion)")
+        case .downloading(_, let received, let total):
+            let pct = total > 0 ? Int((Double(received) / Double(total) * 100.0).rounded()) : 0
+            return L("Downloading… \(pct)%", "正在下载… \(pct)%")
+        case .verifying:
+            return L("Verifying checksum…", "正在校验完整性…")
+        case .readyToInstall(let info, _):
+            return L("v\(info.latestVersion) ready to install", "v\(info.latestVersion) 已就绪，点击安装")
+        case .checking:
+            return L("Checking GitHub Releases…", "正在检查更新…")
+        case .upToDate(let v):
+            return L("Up to date (v\(v))", "已是最新版本 (v\(v))")
+        case .error(let msg):
+            return msg
+        case .idle:
+            return L("Tap to check GitHub Releases", "点击检查 GitHub 最新版本")
+        }
+    }
 }

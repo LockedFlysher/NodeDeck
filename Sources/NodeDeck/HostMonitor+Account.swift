@@ -5,6 +5,7 @@ import NodeDeckCore
 extension HostMonitor {
     func loadAccountStateFromDisk() {
         accountSession = EmbeddedEasyTierManager.loadSession()
+        syncedAccountDevices = EmbeddedEasyTierManager.loadSyncedAccountDevices()
         configurePeerFileServerFromSession()
         if accountSession.isLoggedIn {
             Task {
@@ -17,8 +18,14 @@ extension HostMonitor {
                 }
             }
             startAccountHeartbeatLoop()
-        } else if pruneSyncedAccountHosts(keeping: []) {
-            reloadConfiguration()
+        } else {
+            if !syncedAccountDevices.isEmpty {
+                syncedAccountDevices = []
+                EmbeddedEasyTierManager.clearSyncedAccountDevices()
+            }
+            if pruneSyncedAccountHosts(keeping: []) {
+                reloadConfiguration()
+            }
         }
     }
 
@@ -74,12 +81,36 @@ extension HostMonitor {
     private static let cachedDeviceMacsKey = "nodedeck.cachedDeviceMacs"
     private static let syncedAccountAliasesKey = "nodedeck.syncedAccountAliases"
 
-    private func loadSyncedAccountAliases() -> Set<String> {
+    func loadSyncedAccountAliases() -> Set<String> {
         Set(UserDefaults.standard.stringArray(forKey: Self.syncedAccountAliasesKey) ?? [])
     }
 
-    private func saveSyncedAccountAliases(_ aliases: Set<String>) {
+    func saveSyncedAccountAliases(_ aliases: Set<String>) {
         UserDefaults.standard.set(Array(aliases).sorted(), forKey: Self.syncedAccountAliasesKey)
+    }
+
+    func updateSyncedAliasOnRename(from oldAlias: String, to newAlias: String) {
+        var tracked = loadSyncedAccountAliases()
+        let matched = tracked.filter { $0.caseInsensitiveCompare(oldAlias) == .orderedSame }
+        guard !matched.isEmpty else { return }
+        for item in matched {
+            tracked.remove(item)
+        }
+        tracked.insert(newAlias)
+        saveSyncedAccountAliases(tracked)
+    }
+
+    func removeSyncedAccountAliases(for host: SSHHost, deviceName: String = "") {
+        var tracked = loadSyncedAccountAliases()
+        var targets = Set(host.allAliases.map { $0.lowercased() })
+        if !deviceName.isEmpty {
+            targets.insert(deviceName.lowercased())
+        }
+        let before = tracked.count
+        tracked = tracked.filter { !targets.contains($0.lowercased()) }
+        if tracked.count != before {
+            saveSyncedAccountAliases(tracked)
+        }
     }
 
     /// Removes cloud-synced hosts that were previously auto-added by NodeDeck from ~/.ssh/config
@@ -156,10 +187,7 @@ extension HostMonitor {
         }
 
         // 1. Broadcast Wake-on-LAN magic packets for S3/Modern-Standby hosts on the same LAN
-        let matchedDev = accountDevices.first {
-            $0.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame
-                || $0.deviceName.caseInsensitiveCompare(host.alias) == .orderedSame
-        }
+        let matchedDev = matchedAccountDevice(for: host)
         let targetLanIps = matchedDev?.lanIps ?? []
         var wolMacs = matchedDev?.macAddresses ?? []
         let macCache = loadCachedDeviceMacs()
@@ -181,14 +209,15 @@ extension HostMonitor {
             serverUrl: accountSession.serverUrl,
             token: accountSession.token,
             targetDeviceId: matchedDev?.deviceId ?? "",
-            targetName: host.alias,
-            targetIp: host.hostName,
+            targetName: matchedDev?.deviceName.isEmpty == false ? matchedDev!.deviceName : host.alias,
+            targetIp: matchedDev?.virtualIp.isEmpty == false ? matchedDev!.virtualIp : host.hostName,
             action: "activate_host"
         )
         var httpPort = act.targetDevice?.sunshineHttpPort ?? 47989
         var httpsPort = act.targetDevice?.sunshineHttpsPort ?? max(1, httpPort - 5)
         let addr = act.targetDevice?.virtualIp.isEmpty == false ? act.targetDevice!.virtualIp : host.hostName
 
+        var acknowledged = false
         for attempt in 0..<26 {
             try await Task.sleep(nanoseconds: 1_000_000_000)
             if attempt == 2 && !normalizedWolMacs.isEmpty {
@@ -202,11 +231,21 @@ extension HostMonitor {
                 if st.status == "done" {
                     if let p = st.sunshineHttpPort { httpPort = p }
                     if let sp = st.sunshineHttpsPort { httpsPort = sp }
+                    acknowledged = true
                     break
                 } else if st.status == "failed" {
                     throw ControlPlaneError.serverError(st.error ?? "Target device failed to activate host")
                 }
             }
+        }
+
+        guard acknowledged else {
+            throw ControlPlaneError.serverError(
+                AppLocalization.shared.t(
+                    "唤醒超时（26 秒内未收到 \"\(host.alias)\" 响应）：目标设备可能跨公网离线、已关机，或未开启局域网唤醒 (WoL)。",
+                    "Wake timed out after 26s with no ACK from \"\(host.alias)\": target may be offline across WAN, powered off, or not WoL-enabled."
+                )
+            )
         }
 
         let cfg = SunshineHostConfig(
@@ -270,6 +309,10 @@ extension HostMonitor {
             if !silent {
                 showFeedback(.success, AppLocalization.shared.t("账号与设备列表已同步", "Account & devices synced"))
             }
+        } catch let cpError as ControlPlaneError where cpError.isUnauthorized {
+            // HTTP 401 means this Mac was revoked from another device or the token expired.
+            guard accountSession.token == expectedToken else { return }
+            await handleRevokedSessionLocally()
         } catch {
             if !silent {
                 showFeedback(.error, error.localizedDescription)
@@ -277,19 +320,63 @@ extension HostMonitor {
         }
     }
 
+    func handleRevokedSessionLocally() async {
+        await clearLocalAccountSession(
+            notifyServer: false,
+            feedbackKind: .error,
+            feedbackMessage: AppLocalization.shared.t(
+                "当前设备已被云端移除或登录已过期，已自动退出账号并清理同步设备。",
+                "This Mac was revoked or your session expired (HTTP 401). Signed out locally and cleared synced hosts."
+            )
+        )
+    }
+
     func logoutAccount() async {
+        await clearLocalAccountSession(
+            notifyServer: true,
+            feedbackKind: .info,
+            feedbackMessage: AppLocalization.shared.t(
+                "已退出账号并清理该账号设备缓存",
+                "Signed out and cleared account devices"
+            )
+        )
+    }
+
+    private func clearLocalAccountSession(
+        notifyServer: Bool,
+        feedbackKind: ActionFeedback.Kind,
+        feedbackMessage: String
+    ) async {
+        // Tear down active voice, streams, file transfers, and ephemeral collab certs BEFORE
+        // clearing `accountSession` / `PeerFileTransferServer.shared.currentAuthToken` so remote
+        // hosts receive `/cancel`, privacy/virtual-display restore, and `revoke_self` cleanly.
+        RoomVoiceManager.shared.leaveVoice()
+        MoonlightStreamWindowController.shared.closeCurrentWindow(synchronousCancel: true)
+        FileTransferWindowController.shared.closeAll(synchronousRevoke: true)
+        revokeActiveCollabEphemeralCertIfNeeded()
+
         let prev = accountSession
-        let prevDeviceAliases = accountDevices
+        var prevDeviceAliases = accountDevices
             .filter { $0.deviceId != prev.deviceId }
             .map { $0.deviceName.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        prevDeviceAliases.append(contentsOf: syncedAccountDevices
+            .filter { $0.deviceId != prev.deviceId }
+            .map { $0.deviceName.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        )
         let cleared = AccountSession(serverUrl: prev.serverUrl.isEmpty ? ControlPlaneClient.defaultServerURL : prev.serverUrl)
         accountSession = cleared
         accountDevices = []
+        syncedAccountDevices = []
+        revokingDeviceIds.removeAll()
+        revokingVirtualIPs.removeAll()
         activeCoopRoomName = nil
         activeRemoteAssistName = nil
         configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(cleared)
+        try? FileManager.default.removeItem(at: EmbeddedEasyTierManager.runtimeTomlURL)
+        EmbeddedEasyTierManager.clearSyncedAccountDevices()
         RememberedHostAuthStore.shared.clearAll()
         UserDefaults.standard.removeObject(forKey: Self.cachedDeviceMacsKey)
         let sshChanged = pruneSyncedAccountHosts(keeping: [], extraTrackedAliases: prevDeviceAliases)
@@ -298,10 +385,10 @@ extension HostMonitor {
         } else {
             refreshSnapshotIdentities()
         }
-        if prev.isLoggedIn {
+        if notifyServer && prev.isLoggedIn {
             await controlPlaneClient.logout(serverUrl: prev.serverUrl, token: prev.token)
         }
-        showFeedback(.info, AppLocalization.shared.t("已退出账号并清理该账号设备缓存", "Signed out and cleared account devices"))
+        showFeedback(feedbackKind, feedbackMessage)
     }
 
     func startBuiltInMacMesh() async throws {
@@ -350,8 +437,24 @@ extension HostMonitor {
             }
         }
         accountSession = session
-        accountDevices = response.devices
-        cacheDeviceMacs(from: response.devices)
+        // Guard against in-flight 10-second heartbeats resurrecting a device currently being deleted.
+        let activeDevices = response.devices.filter { dev in
+            if !dev.deviceId.isEmpty && revokingDeviceIds.contains(dev.deviceId) {
+                return false
+            }
+            let ipLower = dev.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !ipLower.isEmpty && revokingVirtualIPs.contains(ipLower) {
+                return false
+            }
+            return true
+        }
+        accountDevices = activeDevices
+        let persistedRefs = activeDevices
+            .filter { !$0.deviceId.isEmpty }
+            .map { SyncedDeviceRef(deviceId: $0.deviceId, deviceName: $0.deviceName, virtualIp: $0.virtualIp) }
+        syncedAccountDevices = persistedRefs
+        EmbeddedEasyTierManager.saveSyncedAccountDevices(persistedRefs)
+        cacheDeviceMacs(from: activeDevices)
         configurePeerFileServerFromSession()
         EmbeddedEasyTierManager.saveSession(session)
         _ = try? EmbeddedEasyTierManager.writeRuntimeToml(for: session)
@@ -363,13 +466,12 @@ extension HostMonitor {
         // while Remote Desktop / File Transfer / Clipboard strictly require this host's local
         // Access Password via POST /peer/v1/authorize (TCP 48025).
         SunshineHostManager.shared.flushPendingReloadIfIdle()
-        // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture,
-        // and run host-side privacy/virtual-display watchdog so abnormal client crashes never leave Mac stuck black.
+        // Keep macOS display awake while an active remote stream is running so display sleep never interrupts capture.
+        // Host-side privacy/virtual-display watchdog ticks are driven deterministically by DisplayPrivacyManager's timer.
         let hasActiveLocalStream = SunshineHostManager.shared.currentState() == .running && SunshineHostManager.shared.hasActiveStreamSession()
         if hasActiveLocalStream {
             SunshineHostManager.shared.wakeDisplayAndPreventSleep(seconds: 30)
         }
-        DisplayPrivacyManager.shared.watchdogTick(hasActiveStream: hasActiveLocalStream)
 
         // Execute remote wake/activation commands from same-account devices (zero auto-trust cert injection)
         if !response.pendingCommands.isEmpty && !token.isEmpty {
@@ -405,11 +507,29 @@ extension HostMonitor {
         var sunshineChanged = false
         var trackedAliases = loadSyncedAccountAliases()
         var currentAccountAliasesLower = Set<String>()
+        var activeVirtualIPsLower = Set<String>()
         let desktopPlatforms: Set<String> = ["linux", "macos", "darwin", "windows"]
-        for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased())) && !dev.virtualIp.isEmpty {
+        let syncEligibleDevices = activeDevices.filter { dev in
+            dev.deviceId != session.deviceId
+                && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased()))
+                && !dev.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (session.virtualIp.isEmpty || dev.virtualIp.caseInsensitiveCompare(session.virtualIp) != .orderedSame)
+        }
+        for dev in syncEligibleDevices {
             let a = dev.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !a.isEmpty && (session.virtualIp.isEmpty || dev.virtualIp.caseInsensitiveCompare(session.virtualIp) != .orderedSame) {
+            if !a.isEmpty {
                 currentAccountAliasesLower.insert(a.lowercased())
+            }
+            activeVirtualIPsLower.insert(dev.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        // Preserve user-renamed ~/.ssh/config aliases that still point to an active cloud peer's virtual IP.
+        let prePruneHosts: [SSHHost] = (try? SSHConfigParser.discover(configURL: configURL)) ?? []
+        for h in prePruneHosts {
+            let hostIpLower = h.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !hostIpLower.isEmpty && activeVirtualIPsLower.contains(hostIpLower) {
+                for a in h.allAliases {
+                    currentAccountAliasesLower.insert(a.lowercased())
+                }
             }
         }
         if pruneSyncedAccountHosts(
@@ -419,62 +539,104 @@ extension HostMonitor {
             sshConfigChanged = true
         }
         trackedAliases = loadSyncedAccountAliases()
+        var trackedAliasesLower = Set(trackedAliases.map { $0.lowercased() })
 
-        let existingHosts: [SSHHost] = (try? SSHConfigParser.discover(configURL: configURL)) ?? []
+        var existingHosts: [SSHHost] = (try? SSHConfigParser.discover(configURL: configURL)) ?? []
         let defaultIdFile = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ssh/id_ed25519").path
         let hasDefaultId = FileManager.default.fileExists(atPath: defaultIdFile)
 
-        for dev in response.devices where dev.deviceId != session.deviceId && (dev.role == "host" || dev.role == "both" || desktopPlatforms.contains(dev.platform.lowercased())) && !dev.virtualIp.isEmpty {
+        for dev in syncEligibleDevices {
             let alias = dev.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !alias.isEmpty else { continue }
-            if !session.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(session.virtualIp) == .orderedSame {
-                continue
-            }
+            let devIp = dev.virtualIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            let devPort = dev.sshPort > 0 ? dev.sshPort : 22
 
-            let matchedHost = existingHosts.first { h in
-                let aliasHit = h.allAliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
-                let ipHit = h.hostName.caseInsensitiveCompare(dev.virtualIp) == .orderedSame
-                return aliasHit || ipHit
+            // Cloud + Local SSH deduplication:
+            // First check if an existing ~/.ssh/config block ALREADY points to this exact cloud virtual_ip.
+            // If so, enrich/update it in place instead of creating a duplicate Host block!
+            let ipMatchedHost = existingHosts.first {
+                $0.hostName.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(devIp) == .orderedSame
             }
-            if matchedHost == nil {
+            let effectiveAlias: String
+            if let existing = ipMatchedHost {
+                effectiveAlias = existing.alias
+                let isTracked = trackedAliasesLower.contains(existing.alias.lowercased())
+                var draft = SSHConfigEditor.makeDraft(from: existing, configURL: configURL)
+                var needsUpdate = false
+
+                if !dev.sshUser.isEmpty,
+                   existing.user.caseInsensitiveCompare(dev.sshUser) != .orderedSame,
+                   (existing.user.isEmpty || existing.user == NSUserName() || isTracked) {
+                    draft.user = dev.sshUser
+                    needsUpdate = true
+                }
+                if existing.port != devPort, (existing.port == 22 || isTracked) {
+                    draft.port = String(devPort)
+                    needsUpdate = true
+                }
+                if (existing.identityFile ?? "").isEmpty && hasDefaultId {
+                    draft.identityFile = "~/.ssh/id_ed25519"
+                    needsUpdate = true
+                }
+
+                if needsUpdate, (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
+                    sshConfigChanged = true
+                }
+            } else if let aliasMatched = existingHosts.first(where: { h in
+                h.allAliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
+            }) {
+                effectiveAlias = aliasMatched.alias
+                // Only update an alias-matched entry if NodeDeck originally created/tracked it.
+                // Never clobber a hand-written non-cloud SSH host that happens to share the same alias!
+                if trackedAliasesLower.contains(aliasMatched.alias.lowercased()) {
+                    var draft = SSHConfigEditor.makeDraft(from: aliasMatched, configURL: configURL)
+                    draft.hostName = devIp
+                    if !dev.sshUser.isEmpty {
+                        draft.user = dev.sshUser
+                    }
+                    draft.port = String(devPort)
+                    if (aliasMatched.identityFile ?? "").isEmpty && hasDefaultId {
+                        draft.identityFile = "~/.ssh/id_ed25519"
+                    }
+                    if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
+                        sshConfigChanged = true
+                    }
+                }
+            } else {
+                effectiveAlias = alias
+                let resolvedUser = dev.sshUser.isEmpty ? NSUserName() : dev.sshUser
                 let draft = SSHHostDraft(
                     alias: alias,
-                    hostName: dev.virtualIp,
-                    user: dev.sshUser.isEmpty ? NSUserName() : dev.sshUser,
-                    port: String(dev.sshPort > 0 ? dev.sshPort : 22),
+                    hostName: devIp,
+                    user: resolvedUser,
+                    port: String(devPort),
                     identityFile: hasDefaultId ? "~/.ssh/id_ed25519" : ""
                 )
                 if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
                     sshConfigChanged = true
                     trackedAliases.insert(alias)
-                }
-            } else if let existing = matchedHost,
-                      !dev.sshUser.isEmpty,
-                      existing.user.caseInsensitiveCompare(dev.sshUser) != .orderedSame,
-                      existing.user == NSUserName() {
-                // Keep synced SSH username up to date (e.g. Windows username reported after activation)
-                let draft = SSHHostDraft(
-                    alias: existing.alias,
-                    hostName: existing.hostName,
-                    user: dev.sshUser,
-                    port: String(existing.port),
-                    identityFile: existing.identityFile ?? (hasDefaultId ? "~/.ssh/id_ed25519" : ""),
-                    proxyJump: existing.proxyJump ?? ""
-                )
-                if (try? SSHConfigEditor.upsertHost(draft, configURL: configURL)) != nil {
-                    sshConfigChanged = true
+                    trackedAliasesLower.insert(alias.lowercased())
+                    existingHosts.append(SSHHost(
+                        alias: alias,
+                        hostName: devIp,
+                        user: resolvedUser,
+                        port: devPort,
+                        identityFile: hasDefaultId ? "~/.ssh/id_ed25519" : nil
+                    ))
                 }
             }
 
             if dev.sunshineEnabled {
                 let sunExists = sunshineHostConfigs.contains {
-                    $0.hostAlias.caseInsensitiveCompare(alias) == .orderedSame || $0.address == dev.virtualIp
+                    $0.hostAlias.caseInsensitiveCompare(effectiveAlias) == .orderedSame
+                        || $0.hostAlias.caseInsensitiveCompare(alias) == .orderedSame
+                        || $0.address.caseInsensitiveCompare(devIp) == .orderedSame
                 }
                 if !sunExists {
                     let cfg = SunshineHostConfig(
-                        hostAlias: alias,
-                        address: dev.virtualIp,
+                        hostAlias: effectiveAlias,
+                        address: devIp,
                         httpPort: dev.sunshineHttpPort,
                         httpsPort: dev.sunshineHttpsPort,
                         serverName: alias,

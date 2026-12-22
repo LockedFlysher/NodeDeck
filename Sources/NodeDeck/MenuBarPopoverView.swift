@@ -7,8 +7,8 @@ struct MenuBarPopoverView: View {
     @ObservedObject private var l10n = AppLocalization.shared
     var onClosePopover: (() -> Void)? = nil
 
-    private var moonlightTargets: [MoonlightTarget] {
-        store.allMoonlightTargets
+    private var sunshineHosts: [SunshineHostConfig] {
+        store.sunshineHostConfigs
     }
 
     private var quickHosts: [SSHHost] {
@@ -20,7 +20,7 @@ struct MenuBarPopoverView: View {
             headerSection
             Divider()
 
-            if !moonlightTargets.isEmpty {
+            if !sunshineHosts.isEmpty {
                 moonlightSection
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
@@ -73,7 +73,7 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
 
-            ForEach(moonlightTargets) { target in
+            ForEach(sunshineHosts) { cfg in
                 HStack(spacing: 9) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -85,10 +85,10 @@ struct MenuBarPopoverView: View {
                     .frame(width: 28, height: 28)
 
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text(target.title)
+                        Text(cfg.hostAlias)
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
-                        Text(target.subtitle)
+                        Text("\(cfg.address):\(cfg.httpPort)")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -98,7 +98,11 @@ struct MenuBarPopoverView: View {
 
                     Button(l10n.t("连接", "Connect")) {
                         onClosePopover?()
-                        store.launchMoonlight(target: target)
+                        store.launchNativeMoonlightStream(
+                            hostAlias: cfg.hostAlias,
+                            address: cfg.address,
+                            httpPort: cfg.httpPort
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AppTheme.accent)

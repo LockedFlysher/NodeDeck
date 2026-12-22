@@ -11,6 +11,7 @@ import com.nodedeck.android.core.AppUpdateState
 import com.nodedeck.android.core.AppUpdater
 import com.nodedeck.android.core.ControlPlaneClient
 import com.nodedeck.android.core.ControlPlaneDevice
+import com.nodedeck.android.core.ControlPlaneHttpException
 import com.nodedeck.android.core.ControlPlaneStateResponse
 import com.nodedeck.android.core.HostConnectionState
 import com.nodedeck.android.core.HostFilter
@@ -25,12 +26,12 @@ import com.nodedeck.android.core.SshConfigParser
 import com.nodedeck.android.core.StreamRefreshRate
 import com.nodedeck.android.core.StreamResolutionPreset
 import com.nodedeck.android.core.SunshineHostConfig
-import com.nodedeck.android.core.WakeOnLan
 import com.nodedeck.android.mesh.MeshConfig
 import com.nodedeck.android.mesh.MeshConfigCodec
 import com.nodedeck.android.mesh.MeshConnectionState
 import com.nodedeck.android.mesh.MeshRuntimeController
 import com.nodedeck.android.mesh.MeshRuntimeSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -67,6 +68,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val consecutiveOfflineMisses = mutableMapOf<String, Int>()
     private val consecutiveFileAgentMisses = mutableMapOf<String, Int>()
     private val pendingConfirmReprobes = mutableSetOf<String>()
+    private val autoSyncedCertHosts = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     companion object {
         const val CURRENT_TERMS_VERSION = "2026-12-v1"
@@ -242,8 +244,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     peerAddress = targetAddr,
                     onAuthorized = onAuthorized
                 )
+            } else if (ping != null && !ping.authRequired) {
+                // Same-account auto-trust: silently authorize with empty password "" + mTLS cert
+                // so 1-click connect/pair works without popping any password/pairing-code dialog.
+                val addrKey = targetAddr.trim().lowercase()
+                val needsCertSync = savedTok.isBlank() || addrKey !in autoSyncedCertHosts
+                if (needsCertSync) {
+                    val acct = store.loadAccountSession()
+                    val clientId = acct.deviceId.ifBlank { android.os.Build.MODEL }
+                    val deviceName = acct.deviceName.ifBlank { android.os.Build.MODEL }
+                    val (uid, certPem) = withContext(Dispatchers.IO) {
+                        runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+                    }
+                    val resp = peerFileClient.authorize(
+                        host = targetAddr,
+                        authToken = meshTok,
+                        password = "",
+                        clientId = clientId,
+                        deviceName = deviceName,
+                        uniqueId = uid,
+                        certPem = certPem,
+                        remember = true
+                    )
+                    if (resp.ok) {
+                        resp.clientToken?.takeIf { it.isNotBlank() }?.let { tok ->
+                            store.saveRememberedHostToken(tok, keys)
+                        }
+                        autoSyncedCertHosts.add(addrKey)
+                        if (resp.sunshinePaired) {
+                            delay(400L)
+                        }
+                    }
+                }
+                onAuthorized()
             } else {
                 onAuthorized()
+            }
+        }
+    }
+
+    /**
+     * Attempts zero-password same-account auto-pairing when the target host reports `auth_required == false`.
+     * Falls back to `onNeedManualDialog` when the host explicitly requires a password/pairing code or PeerFS is unreachable.
+     */
+    fun tryAutoPairOrOpenDialog(
+        host: SSHHost,
+        existingConfig: SunshineHostConfig?,
+        onNeedManualDialog: () -> Unit
+    ) {
+        val meshTok = currentPeerAuthToken()
+        val targetAddr = existingConfig?.address?.ifBlank { host.hostName } ?: host.hostName
+        val httpPort = existingConfig?.httpPort ?: 47989
+        if (meshTok.isBlank() || targetAddr.isBlank()) {
+            onNeedManualDialog()
+            return
+        }
+        viewModelScope.launch {
+            val keys = hostAuthKeys(host, targetAddr)
+            val savedTok = store.getHostClientToken(keys)
+            val acct = store.loadAccountSession()
+            val clientId = acct.deviceId.ifBlank { android.os.Build.MODEL }
+            val deviceName = acct.deviceName.ifBlank { android.os.Build.MODEL }
+            val (uid, certPem) = withContext(Dispatchers.IO) {
+                runCatching { sunshineClient.getPublicIdentity() }.getOrDefault("" to "")
+            }
+            val resp = peerFileClient.trySilentSameAccountAuthorize(
+                host = targetAddr,
+                authToken = meshTok,
+                clientId = clientId,
+                deviceName = deviceName,
+                uniqueId = uid,
+                certPem = certPem,
+                existingClientToken = savedTok,
+                forceCertSync = true
+            )
+            if (resp != null && resp.ok) {
+                resp.clientToken?.takeIf { it.isNotBlank() }?.let { tok ->
+                    store.saveRememberedHostToken(tok, keys)
+                }
+                autoSyncedCertHosts.add(targetAddr.trim().lowercase())
+                val cfg = SunshineHostConfig(
+                    hostAlias = host.alias,
+                    address = targetAddr,
+                    httpPort = httpPort,
+                    httpsPort = existingConfig?.httpsPort ?: (httpPort - 5).coerceAtLeast(1),
+                    serverName = existingConfig?.serverName?.ifBlank { host.alias } ?: host.alias,
+                    isPaired = true
+                )
+                upsertSunshineConfig(cfg)
+                if (resp.sunshinePaired) {
+                    delay(500L)
+                }
+                refreshHost(host.id)
+                postFeedback(
+                    AppLocalization.t(
+                        "已自动完成同账号免密配对 (${host.alias})",
+                        "Auto-paired same-account host (${host.alias})"
+                    )
+                )
+            } else {
+                onNeedManualDialog()
             }
         }
     }
@@ -375,10 +475,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _streamRefreshRate.value = store.getStreamRefreshRate()
     }
 
-    private val _refreshIntervalSec = MutableStateFlow(store.getRefreshIntervalSec())
-
-    private val _isRefreshingAll = MutableStateFlow(false)
-    val isRefreshingAll: StateFlow<Boolean> = _isRefreshingAll.asStateFlow()
+    private var isRefreshingAllHosts = false
+    private val revokingDeviceIds = mutableSetOf<String>()
+    private val revokingVirtualIps = mutableSetOf<String>()
+    private var cloudMutationEpoch = 0L
 
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
@@ -412,6 +512,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         restartAutoRefreshLoop()
         viewModelScope.launch {
+            val restored = runCatching { AppUpdater.restoreCachedUpdateState(app) }.getOrNull()
+            if (restored != null && _updateState.value is AppUpdateState.Idle) {
+                _updateState.value = restored
+            }
             delay(5_000L)
             checkForUpdates(userInitiated = false)
         }
@@ -422,19 +526,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkForUpdates(userInitiated: Boolean = true) {
         if (_updateState.value.isBusy) return
         viewModelScope.launch {
-            if (userInitiated || _updateState.value is AppUpdateState.Idle) {
+            val previous = _updateState.value
+            if (userInitiated || previous is AppUpdateState.Idle) {
                 _updateState.value = AppUpdateState.Checking
             }
             try {
                 val cur = AppUpdater.currentAppVersion(app)
                 val info = AppUpdater.checkLatestRelease(cur)
                 _updateState.value = if (info != null) {
-                    AppUpdateState.Available(info)
+                    AppUpdater.resolveUpdateStateForRelease(app, info)
                 } else {
+                    AppUpdater.cleanupAllCachedUpdates(app)
                     AppUpdateState.UpToDate(cur)
                 }
             } catch (e: Exception) {
-                if (userInitiated) {
+                // If we already have a verified cached APK or partial download on disk, preserve it!
+                val restored = runCatching { AppUpdater.restoreCachedUpdateState(app) }.getOrNull()
+                if (restored != null) {
+                    _updateState.value = restored
+                } else if (userInitiated) {
                     _updateState.value = AppUpdateState.Error(e.message ?: "Update check failed")
                 } else if (_updateState.value is AppUpdateState.Checking) {
                     _updateState.value = AppUpdateState.Idle
@@ -452,7 +562,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val info = current.availableInfo ?: return
         if (current.isBusy) return
         updateDownloadJob?.cancel()
-        _updateState.value = AppUpdateState.Downloading(info, 0L, info.assetSizeBytes)
+        val initialBytes = current.cachedBytes.coerceAtLeast(0L)
+        _updateState.value = AppUpdateState.Downloading(info, initialBytes, info.assetSizeBytes.coerceAtLeast(initialBytes))
         updateDownloadJob = viewModelScope.launch {
             try {
                 val apkFile = AppUpdater.downloadAndVerifyApk(
@@ -469,14 +580,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val launched = AppUpdater.triggerApkInstall(app, apkFile)
                 if (!launched) {
                     _feedbackMessage.value = AppLocalization.t(
-                        "请在系统设置中允许 NodeDeck 安装应用，返回后点击「立即安装」即可升级",
-                        "Enable 'Install unknown apps' for NodeDeck, then return and tap Install"
+                        "请在系统设置中允许 NodeDeck 安装应用，返回后点击「立即安装」即可升级（安装包已缓存在本地，无需重新下载）",
+                        "Enable 'Install unknown apps' for NodeDeck, then return and tap Install (APK is cached locally)"
                     )
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
-                _updateState.value = AppUpdateState.Available(info)
+                val refreshed = runCatching { AppUpdater.resolveUpdateStateForRelease(app, info) }
+                    .getOrElse { AppUpdateState.Available(info, 0L) }
+                _updateState.value = refreshed
             } catch (e: Exception) {
-                _updateState.value = AppUpdateState.Error(e.message ?: "Download failed")
+                val cachedBytes = when (val cached = runCatching { AppUpdater.inspectCachedUpdate(app, info) }.getOrNull()) {
+                    is com.nodedeck.android.core.CachedUpdateStatus.Complete -> {
+                        _updateState.value = AppUpdateState.ReadyToInstall(info, cached.apkFile)
+                        return@launch
+                    }
+                    is com.nodedeck.android.core.CachedUpdateStatus.Partial -> cached.downloadedBytes
+                    else -> 0L
+                }
+                _updateState.value = AppUpdateState.Error(
+                    message = e.message ?: "Download failed",
+                    info = info,
+                    cachedPartialBytes = cachedBytes
+                )
             }
         }
     }
@@ -486,18 +611,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val launched = AppUpdater.triggerApkInstall(app, st.apkFile)
         if (!launched) {
             _feedbackMessage.value = AppLocalization.t(
-                "请在系统设置中允许 NodeDeck 安装应用，返回后再次点击安装",
-                "Enable 'Install unknown apps' for NodeDeck, then tap Install again"
+                "请在系统设置中允许 NodeDeck 安装应用，返回后再次点击安装（安装包已缓存，无需重下）",
+                "Enable 'Install unknown apps' for NodeDeck, then tap Install again (APK cached locally)"
             )
         }
     }
 
     fun cancelUpdateDownload() {
+        val info = _updateState.value.availableInfo
+        val lastBytes = _updateState.value.cachedBytes.coerceAtLeast(0L)
         updateDownloadJob?.cancel()
         updateDownloadJob = null
-        val info = _updateState.value.availableInfo
         if (info != null) {
-            _updateState.value = AppUpdateState.Available(info)
+            _updateState.value = AppUpdateState.Available(info, lastBytes)
+            viewModelScope.launch {
+                val refreshed = runCatching { AppUpdater.resolveUpdateStateForRelease(app, info) }.getOrNull()
+                if (refreshed != null && !_updateState.value.isBusy) {
+                    _updateState.value = refreshed
+                }
+            }
         }
     }
 
@@ -528,7 +660,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadFromStore() {
-        val loadedHosts = store.loadHosts()
+        val syncedIds = store.loadSyncedAccountHostIds()
+        var hostsBackfilled = false
+        val loadedHosts = store.loadHosts().map { host ->
+            if ((host.id in syncedIds || host.deviceId.isNotBlank()) && host.source != "account") {
+                hostsBackfilled = true
+                host.copy(source = "account")
+            } else {
+                host
+            }
+        }
+        if (hostsBackfilled) {
+            store.saveHosts(loadedHosts)
+        }
         _hosts.value = loadedHosts
         _snapshots.value = loadedHosts.associate { it.id to HostSnapshot(host = it) }
         _sunshineConfigs.value = store.loadSunshineHosts()
@@ -589,8 +733,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val sess = _accountSession.value
         if (!sess.isLoggedIn) return
         val expectedToken = sess.token
+        val epochAtStart = cloudMutationEpoch
         viewModelScope.launch {
-            runCatching {
+            try {
                 val lanIps = MeshConfigCodec.discoverLanIps(sess.virtualCidr)
                 val resp = controlPlaneClient.heartbeat(
                     serverUrl = sess.serverUrl,
@@ -598,20 +743,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     deviceName = sess.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() },
                     lanIps = lanIps
                 )
-                // Guard against concurrent logout or account switch while heartbeat was in flight
-                if (_accountSession.value.token != expectedToken) return@runCatching
+                // Guard against concurrent logout, account switch, or cloud deletion while heartbeat was in flight
+                if (_accountSession.value.token != expectedToken) return@launch
+                if (epochAtStart != cloudMutationEpoch) return@launch
                 applyControlPlaneAuth(sess.serverUrl, resp, keepToken = expectedToken)
-            }.onFailure { err ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: ControlPlaneHttpException) {
+                if (err.statusCode == 401) {
+                    handleUnauthorizedAccountSession(expectedToken)
+                } else {
+                    postFeedback(err.message ?: "Account sync failed")
+                }
+            } catch (err: Exception) {
                 postFeedback(err.message ?: "Account sync failed")
             }
         }
     }
 
-    fun logoutAccount() {
+    private fun clearAccountSessionLocally(): AccountSession {
         val sess = _accountSession.value
         val prevDevices = _accountDevices.value
         accountHeartbeatJob?.cancel()
         accountHeartbeatJob = null
+        revokingDeviceIds.clear()
+        revokingVirtualIps.clear()
+        cloudMutationEpoch++
         MeshRuntimeController.stop(getApplication())
         val cleared = AccountSession(serverUrl = sess.serverUrl.ifBlank { ControlPlaneClient.DEFAULT_SERVER_URL })
         _accountSession.value = cleared
@@ -619,10 +776,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.saveAccountSession(cleared)
         store.saveMeshConfig(MeshConfig())
         store.clearAllRememberedHostTokens()
+        autoSyncedCertHosts.clear()
         purgeSyncedAccountHosts(prevDevices)
+        return sess
+    }
+
+    private fun handleUnauthorizedAccountSession(expectedToken: String) {
+        if (_accountSession.value.token != expectedToken) return
+        clearAccountSessionLocally()
+        postFeedback(
+            AppLocalization.t(
+                "登录已失效或本设备已被移除，已自动退出登录",
+                "Session expired or device revoked; signed out automatically"
+            )
+        )
+    }
+
+    fun logoutAccount() {
+        val prevSess = clearAccountSessionLocally()
         viewModelScope.launch {
-            if (sess.isLoggedIn) {
-                controlPlaneClient.logout(sess.serverUrl, sess.token)
+            if (prevSess.isLoggedIn) {
+                controlPlaneClient.logout(prevSess.serverUrl, prevSess.token)
             }
         }
         postFeedback(AppLocalization.t("已退出登录并清理该账号设备缓存", "Signed out and cleared account devices"))
@@ -634,6 +808,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val extraAliases = extraDevices.mapNotNull { it.deviceName.takeIf { n -> n.isNotBlank() }?.lowercase() }.toSet()
         val removedHosts = _hosts.value.filter { h ->
             h.id in syncedIds ||
+                h.source == "account" ||
+                h.deviceId.isNotBlank() ||
                 (h.hostName.lowercase() in extraIps && h.alias.lowercase() in extraAliases)
         }
         val removedIds = removedHosts.map { it.id }.toSet()
@@ -651,7 +827,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _sunshineConfigs.value = nextSunshine
         store.saveSunshineHosts(nextSunshine)
         store.saveSyncedAccountHostIds(emptySet())
+
+        val affectedKeys = removedAliases + extraAliases + removedIps + extraIps
+        val forwardsToStop = _portForwards.value.filter { it.hostAlias.lowercase() in affectedKeys }
+        if (forwardsToStop.isNotEmpty()) {
+            forwardsToStop.forEach { sshManager.stopPortForward(it.id) }
+            syncForwardService()
+        } else if (removedHosts.isNotEmpty()) {
+            syncForwardService()
+        }
     }
+
+    private fun filterRevokingDevices(devices: List<ControlPlaneDevice>): List<ControlPlaneDevice> =
+        devices.filterNot { dev ->
+            (dev.deviceId.isNotBlank() && dev.deviceId.lowercase() in revokingDeviceIds) ||
+                (dev.virtualIp.isNotBlank() && dev.virtualIp.lowercase() in revokingVirtualIps)
+        }
+
+    private fun isHostBeingRevoked(host: SSHHost): Boolean =
+        (host.deviceId.isNotBlank() && host.deviceId.lowercase() in revokingDeviceIds) ||
+            (host.hostName.isNotBlank() && host.hostName.lowercase() in revokingVirtualIps)
 
     private suspend fun applyControlPlaneAuth(
         serverUrl: String,
@@ -668,6 +863,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (switchedAccount) {
             if (!prevSess.username.equals(resp.user.username, ignoreCase = true)) {
                 store.clearAllRememberedHostTokens()
+                autoSyncedCertHosts.clear()
             }
             purgeSyncedAccountHosts(prevDevices)
             if (prevSess.token.isNotBlank() && prevSess.token != token) {
@@ -685,8 +881,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             virtualIp = resp.device.virtualIp,
             virtualCidr = resp.device.virtualCidr.ifBlank { "${resp.device.virtualIp}/24" }
         )
+        val visibleDevices = filterRevokingDevices(resp.devices)
         _accountSession.value = session
-        _accountDevices.value = resp.devices
+        _accountDevices.value = visibleDevices
         store.saveAccountSession(session)
 
         // Persist built-in EasyTier mesh config automatically (invisible to the user)
@@ -713,14 +910,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Auto-sync host devices from this account into host list + Sunshine remote desktop configs
         // (Zero-Trust: never auto-upload certs/SSH keys to bypass per-host pairing codes).
-        mergeAccountHostDevices(resp.devices, selfDeviceId = session.deviceId)
+        mergeAccountHostDevices(visibleDevices, selfDeviceId = session.deviceId)
         startAccountHeartbeatLoop()
     }
 
     private fun mergeAccountHostDevices(devices: List<ControlPlaneDevice>, selfDeviceId: String) {
         val desktopPlatforms = setOf("linux", "macos", "windows")
         // Sort so online devices are applied last and always overwrite stale offline duplicates with the same name
-        val hostDevices = devices
+        val hostDevices = filterRevokingDevices(devices)
             .filter {
                 it.deviceId != selfDeviceId &&
                     (it.role == "host" || it.role == "both" || it.platform.lowercase() in desktopPlatforms) &&
@@ -729,39 +926,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .sortedWith(compareBy<ControlPlaneDevice> { it.online }.thenBy { it.lastSeen })
 
         val prevSyncedIds = store.loadSyncedAccountHostIds()
-        val nextHosts = _hosts.value.toMutableList()
+        val nextHosts = _hosts.value.map { host ->
+            if ((host.id in prevSyncedIds || host.deviceId.isNotBlank()) && host.source != "account") {
+                host.copy(source = "account")
+            } else {
+                host
+            }
+        }.toMutableList()
         val nextSunshine = _sunshineConfigs.value.toMutableList()
         val defaultKey = store.listPrivateKeys().firstOrNull { it == "id_ed25519" || it == "id_rsa" }.orEmpty()
         val activeSyncedIds = mutableSetOf<String>()
+        val activeDeviceIdsLower = hostDevices.mapNotNull { it.deviceId.takeIf { id -> id.isNotBlank() }?.lowercase() }.toSet()
         val activeAliasesLower = hostDevices.map { it.deviceName.lowercase() }.toSet()
         val activeIpsLower = hostDevices.map { it.virtualIp.lowercase() }.toSet()
 
-        // First prune any previously cloud-synced hosts that are no longer in the current account's device list
+        // First prune any previously cloud-synced hosts that are no longer in the current account's device list,
+        // while leaving any host currently mid-revocation untouched until revokeDevice settles.
         val staleSynced = nextHosts.filter { h ->
-            h.id in prevSyncedIds &&
+            !isHostBeingRevoked(h) &&
+                (h.id in prevSyncedIds || h.source == "account") &&
+                (h.deviceId.isBlank() || h.deviceId.lowercase() !in activeDeviceIdsLower) &&
                 h.alias.lowercase() !in activeAliasesLower &&
                 h.hostName.lowercase() !in activeIpsLower
         }
         val staleIds = staleSynced.map { it.id }.toSet()
         val staleAliases = staleSynced.map { it.alias.lowercase() }.toSet()
+        val staleIps = staleSynced.map { it.hostName.lowercase() }.toSet()
         nextHosts.removeAll { it.id in staleIds }
-        nextSunshine.removeAll { it.hostAlias.lowercase() in staleAliases }
+        nextSunshine.removeAll {
+            it.hostAlias.lowercase() in staleAliases || it.address.lowercase() in staleIps
+        }
+        if (staleSynced.isNotEmpty()) {
+            val staleKeys = staleAliases + staleIps
+            val staleForwards = _portForwards.value.filter { it.hostAlias.lowercase() in staleKeys }
+            if (staleForwards.isNotEmpty()) {
+                staleForwards.forEach { sshManager.stopPortForward(it.id) }
+                syncForwardService()
+            }
+        }
+
+        // Preserve synced-id tracking for hosts currently mid-revocation so a failed revoke doesn't orphan them
+        nextHosts.filter { isHostBeingRevoked(it) && (it.id in prevSyncedIds || it.source == "account") }
+            .forEach { activeSyncedIds.add(it.id) }
 
         for (dev in hostDevices) {
             val idx = nextHosts.indexOfFirst {
-                it.alias.equals(dev.deviceName, ignoreCase = true) ||
+                (dev.deviceId.isNotBlank() && it.deviceId.equals(dev.deviceId, ignoreCase = true)) ||
+                    it.alias.equals(dev.deviceName, ignoreCase = true) ||
                     it.hostName.equals(dev.virtualIp, ignoreCase = true)
             }
             if (idx >= 0) {
                 val old = nextHosts[idx]
+                val wasCloudSynced = old.id in prevSyncedIds || old.source == "account" || old.deviceId.isNotBlank()
                 val updated = old.copy(
-                    alias = if (old.id in prevSyncedIds) dev.deviceName else old.alias,
+                    alias = if (wasCloudSynced) dev.deviceName else old.alias,
                     hostName = dev.virtualIp,
                     user = dev.sshUser.ifBlank { old.user },
-                    port = if (dev.sshPort > 0) dev.sshPort else old.port
+                    port = if (dev.sshPort > 0) dev.sshPort else old.port,
+                    deviceId = dev.deviceId.ifBlank { old.deviceId },
+                    source = "account"
                 )
                 nextHosts[idx] = updated
-                if (old.id in prevSyncedIds) activeSyncedIds.add(updated.id)
+                activeSyncedIds.add(updated.id)
             } else {
                 val created = SSHHost(
                     alias = dev.deviceName,
@@ -769,7 +995,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     user = dev.sshUser.ifBlank { "root" },
                     port = if (dev.sshPort > 0) dev.sshPort else 22,
                     authType = if (defaultKey.isNotBlank()) SSHAuthType.PRIVATE_KEY else SSHAuthType.PASSWORD,
-                    privateKeyName = defaultKey
+                    privateKeyName = defaultKey,
+                    deviceId = dev.deviceId,
+                    source = "account"
                 )
                 nextHosts.add(created)
                 activeSyncedIds.add(created.id)
@@ -810,7 +1038,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val sess = _accountSession.value
                 if (!sess.isLoggedIn) break
                 val expectedToken = sess.token
-                runCatching {
+                val epochAtStart = cloudMutationEpoch
+                try {
                     val lanIps = MeshConfigCodec.discoverLanIps(sess.virtualCidr)
                     val resp = controlPlaneClient.heartbeat(
                         serverUrl = sess.serverUrl,
@@ -818,9 +1047,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         deviceName = sess.deviceName.ifBlank { ControlPlaneClient.defaultDeviceName() },
                         lanIps = lanIps
                     )
-                    if (_accountSession.value.token != expectedToken) return@runCatching
-                    _accountDevices.value = resp.devices
-                    mergeAccountHostDevices(resp.devices, selfDeviceId = sess.deviceId)
+                    if (_accountSession.value.token != expectedToken) continue
+                    if (epochAtStart != cloudMutationEpoch) continue
+                    val visibleDevices = filterRevokingDevices(resp.devices)
+                    _accountDevices.value = visibleDevices
+                    mergeAccountHostDevices(visibleDevices, selfDeviceId = sess.deviceId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (err: ControlPlaneHttpException) {
+                    if (err.statusCode == 401) {
+                        handleUnauthorizedAccountSession(expectedToken)
+                        break
+                    }
+                } catch (_: Exception) {
+                    // Transient network failures will retry on next heartbeat tick
                 }
             }
         }
@@ -887,6 +1127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isCloudHost(host: SSHHost): Boolean {
+        if (host.source == "account" || host.deviceId.isNotBlank()) return true
         val devs = _accountDevices.value
         if (devs.any { d ->
                 (d.virtualIp.isNotBlank() && d.virtualIp.equals(host.hostName, ignoreCase = true)) ||
@@ -897,52 +1138,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return sess.isLoggedIn && sess.virtualIp.isNotBlank() && sess.virtualIp.equals(host.hostName, ignoreCase = true)
     }
 
-    fun deleteHost(hostId: String) {
-        val target = _hosts.value.firstOrNull { it.id == hostId } ?: return
-        val matchedCloud = _accountDevices.value.firstOrNull { d ->
-            (d.virtualIp.isNotBlank() && d.virtualIp.equals(target.hostName, ignoreCase = true)) ||
-                (d.deviceName.isNotBlank() && d.deviceName.equals(target.alias, ignoreCase = true))
-        }
-        val nextHosts = _hosts.value.filterNot { it.id == hostId }
+    private fun removeLocalHostArtifacts(target: SSHHost, revokedDeviceId: String = "", revokedVirtualIp: String = "") {
+        val nextHosts = _hosts.value.filterNot { it.id == target.id }
         _hosts.value = nextHosts
         store.saveHosts(nextHosts)
-        _snapshots.update { it - hostId }
+        _snapshots.update { it - target.id }
+
+        val nextSunshine = _sunshineConfigs.value.filterNot {
+            it.hostAlias.equals(target.alias, ignoreCase = true) ||
+                it.address.equals(target.hostName, ignoreCase = true) ||
+                (revokedVirtualIp.isNotBlank() && it.address.equals(revokedVirtualIp, ignoreCase = true))
+        }
+        if (nextSunshine.size != _sunshineConfigs.value.size) {
+            _sunshineConfigs.value = nextSunshine
+            store.saveSunshineHosts(nextSunshine)
+        }
+
+        val syncedIds = store.loadSyncedAccountHostIds()
+        if (target.id in syncedIds) {
+            store.saveSyncedAccountHostIds(syncedIds - target.id)
+        }
+
+        if (revokedDeviceId.isNotBlank() || revokedVirtualIp.isNotBlank()) {
+            _accountDevices.value = _accountDevices.value.filterNot { d ->
+                (revokedDeviceId.isNotBlank() && d.deviceId.equals(revokedDeviceId, ignoreCase = true)) ||
+                    (revokedVirtualIp.isNotBlank() && d.virtualIp.equals(revokedVirtualIp, ignoreCase = true))
+            }
+        }
 
         // Stop and remove associated forwards
-        val forwardsToStop = _portForwards.value.filter { it.hostAlias == target.alias }
+        val forwardsToStop = _portForwards.value.filter { it.hostAlias.equals(target.alias, ignoreCase = true) }
         forwardsToStop.forEach { sshManager.stopPortForward(it.id) }
         if (forwardsToStop.isNotEmpty()) {
-            val remainingForwards = _portForwards.value.filterNot { it.hostAlias == target.alias }
+            val remainingForwards = _portForwards.value.filterNot { it.hostAlias.equals(target.alias, ignoreCase = true) }
             _portForwards.value = remainingForwards
             store.savePortForwards(remainingForwards)
             syncForwardService()
         }
+    }
+
+    fun deleteHost(hostId: String) {
+        val target = _hosts.value.firstOrNull { it.id == hostId } ?: return
+        val matchedCloud = _accountDevices.value.firstOrNull { d ->
+            (target.deviceId.isNotBlank() && d.deviceId.equals(target.deviceId, ignoreCase = true)) ||
+                (d.virtualIp.isNotBlank() && d.virtualIp.equals(target.hostName, ignoreCase = true)) ||
+                (d.deviceName.isNotBlank() && d.deviceName.equals(target.alias, ignoreCase = true))
+        }
+        val isCloud = target.source == "account" || target.deviceId.isNotBlank() || matchedCloud != null
+
+        if (!isCloud) {
+            removeLocalHostArtifacts(target)
+            return
+        }
 
         val sess = _accountSession.value
-        if (matchedCloud != null && sess.isLoggedIn) {
-            _accountDevices.value = _accountDevices.value.filterNot { it.deviceId == matchedCloud.deviceId }
-            viewModelScope.launch {
-                runCatching {
-                    controlPlaneClient.revokeDevice(
-                        serverUrl = sess.serverUrl,
-                        token = sess.token,
-                        deviceId = matchedCloud.deviceId,
-                        virtualIp = matchedCloud.virtualIp,
-                        deviceName = matchedCloud.deviceName
-                    )
-                }.onSuccess {
-                    _feedbackMessage.value = AppLocalization.t(
+        if (!sess.isLoggedIn) {
+            postFeedback(
+                AppLocalization.t(
+                    "未登录账号，无法删除云端设备「${target.alias}」",
+                    "Sign in to delete cloud device \"${target.alias}\""
+                )
+            )
+            return
+        }
+
+        val devId = target.deviceId.ifBlank { matchedCloud?.deviceId.orEmpty() }
+        val virtualIp = matchedCloud?.virtualIp?.ifBlank { target.hostName } ?: target.hostName
+        val devName = matchedCloud?.deviceName?.ifBlank { target.alias } ?: target.alias
+        val devIdKey = devId.lowercase()
+        val ipKey = virtualIp.lowercase()
+        if ((devIdKey.isNotBlank() && devIdKey in revokingDeviceIds) ||
+            (ipKey.isNotBlank() && ipKey in revokingVirtualIps)
+        ) {
+            return
+        }
+        if (devIdKey.isNotBlank()) revokingDeviceIds.add(devIdKey)
+        if (ipKey.isNotBlank()) revokingVirtualIps.add(ipKey)
+
+        val expectedToken = sess.token
+        viewModelScope.launch {
+            try {
+                controlPlaneClient.revokeDevice(
+                    serverUrl = sess.serverUrl,
+                    token = expectedToken,
+                    deviceId = devId,
+                    virtualIp = virtualIp,
+                    deviceName = devName
+                )
+                cloudMutationEpoch++
+                removeLocalHostArtifacts(target, revokedDeviceId = devId, revokedVirtualIp = virtualIp)
+                postFeedback(
+                    AppLocalization.t(
                         "已删除「${target.alias}」并同步从云端移除",
-                        "Deleted \"${target.alias}\" & synced to Cloud",
-                        AppLocalization.language.value
+                        "Deleted \"${target.alias}\" & synced to Cloud"
                     )
-                }.onFailure { err ->
-                    _feedbackMessage.value = AppLocalization.t(
-                        "本地已移除，云端删除失败：${err.message}",
-                        "Local removed; cloud revoke failed: ${err.message}",
-                        AppLocalization.language.value
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: ControlPlaneHttpException) {
+                if (err.statusCode == 401) {
+                    handleUnauthorizedAccountSession(expectedToken)
+                } else {
+                    postFeedback(
+                        AppLocalization.t(
+                            "云端删除「${target.alias}」失败：${err.message}",
+                            "Cloud delete failed for \"${target.alias}\": ${err.message}"
+                        )
                     )
                 }
+            } catch (err: Exception) {
+                postFeedback(
+                    AppLocalization.t(
+                        "云端删除「${target.alias}」失败：${err.message}",
+                        "Cloud delete failed for \"${target.alias}\": ${err.message}"
+                    )
+                )
+            } finally {
+                if (devIdKey.isNotBlank()) revokingDeviceIds.remove(devIdKey)
+                if (ipKey.isNotBlank()) revokingVirtualIps.remove(ipKey)
             }
         }
     }
@@ -1054,8 +1367,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Fast TCP preflight on direct connections so Windows hosts without OpenSSH don't stall JSch
         val peerAuthTok = currentPeerAuthToken()
+        val savedClientTok = getHostClientToken(host, probeAddr)
         val peerPing = if (peerAuthTok.isNotBlank() && probeAddr.isNotBlank()) {
-            peerFileClient.ping(probeAddr, peerAuthTok, timeoutMs = 1100)
+            peerFileClient.ping(probeAddr, peerAuthTok, clientToken = savedClientTok, timeoutMs = 1100)
         } else null
         val fileAgentReachable = peerPing != null
         val peerHome = peerPing?.home?.takeIf { it.isNotBlank() } ?: cur.peerHomeDirectory
@@ -1069,13 +1383,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }.getOrDefault(false)
 
-        val (metrics, rtt, err) = if (sshPortOpen) {
+        val (sshMetrics, rtt, err) = if (sshPortOpen) {
             refreshSemaphore.withPermit {
                 sshManager.collectMetrics(host, _hosts.value)
             }
         } else {
             Triple(null, 0.0, if (platform.contains("win")) "Windows SSH not enabled" else "SSH port ${host.port} unreachable")
         }
+
+        // Issue 6: Fetch live CPU / RAM / Disk / GPU metrics via PeerFS `GET /peer/v1/metrics`
+        // when SSH metrics are unavailable (Windows without OpenSSH, or Mac/Linux without SSH credentials).
+        val peerMetrics = if (
+            sshMetrics == null &&
+            peerPing != null &&
+            peerAuthTok.isNotBlank() &&
+            probeAddr.isNotBlank() &&
+            (!peerPing.authRequired || peerPing.authorized)
+        ) {
+            peerFileClient.getHostMetrics(
+                host = probeAddr,
+                authToken = peerAuthTok,
+                clientToken = savedClientTok,
+                timeoutMs = 3000
+            )?.toHostMetrics(
+                fallbackHostname = peerPing.hostname.ifBlank { host.alias },
+                fallbackHome = peerHome.orEmpty()
+            )
+        } else null
+
+        val resolvedMetrics = sshMetrics ?: peerMetrics
+        val sshReachable = sshMetrics != null
+
         val startNs = System.nanoTime()
         val serverInfo = if (probeAddr.isNotBlank()) {
             runCatching { sunshineClient.fetchServerInfo(probeAddr, probePort) }.getOrNull()
@@ -1083,7 +1421,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val sunshineBusy = (serverInfo?.currentGame ?: 0) != 0
 
         val displayRtt = resolveBestLatencyMs(host, rtt)
-        if (metrics != null) {
+        if (sshMetrics != null) {
             if (serverInfo != null && serverInfo.pairStatus && knownCfg == null) {
                 upsertSunshineConfig(
                     SunshineHostConfig(
@@ -1099,8 +1437,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return cur.copy(
                 host = host,
                 state = HostConnectionState.ONLINE,
-                metrics = metrics,
+                metrics = sshMetrics,
                 latencyMs = displayRtt,
+                sshReachable = true,
                 fileAgentReachable = fileAgentReachable,
                 sunshineBusy = sunshineBusy,
                 peerHomeDirectory = peerHome,
@@ -1128,7 +1467,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return cur.copy(
                 host = host,
                 state = HostConnectionState.ONLINE,
+                metrics = resolvedMetrics,
                 latencyMs = bestMs,
+                sshReachable = sshReachable,
                 fileAgentReachable = fileAgentReachable,
                 sunshineBusy = sunshineBusy,
                 peerHomeDirectory = peerHome,
@@ -1146,7 +1487,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return cur.copy(
                 host = host,
                 state = HostConnectionState.ONLINE,
+                metrics = resolvedMetrics,
                 latencyMs = meshLat,
+                sshReachable = sshReachable,
                 fileAgentReachable = fileAgentReachable,
                 peerHomeDirectory = peerHome,
                 errorMessage = null,
@@ -1158,6 +1501,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             host = host,
             state = HostConnectionState.OFFLINE,
             latencyMs = displayRtt.takeIf { it > 0.0 } ?: cur.latencyMs,
+            sshReachable = false,
             fileAgentReachable = false,
             peerHomeDirectory = peerHome,
             errorMessage = err ?: "Offline",
@@ -1196,6 +1540,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     false
                 }
                 candidate.copy(
+                    sshReachable = candidate.sshReachable || (candidate.metrics == null && prev?.sshReachable == true),
                     fileAgentReachable = keptFileAgent,
                     metrics = candidate.metrics ?: prev?.metrics
                 )
@@ -1233,9 +1578,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAllHosts() {
         val list = _hosts.value
         if (list.isEmpty()) return
-        if (_isRefreshingAll.value) return
+        if (isRefreshingAllHosts) return
         viewModelScope.launch {
-            _isRefreshingAll.value = true
+            isRefreshingAllHosts = true
             try {
                 val jobs = list.map { host ->
                     launch {
@@ -1251,19 +1596,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 jobs.forEach { it.join() }
             } finally {
-                _isRefreshingAll.value = false
+                isRefreshingAllHosts = false
             }
         }
     }
 
     private fun restartAutoRefreshLoop() {
         autoRefreshJob?.cancel()
-        val intervalSec = _refreshIntervalSec.value
+        val intervalSec = store.getRefreshIntervalSec()
         if (intervalSec <= 0) return
         autoRefreshJob = viewModelScope.launch {
             while (isActive) {
                 delay(intervalSec * 1000L)
-                if (_hosts.value.isNotEmpty() && !_isRefreshingAll.value) {
+                if (_hosts.value.isNotEmpty() && !isRefreshingAllHosts) {
                     refreshAllHosts()
                 }
             }
@@ -1339,21 +1684,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.saveSunshineHosts(next)
     }
 
-    fun pairZeroPinViaSsh(
-        host: SSHHost,
-        httpPort: Int,
-        onResult: (Result<SunshineHostConfig>) -> Unit
-    ) {
-        viewModelScope.launch {
-            val res = runCatching { sunshineClient.pairViaSsh(host, _hosts.value, httpPort) }
-            res.onSuccess { cfg ->
-                upsertSunshineConfig(cfg)
-                postFeedback(AppLocalization.t("SSH 免 PIN 配对成功 (${cfg.address}:${cfg.httpPort})", "Zero-PIN SSH paired (${cfg.address}:${cfg.httpPort})"))
-            }
-            onResult(res)
-        }
-    }
-
     fun pairWithPin(
         hostAlias: String,
         address: String,
@@ -1404,5 +1734,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         autoRefreshJob?.cancel()
         accountHeartbeatJob?.cancel()
+        sshManager.stopAllPortForwards()
+        _activeForwardIds.value = emptySet()
+        runCatching { PortForwardService.update(getApplication(), 0) }
     }
 }

@@ -754,8 +754,53 @@ public final class SunshineClient: @unchecked Sendable {
             address: address,
             port: httpsPort,
             path: "/cancel",
-            query: ["uniqueid": uniqueId, "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")]
+            query: ["uniqueid": uniqueId, "uuid": UUID().uuidString.replacingOccurrences(of: "-", with: "")],
+            timeout: 4
         )
+    }
+
+    /// Synchronous best-effort HTTPS mTLS `/cancel` call safe to invoke during app quit or
+    /// background host stale-session cleanup. Returns `true` if Sunshine responded with HTTP 2xx.
+    @discardableResult
+    public func cancelSessionSync(
+        address: String,
+        httpsPort: Int = 47984,
+        timeout: TimeInterval = 2.5
+    ) -> Bool {
+        guard !address.isEmpty, httpsPort > 0,
+              let (_, uniqueId, _) = try? ensureIdentity() else {
+            return false
+        }
+        let (certPath, keyPath): (String, String) = lock.withLock {
+            (
+                cachedCertPath ?? Self.storageDirectoryURL.appendingPathComponent("client.crt").path,
+                cachedKeyPath ?? Self.storageDirectoryURL.appendingPathComponent("client.key").path
+            )
+        }
+        let uuid = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let url = "https://\(address):\(httpsPort)/cancel?uniqueid=\(uniqueId)&uuid=\(uuid)"
+        let maxSec = max(1, Int(ceil(timeout)))
+        let res = ProcessRunner.run(
+            executable: "/usr/bin/curl",
+            arguments: [
+                "-sS", "-k", "--noproxy", "*", "--tlsv1.2",
+                "--connect-timeout", String(min(maxSec, 2)),
+                "--max-time", String(maxSec),
+                "--cert", certPath,
+                "--key", keyPath,
+                "-w", "\n__ND_HTTP_CODE__:%{http_code}",
+                url
+            ],
+            timeout: timeout + 0.5
+        )
+        guard !res.timedOut, res.status == 0 else { return false }
+        if let marker = res.stdout.range(of: "\n__ND_HTTP_CODE__:", options: .backwards) {
+            let codeStr = String(res.stdout[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let code = Int(codeStr), (200...299).contains(code) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - HTTP Helper

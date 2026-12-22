@@ -173,6 +173,143 @@ final class PeerFileClient: @unchecked Sendable {
         }
     }
 
+    /// Fetches live CPU / RAM / Disk / GPU / System metrics over Zero-SSH PeerFS (`GET /peer/v1/metrics`).
+    /// Works identically for Windows, macOS, and Linux hosts without requiring SSH.
+    func getHostMetrics(
+        host: String,
+        port: Int = defaultPort,
+        token: String,
+        clientToken: String = "",
+        timeout: TimeInterval = 3.5
+    ) async -> HostMetricsSnapshot? {
+        guard !host.isEmpty, !token.isEmpty else { return nil }
+        guard let url = try? makeBaseURL(host: host, port: port, path: "/peer/v1/metrics"),
+              let req = try? makeRequest(url: url, method: "GET", token: token, clientToken: clientToken, timeout: timeout)
+        else { return nil }
+
+        do {
+            let (data, resp) = try await quickSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["ok"] as? Bool) == true
+            else { return nil }
+
+            var m = HostMetricsSnapshot()
+            m.hostname = (json["hostname"] as? String) ?? ""
+
+            let osRaw = ((json["os"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let osVer = ((json["os_version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !osVer.isEmpty {
+                m.osSummary = osVer
+            } else if !osRaw.isEmpty {
+                switch osRaw.lowercased() {
+                case "windows", "win", "win32": m.osSummary = "Windows"
+                case "macos", "darwin", "osx": m.osSummary = "macOS"
+                case "linux": m.osSummary = "Linux"
+                default: m.osSummary = osRaw.capitalized
+                }
+            }
+
+            m.kernel = (json["kernel"] as? String) ?? ""
+            m.architecture = (json["arch"] as? String) ?? ""
+            m.cpuModel = (json["cpu_model"] as? String) ?? ""
+            m.cpuCores = (json["cpu_cores"] as? NSNumber)?.intValue ?? 0
+            if let cpuPct = (json["cpu_percent"] as? NSNumber)?.doubleValue {
+                m.cpuPercent = min(max(cpuPct, 0), 100)
+            }
+            m.load1 = (json["load_1m"] as? NSNumber)?.doubleValue ?? 0
+            m.load5 = (json["load_5m"] as? NSNumber)?.doubleValue ?? 0
+            m.load15 = (json["load_15m"] as? NSNumber)?.doubleValue ?? 0
+
+            if let upSec = (json["uptime_seconds"] as? NSNumber)?.uint64Value, upSec > 0 {
+                m.uptimeSeconds = upSec
+            }
+            if let upStr = (json["uptime"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !upStr.isEmpty {
+                m.uptimeText = upStr
+                if m.uptimeSeconds == 0 {
+                    m.uptimeSeconds = Self.parseUptimeStringToSeconds(upStr)
+                }
+            }
+
+            let memTotalMB = (json["mem_total_mb"] as? NSNumber)?.doubleValue ?? 0
+            let memUsedMB = (json["mem_used_mb"] as? NSNumber)?.doubleValue ?? 0
+            if memTotalMB > 0 {
+                let totalBytes = UInt64(max(0, (memTotalMB * 1_048_576.0).rounded()))
+                let usedBytes = min(totalBytes, UInt64(max(0, (memUsedMB * 1_048_576.0).rounded())))
+                m.memTotalBytes = totalBytes
+                m.memAvailableBytes = totalBytes - usedBytes
+            }
+
+            let diskTotalGB = (json["disk_total_gb"] as? NSNumber)?.doubleValue ?? 0
+            let diskFreeGB = (json["disk_free_gb"] as? NSNumber)?.doubleValue
+            let diskUsedPct = (json["disk_used_pct"] as? NSNumber)?.doubleValue
+            if diskTotalGB > 0 {
+                let gb = 1_073_741_824.0
+                let totalBytes = UInt64(max(0, (diskTotalGB * gb).rounded()))
+                m.diskTotalBytes = totalBytes
+                if let freeGB = diskFreeGB, freeGB >= 0 {
+                    let freeBytes = min(totalBytes, UInt64((freeGB * gb).rounded()))
+                    m.diskAvailableBytes = freeBytes
+                    m.diskUsedBytes = totalBytes - freeBytes
+                } else if let usedPct = diskUsedPct {
+                    let frac = min(max(usedPct / 100.0, 0), 1)
+                    let usedBytes = UInt64((Double(totalBytes) * frac).rounded())
+                    m.diskUsedBytes = min(totalBytes, usedBytes)
+                    m.diskAvailableBytes = totalBytes - m.diskUsedBytes
+                }
+            }
+
+            if let rawGPUs = json["gpus"] as? [[String: Any]] {
+                m.gpus = rawGPUs.enumerated().map { idx, item in
+                    let gpuIdx = (item["index"] as? NSNumber)?.intValue ?? idx
+                    let rawName = ((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = rawName.isEmpty ? "GPU \(gpuIdx)" : rawName
+                    let util = (item["util_percent"] as? NSNumber)?.doubleValue
+                    let memUsed = (item["mem_used_mb"] as? NSNumber)?.doubleValue
+                    let memTotal = (item["mem_total_mb"] as? NSNumber)?.doubleValue
+                    let temp = (item["temp_c"] as? NSNumber)?.doubleValue
+                    let power = (item["power_w"] as? NSNumber)?.doubleValue
+                    let sleeping = (item["is_sleeping"] as? Bool) ?? false
+                    return GPUInfo(
+                        name: name,
+                        utilization: util,
+                        memoryUsedMB: memUsed,
+                        memoryTotalMB: memTotal,
+                        temperatureC: temp,
+                        powerW: power,
+                        isSleeping: sleeping
+                    )
+                }
+            }
+
+            m.collectedAt = Date()
+            return m
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseUptimeStringToSeconds(_ raw: String) -> UInt64 {
+        var total: UInt64 = 0
+        var numBuf = ""
+        for ch in raw.lowercased() {
+            if ch.isNumber {
+                numBuf.append(ch)
+            } else if !numBuf.isEmpty {
+                let val = UInt64(numBuf) ?? 0
+                numBuf = ""
+                switch ch {
+                case "d": total += val * 86_400
+                case "h": total += val * 3_600
+                case "m": total += val * 60
+                case "s": total += val
+                default: break
+                }
+            }
+        }
+        return total
+    }
+
     func authorize(
         host: String,
         port: Int = defaultPort,

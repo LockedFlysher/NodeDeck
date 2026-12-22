@@ -1007,6 +1007,12 @@ final class MoonlightStreamSession: ObservableObject {
     @Published var secondaryDisplayPlacement: SecondaryDisplayPlacement = .right
     @Published var isUpdatingPlacement: Bool = false
     private var isVirtualDisplaySession: Bool = false
+    private var virtualDisplayMode: String = "none"
+    private var virtualDisplayRequested: Bool = false
+    private var privacyScreenRequested: Bool = false
+    private var hasInitiatedFinalTeardown: Bool = false
+    private var privacyEnableTask: Task<Void, Never>?
+    private var inFlightTeardownTask: Task<Void, Never>?
     private static let clipboardAutoSyncKey = "nodedeck.ios.clipboardAutoSync"
     @Published var clipboardAutoSync: Bool = {
         if UserDefaults.standard.object(forKey: "nodedeck.ios.clipboardAutoSync") == nil {
@@ -1028,6 +1034,7 @@ final class MoonlightStreamSession: ObservableObject {
     private var currentHostAlias: String = ""
     private var currentAddress: String = ""
     private var currentHTTPPort: Int = 47989
+    private var currentHTTPSPort: Int = 47984
     private var currentAppTitle: String = "Desktop"
     private var currentIsMeshTunnel: Bool = false
     private var currentIsRelayRoute: Bool = false
@@ -1063,6 +1070,8 @@ final class MoonlightStreamSession: ObservableObject {
     private var peerClipboardUnavailableUntil: Date = .distantPast
     private var activeGeneration: UInt64 = 0
     private var isStopping = false
+    private var hasSentCancelForCurrentSession = false
+    private var hasActiveOrLaunchingSession = false
 
     private var hasPeerClipboardEndpoint: Bool {
         !peerClipboardHost.isEmpty && peerClipboardPort > 0 && !peerClipboardToken.isEmpty
@@ -1078,6 +1087,17 @@ final class MoonlightStreamSession: ObservableObject {
 
     var canTogglePrivacyScreen: Bool {
         hasPeerClipboardEndpoint || hasSSHClipboardFallback
+    }
+
+    var hasPendingDisplayOrSessionTeardown: Bool {
+        guard !hasInitiatedFinalTeardown else { return false }
+        return hasActiveOrLaunchingSession
+            || activeLaunchSession != nil
+            || isPrivacyScreenEnabled
+            || privacyScreenRequested
+            || isVirtualDisplaySession
+            || virtualDisplayRequested
+            || inFlightTeardownTask != nil
     }
 
     init() {
@@ -1117,6 +1137,10 @@ final class MoonlightStreamSession: ObservableObject {
     }
 
     func start(target: ActiveStreamTarget) {
+        hasInitiatedFinalTeardown = false
+        privacyEnableTask?.cancel()
+        privacyEnableTask = nil
+
         inputMode = target.inputMode
         currentIsMeshTunnel = target.isMeshTunnel
         currentIsRelayRoute = target.isRelayRoute
@@ -1134,7 +1158,10 @@ final class MoonlightStreamSession: ObservableObject {
         peerClipboardToken = target.peerClipboardToken
         peerClientToken = target.peerClientToken
         isPrivacyScreenEnabled = false
+        privacyScreenRequested = false
         isVirtualDisplaySession = target.enableVirtualDisplay
+        virtualDisplayRequested = target.enableVirtualDisplay
+        virtualDisplayMode = target.virtualDisplayMode
         isExtendedSecondaryDisplay = target.enableVirtualDisplay && target.virtualDisplayMode == "extend"
         secondaryDisplayPlacement = target.virtualDisplayPlacement
         hasInitializedRemoteClipboardBaseline = false
@@ -1142,6 +1169,8 @@ final class MoonlightStreamSession: ObservableObject {
         lastRemoteHash = ""
         peerClipboardUnavailableUntil = .distantPast
         lastSyncedChangeCount = UIPasteboard.general.changeCount
+
+        currentHTTPSPort = target.host.httpsPort > 0 ? target.host.httpsPort : max(1, target.httpPort - 5)
 
         start(
             hostAlias: target.host.alias,
@@ -1160,7 +1189,16 @@ final class MoonlightStreamSession: ObservableObject {
         }
 
         if target.enablePrivacyScreen && canTogglePrivacyScreen {
-            Task { await setPrivacyScreen(enabled: true) }
+            privacyScreenRequested = true
+            let enableGen = activeGeneration
+            privacyEnableTask = Task { [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      LimelightLifecycle.shared.isCurrent(generation: enableGen),
+                      !self.hasInitiatedFinalTeardown
+                else { return }
+                await self.setPrivacyScreen(enabled: true)
+            }
         }
         updateClipboardAutoSyncTask()
     }
@@ -1213,14 +1251,19 @@ final class MoonlightStreamSession: ObservableObject {
         bitrateKbps: Int,
         codec: StreamCodecPreference
     ) {
-        stop(quitRemoteApp: false)
+        stop(quitRemoteApp: false, isInternalRestart: true)
         let myGen = LimelightLifecycle.shared.nextGeneration()
         activeGeneration = myGen
         isStopping = false
+        hasSentCancelForCurrentSession = false
+        hasActiveOrLaunchingSession = true
 
         currentHostAlias = hostAlias
         currentAddress = address
         currentHTTPPort = httpPort
+        if currentHTTPSPort <= 0 {
+            currentHTTPSPort = max(1, httpPort - 5)
+        }
         currentAppTitle = preferredAppTitle
         targetWidth = width
         targetHeight = height
@@ -1283,6 +1326,9 @@ final class MoonlightStreamSession: ObservableObject {
             } catch {
                 guard !Task.isCancelled, LimelightLifecycle.shared.isCurrent(generation: myGen) else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                // Immediately tear down Sunshine session, privacy screen, and virtual display on launch failure
+                // without waiting for the user to tap Close.
+                self.triggerImmediateErrorTeardown(shouldCancelRemote: true)
                 self.state = .disconnected(msg)
             }
         }
@@ -1448,6 +1494,7 @@ final class MoonlightStreamSession: ObservableObject {
 
     func reconnect() {
         guard !currentAddress.isEmpty else { return }
+        hasInitiatedFinalTeardown = false
         start(
             hostAlias: currentHostAlias,
             address: currentAddress,
@@ -1492,14 +1539,159 @@ final class MoonlightStreamSession: ObservableObject {
         )
     }
 
-    func stop(quitRemoteApp: Bool, afterRestore: (@Sendable () -> Void)? = nil) {
-        guard !isStopping else { return }
-        isStopping = true
-        pendingQualityDowngrade = nil
-        _ = LimelightLifecycle.shared.nextGeneration()
-        LimelightLifecycle.shared.interruptAndDisableInput()
-        launchTask?.cancel()
-        launchTask = nil
+    private final class BackgroundTaskGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var id: UIBackgroundTaskIdentifier = .invalid
+
+        @MainActor
+        func begin(name: String) {
+            let taskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                self?.end()
+            }
+            lock.withLock { self.id = taskId }
+        }
+
+        func end() {
+            let toEnd: UIBackgroundTaskIdentifier = lock.withLock {
+                let current = self.id
+                self.id = .invalid
+                return current
+            }
+            guard toEnd != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(toEnd)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(toEnd)
+                }
+            }
+        }
+    }
+
+    private struct TeardownPlan: Sendable {
+        let stopLimelight: Bool
+        let shouldCancelRemote: Bool
+        let cancelAddress: String
+        let cancelHttpsPort: Int
+        let restorePrivacy: Bool
+        let restoreVirtual: Bool
+        let canPeer: Bool
+        let canSSH: Bool
+        let peerHost: String
+        let peerPort: Int
+        let peerToken: String
+        let peerClientToken: String
+        let sshHost: String
+        let sshPort: Int
+        let sshUser: String
+        let sshPassword: String
+        let sshPrivateKeyName: String?
+        let sshKeyPassphrase: String
+        let afterRestore: (@Sendable () async -> Void)?
+    }
+
+    /// Executes the entire teardown chain inside a SINGLE `NodeDeckStreamTeardown` UIApplication background task
+    /// in strict sequential order:
+    /// 1. `LiStopConnection()`
+    /// 2. `SunshineClient.shared.cancelSession(...)` (if active/launching)
+    /// 3. `PeerFileClient.shared.setPrivacyScreen(..., enabled: false)` (if `restorePrivacy`)
+    /// 4. `PeerFileClient.shared.setVirtualDisplay(..., enabled: false)` (with 1 retry on failure, if `restoreVirtual`)
+    /// 5. `afterRestore?()` (e.g. `store.revokeEphemeralHostAuthAsync` — guaranteed to run LAST)
+    /// 6. End background task.
+    @discardableResult
+    private func enqueueBackgroundSafeTeardown(plan: TeardownPlan) -> Task<Void, Never> {
+        let previousTask = inFlightTeardownTask
+        let bgGuard = BackgroundTaskGuard()
+        bgGuard.begin(name: "NodeDeckStreamTeardown")
+
+        let task = Task.detached(priority: .userInitiated) {
+            defer { bgGuard.end() }
+
+            if let previousTask {
+                await previousTask.value
+            }
+
+            if plan.stopLimelight {
+                await LimelightLifecycle.shared.stopConnection()
+            }
+
+            if plan.shouldCancelRemote && !plan.cancelAddress.isEmpty && plan.cancelHttpsPort > 0 {
+                await SunshineClient.shared.cancelSession(
+                    address: plan.cancelAddress,
+                    httpsPort: plan.cancelHttpsPort
+                )
+            }
+
+            if plan.restorePrivacy {
+                if plan.canPeer {
+                    _ = try? await PeerFileClient.shared.setPrivacyScreen(
+                        host: plan.peerHost,
+                        port: plan.peerPort,
+                        token: plan.peerToken,
+                        clientToken: plan.peerClientToken,
+                        enabled: false
+                    )
+                } else if plan.canSSH {
+                    _ = await SSHClient.shared.setPrivacyScreen(
+                        enabled: false,
+                        host: plan.sshHost,
+                        port: plan.sshPort,
+                        username: plan.sshUser,
+                        password: plan.sshPassword,
+                        privateKeyName: plan.sshPrivateKeyName,
+                        keyPassphrase: plan.sshKeyPassphrase
+                    )
+                }
+            }
+
+            if plan.restoreVirtual && plan.canPeer {
+                var disabled = false
+                do {
+                    let st = try await PeerFileClient.shared.setVirtualDisplay(
+                        host: plan.peerHost,
+                        port: plan.peerPort,
+                        token: plan.peerToken,
+                        clientToken: plan.peerClientToken,
+                        enabled: false,
+                        timeout: 8.0
+                    )
+                    disabled = st.ok || !st.virtualDisplayActive
+                } catch {
+                    disabled = false
+                }
+                if !disabled {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    _ = try? await PeerFileClient.shared.setVirtualDisplay(
+                        host: plan.peerHost,
+                        port: plan.peerPort,
+                        token: plan.peerToken,
+                        clientToken: plan.peerClientToken,
+                        enabled: false,
+                        timeout: 8.0
+                    )
+                }
+            }
+
+            if let afterRestore = plan.afterRestore {
+                await afterRestore()
+            }
+        }
+
+        inFlightTeardownTask = task
+        Task { @MainActor [weak self] in
+            await task.value
+            if self?.inFlightTeardownTask == task {
+                self?.inFlightTeardownTask = nil
+            }
+        }
+        return task
+    }
+
+    private func triggerImmediateErrorTeardown(shouldCancelRemote: Bool) {
+        privacyEnableTask?.cancel()
+        privacyEnableTask = nil
         healthWatchdogTask?.cancel()
         healthWatchdogTask = nil
         clipboardPollTask?.cancel()
@@ -1509,41 +1701,109 @@ final class MoonlightStreamSession: ObservableObject {
             foregroundObserver = nil
         }
 
-        let restorePrivacy = isPrivacyScreenEnabled
-        let restoreVirtual = isVirtualDisplaySession
+        let restorePrivacy = isPrivacyScreenEnabled || privacyScreenRequested
+        let restoreVirtual = isVirtualDisplaySession || virtualDisplayRequested
         isPrivacyScreenEnabled = false
+        privacyScreenRequested = false
         isVirtualDisplaySession = false
+        virtualDisplayRequested = false
+        isExtendedSecondaryDisplay = false
 
-        if restorePrivacy || restoreVirtual {
-            let pHost = peerClipboardHost, pPort = peerClipboardPort, pTok = peerClipboardToken, cTok = peerClientToken
-            let canPeer = hasPeerClipboardEndpoint
-            let canSSH = hasSSHClipboardFallback
-            let h = sshHost, p = sshPort, u = sshUser, pw = sshPassword, k = sshPrivateKeyName, kp = sshKeyPassphrase
-            Task.detached(priority: .utility) {
-                if restorePrivacy {
-                    if canPeer {
-                        _ = try? await PeerFileClient.shared.setPrivacyScreen(
-                            host: pHost, port: pPort, token: pTok, clientToken: cTok, enabled: false
-                        )
-                    } else if canSSH {
-                        _ = await SSHClient.shared.setPrivacyScreen(
-                            enabled: false, host: h, port: p, username: u, password: pw, privateKeyName: k, keyPassphrase: kp
-                        )
-                    }
-                }
-                if restoreVirtual && canPeer {
-                    _ = try? await PeerFileClient.shared.setVirtualDisplay(
-                        host: pHost, port: pPort, token: pTok, clientToken: cTok, enabled: false
-                    )
-                }
-                afterRestore?()
+        let launched = activeLaunchSession
+        activeLaunchSession = nil
+        let hadSession = hasActiveOrLaunchingSession || launched != nil
+        hasActiveOrLaunchingSession = false
+
+        let willCancel = shouldCancelRemote && hadSession && !hasSentCancelForCurrentSession
+        let cancelAddr = launched?.address ?? currentAddress
+        let cancelHttpsPort = launched?.httpsPort ?? (currentHTTPSPort > 0 ? currentHTTPSPort : max(1, currentHTTPPort - 5))
+        if willCancel && !cancelAddr.isEmpty && cancelHttpsPort > 0 {
+            hasSentCancelForCurrentSession = true
+        }
+
+        if !willCancel && !restorePrivacy && !restoreVirtual && inFlightTeardownTask != nil {
+            pipeline.cleanupAudio()
+            pipeline.resetVideoState()
+            return
+        }
+
+        let plan = TeardownPlan(
+            stopLimelight: true,
+            shouldCancelRemote: willCancel,
+            cancelAddress: cancelAddr,
+            cancelHttpsPort: cancelHttpsPort,
+            restorePrivacy: restorePrivacy,
+            restoreVirtual: restoreVirtual,
+            canPeer: hasPeerClipboardEndpoint,
+            canSSH: hasSSHClipboardFallback,
+            peerHost: peerClipboardHost,
+            peerPort: peerClipboardPort,
+            peerToken: peerClipboardToken,
+            peerClientToken: peerClientToken,
+            sshHost: sshHost,
+            sshPort: sshPort,
+            sshUser: sshUser,
+            sshPassword: sshPassword,
+            sshPrivateKeyName: sshPrivateKeyName,
+            sshKeyPassphrase: sshKeyPassphrase,
+            afterRestore: nil
+        )
+        _ = enqueueBackgroundSafeTeardown(plan: plan)
+        pipeline.cleanupAudio()
+        pipeline.resetVideoState()
+    }
+
+    func stopAndWait(quitRemoteApp: Bool = true, afterRestore: (@Sendable () async -> Void)? = nil) async {
+        stop(quitRemoteApp: quitRemoteApp, isInternalRestart: false, afterRestore: afterRestore)
+        if let task = inFlightTeardownTask {
+            await task.value
+        }
+    }
+
+    func stop(quitRemoteApp: Bool = true, isInternalRestart: Bool = false, afterRestore: (@Sendable () async -> Void)? = nil) {
+        if !isInternalRestart {
+            guard !hasInitiatedFinalTeardown else { return }
+            hasInitiatedFinalTeardown = true
+        }
+        guard !isStopping else { return }
+        isStopping = true
+        defer { isStopping = false }
+
+        pendingQualityDowngrade = nil
+        _ = LimelightLifecycle.shared.nextGeneration()
+        LimelightLifecycle.shared.interruptAndDisableInput()
+        launchTask?.cancel()
+        launchTask = nil
+        healthWatchdogTask?.cancel()
+        healthWatchdogTask = nil
+        privacyEnableTask?.cancel()
+        privacyEnableTask = nil
+        if !isInternalRestart {
+            clipboardPollTask?.cancel()
+            clipboardPollTask = nil
+            if let obs = foregroundObserver {
+                NotificationCenter.default.removeObserver(obs)
+                foregroundObserver = nil
             }
-        } else {
-            afterRestore?()
+        }
+
+        // P0-1: NEVER tear down remote virtual display or privacy screen during internal restarts
+        // (start(target:) -> start(hostAlias:...), switchResolution, switchRefreshRate, reconnect, acceptPendingDowngrade).
+        let restorePrivacy = !isInternalRestart && (isPrivacyScreenEnabled || privacyScreenRequested)
+        let restoreVirtual = !isInternalRestart && (isVirtualDisplaySession || virtualDisplayRequested)
+        if !isInternalRestart {
+            isPrivacyScreenEnabled = false
+            privacyScreenRequested = false
+            isVirtualDisplaySession = false
+            virtualDisplayRequested = false
+            isExtendedSecondaryDisplay = false
+            virtualDisplayMode = "none"
         }
 
         let launched = activeLaunchSession
         activeLaunchSession = nil
+        let hadSession = hasActiveOrLaunchingSession || launched != nil
+        hasActiveOrLaunchingSession = false
 
         ActiveMoonlightBridge.shared.lock.withLock {
             if ActiveMoonlightBridge.shared.session === self {
@@ -1552,17 +1812,53 @@ final class MoonlightStreamSession: ObservableObject {
             }
         }
 
-        Task.detached(priority: .userInitiated) {
-            await LimelightLifecycle.shared.stopConnection()
-            if quitRemoteApp, let launched {
-                await SunshineClient.shared.cancelSession(address: launched.address, httpsPort: launched.httpsPort)
+        let shouldCancelRemote = quitRemoteApp && !isInternalRestart && hadSession && !hasSentCancelForCurrentSession
+        let cancelAddr = launched?.address ?? currentAddress
+        let cancelHttpsPort = launched?.httpsPort ?? (currentHTTPSPort > 0 ? currentHTTPSPort : max(1, currentHTTPPort - 5))
+        if shouldCancelRemote && !cancelAddr.isEmpty && cancelHttpsPort > 0 {
+            hasSentCancelForCurrentSession = true
+        }
+
+        if isInternalRestart {
+            Task.detached(priority: .userInitiated) {
+                await LimelightLifecycle.shared.stopConnection()
             }
+        } else {
+            let plan = TeardownPlan(
+                stopLimelight: true,
+                shouldCancelRemote: shouldCancelRemote,
+                cancelAddress: cancelAddr,
+                cancelHttpsPort: cancelHttpsPort,
+                restorePrivacy: restorePrivacy,
+                restoreVirtual: restoreVirtual,
+                canPeer: hasPeerClipboardEndpoint,
+                canSSH: hasSSHClipboardFallback,
+                peerHost: peerClipboardHost,
+                peerPort: peerClipboardPort,
+                peerToken: peerClipboardToken,
+                peerClientToken: peerClientToken,
+                sshHost: sshHost,
+                sshPort: sshPort,
+                sshUser: sshUser,
+                sshPassword: sshPassword,
+                sshPrivateKeyName: sshPrivateKeyName,
+                sshKeyPassphrase: sshKeyPassphrase,
+                afterRestore: afterRestore
+            )
+            _ = enqueueBackgroundSafeTeardown(plan: plan)
         }
 
         pipeline.cleanupAudio()
         pipeline.resetVideoState()
         state = .disconnected(nil)
-        isStopping = false
+    }
+
+    func handleStageFailed(stageName: String, errorCode: Int32) {
+        let gen = activeGeneration
+        guard LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
+        LimelightLifecycle.shared.setInputAllowed(false)
+        triggerImmediateErrorTeardown(shouldCancelRemote: true)
+        state = .disconnected("\(stageName) failed (\(errorCode))")
     }
 
     func handleRemoteTermination(errorCode: Int32) {
@@ -1613,8 +1909,23 @@ final class MoonlightStreamSession: ObservableObject {
             )
         }
         state = .disconnected(msg)
-        Task.detached(priority: .userInitiated) {
-            await LimelightLifecycle.shared.stopConnection()
+        if errorCode == 0 {
+            // Host intentionally closed or another device took over (preempted) — do not cancel replacement session
+            // or immediately tear down another controller's display.
+            privacyEnableTask?.cancel()
+            privacyEnableTask = nil
+            healthWatchdogTask?.cancel()
+            healthWatchdogTask = nil
+            hasSentCancelForCurrentSession = true
+            activeLaunchSession = nil
+            hasActiveOrLaunchingSession = false
+            Task.detached(priority: .userInitiated) {
+                await LimelightLifecycle.shared.stopConnection()
+            }
+        } else {
+            // Not preempted: immediately tear down Limelight, Sunshine session (when not ambiguous -1 control drop),
+            // privacy screen, and virtual display without waiting for the user to tap Close.
+            triggerImmediateErrorTeardown(shouldCancelRemote: errorCode != -1)
         }
     }
 
@@ -1638,8 +1949,13 @@ final class MoonlightStreamSession: ObservableObject {
 
     func setPrivacyScreen(enabled: Bool) async {
         guard canTogglePrivacyScreen, !isTogglingPrivacyScreen else { return }
+        if enabled && hasInitiatedFinalTeardown { return }
         isTogglingPrivacyScreen = true
         defer { isTogglingPrivacyScreen = false }
+
+        if enabled {
+            privacyScreenRequested = true
+        }
 
         if hasPeerClipboardEndpoint {
             do {
@@ -1650,17 +1966,22 @@ final class MoonlightStreamSession: ObservableObject {
                     clientToken: peerClientToken,
                     enabled: enabled
                 )
+                if enabled && hasInitiatedFinalTeardown { return }
                 isPrivacyScreenEnabled = st.privacyActive
+                if !enabled && !st.privacyActive {
+                    privacyScreenRequested = false
+                }
                 if !st.message.isEmpty {
                     showAdaptiveNotice(st.message)
                 }
                 return
             } catch {
+                if enabled && hasInitiatedFinalTeardown { return }
                 showAdaptiveNotice(L("Privacy control failed: \(error.localizedDescription)", "隐私屏控制失败：\(error.localizedDescription)"))
             }
         }
 
-        guard hasSSHClipboardFallback else { return }
+        guard hasSSHClipboardFallback, !(enabled && hasInitiatedFinalTeardown) else { return }
         let ok = await SSHClient.shared.setPrivacyScreen(
             enabled: enabled,
             host: sshHost,
@@ -1670,8 +1991,12 @@ final class MoonlightStreamSession: ObservableObject {
             privateKeyName: sshPrivateKeyName,
             keyPassphrase: sshKeyPassphrase
         )
+        if enabled && hasInitiatedFinalTeardown { return }
         if ok {
             isPrivacyScreenEnabled = enabled
+            if !enabled {
+                privacyScreenRequested = false
+            }
             showAdaptiveNotice(enabled ? L("Privacy Screen On", "隐私屏已开启") : L("Privacy Screen Off", "隐私屏已关闭"))
         }
     }
@@ -2035,7 +2360,7 @@ private func iosMoonlightStageFailed(_ stage: Int32, _ errorCode: Int32) {
     }
     Task { @MainActor in
         guard let sess, LimelightLifecycle.shared.isCurrent(generation: gen) else { return }
-        sess.state = .disconnected("\(stageName) failed (\(errorCode))")
+        sess.handleStageFailed(stageName: stageName, errorCode: errorCode)
     }
 }
 

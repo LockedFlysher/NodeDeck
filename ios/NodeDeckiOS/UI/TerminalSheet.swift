@@ -10,6 +10,7 @@ final class TerminalViewModel: ObservableObject {
 
     private var shell: SSHShellSession?
     private var readTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private var currentLine: String = ""
     private var inCSI = false
     private var inOSC = false
@@ -26,6 +27,8 @@ final class TerminalViewModel: ObservableObject {
         rows: Int = 32
     ) {
         disconnect()
+        connectionGeneration &+= 1
+        let myGen = connectionGeneration
         isConnecting = true
         errorMessage = nil
         lines = ["Connecting to \(username)@\(host):\(port)..."]
@@ -45,12 +48,10 @@ final class TerminalViewModel: ObservableObject {
                     cols: cols,
                     rows: rows
                 )
-                await MainActor.run {
-                    guard let self else { return }
-                    self.shell = sh
-                    self.isConnecting = false
-                    self.isConnected = true
-                    self.lines = []
+                let accepted = (await self?.acceptShell(sh, generation: myGen)) ?? false
+                guard accepted else {
+                    sh.close()
+                    return
                 }
 
                 while !Task.isCancelled {
@@ -58,29 +59,52 @@ final class TerminalViewModel: ObservableObject {
                         break
                     }
                     if !data.isEmpty {
-                        await MainActor.run {
-                            self?.feedBytes(data)
+                        let stillCurrent = (await self?.receiveShellData(data, generation: myGen)) ?? false
+                        if !stillCurrent {
+                            break
                         }
                     }
                 }
 
                 sh.close()
-                await MainActor.run {
-                    guard let self else { return }
-                    self.shell = nil
-                    self.isConnected = false
-                    self.isConnecting = false
-                    self.appendNotice("[Session closed]")
-                }
+                await self?.handleShellClosed(generation: myGen)
             } catch {
-                await MainActor.run {
-                    guard let self else { return }
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                }
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                await self?.handleShellError(message, generation: myGen)
             }
         }
+    }
+
+    private func acceptShell(_ sh: SSHShellSession, generation: UInt64) -> Bool {
+        guard connectionGeneration == generation, !Task.isCancelled else {
+            return false
+        }
+        shell = sh
+        isConnecting = false
+        isConnected = true
+        lines = []
+        return true
+    }
+
+    private func receiveShellData(_ data: Data, generation: UInt64) -> Bool {
+        guard connectionGeneration == generation else { return false }
+        feedBytes(data)
+        return true
+    }
+
+    private func handleShellClosed(generation: UInt64) {
+        guard connectionGeneration == generation else { return }
+        shell = nil
+        isConnected = false
+        isConnecting = false
+        appendNotice("[Session closed]")
+    }
+
+    private func handleShellError(_ message: String, generation: UInt64) {
+        guard connectionGeneration == generation else { return }
+        isConnecting = false
+        isConnected = false
+        errorMessage = message
     }
 
     func send(_ text: String) {
@@ -104,6 +128,7 @@ final class TerminalViewModel: ObservableObject {
     }
 
     func disconnect() {
+        connectionGeneration &+= 1
         readTask?.cancel()
         readTask = nil
         shell?.close()

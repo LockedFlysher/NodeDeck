@@ -173,7 +173,6 @@
 .capsule.relay { background: rgba(214,133,31,0.15); color: #f0a442; border: 1px solid rgba(214,133,31,0.32); }
 .capsule.tcp-relay { background: rgba(199,59,64,0.16); color: #ed6a6f; border: 1px solid rgba(199,59,64,0.34); }
 .capsule.lan { background: rgba(46,122,191,0.15); color: #64a8e8; }
-.capsule.accent { background: rgba(20,133,117,0.18); color: #2cc4ae; }
 
 /* Local Host Quick Bar (1:1 SidebarView.swift line 295) */
 .sb-local-host {
@@ -270,7 +269,6 @@
   transform: scale(0.95);
 }
 @keyframes ndSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-.spinning svg { animation: ndSpin 0.85s linear infinite; }
 
 /* Top-Layer Floating Toast Stack (always above modals & scrolled panes) */
 .toast-stack {
@@ -442,16 +440,17 @@ select option { background: var(--select-opt-bg); color: var(--text); }
 .ctx-menu {
   position: fixed;
   z-index: 9999;
-  min-width: 192px;
+  min-width: 196px;
   padding: 5px;
   border-radius: 10px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  background: var(--modal-bg);
+  border: 1px solid var(--modal-border);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.16);
   display: flex;
   flex-direction: column;
   gap: 1px;
   user-select: none;
+  opacity: 1;
 }
 .ctx-item {
   display: flex;

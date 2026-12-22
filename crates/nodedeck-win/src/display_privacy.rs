@@ -69,6 +69,7 @@ pub struct DisplayPrivacyStatus {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub struct VirtualDisplayRequest {
     pub enabled: bool,
     pub mode: String,
@@ -79,6 +80,7 @@ pub struct VirtualDisplayRequest {
     pub hidpi: bool,
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl VirtualDisplayRequest {
     pub fn disabled() -> Self {
         Self {
@@ -109,6 +111,7 @@ impl VirtualDisplayRequest {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn placement_zh(placement: &str) -> &'static str {
     match placement {
         "left" => "左侧",
@@ -124,6 +127,7 @@ struct RuntimeState {
     privacy_active: bool,
     privacy_method: String,
     virtual_display_pinned: bool,
+    #[cfg(target_os = "windows")]
     virtual_display_id: String,
     virtual_display_mode: String,
     virtual_display_placement: String,
@@ -131,8 +135,6 @@ struct RuntimeState {
     virtual_display_height: u32,
     virtual_display_fps: u32,
     virtual_display_hidpi: bool,
-    #[cfg(target_os = "windows")]
-    virtual_display_attached_by_us: bool,
     #[cfg(target_os = "linux")]
     linux_x11_virtual_output: String,
     watchdog_saw_stream: bool,
@@ -152,42 +154,114 @@ fn state() -> &'static Mutex<RuntimeState> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> std::io::Result<()> {
-    let conf_path = state_dir.join("host.conf");
-    let existing = std::fs::read_to_string(&conf_path).unwrap_or_default();
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("output_name"))
-        .map(|s| s.to_string())
-        .collect();
-    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-        lines.pop();
-    }
-    if let Some(name) = output_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        lines.push(format!("output_name = {name}"));
-    }
-    if let Some(parent) = conf_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let out = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
-    std::fs::write(&conf_path, out)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VirtualDisplayMarker {
+    os: String,
+    device_id: String,
+    mode: String,
+    output_name: String,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn marker_path(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join("active_virtual_display.json")
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn write_virtual_display_marker(state_dir: &Path, os: &str, device_id: &str, mode: &str, output_name: &str) {
+    let m = VirtualDisplayMarker {
+        os: os.to_string(),
+        device_id: device_id.to_string(),
+        mode: mode.to_string(),
+        output_name: output_name.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&m) {
+        let _ = std::fs::create_dir_all(state_dir);
+        let _ = std::fs::write(marker_path(state_dir), json);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn read_virtual_display_marker(state_dir: &Path) -> Option<VirtualDisplayMarker> {
+    let raw = std::fs::read_to_string(marker_path(state_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn has_virtual_display_marker(state_dir: &Path) -> bool {
+    marker_path(state_dir).exists()
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn remove_virtual_display_marker(state_dir: &Path) {
+    let _ = std::fs::remove_file(marker_path(state_dir));
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn resolve_host_conf_paths(state_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![state_dir.join("host.conf")];
+    let nested = state_dir.join("host").join("host.conf");
+    if nested.is_file() {
+        paths.push(nested);
+    }
+    paths
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> std::io::Result<()> {
+    let primary = state_dir.join("host.conf");
+    let mut targets = vec![primary.clone()];
+    if output_name.is_none() {
+        let nested = state_dir.join("host").join("host.conf");
+        if nested.is_file() {
+            targets.push(nested);
+        }
+    }
+    let mut last_res = Ok(());
+    for conf_path in targets {
+        let existing = std::fs::read_to_string(&conf_path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("output_name"))
+            .map(|s| s.to_string())
+            .collect();
+        while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        if let Some(name) = output_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            lines.push(format!("output_name = {name}"));
+        }
+        if let Some(parent) = conf_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let out = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
+        if let Err(e) = std::fs::write(&conf_path, out) {
+            if conf_path == primary {
+                last_res = Err(e);
+            }
+        }
+    }
+    last_res
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn read_configured_output_name(state_dir: &Path) -> Option<String> {
-    let conf_path = state_dir.join("host.conf");
-    let raw = std::fs::read_to_string(conf_path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("output_name") {
-            if let Some((_, val)) = rest.split_once('=') {
-                let v = val.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
+    for conf_path in resolve_host_conf_paths(state_dir) {
+        let Ok(raw) = std::fs::read_to_string(&conf_path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("output_name") {
+                if let Some((_, val)) = rest.split_once('=') {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
                 }
             }
         }
@@ -196,12 +270,48 @@ fn read_configured_output_name(state_dir: &Path) -> Option<String> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+fn read_configured_port(state_dir: &Path) -> u16 {
+    for conf_path in resolve_host_conf_paths(state_dir) {
+        if let Ok(raw) = std::fs::read_to_string(&conf_path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("port") {
+                    let rest = rest.trim_start();
+                    if let Some(val) = rest.strip_prefix('=') {
+                        if let Ok(p) = val.trim().parse::<u16>() {
+                            if p >= 1024 {
+                                return p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    47989
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn is_local_sunshine_running(state_dir: &Path) -> bool {
+    let port = read_configured_port(state_dir);
+    #[cfg(target_os = "windows")]
+    {
+        nodedeck_core::platform::windows::is_local_port_open(port)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nodedeck_core::platform::linux::is_local_port_open(port)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn restart_sunshine_host(state_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
+        let port = read_configured_port(state_dir);
         if nodedeck_core::platform::windows::start_local_sunshine(state_dir, true) {
             let _ = nodedeck_core::platform::windows::wait_until_listening(
-                47989,
+                port,
                 std::time::Duration::from_secs(12),
             );
         }
@@ -214,6 +324,22 @@ fn restart_sunshine_host(state_dir: &Path) {
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = state_dir;
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn restart_sunshine_host_if_running(state_dir: &Path) {
+    if !is_local_sunshine_running(state_dir) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        restart_sunshine_host(state_dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = state_dir;
+        let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
     }
 }
 
@@ -374,8 +500,122 @@ mod win_impl {
     const CDS_UPDATEREGISTRY: DWORD = 0x0000_0001;
     const CDS_NORESET: DWORD = 0x1000_0000;
     const DISP_CHANGE_SUCCESSFUL: LONG = 0;
+    const ERROR_SUCCESS: LONG = 0;
+    const QDC_ONLY_ACTIVE_PATHS: UINT = 0x0000_0002;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
+    const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS: u32 = 6;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED: u32 = 11;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED: u32 = 13;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL: u32 = 0x8000_0000;
+    const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
     const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_TOPOLOGY_EXTERNAL: u32 = 0x0000_0008;
+    const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x0000_0020;
     const SDC_APPLY: u32 = 0x0000_0080;
+    const SDC_SAVE_TO_DATABASE: u32 = 0x0000_0200;
+    const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LUID {
+        low_part: DWORD,
+        high_part: LONG,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DISPLAYCONFIG_RATIONAL {
+        numerator: UINT,
+        denominator: UINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DISPLAYCONFIG_PATH_SOURCE_INFO {
+        adapter_id: LUID,
+        id: UINT,
+        mode_info_idx: UINT,
+        status_flags: UINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DISPLAYCONFIG_PATH_TARGET_INFO {
+        adapter_id: LUID,
+        id: UINT,
+        mode_info_idx: UINT,
+        output_technology: UINT,
+        rotation: UINT,
+        scaling: UINT,
+        refresh_rate: DISPLAYCONFIG_RATIONAL,
+        scan_line_ordering: UINT,
+        target_available: BOOL,
+        status_flags: UINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DISPLAYCONFIG_PATH_INFO {
+        source_info: DISPLAYCONFIG_PATH_SOURCE_INFO,
+        target_info: DISPLAYCONFIG_PATH_TARGET_INFO,
+        flags: UINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DISPLAYCONFIG_MODE_INFO {
+        info_type: UINT,
+        id: UINT,
+        adapter_id: LUID,
+        mode_union: [u64; 6],
+    }
+
+    impl Default for DISPLAYCONFIG_MODE_INFO {
+        fn default() -> Self {
+            Self {
+                info_type: 0,
+                id: 0,
+                adapter_id: LUID::default(),
+                mode_union: [0u64; 6],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: UINT,
+        size: UINT,
+        adapter_id: LUID,
+        id: UINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        view_gdi_device_name: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        flags: UINT,
+        output_technology: UINT,
+        edid_manufacture_id: WORD,
+        edid_product_code_id: WORD,
+        connector_instance: UINT,
+        monitor_friendly_device_name: [u16; 64],
+        monitor_device_path: [u16; 128],
+    }
+
+    const _: () = assert!(std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>() == 72);
+    const _: () = assert!(std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>() == 64);
+    const _: () = assert!(std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() == 84);
+    const _: () = assert!(std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() == 420);
 
     #[repr(C)]
     struct WNDCLASSEXW {
@@ -515,6 +755,20 @@ mod win_impl {
             dwflags: DWORD,
             lparam: *mut c_void,
         ) -> LONG;
+        fn GetDisplayConfigBufferSizes(
+            flags: UINT,
+            num_path_array_elements: *mut UINT,
+            num_mode_info_array_elements: *mut UINT,
+        ) -> LONG;
+        fn QueryDisplayConfig(
+            flags: UINT,
+            num_path_array_elements: *mut UINT,
+            path_array: *mut DISPLAYCONFIG_PATH_INFO,
+            num_mode_info_array_elements: *mut UINT,
+            mode_info_array: *mut DISPLAYCONFIG_MODE_INFO,
+            current_topology_id: *mut UINT,
+        ) -> LONG;
+        fn DisplayConfigGetDeviceInfo(request_packet: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> LONG;
         fn SetDisplayConfig(
             num_path_array_elements: UINT,
             path_array: *const c_void,
@@ -786,7 +1040,7 @@ mod win_impl {
         out
     }
 
-    fn is_preferred_open_vdd(name: &str) -> bool {
+    pub(super) fn is_preferred_open_vdd(name: &str) -> bool {
         let low = name.to_ascii_lowercase();
         let is_proprietary = low.contains("gameviewer") || low.contains("raylink") || low.contains("todesk") || low.contains("oray");
         !is_proprietary
@@ -993,29 +1247,219 @@ mod win_impl {
         Ok((dm.dm_pels_width, dm.dm_pels_height, dm.dm_display_frequency.max(60)))
     }
 
-    pub fn detach_virtual_display(dev_name: &str) {
-        let wide_dev = to_wide(dev_name);
+    fn is_internal_output_tech(tech: UINT) -> bool {
+        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+    }
+
+    fn is_ccd_virtual_target_name(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        low.contains("virtual display")
+            || low.contains("mttvdd")
+            || low.contains("mtt")
+            || low.contains("sudovda")
+            || low.contains("iddsample")
+            || is_virtual_adapter_name(name)
+    }
+
+    fn is_virtual_display_still_attached(dev_name: &str) -> bool {
+        enumerate_displays()
+            .iter()
+            .any(|d| d.is_virtual && d.id.eq_ignore_ascii_case(dev_name))
+    }
+
+    fn detach_via_ccd(dev_name: &str) -> bool {
         unsafe {
+            let mut num_paths: UINT = 0;
+            let mut num_modes: UINT = 0;
+            let sz_rc = GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                &mut num_modes,
+            );
+            if sz_rc != ERROR_SUCCESS || num_paths == 0 {
+                eprintln!(
+                    "[display_privacy] GetDisplayConfigBufferSizes failed (rc={sz_rc}, paths={num_paths})"
+                );
+                return false;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+            let q_rc = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if q_rc != ERROR_SUCCESS {
+                eprintln!("[display_privacy] QueryDisplayConfig failed (rc={q_rc})");
+                return false;
+            }
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+
+            let mut matched_indices: Vec<usize> = Vec::new();
+            let mut physical_indices: Vec<usize> = Vec::new();
+
+            for (idx, p) in paths.iter().enumerate() {
+                if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 {
+                    continue;
+                }
+                let mut src_name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
+                src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                src_name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as UINT;
+                src_name.header.adapter_id = p.source_info.adapter_id;
+                src_name.header.id = p.source_info.id;
+                let gdi_name = if DisplayConfigGetDeviceInfo(&mut src_name.header) == ERROR_SUCCESS {
+                    from_wide(&src_name.view_gdi_device_name)
+                } else {
+                    String::new()
+                };
+
+                let mut tgt_name: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
+                tgt_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                tgt_name.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as UINT;
+                tgt_name.header.adapter_id = p.target_info.adapter_id;
+                tgt_name.header.id = p.target_info.id;
+                let (friendly, dev_path) =
+                    if DisplayConfigGetDeviceInfo(&mut tgt_name.header) == ERROR_SUCCESS {
+                        (
+                            from_wide(&tgt_name.monitor_friendly_device_name),
+                            from_wide(&tgt_name.monitor_device_path),
+                        )
+                    } else {
+                        (String::new(), String::new())
+                    };
+
+                let matches_gdi = !dev_name.is_empty() && gdi_name.eq_ignore_ascii_case(dev_name);
+                let matches_virt_name = is_ccd_virtual_target_name(&friendly)
+                    || is_ccd_virtual_target_name(&dev_path);
+
+                if matches_gdi || matches_virt_name {
+                    matched_indices.push(idx);
+                } else {
+                    physical_indices.push(idx);
+                }
+            }
+
+            if matched_indices.is_empty() {
+                return !is_virtual_display_still_attached(dev_name);
+            }
+            if physical_indices.is_empty() {
+                // Never deactivate the sole remaining display path.
+                eprintln!(
+                    "[display_privacy] Refusing to detach {dev_name} via CCD: no active physical path would remain"
+                );
+                return false;
+            }
+
+            for idx in &matched_indices {
+                paths[*idx].flags &= !DISPLAYCONFIG_PATH_ACTIVE;
+            }
+
+            let apply_rc = SetDisplayConfig(
+                paths.len() as UINT,
+                paths.as_ptr() as *const c_void,
+                modes.len() as UINT,
+                modes.as_ptr() as *const c_void,
+                SDC_APPLY
+                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_ALLOW_CHANGES
+                    | SDC_SAVE_TO_DATABASE,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if apply_rc == ERROR_SUCCESS && !is_virtual_display_still_attached(dev_name) {
+                return true;
+            }
+            eprintln!(
+                "[display_privacy] CCD SetDisplayConfig explicit detach for {dev_name} returned rc={apply_rc}"
+            );
+
+            // Fallback when only 1 physical monitor exists: switch topology directly to INTERNAL or EXTERNAL.
+            if physical_indices.len() == 1 {
+                let phys_tech = paths[physical_indices[0]].target_info.output_technology;
+                let (primary_topo, secondary_topo) = if is_internal_output_tech(phys_tech) {
+                    (SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_EXTERNAL)
+                } else {
+                    (SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL)
+                };
+                let fb1 = SetDisplayConfig(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    SDC_APPLY | primary_topo,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if fb1 == ERROR_SUCCESS && !is_virtual_display_still_attached(dev_name) {
+                    return true;
+                }
+                let fb2 = SetDisplayConfig(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    SDC_APPLY | secondary_topo,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if fb2 == ERROR_SUCCESS && !is_virtual_display_still_attached(dev_name) {
+                    return true;
+                }
+                eprintln!(
+                    "[display_privacy] CCD topology fallback failed for {dev_name} (rc1={fb1}, rc2={fb2})"
+                );
+            }
+        }
+        !is_virtual_display_still_attached(dev_name)
+    }
+
+    /// Detaches a Windows virtual display (`\\.\DISPLAYx`) using `ChangeDisplaySettingsExW`,
+    /// falling back to real Win32 CCD (`QueryDisplayConfig` + `SetDisplayConfig`) whenever
+    /// GDI fails or the virtual monitor remains attached. Returns `true` iff verified detached.
+    pub fn detach_virtual_display(dev_name: &str) -> bool {
+        let wide_dev = to_wide(dev_name);
+        let (rc1, rc2) = unsafe {
             let mut dm: DEVMODEW = std::mem::zeroed();
             dm.dm_size = std::mem::size_of::<DEVMODEW>() as WORD;
             dm.dm_fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
             dm.dm_pels_width = 0;
             dm.dm_pels_height = 0;
-            let _ = ChangeDisplaySettingsExW(
+            let r1 = ChangeDisplaySettingsExW(
                 wide_dev.as_ptr(),
                 &mut dm,
                 0,
                 CDS_UPDATEREGISTRY | CDS_NORESET,
                 std::ptr::null_mut(),
             );
-            let _ = ChangeDisplaySettingsExW(
+            let r2 = ChangeDisplaySettingsExW(
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 0,
                 0,
                 std::ptr::null_mut(),
             );
+            (r1, r2)
+        };
+        std::thread::sleep(std::time::Duration::from_millis(180));
+
+        if rc1 != DISP_CHANGE_SUCCESSFUL
+            || rc2 != DISP_CHANGE_SUCCESSFUL
+            || is_virtual_display_still_attached(dev_name)
+        {
+            let _ = detach_via_ccd(dev_name);
         }
+
+        let still_attached = is_virtual_display_still_attached(dev_name);
+        if still_attached {
+            eprintln!(
+                "[display_privacy] WARNING: virtual display {dev_name} is STILL attached after ChangeDisplaySettingsExW (rc1={rc1}, rc2={rc2}) and CCD SetDisplayConfig"
+            );
+        }
+        !still_attached
     }
 }
 
@@ -1612,41 +2056,68 @@ pub fn set_privacy_screen(state_dir: &Path, enabled: bool) -> DisplayPrivacyStat
 }
 
 pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> DisplayPrivacyStatus {
+    set_virtual_display_inner(state_dir, req, false)
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(unused_variables))]
+fn set_virtual_display_inner(
+    state_dir: &Path,
+    req: VirtualDisplayRequest,
+    restart_only_if_running: bool,
+) -> DisplayPrivacyStatus {
     #[cfg(target_os = "windows")]
     {
         if !req.enabled {
             let detach_dev = {
                 let mut g = state().lock().unwrap();
-                let dev = g.virtual_display_id.clone();
+                let dev = std::mem::take(&mut g.virtual_display_id);
                 g.virtual_display_pinned = false;
-                g.virtual_display_attached_by_us = false;
                 g.virtual_display_mode = "none".to_string();
                 g.virtual_display_width = 0;
                 g.virtual_display_height = 0;
                 g.virtual_display_fps = 0;
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
                 dev
             };
+            let marker_dev = read_virtual_display_marker(state_dir)
+                .map(|m| m.device_id)
+                .unwrap_or_default();
             let _ = update_host_conf_output_name(state_dir, None);
-            // Always detach the virtual monitor on teardown when at least one physical monitor is
+            remove_virtual_display_marker(state_dir);
+
+            // Always detach virtual monitor(s) on teardown when at least one physical monitor is
             // active so the host returns cleanly to single-screen desktop without a ghost monitor.
-            let target_detach = if !detach_dev.is_empty() {
+            let mut target_detach = if !detach_dev.is_empty() {
                 Some(detach_dev)
+            } else if !marker_dev.is_empty() {
+                Some(marker_dev)
             } else {
                 win_impl::find_any_virtual_display()
                     .filter(|(_, _, att)| *att)
                     .map(|(id, _, _)| id)
             };
-            if let Some(dev) = target_detach {
+            let mut detach_ok = true;
+            if let Some(dev) = target_detach.take() {
                 let active_displays = win_impl::enumerate_displays();
-                let has_other_display = active_displays
+                let has_physical = active_displays
                     .iter()
-                    .any(|d| !d.id.eq_ignore_ascii_case(&dev));
-                if has_other_display {
-                    win_impl::detach_virtual_display(&dev);
+                    .any(|d| !d.is_virtual && !d.id.eq_ignore_ascii_case(&dev));
+                if has_physical {
+                    detach_ok = win_impl::detach_virtual_display(&dev);
                 }
             }
-            restart_sunshine_host(state_dir);
-            return current_status(state_dir, true, "无线副屏已关闭，已切回默认主显示器");
+            if restart_only_if_running {
+                restart_sunshine_host_if_running(state_dir);
+            } else {
+                restart_sunshine_host(state_dir);
+            }
+            let msg = if detach_ok {
+                "无线副屏已关闭，已切回默认主显示器"
+            } else {
+                "已切回主显示器输出，但 Windows 虚拟显示器驱动仍报告挂载，请检查系统显示设置"
+            };
+            return current_status(state_dir, detach_ok, msg);
         }
 
         let mode = req.normalized_mode();
@@ -1663,13 +2134,11 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
             );
         };
 
-        let mut attached_by_us = false;
         if !was_attached {
             win_impl::ensure_extend_topology();
-            if let Some((new_id, new_name, now_att)) = win_impl::find_any_virtual_display() {
+            if let Some((new_id, new_name, _)) = win_impl::find_any_virtual_display() {
                 dev_id = new_id;
                 dev_name = new_name;
-                attached_by_us = now_att;
             }
         }
 
@@ -1740,6 +2209,7 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
         if let Err(e) = update_host_conf_output_name(state_dir, Some(output_value)) {
             return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
         }
+        write_virtual_display_marker(state_dir, "windows", &dev_id, mode, output_value);
         if let Ok(mut g) = state().lock() {
             g.virtual_display_pinned = true;
             g.virtual_display_id = dev_id.clone();
@@ -1749,9 +2219,6 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
             g.virtual_display_height = applied_h;
             g.virtual_display_fps = applied_fps;
             g.virtual_display_hidpi = req.hidpi;
-            if attached_by_us {
-                g.virtual_display_attached_by_us = true;
-            }
             g.watchdog_saw_stream = false;
             g.watchdog_idle_ticks = 0;
         }
@@ -1779,14 +2246,38 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
                 g.virtual_display_width = 0;
                 g.virtual_display_height = 0;
                 g.virtual_display_fps = 0;
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
                 v
             };
-            if !old_virt.is_empty() {
-                linux_impl::disable_x11_virtual_display(&old_virt);
+            let had_output_name = read_configured_output_name(state_dir).is_some();
+            let marker_virt = read_virtual_display_marker(state_dir)
+                .map(|m| m.device_id)
+                .unwrap_or_default();
+            // After restart `g.linux_x11_virtual_output` is empty — fall back to marker or live xrandr scan
+            // so `xrandr --output <virt> --off` ALWAYS executes!
+            let target_virt = if !old_virt.is_empty() {
+                Some(old_virt)
+            } else if !marker_virt.is_empty() {
+                Some(marker_virt)
+            } else {
+                linux_impl::find_x11_virtual_and_primary().0
+            };
+            let mut disabled_output = false;
+            if let Some(ref virt) = target_virt {
+                if !virt.is_empty() {
+                    linux_impl::disable_x11_virtual_display(virt);
+                    disabled_output = true;
+                }
             }
             let _ = update_host_conf_output_name(state_dir, None);
-            if !old_virt.is_empty() {
-                restart_sunshine_host(state_dir);
+            remove_virtual_display_marker(state_dir);
+            if disabled_output || had_output_name {
+                if restart_only_if_running {
+                    restart_sunshine_host_if_running(state_dir);
+                } else {
+                    restart_sunshine_host(state_dir);
+                }
             }
             return current_status(state_dir, true, "虚拟副屏已关闭，已切回默认物理显示器");
         }
@@ -1827,10 +2318,10 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
                     // XRandR output index (`id: N`), NOT by string name (`Virtual-2-1`).
                     let idx_str = virt_idx.to_string();
                     let _ = update_host_conf_output_name(state_dir, Some(&idx_str));
+                    write_virtual_display_marker(state_dir, "linux", &virt_name, "extend", &idx_str);
                     if let Ok(mut g) = state().lock() {
                         g.virtual_display_pinned = true;
                         g.linux_x11_virtual_output = virt_name.clone();
-                        g.virtual_display_id = virt_name.clone();
                         g.virtual_display_mode = "extend".to_string();
                         g.virtual_display_placement = placement.to_string();
                         g.virtual_display_width = eff_w;
@@ -1874,20 +2365,77 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
     }
 }
 
-/// Startup self-healing: if a prior crash left `output_name` pinned to a vanished virtual display
-/// in `host.conf`, clear it so Sunshine does not fail capture on launch.
+/// Startup self-healing: if a prior crash left a virtual display attached, `active_virtual_display.json`
+/// present, or `output_name` pinned in `host.conf` while no stream is active, detach/disable it,
+/// clear `output_name` & marker, and reload Sunshine if it is already running.
 pub fn cleanup_orphaned_virtual_output_on_boot(state_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
-        if let Some(cfg) = read_configured_output_name(state_dir) {
-            let displays = win_impl::enumerate_displays();
-            let exists = displays.iter().any(|d| d.id.eq_ignore_ascii_case(&cfg));
-            if !exists {
-                let _ = update_host_conf_output_name(state_dir, None);
+        let port = read_configured_port(state_dir);
+        if nodedeck_core::platform::windows::has_active_stream_session(port) {
+            return;
+        }
+        let marker_exists = has_virtual_display_marker(state_dir);
+        let configured_output = read_configured_output_name(state_dir);
+        let displays = win_impl::enumerate_displays();
+        let has_physical = displays.iter().any(|d| !d.is_virtual);
+        let attached_vdds: Vec<String> = displays
+            .iter()
+            .filter(|d| d.is_virtual)
+            .map(|d| d.id.clone())
+            .collect();
+        let has_mtt_vdd_attached = displays
+            .iter()
+            .any(|d| d.is_virtual && win_impl::is_preferred_open_vdd(&d.name));
+
+        let should_heal = marker_exists || configured_output.is_some() || has_mtt_vdd_attached;
+        if !should_heal {
+            return;
+        }
+
+        let mut changed = false;
+        if has_physical {
+            for dev_id in &attached_vdds {
+                let _ = win_impl::detach_virtual_display(dev_id);
+                changed = true;
             }
         }
+        if configured_output.is_some() {
+            let _ = update_host_conf_output_name(state_dir, None);
+            changed = true;
+        }
+        if marker_exists {
+            remove_virtual_display_marker(state_dir);
+            changed = true;
+        }
+        if changed {
+            restart_sunshine_host_if_running(state_dir);
+        }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let port = read_configured_port(state_dir);
+        if nodedeck_core::platform::linux::has_active_stream_session(port) {
+            return;
+        }
+        let marker = read_virtual_display_marker(state_dir);
+        let configured_output = read_configured_output_name(state_dir);
+        if marker.is_none() && configured_output.is_none() {
+            return;
+        }
+        let target_virt = marker
+            .as_ref()
+            .map(|m| m.device_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| linux_impl::find_x11_virtual_and_primary().0);
+        if let Some(virt) = target_virt {
+            linux_impl::disable_x11_virtual_display(&virt);
+        }
+        let _ = update_host_conf_output_name(state_dir, None);
+        remove_virtual_display_marker(state_dir);
+        restart_sunshine_host_if_running(state_dir);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = state_dir;
     }
@@ -1914,8 +2462,8 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
                 return;
             }
             g.watchdog_idle_ticks = g.watchdog_idle_ticks.saturating_add(1);
-            // Restore after 3 ticks (~15s) once a stream was seen, or after 10 ticks (~50s) if stream never attached.
-            let threshold = if g.watchdog_saw_stream { 3 } else { 10 };
+            // Restore after 2 ticks (~10s) once a stream was seen, or after 4 ticks (~20s) if stream never attached.
+            let threshold = if g.watchdog_saw_stream { 2 } else { 4 };
             if g.watchdog_idle_ticks >= threshold {
                 let p = g.privacy_active;
                 let v = g.virtual_display_pinned;
@@ -1930,7 +2478,7 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
             let _ = set_privacy_screen(state_dir, false);
         }
         if should_restore_vd {
-            let _ = set_virtual_display(state_dir, VirtualDisplayRequest::disabled());
+            let _ = set_virtual_display_inner(state_dir, VirtualDisplayRequest::disabled(), true);
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -1977,8 +2525,8 @@ pub fn restore_all_on_exit(state_dir: &Path) {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let was_vd = state().lock().map(|g| g.virtual_display_pinned).unwrap_or(false);
-        if was_vd {
-            let _ = set_virtual_display(state_dir, VirtualDisplayRequest::disabled());
+        if was_vd || has_virtual_display_marker(state_dir) {
+            let _ = set_virtual_display_inner(state_dir, VirtualDisplayRequest::disabled(), true);
         }
     }
 }

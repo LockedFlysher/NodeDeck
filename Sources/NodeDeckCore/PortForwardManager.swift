@@ -314,6 +314,7 @@ public final class PortForwardManager: @unchecked Sendable {
                 try proc.run()
             } catch {
                 stateLock.withLock { state in
+                    guard state.processes[config.id]?.process === proc else { return }
                     state.processes.removeValue(forKey: config.id)
                     state.errors[config.id] = error.localizedDescription
                 }
@@ -327,9 +328,16 @@ public final class PortForwardManager: @unchecked Sendable {
                 if !proc.isRunning {
                     let msg = collector.text()
                     let finalMsg = msg.isEmpty ? "SSH port forward failed to start." : msg
-                    stateLock.withLock { state in
+                    let stillManaged: Bool = stateLock.withLock { state in
+                        guard state.processes[config.id]?.process === proc else {
+                            return false
+                        }
                         state.processes.removeValue(forKey: config.id)
                         state.errors[config.id] = finalMsg
+                        return true
+                    }
+                    if !stillManaged {
+                        return
                     }
                     throw PortForwardError.processFailed(finalMsg)
                 }
@@ -350,6 +358,12 @@ public final class PortForwardManager: @unchecked Sendable {
             }
 
             if !ready && !proc.isRunning {
+                let stillManaged: Bool = stateLock.withLock { state in
+                    state.processes[config.id]?.process === proc
+                }
+                if !stillManaged {
+                    return
+                }
                 let msg = collector.text()
                 throw PortForwardError.processFailed(msg.isEmpty ? "SSH port forward terminated." : msg)
             }

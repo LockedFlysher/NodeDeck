@@ -16,7 +16,6 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class TransferConflictPolicy(val wireValue: String) {
@@ -46,6 +45,103 @@ data class PeerAuthorizeResult(
     val code: String = "",
     val error: String = ""
 )
+
+data class PeerGpuMetrics(
+    val index: Int = 0,
+    val name: String = "",
+    val utilPercent: Double? = null,
+    val memUsedMb: Double? = null,
+    val memTotalMb: Double? = null,
+    val tempC: Double? = null,
+    val powerW: Double? = null
+)
+
+data class PeerHostMetrics(
+    val os: String = "",
+    val osVersion: String = "",
+    val hostname: String = "",
+    val kernel: String = "",
+    val arch: String = "",
+    val cpuModel: String = "",
+    val cpuCores: Int = 0,
+    val cpuPercent: Double = 0.0,
+    val memUsedMb: Double = 0.0,
+    val memTotalMb: Double = 0.0,
+    val diskUsedPct: Double = 0.0,
+    val diskFreeGb: Double = 0.0,
+    val diskTotalGb: Double = 0.0,
+    val load1m: Double = 0.0,
+    val load5m: Double = 0.0,
+    val load15m: Double = 0.0,
+    val uptime: String = "",
+    val uptimeSeconds: Long = 0L,
+    val gpus: List<PeerGpuMetrics> = emptyList()
+) {
+    fun toHostMetrics(fallbackHostname: String = "", fallbackHome: String = ""): HostMetrics {
+        val memTotalBytes = (memTotalMb.coerceAtLeast(0.0) * 1024.0 * 1024.0).toLong()
+        val memUsedBytes = (memUsedMb.coerceAtLeast(0.0) * 1024.0 * 1024.0).toLong().coerceIn(0L, memTotalBytes)
+        val memAvailableBytes = (memTotalBytes - memUsedBytes).coerceAtLeast(0L)
+
+        val diskTotalBytes = (diskTotalGb.coerceAtLeast(0.0) * 1024.0 * 1024.0 * 1024.0).toLong()
+        val diskFreeBytes = (diskFreeGb.coerceAtLeast(0.0) * 1024.0 * 1024.0 * 1024.0).toLong().coerceIn(0L, diskTotalBytes)
+        val diskUsedBytes = when {
+            diskTotalBytes > 0L && diskFreeGb > 0.0 -> (diskTotalBytes - diskFreeBytes).coerceAtLeast(0L)
+            diskTotalBytes > 0L && diskUsedPct > 0.0 -> (diskTotalBytes * (diskUsedPct.coerceIn(0.0, 100.0) / 100.0)).toLong()
+            else -> 0L
+        }
+        val diskAvailBytes = if (diskTotalBytes > 0L) (diskTotalBytes - diskUsedBytes).coerceAtLeast(0L) else diskFreeBytes
+
+        val displayOs = when {
+            osVersion.isNotBlank() && os.isNotBlank() && !osVersion.contains(os, ignoreCase = true) ->
+                "${os.replaceFirstChar { it.uppercase() }} $osVersion"
+            osVersion.isNotBlank() -> osVersion
+            os.isNotBlank() -> os.replaceFirstChar { it.uppercase() }
+            else -> "Unknown"
+        }
+
+        val mappedGpus = gpus.map { g ->
+            GPUInfo(
+                name = g.name.ifBlank { "GPU ${g.index}" },
+                utilization = g.utilPercent?.coerceIn(0.0, 100.0),
+                memoryUsedMB = if ((g.memTotalMb ?: 0.0) > 0.0) g.memUsedMb?.coerceAtLeast(0.0) else null,
+                memoryTotalMB = g.memTotalMb?.takeIf { it > 0.0 },
+                temperatureC = g.tempC?.takeIf { it > 0.0 },
+                powerW = g.powerW?.takeIf { it > 0.0 },
+                isSleeping = false
+            )
+        }
+
+        return HostMetrics(
+            hostname = hostname.ifBlank { fallbackHostname },
+            os = displayOs,
+            kernel = kernel,
+            arch = arch,
+            user = "",
+            homeDirectory = fallbackHome,
+            candidateDirectories = emptyList(),
+            cpuModel = cpuModel,
+            cpuCores = cpuCores.coerceAtLeast(0),
+            cpuUsage = cpuPercent.coerceIn(0.0, 100.0),
+            load1 = load1m.coerceAtLeast(0.0),
+            load5 = load5m.coerceAtLeast(0.0),
+            load15 = load15m.coerceAtLeast(0.0),
+            uptimeSeconds = uptimeSeconds.coerceAtLeast(0L),
+            memTotalBytes = memTotalBytes,
+            memAvailableBytes = memAvailableBytes,
+            swapTotalBytes = 0L,
+            swapFreeBytes = 0L,
+            diskTotalBytes = diskTotalBytes,
+            diskUsedBytes = diskUsedBytes,
+            diskAvailableBytes = diskAvailBytes,
+            gpus = mappedGpus,
+            hasSlurm = false,
+            slurmNodes = emptyList(),
+            processes = emptyList(),
+            scriptDurationMs = null,
+            uptimeText = uptime.trim()
+        )
+    }
+}
 
 class HostAuthRequiredException(message: String = "需要输入此主机的访问密码后才能远程控制或访问文件") :
     IllegalStateException(message)
@@ -130,6 +226,41 @@ private data class PeerClipboardSetResp(
     val error: String = ""
 )
 
+@Serializable
+private data class PeerGpuMetricsDto(
+    val index: Int = 0,
+    val name: String = "",
+    @SerialName("util_percent") val utilPercent: Double? = null,
+    @SerialName("mem_used_mb") val memUsedMb: Double? = null,
+    @SerialName("mem_total_mb") val memTotalMb: Double? = null,
+    @SerialName("temp_c") val tempC: Double? = null,
+    @SerialName("power_w") val powerW: Double? = null
+)
+
+@Serializable
+private data class PeerHostMetricsResp(
+    val ok: Boolean = false,
+    val os: String = "",
+    @SerialName("os_version") val osVersion: String = "",
+    val hostname: String = "",
+    val kernel: String = "",
+    val arch: String = "",
+    @SerialName("cpu_model") val cpuModel: String = "",
+    @SerialName("cpu_cores") val cpuCores: Int = 0,
+    @SerialName("cpu_percent") val cpuPercent: Double = 0.0,
+    @SerialName("mem_used_mb") val memUsedMb: Double = 0.0,
+    @SerialName("mem_total_mb") val memTotalMb: Double = 0.0,
+    @SerialName("disk_used_pct") val diskUsedPct: Double = 0.0,
+    @SerialName("disk_free_gb") val diskFreeGb: Double = 0.0,
+    @SerialName("disk_total_gb") val diskTotalGb: Double = 0.0,
+    @SerialName("load_1m") val load1m: Double = 0.0,
+    @SerialName("load_5m") val load5m: Double = 0.0,
+    @SerialName("load_15m") val load15m: Double = 0.0,
+    val uptime: String = "",
+    @SerialName("uptime_seconds") val uptimeSeconds: Long = 0L,
+    val gpus: List<PeerGpuMetricsDto> = emptyList()
+)
+
 /**
  * Cross-platform Zero-SSH Peer File Transfer client (TCP 48025, `/peer/v1` endpoints).
  * Protocol-identical to macOS Swift (`PeerFileTransfer.swift`) and Windows/Linux Rust (`peer_fs.rs`).
@@ -141,12 +272,92 @@ class PeerFileClient {
         private const val AUTH_HEADER = "X-NodeDeck-Mesh-Auth"
         private const val CLIENT_TOKEN_HEADER = "X-NodeDeck-Client-Token"
         private const val CHUNK_BYTES = 64 * 1024
+        private val lenientJson = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            coerceInputValues = true
+        }
 
         fun deriveAuthToken(networkName: String, networkSecret: String): String =
             uniffi.nodedeck_ffi.ffiDerivePeerAuthToken(networkName, networkSecret)
 
         fun clipboardHash(text: String): String =
             uniffi.nodedeck_ffi.ffiClipboardContentHash(text)
+
+        fun parseUptimeStringToSeconds(raw: String): Long {
+            val s = raw.trim()
+            if (s.isEmpty()) return 0L
+            s.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+            var total = 0L
+            var matched = false
+            Regex("""(\d+)\s*d(?:ays?)?""", RegexOption.IGNORE_CASE).find(s)?.let {
+                total += (it.groupValues[1].toLongOrNull() ?: 0L) * 86400L
+                matched = true
+            }
+            Regex("""(\d+)\s*h(?:ours?|rs?)?""", RegexOption.IGNORE_CASE).find(s)?.let {
+                total += (it.groupValues[1].toLongOrNull() ?: 0L) * 3600L
+                matched = true
+            }
+            Regex("""(\d+)\s*m(?:ins?|inutes?)?(?!s)""", RegexOption.IGNORE_CASE).find(s)?.let {
+                total += (it.groupValues[1].toLongOrNull() ?: 0L) * 60L
+                matched = true
+            }
+            Regex("""(\d+)\s*s(?:ecs?|econds?)?""", RegexOption.IGNORE_CASE).find(s)?.let {
+                total += (it.groupValues[1].toLongOrNull() ?: 0L)
+                matched = true
+            }
+            if (matched) return total
+            // HH:MM:SS or HH:MM format
+            val parts = s.split(":").mapNotNull { it.trim().toLongOrNull() }
+            return when (parts.size) {
+                3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+                2 -> parts[0] * 3600L + parts[1] * 60L
+                else -> 0L
+            }
+        }
+
+        fun parseHostMetricsJson(raw: String): PeerHostMetrics? {
+            if (raw.isBlank()) return null
+            val resp = runCatching { lenientJson.decodeFromString<PeerHostMetricsResp>(raw) }.getOrNull()
+                ?: return null
+            if (!resp.ok) return null
+            val parsedUptimeSec = if (resp.uptimeSeconds > 0L) {
+                resp.uptimeSeconds
+            } else {
+                parseUptimeStringToSeconds(resp.uptime)
+            }
+            return PeerHostMetrics(
+                os = resp.os,
+                osVersion = resp.osVersion,
+                hostname = resp.hostname,
+                kernel = resp.kernel,
+                arch = resp.arch,
+                cpuModel = resp.cpuModel,
+                cpuCores = resp.cpuCores,
+                cpuPercent = resp.cpuPercent.takeIf { it.isFinite() } ?: 0.0,
+                memUsedMb = resp.memUsedMb.takeIf { it.isFinite() } ?: 0.0,
+                memTotalMb = resp.memTotalMb.takeIf { it.isFinite() } ?: 0.0,
+                diskUsedPct = resp.diskUsedPct.takeIf { it.isFinite() } ?: 0.0,
+                diskFreeGb = resp.diskFreeGb.takeIf { it.isFinite() } ?: 0.0,
+                diskTotalGb = resp.diskTotalGb.takeIf { it.isFinite() } ?: 0.0,
+                load1m = resp.load1m.takeIf { it.isFinite() } ?: 0.0,
+                load5m = resp.load5m.takeIf { it.isFinite() } ?: 0.0,
+                load15m = resp.load15m.takeIf { it.isFinite() } ?: 0.0,
+                uptime = resp.uptime,
+                uptimeSeconds = parsedUptimeSec,
+                gpus = resp.gpus.mapIndexed { idx, g ->
+                    PeerGpuMetrics(
+                        index = if (g.index >= 0) g.index else idx,
+                        name = g.name,
+                        utilPercent = g.utilPercent?.takeIf { it.isFinite() && it >= 0.0 },
+                        memUsedMb = g.memUsedMb?.takeIf { it.isFinite() && it >= 0.0 },
+                        memTotalMb = g.memTotalMb?.takeIf { it.isFinite() && it > 0.0 },
+                        tempC = g.tempC?.takeIf { it.isFinite() && it > 0.0 },
+                        powerW = g.powerW?.takeIf { it.isFinite() && it > 0.0 }
+                    )
+                }
+            )
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -155,12 +366,13 @@ class PeerFileClient {
         host: String,
         authToken: String,
         clientToken: String = "",
-        timeoutMs: Int = 1100
+        timeoutMs: Int = 1100,
+        port: Int = PORT
     ): PeerPingInfo? =
         withContext(Dispatchers.IO) {
             if (host.isBlank() || authToken.isBlank()) return@withContext null
             runCatching {
-                val conn = openConn("http://$host:$PORT/peer/v1/ping", "GET", authToken, timeoutMs, timeoutMs, clientToken)
+                val conn = openConn("http://$host:$port/peer/v1/ping", "GET", authToken, timeoutMs, timeoutMs, clientToken)
                 try {
                     if (conn.responseCode != 200) return@runCatching null
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -177,6 +389,93 @@ class PeerFileClient {
                 }
             }.getOrNull()
         }
+
+    /**
+     * Live performance metrics (CPU / RAM / Disk / GPU / OS / Uptime) via PeerFS `GET /peer/v1/metrics`.
+     * Works across Windows, macOS, and Linux hosts without requiring SSH.
+     */
+    suspend fun getHostMetrics(
+        host: String,
+        authToken: String,
+        port: Int = PORT,
+        clientToken: String = "",
+        timeoutMs: Int = 3500
+    ): PeerHostMetrics? = withContext(Dispatchers.IO) {
+        if (host.isBlank() || authToken.isBlank()) return@withContext null
+        runCatching {
+            val conn = openConn("http://$host:$port/peer/v1/metrics", "GET", authToken, timeoutMs, timeoutMs, clientToken)
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseHostMetricsJson(body)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Zero-password same-account auto-authorization:
+     * When `/peer/v1/ping` reports `auth_required == false` (same-account auto-trust),
+     * silently calls `/peer/v1/authorize` with empty password `""` + client cert + uniqueId +
+     * `X-NodeDeck-Mesh-Auth` so mTLS pairing completes in 1 click without a password dialog.
+     *
+     * Returns:
+     * - `PeerAuthorizeResult(ok = true, ...)` when silently authorized or already authorized
+     * - `PeerAuthorizeResult(ok = false, code = "AUTH_REQUIRED", ...)` when host explicitly requires a password
+     * - `null` when PeerFS is unreachable or `authToken` is blank
+     */
+    suspend fun trySilentSameAccountAuthorize(
+        host: String,
+        authToken: String,
+        clientId: String,
+        deviceName: String,
+        uniqueId: String,
+        certPem: String,
+        existingClientToken: String = "",
+        forceCertSync: Boolean = false,
+        port: Int = PORT,
+        timeoutMs: Int = 1500
+    ): PeerAuthorizeResult? {
+        if (host.isBlank() || authToken.isBlank()) return null
+        val pingInfo = ping(host, authToken, clientToken = existingClientToken, timeoutMs = timeoutMs, port = port)
+            ?: return null
+        if (pingInfo.authRequired) {
+            return if (pingInfo.authorized) {
+                PeerAuthorizeResult(
+                    ok = true,
+                    clientToken = existingClientToken.ifBlank { null },
+                    sunshinePaired = false,
+                    code = "ALREADY_AUTHORIZED"
+                )
+            } else {
+                PeerAuthorizeResult(
+                    ok = false,
+                    code = "AUTH_REQUIRED",
+                    error = "需要输入此主机的访问密码"
+                )
+            }
+        }
+        if (!forceCertSync && pingInfo.authorized && existingClientToken.isNotBlank()) {
+            return PeerAuthorizeResult(
+                ok = true,
+                clientToken = existingClientToken,
+                sunshinePaired = false,
+                code = "ALREADY_AUTHORIZED"
+            )
+        }
+        return authorize(
+            host = host,
+            authToken = authToken,
+            password = "",
+            clientId = clientId,
+            deviceName = deviceName,
+            uniqueId = uniqueId,
+            certPem = certPem,
+            remember = true,
+            port = port
+        )
+    }
 
     suspend fun authorize(
         host: String,
@@ -356,26 +655,6 @@ class PeerFileClient {
             virtualDisplayFps = obj.optInt("virtual_display_fps", 0),
             virtualDisplayBackend = obj.optString("virtual_display_backend", "none")
         )
-    }
-
-    suspend fun getDisplayStatus(
-        host: String,
-        authToken: String,
-        port: Int = PORT,
-        timeoutMs: Int = 4000,
-        clientToken: String = ""
-    ): DisplayPrivacyStatus = withContext(Dispatchers.IO) {
-        val conn = openConn("http://$host:$port/peer/v1/display/status", "GET", authToken, timeoutMs, timeoutMs, clientToken)
-        try {
-            val code = conn.responseCode
-            val raw = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code !in 200..299) {
-                throwHttpFailure("Peer display status query failed", code, raw)
-            }
-            parseDisplayPrivacyStatus(raw)
-        } finally {
-            conn.disconnect()
-        }
     }
 
     suspend fun setPrivacyScreen(

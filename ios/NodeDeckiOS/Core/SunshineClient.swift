@@ -11,6 +11,19 @@ struct SunshineServerInfo: Equatable, Sendable {
     let pairVerified: Bool
     let currentGame: Int
     let serverCodecModeSupport: Int
+
+    func clearingBusy() -> SunshineServerInfo {
+        SunshineServerInfo(
+            hostname: hostname,
+            appVersion: appVersion,
+            gfeVersion: gfeVersion,
+            httpsPort: httpsPort,
+            pairStatus: pairStatus,
+            pairVerified: pairVerified,
+            currentGame: 0,
+            serverCodecModeSupport: serverCodecModeSupport
+        )
+    }
 }
 
 struct SunshineApp: Identifiable, Equatable, Hashable, Sendable {

@@ -1,9 +1,8 @@
 import SwiftUI
 import UIKit
 
-struct SSHKeysAndImportSheet: View {
+struct SSHKeysAndImportContentView: View {
     @EnvironmentObject var store: AppStore
-    @Environment(\.dismiss) private var dismiss
 
     @State private var sshConfigText: String = ""
     @State private var keyName: String = ""
@@ -13,8 +12,7 @@ struct SSHKeysAndImportSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     let pub = store.localSshPublicKey()
                     if !pub.isEmpty {
@@ -139,16 +137,10 @@ struct SSHKeysAndImportSheet: View {
                     }
                 }
             }
-            .navigationTitle(L("SSH Keys & Config", "SSH 密钥与配置导入"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L("Done", "完成")) { dismiss() }
-                }
-            }
-            .onAppear {
-                savedKeys = SSHClient.shared.listPrivateKeys()
-            }
+        .navigationTitle(L("SSH Keys & Config", "SSH 密钥与配置导入"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            savedKeys = SSHClient.shared.listPrivateKeys()
         }
     }
 }

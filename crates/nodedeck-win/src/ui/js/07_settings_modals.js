@@ -61,10 +61,6 @@ async function acceptUserAgreementNow() {
   }
 }
 
-function openSettingsModal() {
-  navigateView('settings', 'general');
-}
-
 function renderSettingsInlineView(pane) {
   const isZh = lang() === 'zh';
   const isLin = isLinuxHost();
@@ -106,10 +102,22 @@ function renderSettingsInlineView(pane) {
 
       <div class="card card-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
-          <div style="font-weight:600;font-size:14px;">${isZh ? '本机访问密码（配对码）' : 'Local Access Password (Pairing Code)'}</div>
+          <div style="font-weight:600;font-size:14px;">${isZh ? '本机安全与访问密码（配对码）' : 'Local Security & Access Password'}</div>
           <span class="muted" id="lhAuthCount" style="font-size:11.5px;">${isZh ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`}</span>
         </div>
-        <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '仅存于本机，远控与文件传输时验证。' : 'Stored locally; required before remote desktop or file transfer.'}</div>
+        <div class="form-row" style="margin:6px 0 10px;padding:8px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);">
+          <div class="switch-row-meta">
+            <div class="switch-row-title">${isZh ? '同账号设备需二次密码验证' : 'Require Secondary Password for Same-Account Devices'}</div>
+            <div class="switch-row-sub" id="lhSameAcctSub">${_hostAccessCache.require_same_account_password
+              ? (isZh ? '已开启二次密码：同账号设备首次远控或文件传输需输入下方配对码（适合与好友共用账号联机）。' : 'Secondary password enabled: same-account peers must enter the pairing code below on first connect.')
+              : (isZh ? '当前已开启「同账号设备免密直连」：同账号名下设备一键直连；开启此开关可启用二次密码保护。' : 'Same-account passwordless direct connect is ON: your devices connect in 1 click. Enable to require the pairing code.')}</div>
+          </div>
+          <label class="nd-switch">
+            <input type="checkbox" id="chkRequireSameAcctPwd" ${_hostAccessCache.require_same_account_password ? 'checked' : ''} onchange="toggleRequireSameAccountPassword(this.checked)" />
+            <span class="nd-switch-track"></span>
+          </label>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px;">${isZh ? '本机配对码仅存于本机（永不上传服务器）；开启二次密码后远控与文件传输均需验证。' : 'Stored strictly locally (never uploaded); verified when secondary password is enabled.'}</div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <code id="lhAccessPwdDisplay" class="mono" style="padding:5px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--border);font-size:14px;font-weight:700;letter-spacing:0.06em;user-select:text;">${_hostAccessCache.revealed ? esc(_hostAccessCache.password || '...') : '•••••••••'}</code>
           <button class="btn sm" onclick="toggleRevealLocalAccessPwd()">${_hostAccessCache.revealed ? (isZh?'隐藏':'Hide') : (isZh?'显示':'Show')}</button>
@@ -385,13 +393,43 @@ function refreshLocalAccessPasswordUI() {
   api('/api/local-host/access-password').then(res => {
     _hostAccessCache.password = res.password || '';
     _hostAccessCache.authorized_count = res.authorized_count || 0;
+    _hostAccessCache.require_same_account_password = !!res.require_same_account_password;
     const disp = document.getElementById('lhAccessPwdDisplay');
     if (disp) disp.textContent = _hostAccessCache.revealed ? _hostAccessCache.password : '•••••••••';
     const cnt = document.getElementById('lhAuthCount');
     if (cnt) cnt.textContent = lang() === 'zh' ? `已记住设备: ${_hostAccessCache.authorized_count}` : `Trusted: ${_hostAccessCache.authorized_count}`;
     const btnRev = document.getElementById('btnRevokeAllClients');
     if (btnRev) btnRev.style.display = _hostAccessCache.authorized_count > 0 ? '' : 'none';
+    const chk = document.getElementById('chkRequireSameAcctPwd');
+    if (chk) chk.checked = _hostAccessCache.require_same_account_password;
+    const sub = document.getElementById('lhSameAcctSub');
+    if (sub) {
+      const isZh = lang() === 'zh';
+      sub.textContent = _hostAccessCache.require_same_account_password
+        ? (isZh ? '已开启二次密码：同账号设备首次远控或文件传输需输入下方配对码（适合与好友共用账号联机）。' : 'Secondary password enabled: same-account peers must enter the pairing code below on first connect.')
+        : (isZh ? '当前已开启「同账号设备免密直连」：同账号名下设备一键直连；开启此开关可启用二次密码保护。' : 'Same-account passwordless direct connect is ON: your devices connect in 1 click. Enable to require the pairing code.');
+    }
   }).catch(() => {});
+}
+async function toggleRequireSameAccountPassword(required) {
+  const isZh = lang() === 'zh';
+  try {
+    const res = await api('/api/local-host/access-password', {
+      action: 'set_policy',
+      require_same_account_password: !!required,
+    });
+    _hostAccessCache.require_same_account_password = !!res.require_same_account_password;
+    renderMain();
+    showBanner(
+      _hostAccessCache.require_same_account_password
+        ? (isZh ? '已开启同账号二次密码验证' : 'Secondary password enabled for same-account devices')
+        : (isZh ? '已开启同账号设备免密直连' : 'Same-account passwordless direct connect enabled'),
+      'ok'
+    );
+  } catch (e) {
+    showBanner(e.message, 'err');
+    refreshLocalAccessPasswordUI();
+  }
 }
 function toggleRevealLocalAccessPwd() {
   _hostAccessCache.revealed = !_hostAccessCache.revealed;
@@ -538,7 +576,7 @@ async function saveHostEditor(existingId) {
     ...(ex || {
       virtual_ip: '', pinned: false, source: 'manual', device_id: '',
       resolution: '1080p', fps: 60, codec: 'auto', hwaccel: 'auto', auto_bitrate: true,
-      custom_bitrate_kbps: 25000, clipboard_sync: true, privacy_screen: false, recent_vscode_paths: []
+      custom_bitrate_kbps: 25000, clipboard_sync: true, privacy_screen: false, virtual_display: false, match_client_aspect: true, recent_vscode_paths: []
     }),
     id: ex ? ex.id : `manual-${Date.now()}`,
     alias, hostname,

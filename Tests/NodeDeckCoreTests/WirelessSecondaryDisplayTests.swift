@@ -78,6 +78,9 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
     func testModeAndPlacementParsing() {
         XCTAssertEqual(VirtualDisplayMode.parse("extend"), .extend)
         XCTAssertEqual(VirtualDisplayMode.parse("wireless_secondary"), .extend)
+        XCTAssertEqual(VirtualDisplayMode.parse("match_client"), .matchClient)
+        XCTAssertEqual(VirtualDisplayMode.parse("fit_client"), .matchClient)
+        XCTAssertEqual(VirtualDisplayMode.parse("fill"), .matchClient)
         XCTAssertEqual(VirtualDisplayMode.parse("isolated"), .isolated)
         XCTAssertEqual(VirtualDisplayMode.parse(nil), .isolated)
 
@@ -88,6 +91,61 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
         XCTAssertEqual(VirtualDisplayPlacement.parse("bottom"), .bottom)
         XCTAssertEqual(VirtualDisplayPlacement.parse("below"), .bottom)
         XCTAssertEqual(VirtualDisplayPlacement.parse("unknown"), .right)
+    }
+
+    func testRealMacOS16x9MatchClientVirtualDisplayHiDPI() throws {
+        guard nd_vdisplay_is_supported() else {
+            throw XCTSkip("CGVirtualDisplay not supported on this host")
+        }
+
+        let mgr = DisplayPrivacyManager.shared
+        defer {
+            _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        }
+        _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        usleep(200_000)
+
+        let cases: [(w: Int, h: Int, expectedLogicalW: Int, expectedLogicalH: Int, expectedPixelW: Int, expectedPixelH: Int)] = [
+            (1920, 1080, 1920, 1080, 3840, 2160),
+            (2560, 1440, 1280, 720, 2560, 1440),
+            (3840, 2160, 1920, 1080, 3840, 2160)
+        ]
+
+        for c in cases {
+            let st = mgr.setVirtualDisplay(
+                enabled: true,
+                width: c.w,
+                height: c.h,
+                fps: 60,
+                hiDPI: true,
+                mode: .matchClient,
+                placement: .right,
+                rebindHost: false
+            )
+            XCTAssertTrue(st.ok, "Failed to create \(c.w)x\(c.h) match_client virtual display: \(st.message)")
+            XCTAssertTrue(st.virtualDisplayActive)
+            XCTAssertEqual(st.virtualDisplayMode, "match_client")
+            XCTAssertEqual(st.virtualDisplayWidth, c.w)
+            XCTAssertEqual(st.virtualDisplayHeight, c.h)
+            let did = try XCTUnwrap(UInt32(st.virtualDisplayId))
+            XCTAssertNotEqual(did, 0)
+            usleep(250_000)
+
+            let mode = CGDisplayCopyDisplayMode(did)
+            XCTAssertNotNil(mode)
+            if let mode {
+                let lw = mode.width
+                let lh = mode.height
+                let pw = mode.pixelWidth
+                let ph = mode.pixelHeight
+                XCTAssertEqual(lw, c.expectedLogicalW, "Logical width mismatch for \(c.w)x\(c.h)")
+                XCTAssertEqual(lh, c.expectedLogicalH, "Logical height mismatch for \(c.w)x\(c.h)")
+                XCTAssertEqual(pw, c.expectedPixelW, "Physical HiDPI pixel width mismatch for \(c.w)x\(c.h)")
+                XCTAssertEqual(ph, c.expectedPixelH, "Physical HiDPI pixel height mismatch for \(c.w)x\(c.h)")
+                // Verify exact 16:9 aspect ratio (zero black bars!)
+                XCTAssertEqual(Double(pw) / Double(ph), 16.0 / 9.0, accuracy: 0.001)
+            }
+        }
     }
 
     func testNativeScreenMetricsAreSanelyAligned() {
@@ -346,8 +404,8 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
     }
 
     /// Verifies host-side safety watchdog thresholds:
-    /// - 6 idle ticks when no stream ever connected
-    /// - 2 idle ticks once a stream has been observed and then drops
+    /// - 5 idle ticks when no stream ever connected (~15s at 3s timer cadence)
+    /// - 2 idle ticks once a stream has been observed and then drops (~6s)
     func testWatchdogAutoTeardownLogic() throws {
         guard nd_vdisplay_is_supported() else {
             throw XCTSkip("CGVirtualDisplay not supported on this host")
@@ -360,7 +418,7 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
         _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
         usleep(200_000)
 
-        // Phase A: never saw an active stream -> tears down on 6th idle tick
+        // Phase A: never saw an active stream -> tears down on 5th idle tick
         let stA = mgr.setVirtualDisplay(
             enabled: true,
             width: 1920,
@@ -372,12 +430,12 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
             rebindHost: false
         )
         XCTAssertTrue(stA.ok && stA.virtualDisplayActive)
-        for tick in 1...5 {
+        for tick in 1...4 {
             mgr.watchdogTick(hasActiveStream: false, rebindHost: false)
             XCTAssertNotEqual(nd_vdisplay_current_id(), 0, "Watchdog tore down prematurely at idle tick \(tick)")
         }
         mgr.watchdogTick(hasActiveStream: false, rebindHost: false)
-        XCTAssertEqual(nd_vdisplay_current_id(), 0, "Watchdog should tear down virtual display on 6th idle tick")
+        XCTAssertEqual(nd_vdisplay_current_id(), 0, "Watchdog should tear down virtual display on 5th idle tick")
         usleep(200_000)
 
         // Phase B: stream observed -> stays alive while streaming, then tears down on 2nd idle tick after drop
@@ -402,6 +460,173 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
 
         mgr.watchdogTick(hasActiveStream: false, rebindHost: false)
         XCTAssertEqual(nd_vdisplay_current_id(), 0, "Watchdog should tear down virtual display on 2nd idle tick after stream drop")
+    }
+
+    /// Verifies that `DisplayPrivacyManager` serializes concurrent `setVirtualDisplay` calls and
+    /// immediately bumps `operationGeneration` on `enabled: false`, aborting an in-flight `enabled: true`
+    /// cleanly with zero zombie virtual display and restoring the baseline display list.
+    func testOperationGenerationCancelsStaleRacedVirtualDisplayEnable() throws {
+        guard nd_vdisplay_is_supported() else {
+            throw XCTSkip("CGVirtualDisplay not supported on this host")
+        }
+
+        let mgr = DisplayPrivacyManager.shared
+        defer {
+            _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        }
+
+        _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        usleep(250_000)
+        let baselineIds = activeDisplayIDs()
+        let genBefore = mgr.currentOperationGeneration
+
+        let enableDone = expectation(description: "raced enable finished")
+        let disableDone = expectation(description: "disable finished")
+        var enableResult: DisplayPrivacyStatus?
+        var disableResult: DisplayPrivacyStatus?
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            enableResult = mgr.setVirtualDisplay(
+                enabled: true,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                hiDPI: true,
+                mode: .extend,
+                placement: .right,
+                rebindHost: false
+            )
+            enableDone.fulfill()
+        }
+
+        // Fire disable ~120ms later while enable is mid-create / mid-350ms WindowServer settle wait
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(120)) {
+            disableResult = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+            disableDone.fulfill()
+        }
+
+        wait(for: [enableDone, disableDone], timeout: 10.0)
+
+        XCTAssertGreaterThanOrEqual(mgr.currentOperationGeneration, genBefore + 2)
+        XCTAssertEqual(enableResult?.ok, false, "Stale enable should abort instead of succeeding after disable")
+        XCTAssertEqual(disableResult?.ok, true)
+        XCTAssertEqual(disableResult?.virtualDisplayActive, false)
+        XCTAssertEqual(nd_vdisplay_current_id(), 0, "No zombie virtual display may remain after raced cancel")
+
+        var restoredIds = activeDisplayIDs()
+        for _ in 0..<25 {
+            if restoredIds == baselineIds {
+                break
+            }
+            usleep(100_000)
+            restoredIds = activeDisplayIDs()
+        }
+        XCTAssertEqual(restoredIds, baselineIds, "Baseline displays \(baselineIds) were not restored after raced cancel (got \(restoredIds))")
+    }
+
+    /// Verifies synchronous PeerFS teardown helpers (`setVirtualDisplaySync`, `setPrivacyScreenSync`, `revokeSelfSync`)
+    /// and that `POST /peer/v1/revoke_self` restores an active virtual display when no stream is running.
+    func testSyncPeerFSTeardownAndRevokeSelfSafety() async throws {
+        guard nd_vdisplay_is_supported() else {
+            throw XCTSkip("CGVirtualDisplay not supported on this host")
+        }
+
+        let mgr = DisplayPrivacyManager.shared
+        defer {
+            _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        }
+        _ = mgr.setVirtualDisplay(enabled: false, rebindHost: false)
+        usleep(200_000)
+
+        let testPort = 48136
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-sync-teardown-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let accessMgr = HostAccessManager(fileURL: tmpDir.appendingPathComponent("host_access.json"))
+        let token = PeerFileAgentProtocol.deriveAuthToken(networkName: "sync-net", networkSecret: "sync-secret")
+        let server = PeerFileTransferServer()
+        server.setHostAccessHandlers(manager: accessMgr, certAuthorizer: { _, _, _ in true }, certRevoker: { _ in })
+        server.setVirtualDisplayRebindHost(false)
+        server.configure(authToken: token, port: testPort)
+        defer { server.stop() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let authResp = await PeerFileTransferClient.authorize(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            password: accessMgr.currentPassword,
+            clientId: "sync-teardown-client",
+            deviceName: "SyncTestMac",
+            uniqueId: "sync-uid-1",
+            certPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+            remember: false
+        )
+        XCTAssertTrue(authResp.ok)
+        let clientTok = try XCTUnwrap(authResp.client_token)
+
+        let created = try await PeerFileTransferClient.setVirtualDisplay(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            clientToken: clientTok,
+            enabled: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            hiDPI: true,
+            mode: .extend,
+            placement: .right
+        )
+        XCTAssertTrue(created.ok && created.virtualDisplayActive)
+        XCTAssertNotEqual(nd_vdisplay_current_id(), 0)
+
+        // Verify synchronous privacy(false) and virtualDisplay(false) helpers round-trip cleanly
+        XCTAssertTrue(PeerFileTransferClient.setPrivacyScreenSync(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            clientToken: clientTok,
+            enabled: false,
+            timeout: 2.0
+        ))
+        XCTAssertTrue(PeerFileTransferClient.setVirtualDisplaySync(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            clientToken: clientTok,
+            enabled: false,
+            timeout: 3.0
+        ))
+        XCTAssertEqual(nd_vdisplay_current_id(), 0)
+
+        // Re-enable virtual display, then verify revokeSelfSync restores it when no stream is active
+        let recreated = try await PeerFileTransferClient.setVirtualDisplay(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            clientToken: clientTok,
+            enabled: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            hiDPI: true,
+            mode: .extend,
+            placement: .right
+        )
+        XCTAssertTrue(recreated.ok && recreated.virtualDisplayActive)
+        XCTAssertNotEqual(nd_vdisplay_current_id(), 0)
+
+        let revokedOk = PeerFileTransferClient.revokeSelfSync(
+            host: "127.0.0.1",
+            port: testPort,
+            authToken: token,
+            clientToken: clientTok,
+            timeout: 3.0
+        )
+        XCTAssertTrue(revokedOk)
+        XCTAssertEqual(nd_vdisplay_current_id(), 0, "revoke_self must restore virtual display when no stream is active")
     }
 
     /// Regression test: Rust `nodedeck-mesh-daemon` overwrites `account.json` with nested snake_case

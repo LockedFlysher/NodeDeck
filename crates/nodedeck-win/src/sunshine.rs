@@ -305,15 +305,33 @@ pub async fn fetch_app_list(
     Ok(parse_apps_xml(&xml))
 }
 
-pub async fn cancel_session(identity: &ClientIdentity, address: &str, https_port: u16) {
-    if let Ok(mtls) = build_mtls_client(identity, 5) {
+pub async fn cancel_session(identity: &ClientIdentity, address: &str, https_port: u16) -> bool {
+    let Ok(mtls) = build_mtls_client(identity, 5) else {
+        return false;
+    };
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
         let url = format!(
             "https://{address}:{https_port}/cancel?uniqueid={}&uuid={}",
             identity.unique_id,
             random_uuid_hex()
         );
-        let _ = mtls.get(&url).send().await;
+        if let Ok(resp) = mtls.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(xml) = resp.text().await {
+                    let (code, _) = parse_response_status(&xml);
+                    if code == 200 || xml.contains("<cancel>1</cancel>") {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 async fn cancel_and_wait_until_free(

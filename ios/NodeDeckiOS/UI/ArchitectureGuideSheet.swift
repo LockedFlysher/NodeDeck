@@ -1,11 +1,8 @@
 import SwiftUI
 
-struct ArchitectureGuideSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
+struct ArchitectureGuideContentView: View {
     var body: some View {
-        NavigationStack {
-            List {
+        List {
                 Section(L("Unified Architecture", "系统架构")) {
                     guideRow(
                         icon: "network",
@@ -33,14 +30,8 @@ struct ArchitectureGuideSheet: View {
                     .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle(L("About NodeDeck", "关于 NodeDeck"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L("Done", "完成")) { dismiss() }
-                }
-            }
-        }
+        .navigationTitle(L("About NodeDeck", "关于 NodeDeck"))
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func guideRow(icon: String, title: String, detail: String) -> some View {

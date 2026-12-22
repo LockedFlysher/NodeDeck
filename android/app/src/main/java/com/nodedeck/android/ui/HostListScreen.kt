@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.ChevronRight
@@ -42,11 +43,9 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
@@ -518,7 +517,7 @@ fun HostListScreen(
                         val platform = viewModel.resolvedPlatform(host)
                         val isMobile = platform == "ios" || platform == "android"
                         val isWindows = platform.contains("win")
-                        val supportsSsh = !isSelf && !isMobile && (!isWindows || snap.metrics != null)
+                        val supportsSsh = !isSelf && !isMobile && (!isWindows || snap.sshReachable)
                         val supportsFiles = !isSelf && !isMobile && (supportsSsh || snap.fileAgentReachable)
 
                         HostCard(
@@ -651,7 +650,7 @@ private fun CollabHubTabContent(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Default.ScreenShare,
+                                imageVector = Icons.AutoMirrored.Filled.ScreenShare,
                                 contentDescription = null,
                                 tint = NodeDeckColors.Online,
                                 modifier = Modifier.size(24.dp)
@@ -679,7 +678,7 @@ private fun CollabHubTabContent(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(11.dp)
                 ) {
-                    Icon(Icons.Default.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.AutoMirrored.Filled.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(AppLocalization.t("输入协助口令 / 链接", "Enter Assist Code / Link", lang), fontWeight = FontWeight.SemiBold)
                 }
@@ -1563,7 +1562,17 @@ private fun UpdateBannerStrip(
                         AppLocalization.t("正在下载新版本 v$latestVersion ($pct%)", "Downloading v$latestVersion ($pct%)", lang)
                     }
                     is AppUpdateState.Verifying -> AppLocalization.t("正在校验 SHA-256…", "Verifying SHA-256…", lang)
-                    is AppUpdateState.ReadyToInstall -> AppLocalization.t("v$latestVersion 已就绪 · 点击立即安装", "v$latestVersion ready · Tap to install", lang)
+                    is AppUpdateState.ReadyToInstall -> AppLocalization.t("v$latestVersion 已下载就绪 · 点击立即安装", "v$latestVersion cached · Tap to install", lang)
+                    is AppUpdateState.Available -> {
+                        if (updateState.cachedPartialBytes > 0L) {
+                            val pct = if (updateState.info.assetSizeBytes > 0L) {
+                                ((updateState.cachedPartialBytes * 100) / updateState.info.assetSizeBytes).coerceIn(1, 99)
+                            } else 0
+                            AppLocalization.t("v$latestVersion 已缓存 $pct% · 点击继续下载", "v$latestVersion cached $pct% · Resume", lang)
+                        } else {
+                            AppLocalization.t("发现新版本 v$latestVersion · 一键更新", "Update available · v$latestVersion", lang)
+                        }
+                    }
                     else -> AppLocalization.t("发现新版本 v$latestVersion · 一键更新", "Update available · v$latestVersion", lang)
                 }
                 Text(
@@ -1648,6 +1657,23 @@ private fun UpdateDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
+                        if (updateState.info != null && updateState.cachedPartialBytes > 0L) {
+                            val total = updateState.info.assetSizeBytes.coerceAtLeast(updateState.cachedPartialBytes)
+                            val frac = if (total > 0L) (updateState.cachedPartialBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = AppLocalization.t(
+                                    "已保留断点进度：${DisplayFormat.bytes(updateState.cachedPartialBytes)} / ${DisplayFormat.bytes(total)} (${(frac * 100).roundToInt()}%)，点击「继续下载」不会重复消耗流量。",
+                                    "Resume progress saved: ${DisplayFormat.bytes(updateState.cachedPartialBytes)} / ${DisplayFormat.bytes(total)} (${(frac * 100).roundToInt()}%).",
+                                    lang
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     is AppUpdateState.Available,
                     is AppUpdateState.Downloading,
@@ -1709,23 +1735,46 @@ private fun UpdateDialog(
                                 }
                                 is AppUpdateState.ReadyToInstall -> {
                                     Text(
-                                        text = AppLocalization.t("✓ 已通过 SHA-256 校验，点击「立即安装」拉起系统升级。", "✓ SHA-256 verified. Tap Install to upgrade.", lang),
+                                        text = AppLocalization.t(
+                                            "✓ 安装包已缓存至本地并通过 SHA-256 校验，点击「立即安装」直接升级（无需重新下载）。",
+                                            "✓ Cached locally & SHA-256 verified. Tap Install Now (no re-download needed).",
+                                            lang
+                                        ),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = NodeDeckColors.Online
                                     )
                                 }
-                                else -> {
-                                    Text(
-                                        text = AppLocalization.t(
-                                            "安装包：${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})" +
-                                                if (!info.expectedSha256.isNullOrBlank()) " · 自动 SHA-256 校验" else "",
-                                            "Package: ${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})",
-                                            lang
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                is AppUpdateState.Available -> {
+                                    if (updateState.cachedPartialBytes > 0L) {
+                                        val total = info.assetSizeBytes.coerceAtLeast(updateState.cachedPartialBytes)
+                                        val frac = if (total > 0L) (updateState.cachedPartialBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                        LinearProgressIndicator(
+                                            progress = { frac },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Text(
+                                            text = AppLocalization.t(
+                                                "已缓存：${DisplayFormat.bytes(updateState.cachedPartialBytes)} / ${DisplayFormat.bytes(total)} (${(frac * 100).roundToInt()}%) · 支持断点续传",
+                                                "Cached: ${DisplayFormat.bytes(updateState.cachedPartialBytes)} / ${DisplayFormat.bytes(total)} (${(frac * 100).roundToInt()}%) · Resumable",
+                                                lang
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else {
+                                        Text(
+                                            text = AppLocalization.t(
+                                                "安装包：${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})" +
+                                                    if (!info.expectedSha256.isNullOrBlank()) " · 自动 SHA-256 校验" else "",
+                                                "Package: ${info.assetName} (${DisplayFormat.bytes(info.assetSizeBytes.coerceAtLeast(0))})",
+                                                lang
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
+                                else -> Unit
                             }
                         }
                     }
@@ -1743,7 +1792,7 @@ private fun UpdateDialog(
                 }
                 if (updateState is AppUpdateState.Downloading) {
                     TextButton(onClick = onCancelDownload) {
-                        Text(AppLocalization.t("取消", "Cancel", lang))
+                        Text(AppLocalization.t("暂停", "Pause", lang))
                     }
                 } else if (!updateState.isBusy) {
                     TextButton(onClick = onDismiss) {
@@ -1756,12 +1805,35 @@ private fun UpdateDialog(
             when (updateState) {
                 is AppUpdateState.Available -> {
                     Button(onClick = onStartUpdate) {
-                        Text(AppLocalization.t("一键下载更新", "Download & Install", lang))
+                        Text(
+                            if (updateState.cachedPartialBytes > 0L) {
+                                AppLocalization.t("继续下载", "Resume Download", lang)
+                            } else {
+                                AppLocalization.t("一键下载更新", "Download & Install", lang)
+                            }
+                        )
                     }
                 }
                 is AppUpdateState.ReadyToInstall -> {
                     Button(onClick = onStartUpdate) {
                         Text(AppLocalization.t("立即安装", "Install Now", lang))
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    if (updateState.info != null) {
+                        Button(onClick = onStartUpdate) {
+                            Text(
+                                if (updateState.cachedPartialBytes > 0L) {
+                                    AppLocalization.t("继续下载", "Resume Download", lang)
+                                } else {
+                                    AppLocalization.t("重试下载", "Retry Download", lang)
+                                }
+                            )
+                        }
+                    } else {
+                        OutlinedButton(onClick = onCheckAgain, enabled = !updateState.isBusy) {
+                            Text(AppLocalization.t("重新检查", "Check Again", lang))
+                        }
                     }
                 }
                 is AppUpdateState.Downloading, is AppUpdateState.Verifying -> Unit

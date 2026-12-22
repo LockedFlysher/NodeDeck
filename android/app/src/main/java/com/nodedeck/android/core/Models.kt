@@ -2,7 +2,6 @@ package com.nodedeck.android.core
 
 import kotlinx.serialization.Serializable
 import java.util.UUID
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class SSHRouteKind(val shortBadge: String) {
@@ -23,7 +22,9 @@ data class SSHHost(
     val privateKeyName: String = "",
     val privateKeyPassphrase: String = "",
     val proxyJumpAlias: String = "",
-    val notes: String = ""
+    val notes: String = "",
+    val deviceId: String = "",
+    val source: String = "manual"
 ) {
     val loginTarget: String
         get() = if (port == 22) "$user@$hostName" else "$user@$hostName:$port"
@@ -130,7 +131,8 @@ data class HostMetrics(
     val hasSlurm: Boolean,
     val slurmNodes: List<SlurmNodeInfo>,
     val processes: List<TopProcessInfo>,
-    val scriptDurationMs: Double?
+    val scriptDurationMs: Double?,
+    val uptimeText: String = ""
 ) {
     val memUsedBytes: Long get() = (memTotalBytes - memAvailableBytes).coerceAtLeast(0L)
     val memoryFraction: Double
@@ -144,6 +146,7 @@ data class HostSnapshot(
     val state: HostConnectionState = HostConnectionState.IDLE,
     val metrics: HostMetrics? = null,
     val latencyMs: Double? = null,
+    val sshReachable: Boolean = false,
     val fileAgentReachable: Boolean = false,
     val sunshineBusy: Boolean = false,
     val peerHomeDirectory: String? = null,
@@ -265,7 +268,6 @@ enum class StreamRefreshRate(val fps: Int) {
     HZ_165(165);
 
     val label: String get() = "${fps}Hz"
-    val clientRefreshRateX100: Int get() = fps * 100
 
     companion object {
         fun fromFps(fps: Int): StreamRefreshRate =

@@ -100,10 +100,6 @@ impl MeshPeerTransport {
         self.kind() == TransportKind::TcpRelay
     }
 
-    pub fn is_udp_relay(&self) -> bool {
-        self.kind() == TransportKind::UdpRelay
-    }
-
     pub fn short_badge(&self) -> String {
         let p = self.tunnel_proto.to_lowercase();
         if self.is_p2p {
@@ -226,16 +222,6 @@ fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
         return false;
     }
     true
-}
-
-/// Generates a uniform EasyTier runtime TOML across macOS, Linux, and Android
-/// using default `MeshRoutingMode::Latency`.
-pub fn build_easytier_runtime_toml(
-    session: &AccountSession,
-    lan_ips: &[String],
-    dev_name: Option<&str>,
-) -> String {
-    build_easytier_runtime_toml_with_mode(session, lan_ips, dev_name, MeshRoutingMode::Latency)
 }
 
 /// Generates a uniform EasyTier runtime TOML parameterized by `MeshRoutingMode`.
@@ -876,7 +862,12 @@ mod tests {
             "mesh": {"network_name": "nd-u", "network_secret": "sec", "seed_uri": "udp://lockedflysher.duckdns.org:25565", "listen_port": 28443}
         }"#;
         let session = AccountSession::parse_compat_json(json).unwrap();
-        let toml = build_easytier_runtime_toml(&session, &["192.168.31.254".into()], Some("et-nodedeck"));
+        let toml = build_easytier_runtime_toml_with_mode(
+            &session,
+            &["192.168.31.254".into()],
+            Some("et-nodedeck"),
+            MeshRoutingMode::Latency,
+        );
         assert!(toml.contains("listeners = [\"udp://0.0.0.0:28443\"]"));
         assert!(!toml.contains("tcp://0.0.0.0:28443"));
         assert!(!toml.contains("mapped_listeners"));

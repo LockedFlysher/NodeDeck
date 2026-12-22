@@ -9,6 +9,7 @@ struct LocalHostSheet: View {
 
     @State private var isRestarting = false
     @State private var hostAccessPassword: String = HostAccessManager.shared.currentPassword
+    @State private var requirePasswordForSameAccount: Bool = HostAccessManager.shared.requirePasswordForSameAccount
     @State private var authorizedCount: Int = HostAccessManager.shared.authorizedClients.count
     @State private var revealPassword = false
     @State private var isEditingPassword = false
@@ -171,9 +172,55 @@ struct LocalHostSheet: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text(l10n.t("仅存于本机，远控与文件传输时验证。", "Stored locally; required for remote control and file transfer."))
+                    Text(
+                        requirePasswordForSameAccount
+                            ? l10n.t("已开启二级密码保护：同一账号下的其他设备首次连接也需验证下方访问密码。", "Secondary password enabled: same-account devices must verify this password on first connect.")
+                            : l10n.t("默认开启同账号免密直连：同一账号设备一键直连；下方密码可用于开启二级保护或手动配对。", "Same-account direct connect is ON by default; password below is optional for extra protection or manual pairing.")
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.t("同账号免密直连", "Same-Account Zero-Password Direct Connect"))
+                                .font(.system(size: 13, weight: .medium))
+                            Text(
+                                requirePasswordForSameAccount
+                                    ? l10n.t("已关闭（当前：同账号也要求输入访问密码 / 二级密码）", "Off (same-account devices must enter secondary password)")
+                                    : l10n.t("已开启（推荐 · 关闭即启用同账号二级密码）", "On (Recommended · turn off to require secondary password)")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { !requirePasswordForSameAccount },
+                                set: { allowDirect in
+                                    let reqPwd = !allowDirect
+                                    requirePasswordForSameAccount = reqPwd
+                                    HostAccessManager.shared.setRequirePasswordForSameAccount(reqPwd)
+                                    passwordFeedback = reqPwd
+                                        ? l10n.t("已开启同账号二级密码校验", "Secondary password enabled for same-account devices")
+                                        : l10n.t("已开启同账号免密直连", "Same-account zero-password direct connect enabled")
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(AppTheme.subtleBorder, lineWidth: 1)
+                    )
 
                 if isEditingPassword {
                     HStack(spacing: 8) {
@@ -384,6 +431,7 @@ struct LocalHostSheet: View {
         .onAppear {
             store.refreshLocalSunshineHostState()
             hostAccessPassword = HostAccessManager.shared.currentPassword
+            requirePasswordForSameAccount = HostAccessManager.shared.requirePasswordForSameAccount
             authorizedCount = HostAccessManager.shared.authorizedClients.count
         }
     }

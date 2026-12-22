@@ -8,6 +8,8 @@ final class FileTransferWindowController {
     static let shared = FileTransferWindowController()
 
     private var windows: [String: NSWindow] = [:]
+    private var viewModels: [String: FileTransferViewModel] = [:]
+    private var closeObservers: [String: NSObjectProtocol] = [:]
 
     func openWindow(
         for host: SSHHost,
@@ -22,6 +24,11 @@ final class FileTransferWindowController {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
+        }
+
+        let alias = host.alias
+        if let oldObs = closeObservers.removeValue(forKey: alias) {
+            NotificationCenter.default.removeObserver(oldObs)
         }
 
         let vm = FileTransferViewModel(
@@ -45,20 +52,39 @@ final class FileTransferWindowController {
         window.isReleasedWhenClosed = false
         window.center()
 
-        NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: window,
             queue: .main
         ) { [weak self, weak vm] _ in
             Task { @MainActor in
+                if let obs = self?.closeObservers.removeValue(forKey: alias) {
+                    NotificationCenter.default.removeObserver(obs)
+                }
+                self?.viewModels.removeValue(forKey: alias)
+                self?.windows.removeValue(forKey: alias)
                 vm?.cleanupOnClose()
-                self?.windows.removeValue(forKey: host.alias)
             }
         }
 
-        windows[host.alias] = window
+        closeObservers[alias] = observer
+        viewModels[alias] = vm
+        windows[alias] = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func closeAll(synchronousRevoke: Bool = false) {
+        let aliases = Array(windows.keys)
+        for alias in aliases {
+            if let obs = closeObservers.removeValue(forKey: alias) {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            let vm = viewModels.removeValue(forKey: alias)
+            let win = windows.removeValue(forKey: alias)
+            vm?.cleanupOnClose(synchronousRevoke: synchronousRevoke)
+            win?.close()
+        }
     }
 }
 
@@ -156,15 +182,33 @@ final class FileTransferViewModel: ObservableObject {
         transferPermissionAlert = nil
     }
 
-    func cleanupOnClose() {
+    func cleanupOnClose(synchronousRevoke: Bool = false) {
+        // Cancel all active/queued transfer tokens BEFORE revoking ephemeral auth so no in-flight
+        // child scp/ssh process or TCP socket continues running after the window closes.
+        let tokens = Array(activeCancelTokens.values)
+        activeCancelTokens.removeAll()
+        for token in tokens {
+            token.cancel()
+        }
+        for idx in tasks.indices {
+            if tasks[idx].status == .queued || tasks[idx].status == .transferring {
+                tasks[idx].status = .cancelled
+                tasks[idx].speedBytesPerSec = 0
+            }
+        }
+
         guard isEphemeralAuth && !hasRememberedThisSession && !peerClientToken.isEmpty && !remoteIP.isEmpty else { return }
         let addr = remoteIP
         let meshTok = peerAuthToken
         let clientTok = peerClientToken
         peerClientToken = ""
         isEphemeralAuth = false
-        Task.detached(priority: .utility) {
-            _ = await PeerFileTransferClient.revokeSelf(host: addr, authToken: meshTok, clientToken: clientTok)
+        if synchronousRevoke {
+            PeerFileTransferClient.revokeSelfSync(host: addr, authToken: meshTok, clientToken: clientTok, timeout: 1.5)
+        } else {
+            Task.detached(priority: .utility) {
+                _ = await PeerFileTransferClient.revokeSelf(host: addr, authToken: meshTok, clientToken: clientTok)
+            }
         }
     }
 

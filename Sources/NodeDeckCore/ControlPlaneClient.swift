@@ -61,6 +61,40 @@ public struct ControlPlaneDevice: Codable, Identifiable, Equatable, Sendable {
         case lastSeen = "last_seen"
     }
 
+    public init(
+        deviceId: String,
+        deviceName: String,
+        platform: String = "",
+        role: String = "controller",
+        virtualIp: String = "",
+        virtualCidr: String = "",
+        sshUser: String = "",
+        sshPort: Int = 22,
+        sunshineHttpPort: Int = 47989,
+        sunshineHttpsPort: Int = 47984,
+        sunshineEnabled: Bool = false,
+        lanIps: [String] = [],
+        macAddresses: [String] = [],
+        online: Bool = false,
+        lastSeen: Int64 = 0
+    ) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.platform = platform
+        self.role = role
+        self.virtualIp = virtualIp
+        self.virtualCidr = virtualCidr
+        self.sshUser = sshUser
+        self.sshPort = sshPort
+        self.sunshineHttpPort = sunshineHttpPort
+        self.sunshineHttpsPort = sunshineHttpsPort
+        self.sunshineEnabled = sunshineEnabled
+        self.lanIps = lanIps
+        self.macAddresses = macAddresses
+        self.online = online
+        self.lastSeen = lastSeen
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
@@ -118,15 +152,40 @@ public struct ControlPlaneClientCert: Codable, Equatable, Sendable {
     }
 }
 
-public struct ControlPlaneSshKey: Codable, Equatable, Sendable {
+public struct SyncedDeviceRef: Codable, Equatable, Hashable, Sendable {
     public let deviceId: String
     public let deviceName: String
-    public let publicKey: String
+    public let virtualIp: String
 
-    enum CodingKeys: String, CodingKey {
-        case deviceId = "device_id"
-        case deviceName = "device_name"
-        case publicKey = "public_key"
+    public init(deviceId: String, deviceName: String, virtualIp: String) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.virtualIp = virtualIp
+    }
+
+    /// Matches an `SSHHost` against persisted cloud `SyncedDeviceRef` entries.
+    /// 1. Exact `virtualIp` match (survives cold launch before first heartbeat and user host renames).
+    /// 2. `deviceName` alias match ONLY when the host's alias is tracked in `syncedAliases`,
+    ///    preventing false matches against hand-written non-cloud `~/.ssh/config` hosts.
+    public static func match(
+        host: SSHHost,
+        in refs: [SyncedDeviceRef],
+        syncedAliases: Set<String> = []
+    ) -> SyncedDeviceRef? {
+        let hostIp = host.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostIp.isEmpty,
+           let byIp = refs.first(where: { !$0.virtualIp.isEmpty && $0.virtualIp.caseInsensitiveCompare(hostIp) == .orderedSame }) {
+            return byIp
+        }
+        let syncedLower = Set(syncedAliases.map { $0.lowercased() })
+        let hostAliasesLower = Set(host.allAliases.map { $0.lowercased() })
+        guard !syncedLower.isDisjoint(with: hostAliasesLower) else {
+            return nil
+        }
+        return refs.first { ref in
+            !ref.deviceName.isEmpty &&
+            host.allAliases.contains { $0.caseInsensitiveCompare(ref.deviceName) == .orderedSame }
+        }
     }
 }
 
@@ -202,13 +261,11 @@ public struct ControlPlaneStateResponse: Codable, Sendable {
     public let mesh: ControlPlaneMeshInfo
     public let devices: [ControlPlaneDevice]
     public let clientCerts: [ControlPlaneClientCert]
-    public let sshPublicKeys: [ControlPlaneSshKey]
     public let pendingCommands: [ControlPlaneCommand]
 
     enum CodingKeys: String, CodingKey {
         case token, user, device, mesh, devices
         case clientCerts = "client_certs"
-        case sshPublicKeys = "ssh_public_keys"
         case pendingCommands = "pending_commands"
     }
 
@@ -220,7 +277,6 @@ public struct ControlPlaneStateResponse: Codable, Sendable {
         mesh = try c.decode(ControlPlaneMeshInfo.self, forKey: .mesh)
         devices = try c.decodeIfPresent([ControlPlaneDevice].self, forKey: .devices) ?? []
         clientCerts = try c.decodeIfPresent([ControlPlaneClientCert].self, forKey: .clientCerts) ?? []
-        sshPublicKeys = try c.decodeIfPresent([ControlPlaneSshKey].self, forKey: .sshPublicKeys) ?? []
         pendingCommands = try c.decodeIfPresent([ControlPlaneCommand].self, forKey: .pendingCommands) ?? []
     }
 }
@@ -359,14 +415,34 @@ public struct AccountSession: Codable, Equatable, Sendable {
     }
 }
 
-public enum ControlPlaneError: LocalizedError {
+public enum ControlPlaneError: LocalizedError, Equatable, Sendable {
     case invalidURL
+    case httpError(statusCode: Int, message: String)
     case serverError(String)
+
+    public var httpStatusCode: Int? {
+        switch self {
+        case .httpError(let statusCode, _):
+            return statusCode
+        case .invalidURL, .serverError:
+            return nil
+        }
+    }
+
+    public var isUnauthorized: Bool {
+        httpStatusCode == 401
+    }
+
+    public var isNotFound: Bool {
+        httpStatusCode == 404
+    }
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "Invalid Control Plane Server URL"
+        case .httpError(_, let msg):
+            return msg
         case .serverError(let msg):
             return msg
         }
@@ -495,8 +571,10 @@ public final class ControlPlaneClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
+            throw ControlPlaneError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractErrorMessage(from: data, statusCode: http.statusCode)
+            )
         }
     }
 
@@ -525,11 +603,10 @@ public final class ControlPlaneClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
-            }
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractErrorMessage(from: data, statusCode: http.statusCode)
+            )
         }
         return try JSONDecoder().decode(ControlPlaneActivateResponse.self, from: data)
     }
@@ -548,7 +625,10 @@ public final class ControlPlaneClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractErrorMessage(from: data, statusCode: http.statusCode)
+            )
         }
         return try JSONDecoder().decode(ControlPlaneCommandStatus.self, from: data)
     }
@@ -594,11 +674,14 @@ public final class ControlPlaneClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
+            // Treat HTTP 404 as idempotent success (device already removed on Cloud).
+            if http.statusCode == 404 {
+                return
             }
-            throw ControlPlaneError.serverError("HTTP \(http.statusCode)")
+            throw ControlPlaneError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractErrorMessage(from: data, statusCode: http.statusCode)
+            )
         }
     }
 
@@ -632,14 +715,24 @@ public final class ControlPlaneClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let err = obj["error"] as? String, !err.isEmpty {
-                throw ControlPlaneError.serverError(err)
-            }
-            let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw ControlPlaneError.serverError(text)
+            throw ControlPlaneError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractErrorMessage(from: data, statusCode: http.statusCode)
+            )
         }
         return try JSONDecoder().decode(ControlPlaneStateResponse.self, from: data)
+    }
+
+    static func extractErrorMessage(from data: Data, statusCode: Int) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = obj["error"] as? String, !err.isEmpty {
+            return err
+        }
+        if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
+        }
+        return "HTTP \(statusCode)"
     }
 }
 
@@ -652,6 +745,33 @@ public enum EmbeddedEasyTierManager {
 
     public static var accountFileURL: URL {
         appSupportDir.appendingPathComponent("account.json")
+    }
+
+    public static var syncedAccountDevicesFileURL: URL {
+        appSupportDir.appendingPathComponent("synced_account_devices.json")
+    }
+
+    public static func loadSyncedAccountDevices(from url: URL? = nil) -> [SyncedDeviceRef] {
+        let target = url ?? syncedAccountDevicesFileURL
+        guard let data = try? Data(contentsOf: target),
+              let refs = try? JSONDecoder().decode([SyncedDeviceRef].self, from: data) else {
+            return []
+        }
+        return refs
+    }
+
+    public static func saveSyncedAccountDevices(_ refs: [SyncedDeviceRef], to url: URL? = nil) {
+        let target = url ?? syncedAccountDevicesFileURL
+        try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(refs) {
+            try? data.write(to: target, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        }
+    }
+
+    public static func clearSyncedAccountDevices(at url: URL? = nil) {
+        let target = url ?? syncedAccountDevicesFileURL
+        try? FileManager.default.removeItem(at: target)
     }
 
     public static var meshDirURL: URL {

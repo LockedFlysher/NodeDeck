@@ -28,6 +28,7 @@ extension HostMonitor {
                     pinnedAliases.insert(newAlias)
                     UserDefaults.standard.set(Array(pinnedAliases).sorted(), forKey: Self.pinnedAliasesKey)
                 }
+                updateSyncedAliasOnRename(from: oldAlias, to: newAlias)
             }
 
             selectedAlias = newAlias
@@ -46,14 +47,36 @@ extension HostMonitor {
     }
 
     func matchedAccountDevice(for host: SSHHost) -> ControlPlaneDevice? {
-        accountDevices.first { dev in
-            if !dev.virtualIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(host.hostName) == .orderedSame {
-                return true
+        let trackedAliases = loadSyncedAccountAliases()
+        let hostIp = host.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Live accountDevices match by exact virtualIp (survives alias renames; never falsely matches LAN/WAN hosts).
+        if !hostIp.isEmpty,
+           let byIp = accountDevices.first(where: { !$0.virtualIp.isEmpty && $0.virtualIp.caseInsensitiveCompare(hostIp) == .orderedSame }) {
+            return byIp
+        }
+
+        // 2. Persisted synced_account_devices.json match (survives cold launch before first heartbeat and alias renames).
+        if let ref = SyncedDeviceRef.match(host: host, in: syncedAccountDevices, syncedAliases: trackedAliases) {
+            if let live = accountDevices.first(where: { !$0.deviceId.isEmpty && $0.deviceId == ref.deviceId }) {
+                return live
             }
-            if !dev.deviceName.isEmpty && host.allAliases.contains(where: { $0.caseInsensitiveCompare(dev.deviceName) == .orderedSame }) {
-                return true
-            }
-            return false
+            return ControlPlaneDevice(
+                deviceId: ref.deviceId,
+                deviceName: ref.deviceName,
+                virtualIp: ref.virtualIp
+            )
+        }
+
+        // 3. Live accountDevices match by alias ONLY when the alias is explicitly tracked in syncedAccountAliases.
+        let trackedLower = Set(trackedAliases.map { $0.lowercased() })
+        let hostAliasesLower = Set(host.allAliases.map { $0.lowercased() })
+        guard !trackedLower.isDisjoint(with: hostAliasesLower) else {
+            return nil
+        }
+        return accountDevices.first { dev in
+            !dev.deviceName.isEmpty &&
+            host.allAliases.contains(where: { $0.caseInsensitiveCompare(dev.deviceName) == .orderedSame })
         }
     }
 
@@ -77,34 +100,36 @@ extension HostMonitor {
         let cloudDev = matchedAccountDevice(for: host)
         let isCloud = cloudDev != nil || isCloudDevice(host)
 
-        var sshDeleted = false
-        do {
-            try SSHConfigEditor.deleteHost(
-                alias: host.alias,
-                alternateAliases: host.alternateAliases,
-                configURL: configURL
-            )
-            sshDeleted = true
-        } catch {
-            // If this is a cloud-synced device that wasn't in ~/.ssh/config, still proceed to revoke it on the Cloud!
-            if !isCloud {
-                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                showFeedback(.error, msg)
+        if isCloud {
+            guard accountSession.isLoggedIn else {
+                showFeedback(.error, AppLocalization.shared.t(
+                    "无法删除云端设备 \"\(host.alias)\"：当前未登录 NodeDeck 账号，请先登录后重试。",
+                    "Cannot delete Cloud device \"\(host.alias)\": not signed in. Please sign in and retry."
+                ))
                 return
             }
-        }
 
-        if isCloud && accountSession.isLoggedIn {
             let serverUrl = accountSession.serverUrl
             let token = accountSession.token
             let devId = cloudDev?.deviceId ?? ""
-            let devIp = cloudDev?.virtualIp ?? host.hostName
-            let devName = cloudDev?.deviceName ?? host.alias
-            accountDevices.removeAll { dev in
-                (!devId.isEmpty && dev.deviceId == devId) ||
-                (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
-                (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+            let devIp = (cloudDev?.virtualIp.isEmpty == false ? cloudDev!.virtualIp : host.hostName)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let devIpLower = devIp.lowercased()
+            let devName = (cloudDev?.deviceName.isEmpty == false ? cloudDev!.deviceName : host.alias)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if (!devId.isEmpty && revokingDeviceIds.contains(devId)) ||
+               (!devIpLower.isEmpty && revokingVirtualIPs.contains(devIpLower)) {
+                return
             }
+
+            if !devId.isEmpty {
+                revokingDeviceIds.insert(devId)
+            }
+            if !devIpLower.isEmpty {
+                revokingVirtualIPs.insert(devIpLower)
+            }
+
             Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -115,16 +140,94 @@ extension HostMonitor {
                         virtualIp: devIp,
                         deviceName: devName
                     )
+                } catch let cpError as ControlPlaneError where cpError.isUnauthorized {
+                    if !devId.isEmpty { self.revokingDeviceIds.remove(devId) }
+                    if !devIpLower.isEmpty { self.revokingVirtualIPs.remove(devIpLower) }
+                    await self.handleRevokedSessionLocally()
+                    return
                 } catch {
+                    if !devId.isEmpty { self.revokingDeviceIds.remove(devId) }
+                    if !devIpLower.isEmpty { self.revokingVirtualIPs.remove(devIpLower) }
                     self.showFeedback(.error, AppLocalization.shared.t(
-                        "本地已移除，但云端删除失败：\(error.localizedDescription)",
-                        "Removed locally, but cloud revoke failed: \(error.localizedDescription)"
+                        "云端删除设备 \"\(host.alias)\" 失败，已保留本地配置：\(error.localizedDescription)",
+                        "Failed to revoke \"\(host.alias)\" from Cloud (kept intact): \(error.localizedDescription)"
                     ))
+                    return
+                }
+
+                // Cloud revoke succeeded (2xx or idempotent 404). Now delete local entries cleanly.
+                _ = try? SSHConfigEditor.deleteHost(
+                    alias: host.alias,
+                    alternateAliases: host.alternateAliases,
+                    configURL: self.configURL
+                )
+
+                self.accountDevices.removeAll { dev in
+                    (!devId.isEmpty && dev.deviceId == devId) ||
+                    (!devIp.isEmpty && dev.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
+                    (!devName.isEmpty && dev.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+                }
+                self.syncedAccountDevices.removeAll { ref in
+                    (!devId.isEmpty && ref.deviceId == devId) ||
+                    (!devIp.isEmpty && ref.virtualIp.caseInsensitiveCompare(devIp) == .orderedSame) ||
+                    (!devName.isEmpty && ref.deviceName.caseInsensitiveCompare(devName) == .orderedSame)
+                }
+                EmbeddedEasyTierManager.saveSyncedAccountDevices(self.syncedAccountDevices)
+                self.removeSyncedAccountAliases(for: host, deviceName: devName)
+                self.removeLocalHostArtifacts(
+                    for: host,
+                    extraAliases: devName.isEmpty ? [] : [devName],
+                    extraAddress: devIp,
+                    removeAssociatedData: removeAssociatedData
+                )
+                self.reloadConfiguration()
+                self.showFeedback(.success, AppLocalization.shared.t(
+                    "已从云端账号和本地彻底删除设备 \"\(host.alias)\"。",
+                    "Deleted \"\(host.alias)\" from Cloud account and local config."
+                ))
+
+                // Keep revoking guard for 12s (longer than a single in-flight 10s heartbeat) before releasing.
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 12_000_000_000)
+                    guard let self else { return }
+                    if !devId.isEmpty { self.revokingDeviceIds.remove(devId) }
+                    if !devIpLower.isEmpty { self.revokingVirtualIPs.remove(devIpLower) }
                 }
             }
+            return
         }
 
-        let aliasesLower = Set(host.allAliases.map { $0.lowercased() })
+        // Non-cloud local SSH host: delete synchronously from ~/.ssh/config as before.
+        do {
+            try SSHConfigEditor.deleteHost(
+                alias: host.alias,
+                alternateAliases: host.alternateAliases,
+                configURL: configURL
+            )
+        } catch {
+            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            showFeedback(.error, msg)
+            return
+        }
+
+        removeLocalHostArtifacts(for: host, removeAssociatedData: removeAssociatedData)
+        reloadConfiguration()
+        showFeedback(.info, AppLocalization.shared.t(
+            "已从 ~/.ssh/config 删除本地设备 \"\(host.alias)\"。",
+            "Deleted local device \"\(host.alias)\" from ~/.ssh/config."
+        ))
+    }
+
+    private func removeLocalHostArtifacts(
+        for host: SSHHost,
+        extraAliases: [String] = [],
+        extraAddress: String? = nil,
+        removeAssociatedData: Bool
+    ) {
+        var aliasesLower = Set(host.allAliases.map { $0.lowercased() })
+        for a in extraAliases where !a.isEmpty {
+            aliasesLower.insert(a.lowercased())
+        }
 
         let removedPins = pinnedAliases.filter { aliasesLower.contains($0.lowercased()) }
         if !removedPins.isEmpty {
@@ -150,9 +253,10 @@ extension HostMonitor {
             }
 
             let beforeSunshine = sunshineHostConfigs.count
-            sunshineHostConfigs.removeAll {
-                aliasesLower.contains($0.hostAlias.lowercased()) ||
-                    $0.address.caseInsensitiveCompare(host.hostName) == .orderedSame
+            sunshineHostConfigs.removeAll { cfg in
+                aliasesLower.contains(cfg.hostAlias.lowercased()) ||
+                    cfg.address.caseInsensitiveCompare(host.hostName) == .orderedSame ||
+                    (extraAddress.map { !$0.isEmpty && cfg.address.caseInsensitiveCompare($0) == .orderedSame } ?? false)
             }
             if sunshineHostConfigs.count != beforeSunshine {
                 let updated = sunshineHostConfigs
@@ -177,19 +281,6 @@ extension HostMonitor {
                     await refreshMountStatus()
                 }
             }
-        }
-
-        reloadConfiguration()
-        if isCloud {
-            showFeedback(.info, AppLocalization.shared.t(
-                "已删除设备 \"\(host.alias)\" 并同步从云端账号移除。",
-                "Deleted \"\(host.alias)\" locally and revoked from Cloud account."
-            ))
-        } else if sshDeleted {
-            showFeedback(.info, AppLocalization.shared.t(
-                "已从 ~/.ssh/config 删除本地设备 \"\(host.alias)\"。",
-                "Deleted local device \"\(host.alias)\" from ~/.ssh/config."
-            ))
         }
     }
 
