@@ -4,7 +4,7 @@ import UIKit
 struct UpdateSheet: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var shareURL: URL?
+    @State private var shareItem: UpdateShareItem?
 
     var body: some View {
         NavigationStack {
@@ -123,7 +123,7 @@ struct UpdateSheet: View {
                         .foregroundStyle(AppTheme.online)
 
                         Button {
-                            shareURL = ipaURL
+                            shareItem = UpdateShareItem(url: ipaURL)
                         } label: {
                             Label(L("Install via LiveContainer / Sideload App", "用 LiveContainer / 侧载工具打开安装"), systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
@@ -156,10 +156,7 @@ struct UpdateSheet: View {
                     Button(L("Close", "关闭")) { dismiss() }
                 }
             }
-            .sheet(item: Binding(
-                get: { shareURL.map(UpdateShareItem.init) },
-                set: { if $0 == nil { shareURL = nil } }
-            )) { item in
+            .sheet(item: $shareItem) { item in
                 UpdateActivitySheet(url: item.url)
             }
         }
@@ -184,8 +181,8 @@ struct UpdateSheet: View {
     }
 }
 
-private struct UpdateShareItem: Identifiable {
-    let id = UUID()
+private struct UpdateShareItem: Identifiable, Equatable {
+    var id: String { url.absoluteString }
     let url: URL
 }
 

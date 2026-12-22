@@ -672,8 +672,8 @@ struct SFTPBrowserView: View {
     }
 }
 
-private struct ShareableURL: Identifiable {
-    let id = UUID()
+private struct ShareableURL: Identifiable, Equatable {
+    var id: String { url.absoluteString }
     let url: URL
 }
 
