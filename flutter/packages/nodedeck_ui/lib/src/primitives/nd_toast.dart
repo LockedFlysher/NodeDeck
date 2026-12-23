@@ -46,6 +46,18 @@ class NdToastController extends ChangeNotifier {
     final trimmed = message.trim();
     if (trimmed.isEmpty) return -1;
 
+    final ttl = duration ?? (kind == NdToastKind.err ? errorDuration : defaultDuration);
+
+    // Deduplicate identical active toasts: refresh timer instead of stacking duplicates.
+    for (final existing in _items) {
+      if (existing.kind == kind && existing.message == trimmed) {
+        _timers.remove(existing.id)?.cancel();
+        _timers[existing.id] = Timer(ttl, () => dismiss(existing.id));
+        notifyListeners();
+        return existing.id;
+      }
+    }
+
     final id = _nextId++;
     final item = NdToastItem(id: id, message: trimmed, kind: kind);
     _items.add(item);
@@ -55,7 +67,6 @@ class NdToastController extends ChangeNotifier {
       _timers.remove(oldest.id)?.cancel();
     }
 
-    final ttl = duration ?? (kind == NdToastKind.err ? errorDuration : defaultDuration);
     _timers[id] = Timer(ttl, () => dismiss(id));
     notifyListeners();
     return id;

@@ -1918,6 +1918,50 @@ mod linux_impl {
         (v.map(|(n, _, _)| n), p)
     }
 
+    /// Returns the 0-based XRandR output index of the primary connected physical monitor
+    /// so Sunshine's `x11grab.cpp` (`output_name = N`) binds exclusively to that monitor
+    /// instead of falling back to `id: 0` (which captures the entire multi-monitor X11 root screen).
+    pub fn find_x11_primary_index() -> Option<usize> {
+        let Ok(out) = run_xrandr(&["--query"]) else {
+            return None;
+        };
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut output_idx: usize = 0;
+        let mut primary_idx: Option<usize> = None;
+        let mut first_phys_idx: Option<usize> = None;
+        for line in txt.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let name = parts[0];
+            let status = parts[1];
+            if status != "connected" && status != "disconnected" {
+                continue;
+            }
+            let idx = output_idx;
+            output_idx += 1;
+            let low = name.to_ascii_lowercase();
+            let is_virt = low.starts_with("virtual")
+                || low.starts_with("dvi-i-")
+                || low.contains("vkms")
+                || low.contains("evdi");
+            if is_virt || status != "connected" {
+                continue;
+            }
+            if first_phys_idx.is_none() {
+                first_phys_idx = Some(idx);
+            }
+            if line.contains(" primary ") {
+                primary_idx = Some(idx);
+            }
+        }
+        primary_idx.or(first_phys_idx)
+    }
+
     pub fn enable_x11_virtual_display(
         width: u32,
         height: u32,
@@ -2908,7 +2952,8 @@ fn set_virtual_display_inner(
                     disabled_output = true;
                 }
             }
-            let _ = update_host_conf_output_name(state_dir, None);
+            let primary_idx_str = linux_impl::find_x11_primary_index().map(|i| i.to_string());
+            let _ = update_host_conf_output_name(state_dir, primary_idx_str.as_deref());
             remove_virtual_display_marker(state_dir);
             if disabled_output || had_output_name {
                 if restart_only_if_running {

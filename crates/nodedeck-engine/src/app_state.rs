@@ -4285,7 +4285,27 @@ $out = @{{
         let height = height_override.filter(|&v| v >= 480).unwrap_or(default_h);
         let fps = fps_override.filter(|&v| v >= 24).unwrap_or(default_fps);
 
-        let st = if is_self {
+        // Preempt-guard active stream for this host BEFORE toggling remote virtual display so
+        // remote Sunshine restart never triggers an accidental teardown (undoing the new virtual
+        // display) or a false stall overlay. Restored cleanly if the switch fails.
+        let switching_guard: Option<(u64, u64, Arc<AtomicBool>)> = {
+            let mut active = self.active_stream_session.lock().unwrap();
+            if let Some(ref mut s) = *active {
+                if s.host_id == trimmed_id {
+                    let orig_sid = s.session_id;
+                    let guard_sid = self.stream_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    s.replaced_by_newer.store(true, Ordering::SeqCst);
+                    s.session_id = guard_sid;
+                    Some((orig_sid, guard_sid, Arc::clone(&s.replaced_by_newer)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let switch_res: Result<crate::display_privacy::DisplayPrivacyStatus> = if is_self {
             let state_dir = self.state_dir.clone();
             let req = crate::display_privacy::VirtualDisplayRequest {
                 enabled,
@@ -4299,38 +4319,78 @@ $out = @{{
             tokio::task::spawn_blocking(move || {
                 crate::display_privacy::set_virtual_display(&state_dir, req)
             })
-            .await?
+            .await
+            .map_err(|e| anyhow!("{e}"))
         } else {
-            let peer_ip = self
-                .resolved_peer_address(trimmed_id)
-                .ok_or_else(|| anyhow!("Host not found or no reachable address: {trimmed_id}"))?;
-            let peer_tok = self.peer_auth_token_for_host(trimmed_id, &peer_ip);
-            let mut client_tok = self.client_token_for_host(trimmed_id, &peer_ip);
-            if !peer_tok.is_empty() && client_tok.is_empty() {
-                if let Some((tok, _)) = self
-                    .ensure_same_account_auto_auth(trimmed_id, &peer_ip, &peer_tok)
+            match self.resolved_peer_address(trimmed_id) {
+                None => Err(anyhow!("Host not found or no reachable address: {trimmed_id}")),
+                Some(peer_ip) => {
+                    let peer_tok = self.peer_auth_token_for_host(trimmed_id, &peer_ip);
+                    let mut client_tok = self.client_token_for_host(trimmed_id, &peer_ip);
+                    if !peer_tok.is_empty() && client_tok.is_empty() {
+                        if let Some((tok, _)) = self
+                            .ensure_same_account_auto_auth(trimmed_id, &peer_ip, &peer_tok)
+                            .await
+                        {
+                            client_tok = tok;
+                        }
+                    }
+                    crate::peer_fs::peer_set_virtual_display(
+                        &peer_ip,
+                        &peer_tok,
+                        &client_tok,
+                        enabled,
+                        width,
+                        height,
+                        fps,
+                        vd_mode,
+                        &placement,
+                        true,
+                    )
                     .await
-                {
-                    client_tok = tok;
                 }
             }
-            crate::peer_fs::peer_set_virtual_display(
-                &peer_ip,
-                &peer_tok,
-                &client_tok,
-                enabled,
-                width,
-                height,
-                fps,
-                vd_mode,
-                &placement,
-                true,
-            )
-            .await?
         };
 
-        // Keep active stream teardown metadata synchronized so disconnect always cleans up accurately.
-        {
+        let st = match switch_res {
+            Ok(st) if st.ok => st,
+            Ok(st) => {
+                if let Some((orig_sid, guard_sid, flag)) = switching_guard {
+                    let mut active = self.active_stream_session.lock().unwrap();
+                    if let Some(ref mut s) = *active {
+                        if s.session_id == guard_sid {
+                            s.session_id = orig_sid;
+                            flag.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "mode": normalized_mode,
+                    "active": st.virtual_display_active,
+                    "width": if st.virtual_display_width > 0 { st.virtual_display_width } else { width },
+                    "height": if st.virtual_display_height > 0 { st.virtual_display_height } else { height },
+                    "fps": if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps },
+                    "message": st.message,
+                }));
+            }
+            Err(e) => {
+                if let Some((orig_sid, guard_sid, flag)) = switching_guard {
+                    let mut active = self.active_stream_session.lock().unwrap();
+                    if let Some(ref mut s) = *active {
+                        if s.session_id == guard_sid {
+                            s.session_id = orig_sid;
+                            flag.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        // Keep active stream teardown metadata synchronized so disconnect always cleans up accurately,
+        // and gracefully stop the pre-switch local stream process so reconnect binds cleanly to the new display.
+        let old_pid_to_stop: Option<u32> = {
             let mut active = self.active_stream_session.lock().unwrap();
             if let Some(ref mut s) = *active {
                 if s.host_id == trimmed_id {
@@ -4345,8 +4405,16 @@ $out = @{{
                     if st.virtual_display_fps >= 24 {
                         s.vd_fps = st.virtual_display_fps;
                     }
+                    s.pid.take()
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        if let Some(old_pid) = old_pid_to_stop {
+            let _ = tokio::task::spawn_blocking(move || terminate_stream_pid_gracefully(old_pid)).await;
         }
         self.emit_state_changed();
 

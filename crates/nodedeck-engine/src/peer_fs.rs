@@ -1568,6 +1568,9 @@ async fn peer_json_request(
         if code == "MACOS_PERMISSION_DENIED" || code == "PROTECTED_PATH" {
             bail!("[{code}] {err}");
         }
+        if (200..300).contains(&status) {
+            bail!("{err}");
+        }
         bail!("{err} (HTTP {status})");
     }
     Ok(val)
