@@ -93,7 +93,6 @@ struct HostDetailView: View {
 
                     case .workspace:
                         if snapshot.supportsWorkspace {
-                            fileTransferEntryCard
                             VSCodeSectionView(snapshot: snapshot)
                             MountSectionView(snapshot: snapshot)
                         } else {
@@ -197,49 +196,6 @@ struct HostDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private var fileTransferEntryCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(AppTheme.accent.opacity(0.14))
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(AppTheme.accent)
-            }
-            .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.t("双栏文件互传", "Dual-Pane File Transfer"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text(l10n.t(
-                    "左右分栏浏览本机与 \(snapshot.host.alias)，支持文件夹递归直传、拖拽上传与实时传输列表",
-                    "Browse local and \(snapshot.host.alias) side by side with recursive transfers, drag-and-drop, and transfer queue"
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button {
-                store.openFileTransfer(for: snapshot.host)
-            } label: {
-                Label(l10n.t("打开文件传输", "Open Transfer"), systemImage: "arrow.left.arrow.right")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.accent)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(AppTheme.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(AppTheme.subtleBorder, lineWidth: 1)
-        )
     }
 
     private var hostHeader: some View {
@@ -424,6 +380,42 @@ struct HostDetailView: View {
             }
             .fixedSize(horizontal: true, vertical: false)
 
+            if let native = store.sunshineConfig(for: snapshot.host) {
+                Menu {
+                    ForEach(VirtualDisplayPlacement.allCases, id: \.self) { pos in
+                        Button {
+                            store.secondaryDisplayPlacement = pos
+                            store.launchWirelessSecondaryDisplay(
+                                hostAlias: snapshot.host.alias,
+                                address: native.address,
+                                httpPort: native.httpPort,
+                                placement: pos
+                            )
+                        } label: {
+                            Label(
+                                l10n.t("扩展到主屏\(pos.zhLabel)", "Extend to \(pos.enLabel)"),
+                                systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("无线副屏", "Side Display"), systemImage: "display.2")
+                        .lineLimit(1)
+                } primaryAction: {
+                    store.launchWirelessSecondaryDisplay(
+                        hostAlias: snapshot.host.alias,
+                        address: native.address,
+                        httpPort: native.httpPort
+                    )
+                }
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(l10n.t(
+                    "将本机作为远端主机的无线扩展副屏（主屏\(store.secondaryDisplayPlacement.zhLabel)）",
+                    "Use this Mac as a wireless extended secondary display (\(store.secondaryDisplayPlacement.enLabel) of host main display)"
+                ))
+            }
+
             if snapshot.supportsFileTransfer {
                 BriefBusyButton(prominent: false, busyDurationMs: 1200) {
                     store.openFileTransfer(for: snapshot.host)
@@ -442,6 +434,36 @@ struct HostDetailView: View {
             .help("\(snapshot.host.terminalCommand) (⌘↩)")
 
             if let native = store.sunshineConfig(for: snapshot.host) {
+                Menu {
+                    ForEach(VirtualDisplayPlacement.allCases, id: \.self) { pos in
+                        Button {
+                            store.secondaryDisplayPlacement = pos
+                            store.launchWirelessSecondaryDisplay(
+                                hostAlias: snapshot.host.alias,
+                                address: native.address,
+                                httpPort: native.httpPort,
+                                placement: pos
+                            )
+                        } label: {
+                            Label(
+                                l10n.t("扩展到主屏\(pos.zhLabel)", "Extend to \(pos.enLabel)"),
+                                systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("无线副屏", "Side Display"), systemImage: "display.2")
+                        .lineLimit(1)
+                } primaryAction: {
+                    store.launchWirelessSecondaryDisplay(
+                        hostAlias: snapshot.host.alias,
+                        address: native.address,
+                        httpPort: native.httpPort
+                    )
+                }
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+
                 BriefBusyButton(prominent: false, busyDurationMs: 1200) {
                     store.launchNativeMoonlightStream(
                         hostAlias: snapshot.host.alias,
@@ -649,20 +671,13 @@ struct HostDetailView: View {
                         .font(.headline)
                     Text(
                         snapshot.platform == .windows
-                            ? l10n.t("Windows 设备未开启 SSH 服务不影响使用，可直接通过内置远程桌面连接。", "Windows SSH is optional and disabled; Remote Desktop works directly over LAN or Mesh.")
-                            : l10n.t("网络已连通，但当前主机未开启或未授权 SSH 指标采集；远程桌面仍可直接使用。", "Host is reachable on the network, while SSH telemetry is unavailable. Remote Desktop can still be used directly.")
+                            ? l10n.t("Windows 设备未开启 SSH 服务不影响使用，可直接通过顶部「远程桌面」直连。", "Windows SSH is optional; use Remote Desktop in the header bar directly.")
+                            : l10n.t("网络已连通，当前未采集到 SSH 指标，可直接通过顶部「远程桌面」连接。", "Host is reachable on the network; use Remote Desktop in the header bar directly.")
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    selectedTab = .desktopAndNetwork
-                } label: {
-                    Label(l10n.t("打开远程桌面", "Open Remote Desktop"), systemImage: "play.display")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.accent)
             }
 
             Divider()

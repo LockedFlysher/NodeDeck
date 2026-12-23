@@ -876,7 +876,7 @@ struct HostDetailView: View {
             : host.customBitrateKbps
 
         return VStack(alignment: .leading, spacing: 12) {
-            // Compact Header Row (1:1 macOS RemoteDesktopSectionView)
+            // Specialized actions only — primary Remote Desktop & Side Display buttons live in the top Hero bar
             let streamActions = HStack(spacing: 6) {
                 if supportsSSH {
                     Button {
@@ -903,49 +903,14 @@ struct HostDetailView: View {
                         Label(L("Isolated Virtual Display", "独立虚拟屏连接"), systemImage: "rectangle.on.rectangle.angled")
                     }
                 } label: {
-                    Image(systemName: "eye.slash")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!canConnectDesktop || store.isPreparingStream)
-
-                Menu {
-                    ForEach(SecondaryDisplayPlacement.allCases) { pos in
-                        Button {
-                            store.secondaryDisplayPlacement = pos
-                            store.startWirelessSecondaryDisplay(for: host, placement: pos)
-                        } label: {
-                            Label(
-                                L("Extend to \(pos.label)", "扩展到主屏\(pos.label)"),
-                                systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
-                            )
-                        }
-                    }
-                } label: {
-                    Label(L("Side Display", "无线副屏"), systemImage: "display.2")
+                    Label(L("Privacy", "隐私屏"), systemImage: "eye.slash")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                } primaryAction: {
-                    store.startWirelessSecondaryDisplay(for: host)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(!canConnectDesktop || store.isPreparingStream)
-
-                Button {
-                    handlePrimaryDesktopAction()
-                } label: {
-                    Label(canConnectDesktop ? L("Stream", "连接桌面") : L("Pair", "配对"), systemImage: canConnectDesktop ? "play.display" : "key.horizontal")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(canConnectDesktop ? AppTheme.accent : AppTheme.warning)
-                .controlSize(.small)
-                .disabled(activeAddress.isEmpty || store.isPreparingStream)
             }
             .fixedSize(horizontal: true, vertical: false)
 
@@ -961,7 +926,7 @@ struct HostDetailView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(host.alias)
+                        Text(L("Stream Settings", "串流设置"))
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         Text(canConnectDesktop ? L("Paired", "已配对") : L("Unpaired", "未配对"))

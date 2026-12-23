@@ -678,6 +678,94 @@ final class WirelessSecondaryDisplayTests: XCTestCase {
         XCTAssertEqual(nestedDev["device_id"] as? String, "mac-primary")
     }
 
+    func testPrivacyScreenExternalMonitorBlackoutLUTAndRestore() {
+        let manager = DisplayPrivacyManager.shared
+        let physID = CGMainDisplayID()
+        defer {
+            _ = manager.setPrivacyScreen(enabled: false)
+        }
+
+        let enabledStatus = manager.setPrivacyScreen(enabled: true)
+        XCTAssertTrue(enabledStatus.ok, "Privacy screen must succeed on external/built-in monitors: \(enabledStatus.message)")
+        XCTAssertTrue(enabledStatus.privacyActive)
+        XCTAssertTrue(
+            enabledStatus.privacyMethod.contains("gamma_lut"),
+            "Expected gamma_lut privacy method, got: \(enabledStatus.privacyMethod)"
+        )
+
+        var rMin: CGGammaValue = -1, rMax: CGGammaValue = -1, rGam: CGGammaValue = -1
+        var gMin: CGGammaValue = -1, gMax: CGGammaValue = -1, gGam: CGGammaValue = -1
+        var bMin: CGGammaValue = -1, bMax: CGGammaValue = -1, bGam: CGGammaValue = -1
+        let getErr = CGGetDisplayTransferByFormula(
+            physID, &rMin, &rMax, &rGam, &gMin, &gMax, &gGam, &bMin, &bMax, &bGam
+        )
+        XCTAssertEqual(getErr, .success)
+        XCTAssertEqual(rMax, 0.0, accuracy: 0.001, "Physical monitor Red LUT max must be 0.0")
+        XCTAssertEqual(gMax, 0.0, accuracy: 0.001, "Physical monitor Green LUT max must be 0.0")
+        XCTAssertEqual(bMax, 0.0, accuracy: 0.001, "Physical monitor Blue LUT max must be 0.0")
+
+        let disabledStatus = manager.setPrivacyScreen(enabled: false)
+        XCTAssertTrue(disabledStatus.ok)
+        XCTAssertFalse(disabledStatus.privacyActive)
+
+        let restoreErr = CGGetDisplayTransferByFormula(
+            physID, &rMin, &rMax, &rGam, &gMin, &gMax, &gGam, &bMin, &bMax, &bGam
+        )
+        XCTAssertEqual(restoreErr, .success)
+        XCTAssertEqual(rMax, 1.0, accuracy: 0.01, "Physical monitor Red LUT max must restore to 1.0")
+        XCTAssertEqual(gMax, 1.0, accuracy: 0.01, "Physical monitor Green LUT max must restore to 1.0")
+        XCTAssertEqual(bMax, 1.0, accuracy: 0.01, "Physical monitor Blue LUT max must restore to 1.0")
+    }
+
+    func testPrivacyScreenWithMatchClientMirrorDisplay() {
+        let manager = DisplayPrivacyManager.shared
+        let physID = CGMainDisplayID()
+        let initialCount = activeDisplayIDs().count
+        defer {
+            _ = manager.setPrivacyScreen(enabled: false)
+            _ = manager.setVirtualDisplay(enabled: false, rebindHost: false)
+        }
+
+        let vdOn = manager.setVirtualDisplay(
+            enabled: true,
+            width: 1920,
+            height: 1200,
+            fps: 60,
+            hiDPI: true,
+            mode: .matchClient,
+            placement: .right,
+            rebindHost: false
+        )
+        XCTAssertTrue(vdOn.ok, "matchClient virtual display failed: \(vdOn.message)")
+
+        let privOn = manager.setPrivacyScreen(enabled: true)
+        XCTAssertTrue(privOn.ok, "Privacy screen under matchClient mirror failed: \(privOn.message)")
+        XCTAssertTrue(privOn.privacyActive)
+        XCTAssertTrue(privOn.privacyMethod.contains("gamma_lut"))
+
+        var rMin: CGGammaValue = -1, rMax: CGGammaValue = -1, rGam: CGGammaValue = -1
+        var gMin: CGGammaValue = -1, gMax: CGGammaValue = -1, gGam: CGGammaValue = -1
+        var bMin: CGGammaValue = -1, bMax: CGGammaValue = -1, bGam: CGGammaValue = -1
+        let getErr = CGGetDisplayTransferByFormula(
+            physID, &rMin, &rMax, &rGam, &gMin, &gMax, &gGam, &bMin, &bMax, &bGam
+        )
+        XCTAssertEqual(getErr, .success)
+        XCTAssertEqual(rMax, 0.0, accuracy: 0.001, "Mirrored physical monitor Red LUT max must be 0.0")
+        XCTAssertEqual(gMax, 0.0, accuracy: 0.001, "Mirrored physical monitor Green LUT max must be 0.0")
+        XCTAssertEqual(bMax, 0.0, accuracy: 0.001, "Mirrored physical monitor Blue LUT max must be 0.0")
+
+        let vdOff = manager.setVirtualDisplay(enabled: false, rebindHost: false)
+        XCTAssertTrue(vdOff.ok)
+        XCTAssertFalse(vdOff.privacyActive)
+        XCTAssertEqual(activeDisplayIDs().count, initialCount)
+
+        let restoreErr = CGGetDisplayTransferByFormula(
+            physID, &rMin, &rMax, &rGam, &gMin, &gMax, &gGam, &bMin, &bMax, &bGam
+        )
+        XCTAssertEqual(restoreErr, .success)
+        XCTAssertEqual(rMax, 1.0, accuracy: 0.01)
+    }
+
     private func activeDisplayIDs() -> [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0

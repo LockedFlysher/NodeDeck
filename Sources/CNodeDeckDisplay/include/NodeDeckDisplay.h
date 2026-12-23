@@ -56,6 +56,29 @@ int32_t nd_display_get_brightness(uint32_t display_id, float *out_brightness);
 /// Returns 0 on success, non-zero if unsupported.
 int32_t nd_display_set_brightness(uint32_t display_id, float brightness);
 
+/// Applies a pure-black hardware scan-out gamma LUT (0.0) to all online physical displays
+/// (excluding exclude_display_id if non-zero). ScreenCaptureKit captures BEFORE the display
+/// scan-out LUT, so remote streams remain 100% full brightness while physical monitors turn
+/// pitch black (works on built-in AND external HDMI/DP/USB-C monitors).
+/// Returns the number of physical displays blanked (> 0 on success).
+int32_t nd_display_set_blackout_lut(uint32_t exclude_display_id);
+
+/// Restores the original ColorSync display gamma/LUT tables for all displays.
+void nd_display_restore_lut(void);
+
+/// Reads & saves DDC/CI brightness (VCP 0x10) on Apple Silicon external monitors via IOAVService
+/// and sets hardware backlight to 0 to eliminate backlight bleed (keeps monitor powered on so EDID
+/// never disconnects). Returns the number of external monitors dimmed.
+int32_t nd_ddc_dim_all_external(void);
+
+/// Restores saved DDC/CI brightness (VCP 0x10) on all previously dimmed external monitors.
+void nd_ddc_restore_all_external(void);
+
+/// Registers a global Ctrl+Option+Shift+P emergency escape hotkey on macOS to unblank displays locally.
+typedef void (*NDPrivacyEscapeCallback)(void);
+void nd_privacy_register_escape_hotkey(NDPrivacyEscapeCallback callback);
+void nd_privacy_unregister_escape_hotkey(void);
+
 /// Shows a click-through topmost black privacy curtain on all physical displays
 /// EXCEPT exclude_display_id (pass 0 to cover all displays).
 void nd_privacy_curtain_show(uint32_t exclude_display_id);

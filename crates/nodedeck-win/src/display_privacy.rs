@@ -145,6 +145,8 @@ struct RuntimeState {
     saved_brightnessctl: bool,
     #[cfg(target_os = "linux")]
     saved_ddc_vcp10: Option<u32>,
+    #[cfg(target_os = "linux")]
+    saved_xrandr_outputs: Vec<String>,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -479,6 +481,14 @@ mod win_impl {
     const MOD_SHIFT: UINT = 0x0004;
     const VK_P: UINT = 0x50;
     const HOTKEY_ID_EXIT: i32 = 0x4E44;
+    const TIMER_TOPMOST_ID: usize = 0x4E45;
+    const WM_ERASEBKGND: UINT = 0x0014;
+    const WM_MOUSEACTIVATE: UINT = 0x0021;
+    const WM_NCHITTEST: UINT = 0x0084;
+    const WM_TIMER: UINT = 0x0113;
+    const HTTRANSPARENT: LRESULT = -1;
+    const MA_NOACTIVATE: LRESULT = 3;
+    const SW_SHOWNOACTIVATE: i32 = 4;
 
     const BLACK_BRUSH: i32 = 4;
     const TRANSPARENT_BK: i32 = 1;
@@ -740,6 +750,10 @@ mod win_impl {
         fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: DWORD, b_alpha: u8, dw_flags: DWORD) -> BOOL;
         fn SetWindowDisplayAffinity(hwnd: HWND, dw_affinity: DWORD) -> BOOL;
         fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
+        fn ShowWindow(hwnd: HWND, cmd_show: i32) -> BOOL;
+        fn SetTimer(hwnd: HWND, id_event: usize, elapse_ms: UINT, timer_func: *const c_void) -> usize;
+        fn KillTimer(hwnd: HWND, id_event: usize) -> BOOL;
+        fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
         fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: UINT, vk: UINT) -> BOOL;
         fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL;
         fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
@@ -788,6 +802,22 @@ mod win_impl {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+        fn GetProcAddress(h_module: HINSTANCE, lp_proc_name: *const i8) -> *const c_void;
+    }
+
+    unsafe fn enable_per_monitor_dpi_on_thread() {
+        let user32_name = to_wide("user32.dll");
+        let h_user32 = GetModuleHandleW(user32_name.as_ptr());
+        if h_user32 != 0 {
+            let fn_name = b"SetThreadDpiAwarenessContext\0";
+            let proc = GetProcAddress(h_user32, fn_name.as_ptr() as *const i8);
+            if !proc.is_null() {
+                type SetThreadDpiFn = unsafe extern "system" fn(isize) -> isize;
+                let f: SetThreadDpiFn = std::mem::transmute(proc);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (DPI_AWARENESS_CONTEXT)-4
+                let _ = f(-4isize);
+            }
+        }
     }
 
     static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -808,11 +838,15 @@ mod win_impl {
         l_param: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_NCHITTEST => HTTRANSPARENT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
+                FillRect(hdc, &rc, GetStockObject(BLACK_BRUSH));
                 SetBkMode(hdc, TRANSPARENT_BK);
                 // Very subtle dark-gray notice so local user knows why the monitor is dark + exit shortcut
                 SetTextColor(hdc, 0x003A_3A3A);
@@ -821,12 +855,13 @@ mod win_impl {
                 EndPaint(hwnd, &ps);
                 0
             }
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_TIMER => {
                 let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
+                let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080);
                 SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 0
             }
             WM_HOTKEY => {
@@ -840,6 +875,7 @@ mod win_impl {
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_TOPMOST_ID);
                 UnregisterHotKey(hwnd, HOTKEY_ID_EXIT);
                 ACTIVE_HWND.store(0, Ordering::SeqCst);
                 if let Ok(mut g) = state().lock() {
@@ -888,6 +924,7 @@ mod win_impl {
 
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         std::thread::spawn(move || unsafe {
+            enable_per_monitor_dpi_on_thread();
             let hinst = GetModuleHandleW(std::ptr::null());
             let class_name = to_wide("NodeDeckPrivacyOverlayWnd");
             let title = to_wide("NodeDeck Privacy Screen");
@@ -952,12 +989,18 @@ mod win_impl {
             }
 
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Re-assert HWND_TOPMOST periodically so Windows Taskbar / Start Menu / fullscreen
+            // notifications can never pop above the black privacy curtain during remote sessions.
+            let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 350, std::ptr::null());
             let _ = RegisterHotKey(hwnd, HOTKEY_ID_EXIT, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_P);
 
             ACTIVE_HWND.store(hwnd, Ordering::SeqCst);
             if let Ok(mut g) = state().lock() {
                 g.privacy_active = true;
                 g.privacy_method = "wda_overlay".to_string();
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
             }
             let _ = tx.send(Ok(()));
 
@@ -1553,6 +1596,30 @@ mod linux_impl {
         out
     }
 
+    fn connected_physical_x11_outputs() -> Option<Vec<String>> {
+        let out = run_xrandr(&["--query"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut phys = Vec::new();
+        for line in txt.lines() {
+            if !line.contains(" connected") {
+                continue;
+            }
+            let Some(name) = line.split_whitespace().next() else { continue };
+            let low = name.to_ascii_lowercase();
+            let is_virt = low.starts_with("virtual")
+                || low.starts_with("dvi-i-")
+                || low.contains("vkms")
+                || low.contains("evdi");
+            if !is_virt {
+                phys.push(name.to_string());
+            }
+        }
+        Some(phys)
+    }
+
     pub fn set_privacy(enabled: bool) -> (bool, String, String) {
         if is_isolated_x99_active() {
             let msg = if enabled {
@@ -1564,7 +1631,7 @@ mod linux_impl {
         }
 
         if !enabled {
-            let (saved_sysfs, used_bctl, saved_ddc) = {
+            let (saved_sysfs, used_bctl, saved_ddc, saved_xrandr) = {
                 let mut g = state().lock().unwrap();
                 g.privacy_active = false;
                 g.privacy_method = "none".to_string();
@@ -1572,8 +1639,12 @@ mod linux_impl {
                 let b = g.saved_brightnessctl;
                 g.saved_brightnessctl = false;
                 let d = g.saved_ddc_vcp10.take();
-                (s, b, d)
+                let xr = std::mem::take(&mut g.saved_xrandr_outputs);
+                (s, b, d, xr)
             };
+            for out_name in saved_xrandr {
+                let _ = run_xrandr(&["--output", &out_name, "--brightness", "1"]);
+            }
             if used_bctl {
                 let _ = Command::new("brightnessctl").arg("-r").output();
             }
@@ -1585,10 +1656,48 @@ mod linux_impl {
                     .args(["setvcp", "10", &prev.to_string()])
                     .output();
             }
-            return (true, "none".to_string(), "隐私屏已关闭，显示器亮度已恢复".to_string());
+            return (true, "none".to_string(), "隐私屏已关闭，显示器已恢复".to_string());
         }
 
         let mut methods: Vec<&str> = Vec::new();
+
+        // 0. Check physical X11 outputs:
+        //    - If X11 is reachable and ZERO physical monitors are connected (headless GPU server),
+        //      report honest headless privacy protection.
+        //    - Otherwise zero CRTC hardware LUT (`xrandr --output <phys> --brightness 0`), which
+        //      blanks physical monitors at scan-out while X11 framebuffer capture (x11grab / Sunshine)
+        //      continues streaming at 100% full brightness!
+        if let Some(phys_outputs) = connected_physical_x11_outputs() {
+            if phys_outputs.is_empty() {
+                let mut g = state().lock().unwrap();
+                g.privacy_active = true;
+                g.privacy_method = "headless_no_physical_display".to_string();
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
+                return (
+                    true,
+                    "headless_no_physical_display".to_string(),
+                    "当前 Linux 主机无物理显示器连接，画面仅向远程输出".to_string(),
+                );
+            }
+            let mut blanked_xrandr = Vec::new();
+            for out_name in phys_outputs {
+                if let Ok(res) = run_xrandr(&["--output", &out_name, "--brightness", "0"]) {
+                    if res.status.success() {
+                        blanked_xrandr.push(out_name);
+                    }
+                }
+            }
+            if !blanked_xrandr.is_empty() {
+                let mut g = state().lock().unwrap();
+                for name in blanked_xrandr {
+                    if !g.saved_xrandr_outputs.contains(&name) {
+                        g.saved_xrandr_outputs.push(name);
+                    }
+                }
+                methods.push("xrandr_lut");
+            }
+        }
 
         // 1. Hardware laptop backlight via brightnessctl (preserves full-brightness X11/Wayland capture!)
         if let Ok(st) = Command::new("brightnessctl").arg("-s").output() {
@@ -1603,7 +1712,7 @@ mod linux_impl {
         }
 
         // 2. Fallback: direct /sys/class/backlight/*/brightness write
-        if methods.is_empty() {
+        if !methods.contains(&"backlight") {
             if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
                 let mut saved = Vec::new();
                 for entry in entries.flatten() {
@@ -1645,17 +1754,19 @@ mod linux_impl {
             let mut g = state().lock().unwrap();
             g.privacy_active = true;
             g.privacy_method = method.clone();
+            g.watchdog_saw_stream = false;
+            g.watchdog_idle_ticks = 0;
             return (
                 true,
                 method,
-                "隐私屏已开启（已调低物理显示器硬件背光，远程串流画质不受影响）".to_string(),
+                "隐私屏已开启（已黑屏物理显示器硬件输出，远程串流画质不受影响）".to_string(),
             );
         }
 
         (
             false,
             "none".to_string(),
-            "当前 Linux 物理显示器未检测到可控硬件背光（brightnessctl/ddcutil）；建议在主机配置中启用「独立虚拟显示器 (:99)」实现物理彻底隔离。".to_string(),
+            "当前 Linux 物理显示器未检测到可控硬件输出（xrandr/brightnessctl/ddcutil）；建议在主机配置中启用「独立虚拟显示器 (:99)」实现物理彻底隔离。".to_string(),
         )
     }
 

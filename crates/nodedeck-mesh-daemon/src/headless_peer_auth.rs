@@ -447,10 +447,9 @@ async fn handle_conn(
             }
             write_json(&mut stream, 200, "OK", json!({"ok": true})).await?;
         }
-        ("GET", "/peer/v1/display/status") | ("POST", "/peer/v1/privacy") => {
+        ("GET", "/peer/v1/display/status") => {
             let x99 = Path::new("/tmp/.X11-unix/X99").exists();
-            let is_status_query = method == "GET";
-            let (x11_out, x11_w, x11_h, x11_fps, x11_place) = {
+            let (x11_out, x11_w, x11_h, x11_fps, x11_place, p_active, p_method) = {
                 let g = headless_vd_state().lock().unwrap();
                 (
                     g.active_output.clone(),
@@ -458,26 +457,38 @@ async fn handle_conn(
                     g.height,
                     g.fps,
                     if g.placement.is_empty() { "right".to_string() } else { g.placement.clone() },
+                    g.privacy_active,
+                    g.privacy_method.clone(),
                 )
             };
             let x11_active = !x11_out.is_empty();
             let vd_active = x11_active || x99;
+            let eff_privacy = x99 || p_active;
+            let eff_method = if x99 {
+                "isolated_virtual_display".to_string()
+            } else if p_active {
+                p_method
+            } else {
+                "none".to_string()
+            };
             let msg = if x11_active {
                 format!("Linux 无线扩展副屏 ({x11_out}, {x11_w}×{x11_h}@{x11_fps}Hz) 运行中")
             } else if x99 {
                 "当前 Linux 服务器运行在独立虚拟显示器 (:99)，物理显示器天然隔离".to_string()
+            } else if p_active {
+                "Linux 隐私屏已开启".to_string()
             } else {
-                "无头 Linux 节点未检测到可控硬件背光，建议启用独立虚拟显示器 (:99) 或无线扩展副屏".to_string()
+                String::new()
             };
             write_json(
                 &mut stream,
                 200,
                 "OK",
                 json!({
-                    "ok": is_status_query || vd_active,
+                    "ok": true,
                     "os": "linux",
-                    "privacy_active": x99,
-                    "privacy_method": if x99 { "isolated_virtual_display" } else { "none" },
+                    "privacy_active": eff_privacy,
+                    "privacy_method": eff_method,
                     "virtual_display_active": vd_active,
                     "virtual_display_supported": true,
                     "virtual_display_id": if x11_active { x11_out.as_str() } else if x99 { ":99" } else { "" },
@@ -494,6 +505,35 @@ async fn handle_conn(
                 }),
             )
             .await?;
+        }
+        ("POST", "/peer/v1/privacy") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let enabled = v["enabled"].as_bool().unwrap_or(true);
+            let owner_clone = owner_user.clone();
+            let resp = tokio::task::spawn_blocking(move || {
+                headless_linux_set_privacy(owner_clone.as_deref(), enabled)
+            })
+            .await
+            .unwrap_or_else(|e| json!({
+                "ok": false,
+                "os": "linux",
+                "privacy_active": false,
+                "privacy_method": "none",
+                "virtual_display_active": false,
+                "virtual_display_supported": true,
+                "virtual_display_id": "",
+                "virtual_display_name": "",
+                "virtual_display_mode": "none",
+                "virtual_display_placement": "right",
+                "virtual_display_width": 0,
+                "virtual_display_height": 0,
+                "virtual_display_fps": 0,
+                "virtual_display_hidpi": false,
+                "virtual_display_backend": "linux_x11_virtual",
+                "displays": [],
+                "message": format!("Task error: {e}")
+            }));
+            write_json(&mut stream, 200, "OK", resp).await?;
         }
         ("POST", "/peer/v1/virtual-display") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
@@ -564,6 +604,11 @@ struct HeadlessVdState {
     height: u32,
     fps: u32,
     placement: String,
+    privacy_active: bool,
+    privacy_method: String,
+    saved_xrandr_outputs: Vec<String>,
+    saved_brightnessctl: bool,
+    saved_ddc_vcp10: Option<u32>,
     saw_stream: bool,
     idle_ticks: u32,
 }
@@ -668,6 +713,14 @@ pub fn restore_on_shutdown(state_dir: &Path) {
         let hint_user = load_session(state_dir)
             .map(|s| s.ssh_user)
             .unwrap_or_default();
+        let (_, owner_user) = resolve_user_nodedeck_dir(state_dir, &hint_user);
+        let was_privacy = headless_vd_state()
+            .lock()
+            .map(|g| g.privacy_active)
+            .unwrap_or(false);
+        if was_privacy {
+            let _ = headless_linux_set_privacy(owner_user.as_deref(), false);
+        }
         force_disable_headless_vdisplay(state_dir, &hint_user);
     }
     #[cfg(not(target_os = "linux"))]
@@ -678,9 +731,10 @@ pub fn restore_on_shutdown(state_dir: &Path) {
 
 #[cfg(target_os = "linux")]
 pub fn watchdog_tick_headless_vdisplay(state_dir: &Path, hint_user: &str, has_active_stream: bool) {
-    let should_teardown = {
+    let (should_teardown_vd, should_restore_privacy) = {
         let mut g = headless_vd_state().lock().unwrap();
-        if g.active_output.is_empty() {
+        let any_active = !g.active_output.is_empty() || g.privacy_active;
+        if !any_active {
             g.saw_stream = false;
             g.idle_ticks = 0;
             return;
@@ -693,26 +747,224 @@ pub fn watchdog_tick_headless_vdisplay(state_dir: &Path, hint_user: &str, has_ac
         g.idle_ticks = g.idle_ticks.saturating_add(1);
         let threshold = if g.saw_stream { 2 } else { 5 };
         if g.idle_ticks >= threshold {
+            let vd = !g.active_output.is_empty();
+            let pr = g.privacy_active;
             g.saw_stream = false;
             g.idle_ticks = 0;
-            true
+            (vd, pr)
         } else {
-            false
+            (false, false)
         }
     };
-    if should_teardown {
+    if should_restore_privacy || should_teardown_vd {
         let (user_dir, owner_user) = resolve_user_nodedeck_dir(state_dir, hint_user);
-        let _ = headless_linux_set_virtual_display(
-            &user_dir,
-            owner_user.as_deref(),
-            false,
-            "extend",
-            "right",
-            0,
-            0,
-            0,
+        if should_restore_privacy {
+            let _ = headless_linux_set_privacy(owner_user.as_deref(), false);
+        }
+        if should_teardown_vd {
+            let _ = headless_linux_set_virtual_display(
+                &user_dir,
+                owner_user.as_deref(),
+                false,
+                "extend",
+                "right",
+                0,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_xrandr_for_owner(owner_user: Option<&str>, args: &str) -> std::io::Result<std::process::Output> {
+    let u = owner_user.filter(|s| !s.is_empty() && *s != "root");
+    let cmd = if let Some(user) = u {
+        format!(
+            "UID_NUM=$(id -u {user} 2>/dev/null || echo 1000); \
+             XAUTH=/run/user/$UID_NUM/gdm/Xauthority; [ -f \"$XAUTH\" ] || XAUTH=/home/{user}/.Xauthority; \
+             sudo -u {user} DISPLAY=:0 XAUTHORITY=\"$XAUTH\" xrandr {args}"
+        )
+    } else {
+        format!("DISPLAY=${{DISPLAY:-:0}} xrandr {args}")
+    };
+    std::process::Command::new("sh").args(["-lc", &cmd]).output()
+}
+
+#[cfg(target_os = "linux")]
+fn headless_linux_set_privacy(owner_user: Option<&str>, enabled: bool) -> Value {
+    let x99 = Path::new("/tmp/.X11-unix/X99").exists();
+    let build_resp = |ok: bool, p_active: bool, p_method: &str, msg: &str| -> Value {
+        let (x11_out, x11_w, x11_h, x11_fps, x11_place) = {
+            let g = headless_vd_state().lock().unwrap();
+            (
+                g.active_output.clone(),
+                g.width,
+                g.height,
+                g.fps,
+                if g.placement.is_empty() { "right".to_string() } else { g.placement.clone() },
+            )
+        };
+        let x11_active = !x11_out.is_empty();
+        let vd_active = x11_active || x99;
+        json!({
+            "ok": ok,
+            "os": "linux",
+            "privacy_active": p_active,
+            "privacy_method": p_method,
+            "virtual_display_active": vd_active,
+            "virtual_display_supported": true,
+            "virtual_display_id": if x11_active { x11_out.as_str() } else if x99 { ":99" } else { "" },
+            "virtual_display_name": if x11_active { format!("NodeDeck SideDisplay ({x11_out})") } else if x99 { "NodeDeck Isolated Virtual Display (:99)".to_string() } else { String::new() },
+            "virtual_display_mode": if x11_active { "extend" } else if x99 { "isolated" } else { "none" },
+            "virtual_display_placement": x11_place,
+            "virtual_display_width": if x11_active { x11_w } else if x99 { 1920 } else { 0 },
+            "virtual_display_height": if x11_active { x11_h } else if x99 { 1080 } else { 0 },
+            "virtual_display_fps": if x11_active { x11_fps } else if x99 { 60 } else { 0 },
+            "virtual_display_hidpi": false,
+            "virtual_display_backend": if x11_active { "linux_x11_virtual" } else if x99 { "linux_isolated_x99" } else { "linux_x11_virtual" },
+            "displays": [],
+            "message": msg
+        })
+    };
+
+    if x99 {
+        let msg = if enabled {
+            "当前主机已运行在独立虚拟显示器 (:99)，物理显示器天然隔离"
+        } else {
+            "独立虚拟显示器 (:99) 持续保持物理隔离"
+        };
+        return build_resp(true, true, "isolated_virtual_display", msg);
+    }
+
+    if !enabled {
+        let (saved_xrandr, used_bctl, saved_ddc) = {
+            let mut g = headless_vd_state().lock().unwrap();
+            g.privacy_active = false;
+            g.privacy_method.clear();
+            let xr = std::mem::take(&mut g.saved_xrandr_outputs);
+            let b = g.saved_brightnessctl;
+            g.saved_brightnessctl = false;
+            let d = g.saved_ddc_vcp10.take();
+            (xr, b, d)
+        };
+        for out_name in saved_xrandr {
+            let _ = run_xrandr_for_owner(owner_user, &format!("--output {out_name} --brightness 1"));
+        }
+        if used_bctl {
+            let _ = std::process::Command::new("brightnessctl").arg("-r").output();
+        }
+        if let Some(prev) = saved_ddc {
+            let _ = std::process::Command::new("ddcutil")
+                .args(["setvcp", "10", &prev.to_string()])
+                .output();
+        }
+        return build_resp(true, false, "none", "隐私屏已关闭，显示器已恢复");
+    }
+
+    let mut methods: Vec<&str> = Vec::new();
+    if let Ok(out) = run_xrandr_for_owner(owner_user, "--query") {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut phys_outputs = Vec::new();
+            for line in txt.lines() {
+                if !line.contains(" connected") {
+                    continue;
+                }
+                let Some(name) = line.split_whitespace().next() else { continue };
+                let low = name.to_ascii_lowercase();
+                let is_virt = low.starts_with("virtual")
+                    || low.starts_with("dvi-i-")
+                    || low.contains("vkms")
+                    || low.contains("evdi");
+                if !is_virt {
+                    phys_outputs.push(name.to_string());
+                }
+            }
+            if phys_outputs.is_empty() {
+                let mut g = headless_vd_state().lock().unwrap();
+                g.privacy_active = true;
+                g.privacy_method = "headless_no_physical_display".to_string();
+                g.saw_stream = false;
+                g.idle_ticks = 0;
+                return build_resp(
+                    true,
+                    true,
+                    "headless_no_physical_display",
+                    "当前 Linux 主机无物理显示器连接，画面仅向远程输出",
+                );
+            }
+            let mut blanked = Vec::new();
+            for name in phys_outputs {
+                if let Ok(r) = run_xrandr_for_owner(owner_user, &format!("--output {name} --brightness 0")) {
+                    if r.status.success() {
+                        blanked.push(name);
+                    }
+                }
+            }
+            if !blanked.is_empty() {
+                let mut g = headless_vd_state().lock().unwrap();
+                for name in blanked {
+                    if !g.saved_xrandr_outputs.contains(&name) {
+                        g.saved_xrandr_outputs.push(name);
+                    }
+                }
+                methods.push("xrandr_lut");
+            }
+        }
+    }
+
+    if let Ok(st) = std::process::Command::new("brightnessctl").arg("-s").output() {
+        if st.status.success() {
+            if let Ok(z) = std::process::Command::new("brightnessctl").args(["set", "0"]).output() {
+                if z.status.success() {
+                    headless_vd_state().lock().unwrap().saved_brightnessctl = true;
+                    methods.push("backlight");
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("ddcutil").args(["getvcp", "10", "--brief"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let cur_val = s
+                .split_whitespace()
+                .nth(3)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(50);
+            if let Ok(set_out) = std::process::Command::new("ddcutil").args(["setvcp", "10", "0"]).output() {
+                if set_out.status.success() {
+                    headless_vd_state().lock().unwrap().saved_ddc_vcp10 = Some(cur_val.max(10));
+                    methods.push("ddc_backlight");
+                }
+            }
+        }
+    }
+
+    if !methods.is_empty() {
+        let method = methods.join("+");
+        {
+            let mut g = headless_vd_state().lock().unwrap();
+            g.privacy_active = true;
+            g.privacy_method = method.clone();
+            g.saw_stream = false;
+            g.idle_ticks = 0;
+        }
+        return build_resp(
+            true,
+            true,
+            &method,
+            "隐私屏已开启（已黑屏物理显示器硬件输出，远程串流画质不受影响）",
         );
     }
+
+    build_resp(
+        false,
+        false,
+        "none",
+        "当前 Linux 主机未检测到可控物理显示输出；建议启用独立虚拟显示器 (:99)",
+    )
 }
 
 #[cfg(target_os = "linux")]

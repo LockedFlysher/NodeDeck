@@ -257,9 +257,16 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
     private func ensureLocalWatchdogRunningLocked() {
         guard localWatchdogTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
-        timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(400))
+        timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(300))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            let shouldReassertLut = self.lock.withLock { self.privacyActive }
+            if shouldReassertLut {
+                // Re-assert scan-out LUT so Night Shift / True Tone / display reconfiguration
+                // can never silently unblank physical monitors while privacy screen is active.
+                let vId = nd_vdisplay_current_id()
+                _ = nd_display_set_blackout_lut(vId)
+            }
             let port = Self.configuredHostPort()
             let busy = SunshineHostManager.shared.hasActiveStreamSession(port: port)
             self.watchdogTick(hasActiveStream: busy)
@@ -376,10 +383,15 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
         )
     }
 
-    /// Enables or disables real privacy screen on physical displays.
-    /// - Built-in / Apple displays: dims physical hardware backlight to 0.0 (ScreenCaptureKit still captures full brightness).
-    /// - External non-Apple monitors when Isolated Virtual Display is active: places a click-through pure black curtain
-    ///   over every physical screen while Sunshine captures only the isolated virtual display.
+    /// Enables or disables real privacy screen on ALL physical displays (built-in & external).
+    /// - Layer 1 (Universal): Zeroes the hardware scan-out gamma LUT (`CGSetDisplayTransferByFormula`)
+    ///   on all online physical displays (built-in, external HDMI/DP/USB-C, standalone or mirrored).
+    ///   ScreenCaptureKit captures BEFORE the hardware LUT, so Sunshine streams stay 100% bright
+    ///   while physical monitors turn pitch black. WindowServer auto-restores ColorSync on crash.
+    /// - Layer 2 (Apple Built-in / Studio Display): Dims hardware backlight to 0.0 via DisplayServices.
+    /// - Layer 3 (Apple Silicon External DDC/CI): Dims VCP 0x10 backlight to 0 via IOAVService while
+    ///   keeping the monitor powered on so EDID never disconnects.
+    /// - Layer 4 (Isolated Virtual Display): Places a click-through black curtain on physical screens.
     public func setPrivacyScreen(enabled: Bool) -> DisplayPrivacyStatus {
         let outcome = opsQueue.sync {
             setPrivacyScreenOnOpsQueue(enabled: enabled)
@@ -389,6 +401,7 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
 
     private func setPrivacyScreenOnOpsQueue(enabled: Bool) -> (ok: Bool, message: String) {
         if !enabled {
+            nd_privacy_unregister_escape_hotkey()
             let toRestore: [UInt32: Float] = lock.withLock {
                 let copy = savedBrightness
                 savedBrightness.removeAll()
@@ -397,59 +410,61 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 stopLocalWatchdogIfIdleLocked()
                 return copy
             }
+            nd_display_restore_lut()
             for (did, level) in toRestore {
                 _ = nd_display_set_brightness(did, level)
             }
+            nd_ddc_restore_all_external()
             nd_privacy_curtain_hide()
             return (true, "隐私屏已关闭，显示器已恢复")
         }
 
         let activeVirtualId = nd_vdisplay_current_id()
+        let activeVirtualMode = lock.withLock { virtualDisplayMode }
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         let physicalIds: [UInt32]
-        if CGGetActiveDisplayList(16, &ids, &count) == .success {
+        // Use CGGetOnlineDisplayList so mirrored physical monitors (e.g. match_client mode) are included!
+        if CGGetOnlineDisplayList(16, &ids, &count) == .success {
             physicalIds = ids.prefix(Int(count)).filter { activeVirtualId == 0 || $0 != activeVirtualId }
         } else {
             physicalIds = []
         }
 
-        var dimmedCount = 0
-        var undimmedExternalCount = 0
-        var newlySaved: [UInt32: Float] = [:]
+        // Layer 1: Hardware scan-out LUT blackout on ALL physical displays (built-in + external).
+        let lutBlankedCount = Int(nd_display_set_blackout_lut(activeVirtualId))
 
+        // Layer 2: Hardware backlight = 0.0 on built-in / Apple displays (DisplayServices).
+        var dimmedCount = 0
+        var newlySaved: [UInt32: Float] = [:]
         for did in physicalIds {
             var currentVal: Float = 0.75
             if nd_display_get_brightness(did, &currentVal) == 0 {
                 newlySaved[did] = max(0.05, currentVal)
                 if nd_display_set_brightness(did, 0.0) == 0 {
                     dimmedCount += 1
-                } else {
-                    undimmedExternalCount += 1
                 }
-            } else {
-                undimmedExternalCount += 1
             }
         }
 
-        // If an isolated virtual display is active, we can safely place a black curtain over ALL
-        // physical monitors (including external non-Apple monitors!) because Sunshine captures ONLY
-        // the virtual display and never captures the physical screens.
+        // Layer 3: External monitor DDC/CI backlight = 0 (Apple Silicon IOAVService VCP 0x10).
+        let ddcDimmedCount = Int(nd_ddc_dim_all_external())
+
+        // Layer 4: Only show NSWindow black curtain when Isolated (non-mirrored) virtual display is active.
         var usedCurtain = false
-        if activeVirtualId != 0 {
+        if activeVirtualId != 0 && activeVirtualMode == VirtualDisplayMode.isolated.rawValue {
             nd_privacy_curtain_show(activeVirtualId)
             usedCurtain = nd_privacy_curtain_is_active()
         }
 
-        if dimmedCount > 0 || usedCurtain {
-            let method: String
-            if dimmedCount > 0 && usedCurtain {
-                method = "backlight+virtual_curtain"
-            } else if usedCurtain {
-                method = "virtual_curtain"
-            } else {
-                method = "backlight"
-            }
+        if lutBlankedCount > 0 || dimmedCount > 0 || ddcDimmedCount > 0 || usedCurtain {
+            var methodParts: [String] = []
+            if lutBlankedCount > 0 { methodParts.append("gamma_lut") }
+            if dimmedCount > 0 { methodParts.append("backlight") }
+            if ddcDimmedCount > 0 { methodParts.append("ddc_backlight") }
+            if usedCurtain { methodParts.append("virtual_curtain") }
+            let method = methodParts.joined(separator: "+")
+
             lock.withLock {
                 for (k, v) in newlySaved where savedBrightness[k] == nil {
                     savedBrightness[k] = v
@@ -460,22 +475,34 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
                 watchdogIdleTicks = 0
                 ensureLocalWatchdogRunningLocked()
             }
+            nd_privacy_register_escape_hotkey {
+                _ = DisplayPrivacyManager.shared.setPrivacyScreen(enabled: false)
+            }
             let msg: String
             if usedCurtain {
-                msg = "隐私屏已开启（隔离虚拟屏 + 物理显示器已黑屏）"
-            } else if undimmedExternalCount > 0 {
-                msg = "已关闭内屏背光，但有 \(undimmedExternalCount) 台外接显示器不支持硬件调暗（建议改用「独立虚拟显示器」彻底黑屏）"
+                msg = "隐私屏已开启（隔离虚拟屏 + 物理显示器已彻底黑屏，按 Ctrl+Option+Shift+P 可本地退出）"
+            } else if ddcDimmedCount > 0 || dimmedCount > 0 {
+                msg = "隐私屏已开启（物理显示器已纯黑 + 背光归零，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
             } else {
-                msg = "隐私屏已开启（已关闭本机物理背光，串流画面不受影响）"
+                msg = "隐私屏已开启（物理显示器硬件输出已纯黑，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
             }
             return (true, msg)
         }
 
-        // Honest error on external-only Macs when virtual display is NOT active:
-        // macOS 15+ ScreenCaptureKit ignores NSWindow.sharingType=.none on the captured display itself.
+        if physicalIds.isEmpty && activeVirtualId != 0 {
+            lock.withLock {
+                privacyActive = true
+                privacyMethod = "headless_no_physical_display"
+                watchdogSawStream = false
+                watchdogIdleTicks = 0
+                ensureLocalWatchdogRunningLocked()
+            }
+            return (true, "当前 Mac 无物理显示器连接，画面仅向远程输出")
+        }
+
         return (
             false,
-            "当前 Mac 仅连接了不支持硬件背光控制的外接显示器；请先开启「独立虚拟显示器」模式，即可彻底隔离并黑屏物理显示器。"
+            "未检测到可控制的物理显示器（主机可能处于无头模式）"
         )
     }
 
@@ -624,6 +651,9 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             if (mode == .extend || mode == .matchClient) && nd_privacy_curtain_is_active() {
                 nd_privacy_curtain_hide()
             }
+            if lock.withLock({ privacyActive }) {
+                _ = nd_display_set_blackout_lut(existingId)
+            }
             let msg: String
             if posErr == 0 {
                 switch mode {
@@ -683,6 +713,9 @@ public final class DisplayPrivacyManager: @unchecked Sendable {
             _ = nd_vdisplay_mirror_primary(did)
         } else {
             _ = nd_vdisplay_position(did, placement.cPlacement)
+        }
+        if lock.withLock({ privacyActive }) {
+            _ = nd_display_set_blackout_lut(did)
         }
 
         if isVirtualDisplayEnableStale(generation: myGen) {

@@ -74,12 +74,14 @@ function renderMain() {
   } else if (!caps.supportsSSH) {
     primaryBtns = `<button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
       ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
+      <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchSecondaryDisplayNow('${esc(host.id)}')" title="${lang()==='zh'?'将本机作为远端主机的无线扩展副屏':'Use this device as a wireless extended secondary display'}">${lang()==='zh'?'无线副屏':'Side Display'}</button>
       ${caps.supportsFileTransfer ? `<button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>` : ''}
       ${showHeroWake ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${lang()==='zh'?'唤醒远端主机（WoL / 启动被控服务）':'Wake remote host (WoL / activate host service)'}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   } else {
     primaryBtns = `<button class="btn prominent" onclick="runBtnAction(this, () => openTerminalNow('${esc(host.id)}'))">${ICO.terminal} ${t('openTerminal')}</button>
       <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('remoteDesktop')}</button>
       ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
+      <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchSecondaryDisplayNow('${esc(host.id)}')" title="${lang()==='zh'?'将本机作为远端主机的无线扩展副屏':'Use this device as a wireless extended secondary display'}">${lang()==='zh'?'无线副屏':'Side Display'}</button>
       <button class="btn" onclick="openFileTransferWindow('${esc(host.id)}')">${ICO.transfer} ${lang()==='zh'?'文件传输':'File Transfer'}</button>
       ${showHeroWake ? `<button class="btn ${busyActions['wake']?'is-busy':''}" ${busyActions['wake']?'disabled':''} onclick="wakeHostNow('${esc(host.id)}')" title="${lang()==='zh'?'唤醒远端主机（WoL / 启动被控服务）':'Wake remote host (WoL / activate host service)'}">${busyActions['wake']?'<span class="btn-spin"></span>':ICO.bolt} ${busyActions['wake'] ? (lang()==='zh'?'唤醒中…':'Waking…') : t('wake')}</button>` : ''}`;
   }
@@ -191,10 +193,9 @@ function renderOverviewTab(host, p, m, caps) {
           <div>
             <div style="font-size:14.5px;font-weight:600;color:var(--online);margin-bottom:3px;">${lang()==='zh'?'设备在线 · 已识别可用能力':'Device Online · Available Capabilities'}</div>
             <div class="muted" style="font-size:12.5px;line-height:1.5;">${caps.platform==='windows'
-              ? (lang()==='zh'?'Windows 设备未开启 SSH 服务不影响使用，可直接连接远程桌面。':'Windows SSH is optional; Remote Desktop works directly over LAN or Mesh.')
-              : (lang()==='zh'?'网络已连通，当前未采集到 SSH 系统指标，但远程桌面仍可直接使用。':'Host is reachable on the network; Remote Desktop can be used directly without SSH.')}</div>
+              ? (lang()==='zh'?'Windows 设备未开启 SSH 服务不影响使用，可直接通过顶部「远程桌面」连接。':'Windows SSH is optional; use Remote Desktop in the header bar directly.')
+              : (lang()==='zh'?'网络已连通，当前未采集到 SSH 系统指标，可直接通过顶部「远程桌面」连接。':'Host is reachable on the network; use Remote Desktop in the header bar directly.')}</div>
           </div>
-          <button class="btn prominent" onclick="switchTab('remote')">${ICO.playDisplay} ${lang()==='zh'?'打开远程桌面':'Open Remote Desktop'}</button>
         </div>
         <div style="display:flex;gap:24px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:10px;font-size:12.5px;">
           <div><span class="muted">${lang()==='zh'?'目标系统':'Platform'}: </span><strong>${esc(caps.platformLabel || 'Desktop')}</strong></div>
@@ -409,17 +410,12 @@ function renderRemoteTab(host, p, fwds, caps) {
           <div class="rd-sun-badge">${ICO.sun}</div>
           <div style="flex:1;min-width:140px;">
             <div style="display:flex;align-items:center;gap:7px;">
-              <span style="font-size:13.5px;font-weight:600;">${esc(host.alias)}</span>
+              <span style="font-size:13.5px;font-weight:600;">${lang()==='zh'?'串流设置':'Stream Settings'}</span>
               ${p.sunshine_paired
                 ? `<span class="capsule compact online">${t('readyPill')}</span>`
                 : `<span class="capsule compact ${p.sunshine_reachable?'relay':'offline'}">${p.sunshine_reachable ? (lang()==='zh'?'需密码验证':'Password Required') : t('sunshineOffline')}</span>`}
             </div>
             <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${esc(addr)}:${host.http_port}</div>
-          </div>
-          <div style="display:flex;gap:7px;">
-            <button class="btn ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchSecondaryDisplayNow('${esc(host.id)}')" title="${lang()==='zh'?'将本机作为远端主机的无线扩展副屏（自动匹配本屏分辨率与全屏）':'Use this device as a wireless extended secondary display'}">${lang()==='zh'?'无线副屏':'Side Display'}</button>
-            <button class="btn prominent ${busyActions['stream']?'is-busy':''}" ${busyActions['stream']?'disabled':''} onclick="launchStreamNow('${esc(host.id)}')">${busyActions['stream']?'<span class="btn-spin"></span>':ICO.playDisplay} ${busyActions['stream'] ? (lang()==='zh'?'连接中…':'Connecting…') : t('streamDesktop')}</button>
-            ${busyActions['stream'] ? `<button class="btn danger" onclick="cancelStreamConnect()">${lang()==='zh'?'取消连接':'Cancel'}</button>` : ''}
           </div>
         </div>
 

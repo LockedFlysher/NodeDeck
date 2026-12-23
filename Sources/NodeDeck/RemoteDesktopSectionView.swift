@@ -79,7 +79,7 @@ struct RemoteDesktopSectionView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(snapshot.host.alias)
+                        Text(l10n.t("串流设置", "Stream Settings"))
                             .font(.system(size: 13.5, weight: .semibold))
                         readyPill
                     }
@@ -91,39 +91,9 @@ struct RemoteDesktopSectionView: View {
 
                 Spacer(minLength: 8)
 
+                // Specialized non-duplicate controls only — primary Remote Desktop & Side Display live in the top Hero bar
                 HStack(spacing: 6) {
                     Menu {
-                        ForEach(StreamResolutionPreset.allCases) { preset in
-                            Button(l10n.t(
-                                "\(preset.label) @ \(activeRate.label) 串流",
-                                "Stream \(preset.label) @ \(activeRate.label)"
-                            )) {
-                                store.launchNativeMoonlightStream(
-                                    hostAlias: snapshot.host.alias,
-                                    address: config.address,
-                                    httpPort: config.httpPort,
-                                    width: preset.width,
-                                    height: preset.height,
-                                    fps: activeRate.fps
-                                )
-                            }
-                        }
-                        Button(l10n.t(
-                            "\(activeRes.label) @ \(activeRate.label) + 匹配客户端比例（铺满屏幕）",
-                            "Stream \(activeRes.label) @ \(activeRate.label) + Match Client Aspect (Fill)"
-                        )) {
-                            store.launchNativeMoonlightStream(
-                                hostAlias: snapshot.host.alias,
-                                address: config.address,
-                                httpPort: config.httpPort,
-                                width: activeRes.width,
-                                height: activeRes.height,
-                                fps: activeRate.fps,
-                                enablePrivacyScreen: false,
-                                enableVirtualDisplay: true,
-                                virtualDisplayMode: .matchClient
-                            )
-                        }
                         Button(l10n.t(
                             "\(activeRes.label) @ \(activeRate.label) + 隐私屏模式",
                             "Stream \(activeRes.label) @ \(activeRate.label) + Privacy Screen"
@@ -153,21 +123,30 @@ struct RemoteDesktopSectionView: View {
                                 enableVirtualDisplay: true
                             )
                         }
-                        Menu(l10n.t("刷新率串流", "Stream Refresh Rate")) {
-                            ForEach(StreamRefreshRate.allCases) { rate in
-                                Button("\(activeRes.label) @ \(rate.label)") {
-                                    store.launchNativeMoonlightStream(
-                                        hostAlias: snapshot.host.alias,
-                                        address: config.address,
-                                        httpPort: config.httpPort,
-                                        width: activeRes.width,
-                                        height: activeRes.height,
-                                        fps: rate.fps
-                                    )
-                                }
-                            }
+                        Button(l10n.t(
+                            "\(activeRes.label) @ \(activeRate.label) + 匹配客户端比例（铺满屏幕）",
+                            "Stream \(activeRes.label) @ \(activeRate.label) + Match Client Aspect (Fill)"
+                        )) {
+                            store.launchNativeMoonlightStream(
+                                hostAlias: snapshot.host.alias,
+                                address: config.address,
+                                httpPort: config.httpPort,
+                                width: activeRes.width,
+                                height: activeRes.height,
+                                fps: activeRate.fps,
+                                enablePrivacyScreen: false,
+                                enableVirtualDisplay: true,
+                                virtualDisplayMode: .matchClient
+                            )
                         }
-                        Divider()
+                    } label: {
+                        Label(l10n.t("隐私屏", "Privacy"), systemImage: "eye.slash")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Menu {
                         Button(l10n.t("打开宿主机 Web 管理台", "Open Host Web UI")) {
                             if let url = URL(string: config.webUIURLString) {
                                 NSWorkspace.shared.open(url)
@@ -183,58 +162,6 @@ struct RemoteDesktopSectionView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-
-                    Menu {
-                        ForEach(VirtualDisplayPlacement.allCases, id: \.self) { pos in
-                            Button {
-                                store.secondaryDisplayPlacement = pos
-                                store.launchWirelessSecondaryDisplay(
-                                    hostAlias: snapshot.host.alias,
-                                    address: config.address,
-                                    httpPort: config.httpPort,
-                                    placement: pos
-                                )
-                            } label: {
-                                Label(
-                                    l10n.t("扩展到主屏\(pos.zhLabel)", "Extend to \(pos.enLabel)"),
-                                    systemImage: store.secondaryDisplayPlacement == pos ? "checkmark" : "display.2"
-                                )
-                            }
-                        }
-                    } label: {
-                        Label(l10n.t("无线副屏", "Side Display"), systemImage: "display.2")
-                            .lineLimit(1)
-                    } primaryAction: {
-                        store.launchWirelessSecondaryDisplay(
-                            hostAlias: snapshot.host.alias,
-                            address: config.address,
-                            httpPort: config.httpPort
-                        )
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(l10n.t(
-                        "将本机作为远端主机的无线扩展副屏（主屏\(store.secondaryDisplayPlacement.zhLabel)，自动匹配本屏分辨率与刷新率）",
-                        "Use this Mac as a wireless extended secondary display (\(store.secondaryDisplayPlacement.enLabel) of host main display)"
-                    ))
-
-                    Button {
-                        store.launchNativeMoonlightStream(
-                            hostAlias: snapshot.host.alias,
-                            address: config.address,
-                            httpPort: config.httpPort
-                        )
-                    } label: {
-                        Label(l10n.t("连接桌面", "Stream Desktop"), systemImage: "play.display")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                    .controlSize(.small)
-                    .help(l10n.t(
-                        "打开内置硬件加速远程桌面窗口 (\(activeRes.label) @ \(activeRate.label))",
-                        "Open built-in hardware-accelerated desktop stream (\(activeRes.label) @ \(activeRate.label))"
-                    ))
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }

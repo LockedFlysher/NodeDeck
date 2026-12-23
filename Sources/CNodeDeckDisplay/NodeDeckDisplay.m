@@ -1,8 +1,10 @@
 #import "NodeDeckDisplay.h"
 
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
@@ -561,6 +563,274 @@ int32_t nd_display_set_brightness(uint32_t display_id, float brightness) {
     if (!gDSSetBrightness) return -2;
     float clamped = brightness < 0.0f ? 0.0f : (brightness > 1.0f ? 1.0f : brightness);
     return gDSSetBrightness((CGDirectDisplayID)display_id, clamped);
+}
+
+// MARK: - Hardware Scan-Out Gamma LUT Blackout (ScreenCaptureKit-Safe)
+
+int32_t nd_display_set_blackout_lut(uint32_t exclude_display_id) {
+    CGDirectDisplayID online[16];
+    uint32_t onlineCount = 0;
+    if (CGGetOnlineDisplayList(16, online, &onlineCount) != kCGErrorSuccess || onlineCount == 0) {
+        return 0;
+    }
+    int32_t blanked = 0;
+    for (uint32_t i = 0; i < onlineCount; i++) {
+        CGDirectDisplayID d = online[i];
+        if (exclude_display_id != 0 && d == (CGDirectDisplayID)exclude_display_id) {
+            continue;
+        }
+        // Apply pure-black scan-out LUT on the physical display.
+        // ScreenCaptureKit captures the WindowServer framebuffer BEFORE the display hardware LUT,
+        // so remote Sunshine streams remain 100% bright while the physical monitor turns pitch black.
+        CGError err = CGSetDisplayTransferByFormula(d, 0.0f, 0.0f, 1.0f,
+                                                       0.0f, 0.0f, 1.0f,
+                                                       0.0f, 0.0f, 1.0f);
+        if (err == kCGErrorSuccess) {
+            blanked += 1;
+        }
+    }
+    return blanked;
+}
+
+void nd_display_restore_lut(void) {
+    CGDisplayRestoreColorSyncSettings();
+}
+
+// MARK: - Apple Silicon External Monitor DDC/CI Backlight Control (IOAVService)
+
+typedef CFTypeRef (*IOAVServiceCreateFn)(CFAllocatorRef allocator);
+typedef CFTypeRef (*IOAVServiceCreateWithServiceFn)(CFAllocatorRef allocator, io_service_t service);
+typedef IOReturn (*IOAVServiceReadI2CFn)(CFTypeRef service, uint32_t chipAddress, uint32_t offset, void *outputBuffer, uint32_t outputBufferSize);
+typedef IOReturn (*IOAVServiceWriteI2CFn)(CFTypeRef service, uint32_t chipAddress, uint32_t dataAddress, void *inputBuffer, uint32_t inputBufferSize);
+
+static IOAVServiceCreateFn gIOAVServiceCreate = NULL;
+static IOAVServiceCreateWithServiceFn gIOAVServiceCreateWithService = NULL;
+static IOAVServiceReadI2CFn gIOAVServiceReadI2C = NULL;
+static IOAVServiceWriteI2CFn gIOAVServiceWriteI2C = NULL;
+
+static void nd_load_ioav_service(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        if (handle) {
+            gIOAVServiceCreate = (IOAVServiceCreateFn)dlsym(handle, "IOAVServiceCreate");
+            gIOAVServiceCreateWithService = (IOAVServiceCreateWithServiceFn)dlsym(handle, "IOAVServiceCreateWithService");
+            gIOAVServiceReadI2C = (IOAVServiceReadI2CFn)dlsym(handle, "IOAVServiceReadI2C");
+            gIOAVServiceWriteI2C = (IOAVServiceWriteI2CFn)dlsym(handle, "IOAVServiceWriteI2C");
+        }
+    });
+}
+
+typedef struct {
+    uint64_t entry_id;
+    uint16_t brightness;
+    bool use_default_service;
+} NDDDCBackup;
+
+#define ND_MAX_DDC_MONITORS 8
+static NDDDCBackup gDDCBackups[ND_MAX_DDC_MONITORS];
+static int32_t gDDCBackupCount = 0;
+
+static bool nd_ddc_read_vcp10(CFTypeRef avService, uint16_t *outCur) {
+    if (!avService || !gIOAVServiceWriteI2C || !gIOAVServiceReadI2C || !outCur) return false;
+    uint8_t cmd[4];
+    cmd[0] = 0x82;
+    cmd[1] = 0x01;
+    cmd[2] = 0x10; // VCP Brightness
+    cmd[3] = (uint8_t)((0x37 << 1) ^ 0x51 ^ cmd[0] ^ cmd[1] ^ cmd[2]);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (gIOAVServiceWriteI2C(avService, 0x37, 0x51, cmd, sizeof(cmd)) != kIOReturnSuccess) {
+            usleep(25000);
+            continue;
+        }
+        usleep(45000);
+        uint8_t reply[12] = {0};
+        if (gIOAVServiceReadI2C(avService, 0x37, 0x51, reply, sizeof(reply)) == kIOReturnSuccess) {
+            if (reply[2] == 0x02 && reply[4] == 0x10) {
+                uint16_t cur = (uint16_t)(((uint16_t)reply[8] << 8) | reply[9]);
+                *outCur = cur;
+                return true;
+            }
+        }
+        usleep(25000);
+    }
+    return false;
+}
+
+static bool nd_ddc_write_vcp10(CFTypeRef avService, uint16_t value) {
+    if (!avService || !gIOAVServiceWriteI2C) return false;
+    uint8_t cmd[6];
+    cmd[0] = 0x84;
+    cmd[1] = 0x03;
+    cmd[2] = 0x10; // VCP Brightness
+    cmd[3] = (uint8_t)((value >> 8) & 0xFF);
+    cmd[4] = (uint8_t)(value & 0xFF);
+    cmd[5] = (uint8_t)((0x37 << 1) ^ 0x51 ^ cmd[0] ^ cmd[1] ^ cmd[2] ^ cmd[3] ^ cmd[4]);
+
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (gIOAVServiceWriteI2C(avService, 0x37, 0x51, cmd, sizeof(cmd)) == kIOReturnSuccess) {
+            ok = true;
+        }
+        usleep(25000);
+    }
+    return ok;
+}
+
+static void nd_ddc_save_backup_locked(uint64_t entryId, uint16_t curVal, bool useDefault) {
+    for (int32_t i = 0; i < gDDCBackupCount; i++) {
+        if (gDDCBackups[i].use_default_service == useDefault && gDDCBackups[i].entry_id == entryId) {
+            return; // Already saved prior to dimming — never overwrite with 0!
+        }
+    }
+    if (gDDCBackupCount < ND_MAX_DDC_MONITORS) {
+        gDDCBackups[gDDCBackupCount].entry_id = entryId;
+        gDDCBackups[gDDCBackupCount].brightness = curVal;
+        gDDCBackups[gDDCBackupCount].use_default_service = useDefault;
+        gDDCBackupCount += 1;
+    }
+}
+
+int32_t nd_ddc_dim_all_external(void) {
+    nd_load_ioav_service();
+    if (!gIOAVServiceWriteI2C) return 0;
+
+    int32_t dimmed = 0;
+    @synchronized([NSObject class]) {
+        bool foundAnyProxy = false;
+        if (gIOAVServiceCreateWithService) {
+            io_iterator_t iter = IO_OBJECT_NULL;
+            if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iter) == kIOReturnSuccess) {
+                io_service_t svc = IO_OBJECT_NULL;
+                while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+                    CFTypeRef loc = IORegistryEntryCreateCFProperty(svc, CFSTR("Location"), kCFAllocatorDefault, 0);
+                    bool isExternal = (loc && CFGetTypeID(loc) == CFStringGetTypeID() &&
+                                       CFStringCompare((CFStringRef)loc, CFSTR("External"), 0) == kCFCompareEqualTo);
+                    if (loc) CFRelease(loc);
+                    if (isExternal) {
+                        uint64_t entryId = 0;
+                        IORegistryEntryGetRegistryEntryID(svc, &entryId);
+                        CFTypeRef av = gIOAVServiceCreateWithService(kCFAllocatorDefault, svc);
+                        if (av) {
+                            foundAnyProxy = true;
+                            uint16_t curVal = 50;
+                            bool readOk = nd_ddc_read_vcp10(av, &curVal);
+                            if (readOk && nd_ddc_write_vcp10(av, 0)) {
+                                nd_ddc_save_backup_locked(entryId, curVal, false);
+                                dimmed += 1;
+                            }
+                            CFRelease(av);
+                        }
+                    }
+                    IOObjectRelease(svc);
+                }
+                IOObjectRelease(iter);
+            }
+        }
+        if (!foundAnyProxy && gIOAVServiceCreate) {
+            CFTypeRef av = gIOAVServiceCreate(kCFAllocatorDefault);
+            if (av) {
+                uint16_t curVal = 50;
+                if (nd_ddc_read_vcp10(av, &curVal) && nd_ddc_write_vcp10(av, 0)) {
+                    nd_ddc_save_backup_locked(0, curVal, true);
+                    dimmed += 1;
+                }
+                CFRelease(av);
+            }
+        }
+    }
+    return dimmed;
+}
+
+void nd_ddc_restore_all_external(void) {
+    nd_load_ioav_service();
+    if (!gIOAVServiceWriteI2C) return;
+
+    @synchronized([NSObject class]) {
+        if (gDDCBackupCount == 0) return;
+        for (int32_t i = 0; i < gDDCBackupCount; i++) {
+            NDDDCBackup b = gDDCBackups[i];
+            if (b.use_default_service) {
+                if (gIOAVServiceCreate) {
+                    CFTypeRef av = gIOAVServiceCreate(kCFAllocatorDefault);
+                    if (av) {
+                        nd_ddc_write_vcp10(av, b.brightness);
+                        CFRelease(av);
+                    }
+                }
+            } else if (gIOAVServiceCreateWithService) {
+                io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(b.entry_id));
+                if (svc != IO_OBJECT_NULL) {
+                    CFTypeRef av = gIOAVServiceCreateWithService(kCFAllocatorDefault, svc);
+                    if (av) {
+                        nd_ddc_write_vcp10(av, b.brightness);
+                        CFRelease(av);
+                    }
+                    IOObjectRelease(svc);
+                }
+            }
+        }
+        gDDCBackupCount = 0;
+    }
+}
+
+// MARK: - Global Emergency Escape Hotkey (Ctrl+Option+Shift+P)
+
+static EventHotKeyRef gEscapeHotKeyRef = NULL;
+static EventHandlerRef gEscapeEventHandler = NULL;
+static NDPrivacyEscapeCallback gEscapeCallback = NULL;
+
+static OSStatus nd_escape_hotkey_handler(EventHandlerCallRef nextHandler, EventRef theEvent, void *userData) {
+    (void)nextHandler;
+    (void)theEvent;
+    (void)userData;
+    NDPrivacyEscapeCallback cb = gEscapeCallback;
+    if (cb) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            cb();
+        });
+    }
+    return noErr;
+}
+
+void nd_privacy_register_escape_hotkey(NDPrivacyEscapeCallback callback) {
+    dispatch_block_t reg = ^{
+        gEscapeCallback = callback;
+        if (gEscapeHotKeyRef != NULL) {
+            return;
+        }
+        EventTypeSpec eventType;
+        eventType.eventClass = kEventClassKeyboard;
+        eventType.eventKind = kEventHotKeyPressed;
+        if (gEscapeEventHandler == NULL) {
+            InstallApplicationEventHandler(&nd_escape_hotkey_handler, 1, &eventType, NULL, &gEscapeEventHandler);
+        }
+        EventHotKeyID hotKeyID;
+        hotKeyID.signature = 'NDPR';
+        hotKeyID.id = 1;
+        RegisterEventHotKey(kVK_ANSI_P, controlKey | optionKey | shiftKey, hotKeyID, GetApplicationEventTarget(), 0, &gEscapeHotKeyRef);
+    };
+    if ([NSThread isMainThread]) {
+        reg();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), reg);
+    }
+}
+
+void nd_privacy_unregister_escape_hotkey(void) {
+    dispatch_block_t unreg = ^{
+        if (gEscapeHotKeyRef != NULL) {
+            UnregisterEventHotKey(gEscapeHotKeyRef);
+            gEscapeHotKeyRef = NULL;
+        }
+        gEscapeCallback = NULL;
+    };
+    if ([NSThread isMainThread]) {
+        unreg();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), unreg);
+    }
 }
 
 // MARK: - Physical Display Privacy Curtain (NSWindow)
