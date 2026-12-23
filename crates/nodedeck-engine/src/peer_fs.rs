@@ -168,7 +168,14 @@ pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = state_dir;
+        if !nodedeck_core::platform::macos::has_active_stream_session(47989) {
+            if nodedeck_core::platform::macos::start_local_sunshine(state_dir, true) {
+                let _ = nodedeck_core::platform::macos::wait_until_listening(
+                    47989,
+                    std::time::Duration::from_secs(5),
+                );
+            }
+        }
     }
 }
 
@@ -365,7 +372,7 @@ async fn handle_peer_conn(
     }
 
     if method == "GET" && path == "/peer/v1/ping" {
-        let platform = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+        let platform = nodedeck_core::platform::current_platform_name();
         let host_name = hostname::get()
             .ok()
             .and_then(|h| h.into_string().ok())
@@ -1543,9 +1550,32 @@ struct ManagedTask {
 #[derive(Default)]
 pub struct TransferManager {
     tasks: Mutex<Vec<ManagedTask>>,
+    events_tx: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
 }
 
 impl TransferManager {
+    pub fn set_event_sender(&self, tx: tokio::sync::broadcast::Sender<Value>) {
+        if let Ok(mut g) = self.events_tx.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    fn emit_task_event(&self, snap: &TransferTaskSnapshot) {
+        if let Ok(g) = self.events_tx.lock() {
+            if let Some(ref tx) = *g {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = tx.send(json!({
+                    "type": "transfer_progress",
+                    "data": snap,
+                    "ts": ts,
+                }));
+            }
+        }
+    }
+
     pub fn list_tasks(&self) -> Vec<TransferTaskSnapshot> {
         self.tasks
             .lock()
@@ -1662,11 +1692,12 @@ impl TransferManager {
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let child_pid = Arc::new(Mutex::new(None));
+        let mut final_snap: Option<TransferTaskSnapshot> = None;
         if let Ok(mut g) = self.tasks.lock() {
             g.insert(
                 0,
                 ManagedTask {
-                    snap,
+                    snap: snap.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
                     child_pid: Arc::clone(&child_pid),
                 },
@@ -1674,6 +1705,10 @@ impl TransferManager {
             if g.len() > 200 {
                 g.truncate(200);
             }
+            final_snap = Some(snap);
+        }
+        if let Some(ref s) = final_snap {
+            self.emit_task_event(s);
         }
 
         let mgr = Arc::clone(self);
@@ -1696,6 +1731,7 @@ impl TransferManager {
             )
             .await;
 
+            let mut done_snap: Option<TransferTaskSnapshot> = None;
             if let Ok(mut g) = mgr.tasks.lock() {
                 if let Some(t) = g.iter_mut().find(|x| x.snap.id == task_id) {
                     if cancel_flag.load(Ordering::SeqCst) {
@@ -1725,7 +1761,11 @@ impl TransferManager {
                             }
                         }
                     }
+                    done_snap = Some(t.snap.clone());
                 }
+            }
+            if let Some(ref s) = done_snap {
+                mgr.emit_task_event(s);
             }
         });
 
@@ -1733,6 +1773,7 @@ impl TransferManager {
     }
 
     fn update_progress(&self, task_id: &str, bytes: u64, total: u64, speed_bps: f64, transport: Option<&str>) {
+        let mut updated_snap: Option<TransferTaskSnapshot> = None;
         if let Ok(mut g) = self.tasks.lock() {
             if let Some(t) = g.iter_mut().find(|x| x.snap.id == task_id) {
                 t.snap.bytes_transferred = bytes;
@@ -1743,7 +1784,11 @@ impl TransferManager {
                 if let Some(tr) = transport {
                     t.snap.transport = tr.to_string();
                 }
+                updated_snap = Some(t.snap.clone());
             }
+        }
+        if let Some(ref s) = updated_snap {
+            self.emit_task_event(s);
         }
     }
 }

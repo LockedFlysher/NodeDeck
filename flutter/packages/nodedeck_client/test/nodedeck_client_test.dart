@@ -1,0 +1,618 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nodedeck_client/nodedeck_client.dart';
+
+class MockEngineTransport implements EngineTransport {
+  final List<(String method, String path, Map<String, dynamic>? body)> calls =
+      <(String, String, Map<String, dynamic>?)>[];
+  final Map<String, Future<Map<String, dynamic>> Function(Map<String, dynamic>?)> handlers =
+      <String, Future<Map<String, dynamic>> Function(Map<String, dynamic>?)>{};
+  final StreamController<EngineEvent> eventController =
+      StreamController<EngineEvent>.broadcast();
+
+  void whenCall(
+    String method,
+    String path,
+    Future<Map<String, dynamic>> Function(Map<String, dynamic>? body) handler,
+  ) {
+    handlers['${method.toUpperCase()} $path'] = handler;
+  }
+
+  @override
+  Future<Map<String, dynamic>> call(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) async {
+    calls.add((method.toUpperCase(), path, body));
+    final key = '${method.toUpperCase()} $path';
+    final h = handlers[key];
+    if (h == null) {
+      return <String, dynamic>{'ok': true};
+    }
+    return h(body);
+  }
+
+  @override
+  Stream<EngineEvent> events() => eventController.stream;
+
+  @override
+  Future<void> dispose() async {
+    await eventController.close();
+  }
+}
+
+Map<String, dynamic> sampleEngineStateJson() {
+  return <String, dynamic>{
+    'host_platform': 'macos',
+    'hosts': <Map<String, dynamic>>[
+      <String, dynamic>{
+        'id': 'h-offline-pinned',
+        'alias': 'Alpha-Offline',
+        'hostname': '10.66.0.10',
+        'virtual_ip': '10.66.0.10',
+        'pinned': true,
+        'source': 'account',
+        'device_id': 'dev-1',
+        'platform': 'windows',
+      },
+      <String, dynamic>{
+        'id': 'h-online-b',
+        'alias': 'Bravo-GPU',
+        'hostname': '10.66.0.11',
+        'virtual_ip': '10.66.0.11',
+        'pinned': false,
+        'source': 'ssh_config',
+        'platform': 'linux',
+        'resolution': '1440p',
+        'fps': 120,
+      },
+      <String, dynamic>{
+        'id': 'h-online-pinned',
+        'alias': 'Zulu-Pinned',
+        'hostname': '10.66.0.12',
+        'virtual_ip': '10.66.0.12',
+        'pinned': true,
+        'source': 'account',
+        'device_id': 'dev-2',
+        'platform': 'linux',
+      },
+      <String, dynamic>{
+        'id': 'h-self',
+        'alias': 'Charlie-Mac',
+        'hostname': '10.66.0.1',
+        'virtual_ip': '10.66.0.1',
+        'pinned': false,
+        'source': 'account',
+        'device_id': 'dev-self',
+        'platform': 'macos',
+      },
+      <String, dynamic>{
+        'id': 'h-mobile',
+        'alias': 'iPad-Pro',
+        'hostname': '10.66.0.20',
+        'virtual_ip': '10.66.0.20',
+        'source': 'account',
+        'device_id': 'dev-ipad',
+        'platform': 'ios',
+      },
+    ],
+    'probes': <String, dynamic>{
+      'h-offline-pinned': <String, dynamic>{
+        'host_id': 'h-offline-pinned',
+        'online': false,
+        'active_address': '10.66.0.10',
+        'route_badge': 'Mesh',
+      },
+      'h-online-b': <String, dynamic>{
+        'host_id': 'h-online-b',
+        'online': true,
+        'ssh_reachable': true,
+        'file_agent_reachable': true,
+        'sunshine_reachable': true,
+        'sunshine_paired': true,
+        'active_address': '10.66.0.11',
+        'route_badge': 'P2P',
+        'is_p2p': true,
+        'latency_ms': 4.2,
+        'metrics': <String, dynamic>{
+          'os_name': 'Ubuntu 24.04',
+          'cpu_cores': 16,
+          'cpu_pct': 34.5,
+          'mem_used_mb': 16384,
+          'mem_total_mb': 65536,
+          'disk_used_gb': 420,
+          'disk_total_gb': 1000,
+          'disk_pct': 42.0,
+          'gpus': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'index': 0,
+              'vendor': 'NVIDIA',
+              'name': 'RTX 4090',
+              'utilization_pct': 78.0,
+              'memory_used_mb': 18432,
+              'memory_total_mb': 24576,
+              'temperature_c': 68.0,
+              'power_watts': 310.0,
+            },
+          ],
+          'slurm_nodes': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'name': 'node01',
+              'partition': 'gpu',
+              'state': 'idle',
+              'cpus_alloc': 0,
+              'cpus_total': 64,
+              'memory_mb': 262144,
+              'gres': 'gpu:4',
+            },
+          ],
+          'top_processes': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'pid': 1234,
+              'user': 'alice',
+              'cpu_pct': 98.4,
+              'mem_pct': 12.5,
+              'command': 'python train.py',
+            },
+          ],
+        },
+      },
+      'h-online-pinned': <String, dynamic>{
+        'host_id': 'h-online-pinned',
+        'online': true,
+        'ssh_reachable': true,
+        'sunshine_paired': false,
+        'active_address': '10.66.0.12',
+        'route_badge': 'Relay',
+        'latency_ms': 38.0,
+      },
+      'h-self': <String, dynamic>{
+        'host_id': 'h-self',
+        'online': false,
+        'is_current_device': true,
+        'active_address': '10.66.0.1',
+        'route_badge': 'Local',
+      },
+      'h-mobile': <String, dynamic>{
+        'host_id': 'h-mobile',
+        'online': true,
+        'active_address': '10.66.0.20',
+        'route_badge': 'P2P',
+      },
+    },
+    'mesh': <String, dynamic>{
+      'logged_in': true,
+      'username': 'alice',
+      'display_name': 'Alice',
+      'server_url': 'https://example.test/nodedeck-api',
+      'device_name': 'Charlie-Mac',
+      'virtual_ip': '10.66.0.1',
+      'virtual_cidr': '10.66.0.1/24',
+      'routing_mode': 'latency',
+      'daemon_running': true,
+      'peers': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'ipv4': '10.66.0.11',
+          'hostname': 'Bravo-GPU',
+          'is_p2p': true,
+          'hop_count': 1,
+          'tunnel_proto': 'udp',
+          'latency_ms': 4.2,
+        },
+      ],
+    },
+    'local_host': <String, dynamic>{
+      'available': true,
+      'running': true,
+      'encoder': 'videotoolbox',
+      'port': 47989,
+      'paired_clients_count': 2,
+      'ssh_installed': true,
+      'ssh_running': true,
+      'mesh_running': true,
+      'full_ready': true,
+    },
+    'port_forwards': <Map<String, dynamic>>[
+      <String, dynamic>{
+        'id': 'pf-1',
+        'host_id': 'h-online-b',
+        'name': 'Jupyter',
+        'direction': 'local',
+        'local_port': 8888,
+        'remote_host': '127.0.0.1',
+        'remote_port': 8888,
+      },
+    ],
+    'active_forward_ids': <String>['pf-1'],
+    'settings': <String, dynamic>{
+      'language': 'en',
+      'mesh_routing_mode': 'latency',
+      'theme': 'dark',
+      'launch_at_login': true,
+      'accepted_terms_version': '2026-01',
+    },
+    'state_dir': '/tmp/nodedeck',
+    'client_unique_id': 'cid-123',
+    'update': <String, dynamic>{
+      'current_version': '4.0.0',
+      'latest_version': '4.1.0',
+      'has_update': true,
+      'state': 'available',
+      'bytes_received': 50,
+      'total_bytes': 100,
+    },
+  };
+}
+
+void main() {
+  group('Models & Capabilities', () {
+    test('parses complete Rust EngineState payload accurately', () {
+      final state = EngineState.fromJson(sampleEngineStateJson());
+      expect(state.hostPlatform, 'macos');
+      expect(state.hosts.length, 5);
+      expect(state.account.loggedIn, isTrue);
+      expect(state.account.virtualIp, '10.66.0.1');
+      expect(state.account.peers.single.routeBadge, 'P2P');
+      expect(state.localHost.fullReady, isTrue);
+      expect(state.settings.locale, NdLocale.en);
+      expect(state.update.hasUpdate, isTrue);
+      expect(state.update.downloadPercent, 50);
+
+      final gpuProbe = state.probes['h-online-b']!;
+      expect(gpuProbe.metrics!.gpus.single.name, 'RTX 4090');
+      expect(gpuProbe.metrics!.gpus.single.vramFraction, closeTo(0.75, 0.001));
+      expect(gpuProbe.metrics!.slurmNodes.single.isIdle, isTrue);
+      expect(gpuProbe.metrics!.topProcesses.single.pid, 1234);
+    });
+
+    test('HostCapabilities resolves self, mobile, windows, and linux hosts accurately', () {
+      final state = EngineState.fromJson(sampleEngineStateJson());
+      final selfHost = state.hosts.firstWhere((h) => h.id == 'h-self');
+      final selfCaps = HostCapabilities.resolve(
+        host: selfHost,
+        probe: state.probes[selfHost.id],
+        localVirtualIp: state.account.virtualIp,
+        localHostPlatform: state.hostPlatform,
+      );
+      expect(selfCaps.isSelf, isTrue);
+      expect(selfCaps.platform, 'macos');
+      expect(selfCaps.supportsRemoteDesktop, isFalse);
+      expect(selfCaps.supportsSsh, isFalse);
+
+      final mobileHost = state.hosts.firstWhere((h) => h.id == 'h-mobile');
+      final mobileCaps = HostCapabilities.resolve(
+        host: mobileHost,
+        probe: state.probes[mobileHost.id],
+      );
+      expect(mobileCaps.isMobile, isTrue);
+      expect(mobileCaps.platformLabel, 'iOS / iPadOS');
+      expect(mobileCaps.supportsFileTransfer, isFalse);
+
+      final linuxHost = state.hosts.firstWhere((h) => h.id == 'h-online-b');
+      final linuxCaps = HostCapabilities.resolve(
+        host: linuxHost,
+        probe: state.probes[linuxHost.id],
+      );
+      expect(linuxCaps.supportsRemoteDesktop, isTrue);
+      expect(linuxCaps.supportsSsh, isTrue);
+      expect(linuxCaps.supportsFileTransfer, isTrue);
+    });
+
+    test('parses CoopRoomsPayload, TransferTask, and DisplayPrivacyStatus', () {
+      final rooms = CoopRoomsPayload.fromJson(<String, dynamic>{
+        'logged_in': true,
+        'rooms': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 'r-1',
+            'room_type': 'game',
+            'room_code': 'K7M9P2',
+            'name': 'MC Night',
+            'game_name': 'Minecraft',
+            'is_active_on_this_device': true,
+            'exposed_ports': <Map<String, dynamic>>[
+              <String, dynamic>{'port': 25565, 'protocol': 'tcp', 'label': 'MC'},
+            ],
+            'members': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'user_id': 7,
+                'username': 'bob',
+                'display_name': 'Bob',
+                'virtual_ip': '10.100.1.2',
+                'online': true,
+              },
+            ],
+          },
+        ],
+      });
+      expect(rooms.activeGameRoom?.roomCode, 'K7M9P2');
+      expect(rooms.activeGameRoom?.exposedPorts.single.port, 25565);
+      expect(rooms.activeGameRoom?.members.single.effectiveName, 'Bob');
+
+      final task = TransferTask.fromJson(<String, dynamic>{
+        'id': 't-1',
+        'host_id': 'h-online-b',
+        'name': 'weights.safetensors',
+        'direction': 'upload',
+        'bytes_transferred': 500,
+        'total_bytes': 1000,
+        'status': 'transferring',
+      });
+      expect(task.isActive, isTrue);
+      expect(task.progressFraction, closeTo(0.5, 0.001));
+
+      final dp = DisplayPrivacyStatus.fromJson(<String, dynamic>{
+        'ok': true,
+        'os': 'windows',
+        'privacy_active': true,
+        'virtual_display_supported': true,
+        'displays': <Map<String, dynamic>>[
+          <String, dynamic>{'id': 'd1', 'name': 'Primary', 'width': 2560, 'height': 1440, 'is_primary': true},
+        ],
+      });
+      expect(dp.privacyActive, isTrue);
+      expect(dp.displays.single.width, 2560);
+    });
+  });
+
+  group('NdAppStore & MockEngineTransport', () {
+    test('sortedFilteredHosts follows strict online/self -> pinned -> alias order', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      await store.initialize();
+      final ids = store.sortedFilteredHosts.map((h) => h.id).toList();
+      // Online/self group first:
+      // 1. h-online-pinned (online + pinned)
+      // 2. h-online-b (Bravo-GPU, online, unpinned)
+      // 3. h-self (Charlie-Mac, isSelf, unpinned)
+      // 4. h-mobile (iPad-Pro, online, unpinned)
+      // Offline group next:
+      // 5. h-offline-pinned (Alpha-Offline, offline + pinned)
+      expect(ids, <String>[
+        'h-online-pinned',
+        'h-online-b',
+        'h-self',
+        'h-mobile',
+        'h-offline-pinned',
+      ]);
+
+      store.setHostFilter(NdHostFilter.gpu);
+      expect(store.sortedFilteredHosts.map((h) => h.id).toList(), <String>['h-online-b']);
+
+      store.setHostFilter(NdHostFilter.all);
+      store.setSearchQuery('10.66.0.12');
+      expect(store.sortedFilteredHosts.map((h) => h.id).toList(), <String>['h-online-pinned']);
+    });
+
+    test('handles HOST_AUTH_REQUIRED, HOST_STREAM_BUSY, and LOCAL_STREAM_ACTIVE cleanly', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+      await store.initialize();
+
+      // 1. HOST_AUTH_REQUIRED sets pendingAuthHostId
+      transport.whenCall('POST', '/api/stream/start', (_) async {
+        throw const EngineApiException(
+          statusCode: 200,
+          code: 'HOST_AUTH_REQUIRED',
+          message: 'Password required',
+        );
+      });
+      await expectLater(
+        store.startStream('h-online-b'),
+        throwsA(isA<EngineApiException>().having((e) => e.isHostAuthRequired, 'isHostAuthRequired', isTrue)),
+      );
+      expect(store.pendingAuthHostId, 'h-online-b');
+
+      // 2. HOST_STREAM_BUSY sets pendingStreamConflict
+      transport.whenCall('POST', '/api/stream/start', (_) async {
+        throw const EngineApiException(
+          statusCode: 200,
+          code: 'HOST_STREAM_BUSY',
+          message: 'Host is busy',
+        );
+      });
+      await expectLater(
+        store.startStream('h-online-b', secondaryDisplay: true, placement: 'left'),
+        throwsA(isA<EngineApiException>().having((e) => e.isHostStreamBusy, 'isHostStreamBusy', isTrue)),
+      );
+      expect(store.pendingStreamConflict?.isRemoteBusy, isTrue);
+      expect(store.pendingStreamConflict?.secondaryDisplay, isTrue);
+      expect(store.pendingStreamConflict?.placement, 'left');
+
+      // 3. LOCAL_STREAM_ACTIVE sets pendingStreamConflict
+      transport.whenCall('POST', '/api/stream/start', (_) async {
+        throw const EngineApiException(
+          statusCode: 200,
+          code: 'LOCAL_STREAM_ACTIVE',
+          message: 'Local stream active',
+        );
+      });
+      await expectLater(
+        store.startStream('h-online-pinned'),
+        throwsA(isA<EngineApiException>().having((e) => e.isLocalStreamActive, 'isLocalStreamActive', isTrue)),
+      );
+      expect(store.pendingStreamConflict?.isLocalActive, isTrue);
+
+      // 4. Successful startStream with prompt_remember sets pendingRememberAuthHostId
+      transport.whenCall('POST', '/api/stream/start', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'message': 'Streaming',
+          'prompt_remember': true,
+        };
+      });
+      final launch = await store.startStream('h-online-b', forceTakeover: true);
+      expect(launch.ok, isTrue);
+      expect(store.pendingStreamConflict, isNull);
+      expect(store.pendingRememberAuthHostId, 'h-online-b');
+    });
+
+    test('NdL10n switches between zh and en cleanly', () {
+      const zh = NdL10n(NdLocale.zh);
+      const en = NdL10n(NdLocale.en);
+      expect(zh.streamDesktop, '连接桌面');
+      expect(en.streamDesktop, 'Stream Desktop');
+      expect(zh.onlineCount(2, 5), '2/5 在线');
+      expect(en.onlineCount(2, 5), '2/5 online');
+      expect(zh.t('中文', 'English'), '中文');
+      expect(en.t('中文', 'English'), 'English');
+    });
+
+    test('transport roundtrips for settings, transfers, rooms, and mounts', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+      transport.whenCall('POST', '/api/settings', (body) async {
+        final next = sampleEngineStateJson();
+        (next['settings'] as Map<String, dynamic>)['language'] = body?['language'] ?? 'zh';
+        return <String, dynamic>{'ok': true, 'state': next};
+      });
+      transport.whenCall('POST', '/api/transfer/start', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'task_id': 'task-99',
+          'tasks': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 'task-99',
+              'host_id': 'h-online-b',
+              'name': 'report.pdf',
+              'status': 'queued',
+            },
+          ],
+        };
+      });
+      transport.whenCall('GET', '/api/mounts', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'mounts': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 'm-1',
+              'host_id': 'h-online-b',
+              'name': 'Workspace',
+              'remote_path': '/data',
+              'local_path': '/Users/alice/mnt/data',
+              'mounted': true,
+            },
+          ],
+        };
+      });
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      await store.initialize();
+      await store.updateSettings(language: 'zh');
+      expect(store.locale, NdLocale.zh);
+
+      final taskId = await store.startTransfer(
+        hostId: 'h-online-b',
+        direction: 'upload',
+        localPath: '/tmp/report.pdf',
+        remotePath: '/home/report.pdf',
+      );
+      expect(taskId, 'task-99');
+      expect(store.transferTasks.single.name, 'report.pdf');
+
+      final mounts = await store.refreshMounts();
+      expect(mounts.single.mounted, isTrue);
+      expect(store.mountsForHost('h-online-b').length, 1);
+    });
+  });
+
+  group('HttpEngineTransport loopback HTTP & SSE', () {
+    test('sends X-NodeDeck-UI-Token, parses EngineApiException, and receives SSE events', () async {
+      const token = 'secret-test-token-42';
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async => server.close(force: true));
+
+      final serverSub = server.listen((HttpRequest req) async {
+        if (req.uri.path == '/api/events') {
+          expect(req.uri.queryParameters['token'], token);
+          req.response.statusCode = 200;
+          req.response.headers.set(HttpHeaders.contentTypeHeader, 'text/event-stream; charset=utf-8');
+          req.response.bufferOutput = false;
+          req.response.write('id: 1\n');
+          req.response.write('event: state\n');
+          req.response.write('data: {"hosts":[],"host_platform":"macos"}\n\n');
+          await req.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          await req.response.close();
+          return;
+        }
+
+        final hdrToken = req.headers.value('X-NodeDeck-UI-Token');
+        if (hdrToken != token) {
+          req.response.statusCode = 401;
+          req.response.write(jsonEncode(<String, dynamic>{'ok': false, 'error': 'Unauthorized'}));
+          await req.response.close();
+          return;
+        }
+
+        if (req.uri.path == '/api/state') {
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode(sampleEngineStateJson()));
+          await req.response.close();
+          return;
+        }
+
+        if (req.uri.path == '/api/stream/start') {
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode(<String, dynamic>{
+            'ok': false,
+            'code': 'HOST_AUTH_REQUIRED',
+            'error': 'Password required',
+          }));
+          await req.response.close();
+          return;
+        }
+
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+      addTearDown(serverSub.cancel);
+
+      final transport = HttpEngineTransport(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        uiToken: token,
+      );
+      addTearDown(transport.dispose);
+
+      // Authenticated GET /api/state succeeds
+      final stateRes = await transport.call('GET', '/api/state');
+      expect(EngineState.fromJson(stateRes).hosts.length, 5);
+
+      // Structured ok:false error throws typed EngineApiException with code
+      await expectLater(
+        transport.call('POST', '/api/stream/start', <String, dynamic>{'host_id': 'h-online-b'}),
+        throwsA(isA<EngineApiException>().having((e) => e.isHostAuthRequired, 'isHostAuthRequired', isTrue)),
+      );
+
+      // SSE stream receives live 'state' event
+      final sseEvent = await transport.events().firstWhere((e) => e.type == 'state').timeout(
+            const Duration(seconds: 5),
+          );
+      expect(sseEvent.id, '1');
+      expect(sseEvent.data['host_platform'], 'macos');
+    });
+  });
+}

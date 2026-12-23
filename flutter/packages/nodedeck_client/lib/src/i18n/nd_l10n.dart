@@ -1,0 +1,238 @@
+/// Supported NodeDeck UI locales.
+enum NdLocale {
+  zh('zh'),
+  en('en');
+
+  const NdLocale(this.code);
+  final String code;
+
+  static NdLocale fromCode(String? raw) {
+    final normalized = (raw ?? '').trim().toLowerCase();
+    if (normalized.startsWith('en')) return NdLocale.en;
+    return NdLocale.zh;
+  }
+}
+
+/// Bilingual (zh/en) localization helper with typed strings for every screen,
+/// action, status badge, and error prompt across NodeDeck v4.0.
+class NdL10n {
+  const NdL10n(this.locale);
+
+  final NdLocale locale;
+
+  bool get isZh => locale == NdLocale.zh;
+  bool get isEn => locale == NdLocale.en;
+
+  /// Picks [zh] when locale is Chinese, otherwise [en].
+  String t(String zh, String en) => isZh ? zh : en;
+
+  // Navigation & Sidebar
+  String get appName => 'NodeDeck';
+  String get devices => t('设备列表', 'Devices');
+  String get coopRooms => t('游戏联机', 'Co-op Rooms');
+  String get remoteAssist => t('远程协作', 'Remote Assist');
+  String get hostAndSettings => t('本机与设置', 'Host & Settings');
+  String get hostAndSettingsReady => t('本机与设置 · 已就绪', 'Host & Settings · Ready');
+  String get notSignedIn => t('登录账号与自动组网', 'Sign In & Built-in Mesh');
+  String get searchPlaceholder => t('搜索主机名或 IP', 'Search hosts or IPs');
+  String get filterAll => t('全部', 'All');
+  String get filterOnline => t('在线', 'Online');
+  String get filterPaired => t('已配对', 'Paired');
+  String get filterGpu => 'GPU';
+  String onlineCount(int online, int total) =>
+      isZh ? '$online/$total 在线' : '$online/$total online';
+  String get thisDevice => t('本设备', 'This Device');
+  String get localLabel => t('本机', 'Local');
+  String get inUse => t('控制中', 'In Use');
+  String get inUseTooltip => t(
+        '该主机正在被远控中（同一主机仅允许单端控制）',
+        'Host is currently in an active remote session',
+      );
+  String get cloudBadge => t('云端', 'Cloud');
+  String get sshBadge => 'SSH';
+  String get desktopReady => t('桌面就绪', 'Desktop');
+  String get offline => t('离线', 'Offline');
+  String get online => t('在线', 'Online');
+
+  // Host Detail Tabs & Actions
+  String get tabOverview => t('概览', 'Overview');
+  String get tabRemote => t('远程与网络', 'Desktop & Network');
+  String get tabOps => t('工作区', 'Workspace');
+  String get openTerminal => t('打开终端', 'Terminal');
+  String get remoteDesktop => t('远程桌面', 'Remote Desktop');
+  String get streamDesktop => t('连接桌面', 'Stream Desktop');
+  String get secondaryDisplay => t('无线副屏', 'Secondary Display');
+  String get stopStream => t('断开连接', 'Disconnect');
+  String get fileTransfer => t('文件传输', 'File Transfer');
+  String get hostSettings => t('主机配置', 'Host Settings');
+  String get wake => t('唤醒', 'Wake');
+  String get pin => t('置顶', 'Pin');
+  String get unpin => t('取消置顶', 'Unpin');
+  String get edit => t('编辑', 'Edit');
+  String get delete => t('删除', 'Delete');
+  String get refresh => t('刷新', 'Refresh');
+  String get copy => t('复制', 'Copy');
+  String get copied => t('已复制', 'Copied');
+  String get close => t('关闭', 'Close');
+  String get cancel => t('取消', 'Cancel');
+  String get confirm => t('确认', 'Confirm');
+  String get save => t('保存', 'Save');
+  String get saveAndApply => t('保存并生效', 'Save & Apply');
+  String get addHost => t('添加设备', 'Add Device');
+  String get signInAccount => t('登录账号', 'Sign In');
+  String get noHostTitle => t('尚未配置设备', 'No Devices Configured');
+  String get noHostSub => t(
+        '自动兼容本机 ~/.ssh/config，也可登录账号自动同步名下所有组网节点。',
+        'Reads ~/.ssh/config automatically, or sign in to sync all mesh nodes.',
+      );
+
+  // Overview Telemetry
+  String get resUsage => t('资源占用', 'Resource Usage');
+  String get cpu => 'CPU';
+  String get memory => t('内存', 'Memory');
+  String get swap => 'Swap';
+  String get disk => t('磁盘', 'Disk');
+  String get load => t('负载', 'Load');
+  String get gpuSection => t('GPU 加速卡', 'GPU Accelerators');
+  String get slurmSection => t('Slurm 集群', 'Slurm Cluster');
+  String get procSection => t('高负载进程', 'Top Processes');
+  String get sortedByCpu => t('按 CPU 排序', 'Sorted by CPU');
+  String get noMetrics => t(
+        '后台将自动采集 SSH 实时监控数据；如持续无数据请检查 SSH 用户名/密钥。',
+        'SSH metrics are collected automatically in the background; check SSH user/key if unavailable.',
+      );
+  String get connInfo => t('连接信息', 'Connection');
+  String get sysInfo => t('系统信息', 'System');
+
+  // Remote Desktop & Privacy
+  String get readyConnect => t('已就绪，点击即可直连', 'Ready to connect');
+  String get readyPill => t('已就绪', 'Ready');
+  String get resolution => t('分辨率', 'Res');
+  String get refreshRate => t('帧率', 'FPS');
+  String get codec => t('视频编码', 'Codec');
+  String get hwaccel => t('硬解', 'Decode');
+  String get bitrate => t('码率', 'Bitrate');
+  String get auto => t('自动', 'Auto');
+  String get clipboardSync => t('剪贴板无感同步', 'Clipboard Sync');
+  String get privacyScreen => t('隐私屏模式', 'Privacy Screen');
+  String get virtualDisplay => t('独立虚拟屏', 'Isolated Virtual Display');
+  String get matchClientAspect => t('自动匹配本机屏幕比例（无黑边）', 'Match Local Aspect Ratio (No Black Bars)');
+  String get extendPlacement => t('副屏位置', 'Display Placement');
+  String get paired => t('已配对', 'Paired');
+  String get unpaired => t('未配对', 'Not Paired');
+  String get pairWithPin => t('PIN 码配对', 'Pair with PIN');
+  String get sunshineOffline => t('被控端未响应', 'Host Unreachable');
+  String get connecting => t('正在连接…', 'Connecting…');
+
+  // Workspace / Ops
+  String get vscodeTitle => 'VS Code Remote-SSH';
+  String get openVscode => t('打开 VS Code', 'Open VS Code');
+  String get portForwardsTitle => t('端口转发', 'Port Forwards');
+  String get addForward => t('新增转发', 'Add Forward');
+  String get mountsTitle => t('远程目录挂载', 'Folder Mounts');
+  String get addMount => t('新增挂载', 'Add Mount');
+  String get mountAction => t('挂载', 'Mount');
+  String get unmountAction => t('卸载', 'Unmount');
+  String get openSshConfig => t('编辑 SSH 配置', 'Edit SSH Config');
+  String get openExplorer => t('打开文件管理器', 'Open Folder');
+
+  // Local Host & Settings
+  String get settingsTabHost => t('本机被控端', 'Local Host');
+  String get settingsTabAccount => t('账号与组网', 'Account & Mesh');
+  String get settingsTabGeneral => t('通用与更新', 'General & Updates');
+  String get startHost => t('启动被控端', 'Start Host');
+  String get stopHost => t('停止被控端', 'Stop Host');
+  String get activateFullHost => t('一键启用完整被控能力', 'Enable Full Host Capabilities');
+  String get running => t('运行中', 'Running');
+  String get stopped => t('已停止', 'Stopped');
+  String get accessPassword => t('被控访问密码', 'Host Access Password');
+  String get regeneratePassword => t('重置密码', 'Regenerate');
+  String get revokeAllClients => t('清除已授权设备', 'Revoke All');
+  String get requireSameAccountPassword => t(
+        '同账号设备连接时也需输入访问密码',
+        'Require password even for same-account devices',
+      );
+  String get permissionsTitle => t('系统权限状态', 'System Permissions');
+  String get routingMode => t('组网路由策略', 'Mesh Routing');
+  String get latencyFirst => t('延迟优先', 'Latency First');
+  String get qualityFirst => t('清晰度优先', 'Quality First');
+  String get languageLabel => t('界面语言', 'Language');
+  String get themeLabel => t('外观主题', 'Appearance');
+  String get themeSystem => t('跟随系统', 'System');
+  String get themeLight => t('浅色', 'Light');
+  String get themeDark => t('深色', 'Dark');
+  String get launchAtLogin => t('开机自动启动', 'Launch at Login');
+  String get silentStart => t('静默启动到托盘', 'Start Minimized');
+  String get autoStartHost => t('启动时自动运行被控端', 'Auto-Start Local Host');
+  String get checkUpdate => t('检查更新', 'Check for Updates');
+  String get installUpdate => t('一键更新', '1-Click Update');
+  String get cancelUpdate => t('取消下载', 'Cancel Download');
+  String get upToDate => t('已是最新版本', 'Up to date');
+  String updateFound(String version) =>
+      isZh ? '发现新版本 v$version · 一键更新' : 'Update v$version · 1-Click';
+  String updatingProgress(String version, int pct) =>
+      isZh ? '正在更新 v$version ($pct%)' : 'Updating v$version ($pct%)';
+  String installingUpdate(String version) =>
+      isZh ? '正在安装 v$version…' : 'Installing v$version…';
+  String get quitApp => t('退出 NodeDeck', 'Quit NodeDeck');
+
+  // Account, Co-op Rooms & Remote Assist
+  String get login => t('登录', 'Sign In');
+  String get register => t('注册', 'Register');
+  String get logout => t('退出登录', 'Sign Out');
+  String get syncAccount => t('同步节点', 'Sync Nodes');
+  String get editProfile => t('编辑资料', 'Edit Profile');
+  String get createRoom => t('创建房间', 'Create Room');
+  String get joinRoom => t('加入房间', 'Join Room');
+  String get guestJoin => t('访客免登录加入', 'Join as Guest');
+  String get activateRoom => t('连接房间', 'Connect Room');
+  String get deactivateRoom => t('断开房间', 'Disconnect Room');
+  String get leaveRoom => t('退出房间', 'Leave Room');
+  String get disbandRoom => t('解散房间', 'Disband Room');
+  String get voiceChat => t('房间语音', 'Room Voice');
+  String get startVoice => t('开启语音', 'Join Voice');
+  String get stopVoice => t('关闭语音', 'Leave Voice');
+  String get createCollab => t('发起远程协作', 'Start Remote Assist');
+  String get acceptCollab => t('加入远程协作', 'Join Remote Assist');
+  String get launchCollabStream => t('连接协作桌面', 'Connect to Shared Desktop');
+  String get endCollab => t('结束协作', 'End Session');
+
+  // File Transfer
+  String get localFiles => t('本地文件', 'Local Files');
+  String get remoteFiles => t('远程文件', 'Remote Files');
+  String get upload => t('上传', 'Upload');
+  String get download => t('下载', 'Download');
+  String get newFolder => t('新建文件夹', 'New Folder');
+  String get clearCompleted => t('清除已完成', 'Clear Finished');
+  String get transferQueue => t('传输队列', 'Transfer Queue');
+  String get statusQueued => t('排队中', 'Queued');
+  String get statusTransferring => t('传输中', 'Transferring');
+  String get statusCompleted => t('已完成', 'Completed');
+  String get statusSkipped => t('已跳过', 'Skipped');
+  String get statusCancelled => t('已取消', 'Cancelled');
+  String get statusFailed => t('失败', 'Failed');
+
+  // Errors & Prompts
+  String get hostAuthRequiredTitle => t('需要访问密码', 'Host Password Required');
+  String get hostAuthRequiredBody => t(
+        '请输入目标主机的访问密码以验证身份并建立连接。',
+        'Enter the target host access password to authorize this device.',
+      );
+  String get rememberAuthPrompt => t(
+        '已验证通过，是否记住此设备的免密授权？',
+        'Authorized successfully. Remember this host for future connections?',
+      );
+  String get hostStreamBusyTitle => t('目标主机正在被远控', 'Host Session Busy');
+  String get hostStreamBusyBody => t(
+        '该主机当前已有其他设备正在远程控制。继续连接将接管当前会话并断开原控制端。',
+        'Another client is currently controlling this host. Continuing will take over the session.',
+      );
+  String get localStreamActiveTitle => t('已有活跃的远程桌面连接', 'Active Stream Running');
+  String get localStreamActiveBody => t(
+        '本机当前正在连接另一台远程主机，是否切换并断开当前会话？',
+        'A remote desktop stream is already active. Switch to the new host?',
+      );
+  String get takeoverSession => t('接管会话', 'Take Over');
+  String get termsTitle => t('用户协议与隐私声明', 'Terms of Service & Privacy');
+  String get termsAccept => t('同意并继续', 'Accept & Continue');
+}

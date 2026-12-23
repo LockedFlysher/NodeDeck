@@ -1,0 +1,225 @@
+import 'dart:async';
+import 'dart:collection';
+
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+
+import '../icons/nd_icons.dart';
+import '../theme/nd_colors.dart';
+import '../theme/nd_theme.dart';
+
+/// Semantic severity for floating toasts.
+enum NdToastKind { ok, info, err }
+
+@immutable
+class NdToastItem {
+  const NdToastItem({
+    required this.id,
+    required this.message,
+    required this.kind,
+  });
+
+  final int id;
+  final String message;
+  final NdToastKind kind;
+}
+
+/// Manages stacked top-right floating toasts (max 4 visible; ok/info 4.2s, err 6.5s).
+class NdToastController extends ChangeNotifier {
+  NdToastController({
+    this.maxVisible = 4,
+    this.defaultDuration = const Duration(milliseconds: 4200),
+    this.errorDuration = const Duration(milliseconds: 6500),
+  });
+
+  final int maxVisible;
+  final Duration defaultDuration;
+  final Duration errorDuration;
+
+  final List<NdToastItem> _items = <NdToastItem>[];
+  final Map<int, Timer> _timers = <int, Timer>{};
+  int _nextId = 1;
+
+  UnmodifiableListView<NdToastItem> get items => UnmodifiableListView<NdToastItem>(_items);
+
+  int show(String message, {NdToastKind kind = NdToastKind.ok, Duration? duration}) {
+    final trimmed = message.trim();
+    if (trimmed.isEmpty) return -1;
+
+    final id = _nextId++;
+    final item = NdToastItem(id: id, message: trimmed, kind: kind);
+    _items.add(item);
+
+    while (_items.length > maxVisible) {
+      final oldest = _items.removeAt(0);
+      _timers.remove(oldest.id)?.cancel();
+    }
+
+    final ttl = duration ?? (kind == NdToastKind.err ? errorDuration : defaultDuration);
+    _timers[id] = Timer(ttl, () => dismiss(id));
+    notifyListeners();
+    return id;
+  }
+
+  int ok(String message) => show(message, kind: NdToastKind.ok);
+  int info(String message) => show(message, kind: NdToastKind.info);
+  int err(String message) => show(message, kind: NdToastKind.err);
+
+  void dismiss(int id) {
+    _timers.remove(id)?.cancel();
+    final before = _items.length;
+    _items.removeWhere((it) => it.id == id);
+    if (_items.length != before) {
+      notifyListeners();
+    }
+  }
+
+  void clear() {
+    for (final t in _timers.values) {
+      t.cancel();
+    }
+    _timers.clear();
+    if (_items.isNotEmpty) {
+      _items.clear();
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final t in _timers.values) {
+      t.cancel();
+    }
+    _timers.clear();
+    super.dispose();
+  }
+}
+
+/// Overlay host that renders top-right stacked floating toasts above [child].
+class NdToastHost extends StatelessWidget {
+  const NdToastHost({
+    super.key,
+    required this.controller,
+    required this.child,
+    this.topOffset = 14.0,
+    this.rightOffset = 14.0,
+    this.maxToastWidth = 360.0,
+  });
+
+  final NdToastController controller;
+  final Widget child;
+  final double topOffset;
+  final double rightOffset;
+  final double maxToastWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: [
+        child,
+        Positioned(
+          top: topOffset,
+          right: rightOffset,
+          child: ListenableBuilder(
+            listenable: controller,
+            builder: (context, _) {
+              final items = controller.items;
+              if (items.isEmpty) return const SizedBox.shrink();
+              return ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxToastWidth),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: items
+                      .map(
+                        (item) => Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: _NdToastTile(
+                            key: ValueKey<int>(item.id),
+                            item: item,
+                            onDismiss: () => controller.dismiss(item.id),
+                          ),
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _NdToastTile extends StatelessWidget {
+  const _NdToastTile({
+    super.key,
+    required this.item,
+    required this.onDismiss,
+  });
+
+  final NdToastItem item;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final (Color accent, NdIconData icon) = switch (item.kind) {
+      NdToastKind.ok => (p.online, NdIconData.check),
+      NdToastKind.info => (p.cloud, NdIconData.info),
+      NdToastKind.err => (p.critical, NdIconData.warning),
+    };
+
+    return Material(
+      color: Colors.transparent,
+      child: GestureDetector(
+        onTap: onDismiss,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: p.modalBg,
+              borderRadius: NdRadii.cardBorder,
+              border: Border.all(color: accent.withValues(alpha: 0.45), width: 1),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: p.isDark ? 0.36 : 0.12),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1.5),
+                  child: NdIcon(icon, size: 14, color: accent),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    item.message,
+                    style: NdTextStyles.ui(
+                      fontSize: 12.5,
+                      color: p.textPrimary,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Padding(
+                  padding: const EdgeInsets.only(top: 1.5),
+                  child: NdIcon(NdIconData.close, size: 12, color: p.textTertiary),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

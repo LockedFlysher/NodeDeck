@@ -1526,7 +1526,29 @@ pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let cmd_str = ssh_args
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let apple_escaped = cmd_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"Terminal\"\n  activate\n  do script \"{apple_escaped}\"\nend tell"
+        );
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("launch macOS Terminal.app via osascript")?;
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         // Note: on Ubuntu 25.04+ / GNOME 47+, `/usr/bin/x-terminal-emulator` points to `ptyxis`,
         // which rejects `-e` and requires `--new-window -- <cmd...>`. Check ptyxis & modern terminals first.
@@ -1581,7 +1603,49 @@ pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
             .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
         return Ok(());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut cands = vec![
+            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+            PathBuf::from("/opt/homebrew/bin/code"),
+            PathBuf::from("/usr/local/bin/code"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            cands.insert(
+                1,
+                home.join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+            );
+        }
+        if let Some(code_bin) = cands.into_iter().find(|p| p.is_file()) {
+            std::process::Command::new(code_bin)
+                .args(["--remote", &target_arg, path])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("launch VS Code CLI")?;
+            return Ok(());
+        }
+        if std::process::Command::new("code")
+            .args(["--remote", &target_arg, path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        std::process::Command::new("/usr/bin/open")
+            .args(["-b", "com.microsoft.VSCode", "--args", "--remote", &target_arg, path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("launch VS Code via open -b com.microsoft.VSCode")?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("code")
             .args(["--remote", &target_arg, path])
@@ -1599,7 +1663,11 @@ pub fn open_url_in_browser(url: &str) {
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.args(["/C", "start", "", url]).spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
@@ -1610,10 +1678,57 @@ pub fn open_explorer_path(path: &str) {
     {
         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+pub fn open_ssh_config_in_editor() -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Unable to resolve home directory"))?;
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).context("create ~/.ssh directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let cfg_path = ssh_dir.join("config");
+    if !cfg_path.exists() {
+        std::fs::write(&cfg_path, "# Managed by NodeDeck\n").context("create ~/.ssh/config")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-t", &cfg_str])
+            .spawn()
+            .context("open ~/.ssh/config in macOS text editor")?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("notepad.exe")
+            .arg(&cfg_str)
+            .spawn()
+            .context("open ~/.ssh/config in notepad.exe")?;
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&cfg_str)
+            .spawn()
+            .context("open ~/.ssh/config via xdg-open")?;
+    }
+    Ok(cfg_str)
 }
 
 // ---- SSH Port Forward Supervisor (-L / -R / -D) ----

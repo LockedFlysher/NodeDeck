@@ -32,7 +32,8 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "NodeDeck", targets: ["NodeDeck"])
+        .executable(name: "NodeDeck", targets: ["NodeDeck"]),
+        .executable(name: "nodedeck-stream", targets: ["NodeDeckStreamCLI"])
     ],
     targets: [
         .target(
@@ -109,9 +110,25 @@ let package = Package(
                 .linkedFramework("QuartzCore")
             ]
         ),
+        .executableTarget(
+            name: "NodeDeckStreamCLI",
+            dependencies: ["CMoonlightCommon"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("QuartzCore")
+            ]
+        ),
         .testTarget(
             name: "NodeDeckCoreTests",
             dependencies: ["NodeDeckCore", "CMoonlightCommon"]
+        ),
+        .testTarget(
+            name: "NodeDeckStreamCLITests",
+            dependencies: ["NodeDeckStreamCLI", "CMoonlightCommon"]
         )
     ],
     swiftLanguageModes: [.v5]

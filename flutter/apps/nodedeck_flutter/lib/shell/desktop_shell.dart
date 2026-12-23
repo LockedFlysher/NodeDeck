@@ -1,0 +1,374 @@
+import 'dart:async';
+
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_ui/nodedeck_ui.dart';
+
+import '../features/coop_rooms/coop_rooms_view.dart';
+import '../features/file_transfer/file_transfer_view.dart';
+import '../features/host_detail/host_detail_view.dart';
+import '../features/modals/modals.dart';
+import '../features/remote_assist/remote_assist_view.dart';
+import '../features/settings/settings_view.dart';
+import '../features/sidebar/sidebar_view.dart';
+
+/// Main desktop workspace shell uniting [SidebarView], destination panes,
+/// non-blocking [FileTransferOverlay], reactive modal orchestration,
+/// global keyboard shortcuts, and [NdToastHost].
+class DesktopShell extends StatefulWidget {
+  const DesktopShell({
+    super.key,
+    required this.store,
+    required this.toasts,
+    this.onQuitRequested,
+  });
+
+  final NdAppStore store;
+  final NdToastController toasts;
+  final VoidCallback? onQuitRequested;
+
+  @override
+  State<DesktopShell> createState() => _DesktopShellState();
+}
+
+class _DesktopShellState extends State<DesktopShell> {
+  HostConfig? _fileTransferHost;
+  bool _compactSidebarOpen = false;
+
+  bool _showingAuthDialog = false;
+  bool _showingRememberDialog = false;
+  bool _showingConflictDialog = false;
+  bool _showingAgreementDialog = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_onStoreChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkReactiveDialogs();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_onStoreChanged);
+    super.dispose();
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    final notice = widget.store.consumeStreamExitNotice();
+    if (notice != null) {
+      final msg = notice.localizedMessage(widget.store.locale);
+      if (msg.isNotEmpty) {
+        widget.toasts.info(msg);
+      }
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkReactiveDialogs();
+    });
+  }
+
+  void _checkReactiveDialogs() {
+    if (!mounted) return;
+    final store = widget.store;
+
+    if (!store.termsAccepted && !_showingAgreementDialog) {
+      _showingAgreementDialog = true;
+      showUserAgreementDialog(
+        context,
+        store: store,
+        toasts: widget.toasts,
+        requireAcceptance: true,
+        onDeclineQuit: widget.onQuitRequested,
+      ).whenComplete(() {
+        _showingAgreementDialog = false;
+      });
+      return;
+    }
+
+    final authHostId = store.pendingAuthHostId;
+    if (authHostId != null && !_showingAuthDialog) {
+      _showingAuthDialog = true;
+      showHostAuthDialog(
+        context,
+        store: store,
+        toasts: widget.toasts,
+        hostId: authHostId,
+      ).whenComplete(() {
+        _showingAuthDialog = false;
+      });
+      return;
+    }
+
+    final rememberHostId = store.pendingRememberAuthHostId;
+    if (rememberHostId != null && !_showingRememberDialog) {
+      _showingRememberDialog = true;
+      showRememberAuthDialog(
+        context,
+        store: store,
+        toasts: widget.toasts,
+        hostId: rememberHostId,
+      ).whenComplete(() {
+        _showingRememberDialog = false;
+      });
+      return;
+    }
+
+    final conflict = store.pendingStreamConflict;
+    if (conflict != null && !_showingConflictDialog) {
+      _showingConflictDialog = true;
+      showStreamConflictDialog(
+        context,
+        store: store,
+        toasts: widget.toasts,
+        conflict: conflict,
+      ).whenComplete(() {
+        _showingConflictDialog = false;
+      });
+    }
+  }
+
+  void _openAddHost() {
+    unawaited(
+      showHostEditorDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+      ),
+    );
+  }
+
+  void _openEditHost(HostConfig host) {
+    unawaited(
+      showHostEditorDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        existing: host,
+      ),
+    );
+  }
+
+  void _openFileTransfer(HostConfig host) {
+    setState(() {
+      _fileTransferHost = host;
+      _compactSidebarOpen = false;
+    });
+  }
+
+  void _closeFileTransfer() {
+    if (_fileTransferHost == null) return;
+    setState(() => _fileTransferHost = null);
+  }
+
+  void _openPairPin(HostConfig host) {
+    unawaited(
+      showPairPinDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        host: host,
+      ),
+    );
+  }
+
+  void _openAddForward(HostConfig host) {
+    unawaited(
+      showPortForwardDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        host: host,
+      ),
+    );
+  }
+
+  void _openEncoderSettings(HostConfig host) {
+    unawaited(
+      showEncoderProfileDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        host: host,
+      ),
+    );
+  }
+
+  void _openAddMount(HostConfig host) {
+    unawaited(
+      showMountEditorDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        host: host,
+      ),
+    );
+  }
+
+  void _openUpdater() {
+    final hasUpdate = widget.store.updateInfo?.hasUpdate ?? false;
+    unawaited(
+      showUpdateDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+        autoCheck: !hasUpdate,
+      ),
+    );
+  }
+
+  void _openAgreement() {
+    if (_showingAgreementDialog) return;
+    _showingAgreementDialog = true;
+    showUserAgreementDialog(
+      context,
+      store: widget.store,
+      toasts: widget.toasts,
+      requireAcceptance: false,
+    ).whenComplete(() {
+      _showingAgreementDialog = false;
+    });
+  }
+
+  Future<void> _probeAllShortcut() async {
+    final l10n = widget.store.l10n;
+    if (widget.store.isBusy('probeAll')) return;
+    try {
+      await widget.store.probeAll();
+      widget.toasts.ok(l10n.t('已刷新全部设备状态', 'Refreshed all host statuses'));
+    } catch (e) {
+      widget.toasts.err(e is EngineApiException ? e.message : e.toString());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final store = widget.store;
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): _openAddHost,
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true): _openAddHost,
+        const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () => unawaited(_probeAllShortcut()),
+        const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => unawaited(_probeAllShortcut()),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: p.windowBg,
+          body: NdToastHost(
+            controller: widget.toasts,
+            child: ListenableBuilder(
+              listenable: store,
+              builder: (context, _) {
+                final sidebar = SidebarView(
+                  store: store,
+                  toasts: widget.toasts,
+                  onAddHost: _openAddHost,
+                  onEditHost: _openEditHost,
+                  onOpenFileTransfer: _openFileTransfer,
+                  onPairPin: _openPairPin,
+                  onOpenEncoderSettings: _openEncoderSettings,
+                );
+
+                final destination = switch (store.activeDestination) {
+                  NdDestination.hosts => HostDetailView(
+                      store: store,
+                      toasts: widget.toasts,
+                      onAddHost: _openAddHost,
+                      onEditHost: _openEditHost,
+                      onOpenFileTransfer: _openFileTransfer,
+                      onPairPin: _openPairPin,
+                      onAddForward: () {
+                        final h = store.selectedHost;
+                        if (h != null) _openAddForward(h);
+                      },
+                      onOpenEncoderSettings: _openEncoderSettings,
+                      onAddMount: () {
+                        final h = store.selectedHost;
+                        if (h != null) _openAddMount(h);
+                      },
+                    ),
+                  NdDestination.rooms => CoopRoomsView(
+                      store: store,
+                      toasts: widget.toasts,
+                    ),
+                  NdDestination.assist => RemoteAssistView(
+                      store: store,
+                      toasts: widget.toasts,
+                    ),
+                  NdDestination.settings => SettingsView(
+                      store: store,
+                      toasts: widget.toasts,
+                      onOpenUpdater: _openUpdater,
+                      onOpenAgreement: _openAgreement,
+                      onQuitRequested: widget.onQuitRequested,
+                    ),
+                };
+
+                final detailWithOverlay = Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    destination,
+                    if (_fileTransferHost != null)
+                      Positioned.fill(
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: p.modalBg,
+                              borderRadius: NdRadii.modalBorder,
+                              border: Border.all(color: p.border, width: 1),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: p.isDark ? 0.45 : 0.16),
+                                  blurRadius: 24,
+                                  offset: const Offset(0, 8),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: NdRadii.modalBorder,
+                              child: FileTransferOverlay(
+                                store: store,
+                                toasts: widget.toasts,
+                                host: _fileTransferHost!,
+                                onClose: _closeFileTransfer,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+
+                return NdSplitView(
+                  sidebar: sidebar,
+                  detail: detailWithOverlay,
+                  initialSidebarWidth: 296.0,
+                  compactSidebarOpen: _compactSidebarOpen,
+                  onCompactSidebarOpenChanged: (open) {
+                    setState(() => _compactSidebarOpen = open);
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -6,16 +6,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::app_state::{AppState, HostRecord};
+use crate::display_privacy::{self, VirtualDisplayRequest};
+use crate::mounts::{self, FolderMountConfig};
 use crate::ssh_ops::{self, PortForwardRule, RemoteEncoderProfile};
 
-const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
+const HEADLESS_INDEX_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>NodeDeck Engine</title></head><body><h1>NodeDeck Engine Running</h1><p>Use the NodeDeck desktop UI or authenticated /api/* endpoints.</p></body></html>";
 
 pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (port, _token) = start_http_api_with_options(state, 0, None).await?;
+    Ok(port)
+}
+
+pub async fn start_http_api_with_options(
+    state: Arc<AppState>,
+    bind_port: u16,
+    legacy_index_html: Option<&'static str>,
+) -> Result<(u16, String)> {
+    let listener = TcpListener::bind(("127.0.0.1", bind_port)).await?;
     let port = listener.local_addr()?.port();
     let ui_token = Arc::new(nodedeck_core::platform::generate_secure_hex_token(32));
     let token_path = state.state_dir.join("ui-token.txt");
     let _ = nodedeck_core::platform::secure_write_file(&token_path, ui_token.as_bytes());
+    let token_ret = (*ui_token).clone();
 
     tokio::spawn(async move {
         loop {
@@ -25,12 +37,12 @@ pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
             let st = Arc::clone(&state);
             let tok = Arc::clone(&ui_token);
             tokio::spawn(async move {
-                let _ = handle_conn(stream, st, port, tok).await;
+                let _ = handle_conn(stream, st, port, tok, legacy_index_html).await;
             });
         }
     });
 
-    Ok(port)
+    Ok((port, token_ret))
 }
 
 fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
@@ -63,21 +75,59 @@ fn is_allowed_loopback_referer(referer: &str, port: u16) -> bool {
         || r.starts_with(&format!("http://[::1]:{port}/"))
 }
 
-fn render_authenticated_index_html(ui_token: &str) -> String {
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode_query(v));
+        }
+    }
+    None
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn render_authenticated_index_html(base_html: &str, ui_token: &str) -> String {
     let bootstrap = format!(
         "<script>(function(){{const t={:?};window.__NODEDECK_UI_TOKEN__=t;const origFetch=window.fetch.bind(window);window.fetch=function(input,init){{try{{const u=typeof input==='string'?input:(input&&input.url?input.url:'');if(u.startsWith('/api/')||u.startsWith(window.location.origin+'/api/')){{init=Object.assign({{}},init||{{}});const h=new Headers(init.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));h.set('X-NodeDeck-UI-Token',t);init.headers=h;}}}}catch(_){{}}return origFetch(input,init);}};}})();</script>",
         ui_token
     );
-    if let Some(idx) = INDEX_HTML.find("<head>") {
+    if let Some(idx) = base_html.find("<head>") {
         let insert_at = idx + "<head>".len();
-        let mut out = String::with_capacity(INDEX_HTML.len() + bootstrap.len() + 2);
-        out.push_str(&INDEX_HTML[..insert_at]);
+        let mut out = String::with_capacity(base_html.len() + bootstrap.len() + 2);
+        out.push_str(&base_html[..insert_at]);
         out.push('\n');
         out.push_str(&bootstrap);
-        out.push_str(&INDEX_HTML[insert_at..]);
+        out.push_str(&base_html[insert_at..]);
         out
     } else {
-        format!("{bootstrap}{INDEX_HTML}")
+        format!("{bootstrap}{base_html}")
     }
 }
 
@@ -86,6 +136,7 @@ async fn handle_conn(
     state: Arc<AppState>,
     bound_port: u16,
     ui_token: Arc<String>,
+    legacy_index_html: Option<&'static str>,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -111,7 +162,7 @@ async fn handle_conn(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
     let mut content_len: usize = 0;
     let mut host_hdr: Option<String> = None;
@@ -174,17 +225,35 @@ async fn handle_conn(
     body.truncate(content_len);
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        let html = render_authenticated_index_html(&ui_token);
+        let html = render_authenticated_index_html(
+            legacy_index_html.unwrap_or(HEADLESS_INDEX_HTML),
+            &ui_token,
+        );
         write_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes()).await?;
         return Ok(());
     }
 
     // Syncthing CSRF/API-Key pattern: every /api/* endpoint requires the per-launch CSPRNG token.
-    let provided = token_hdr.as_deref().unwrap_or("");
+    // SSE (`GET /api/events`) additionally accepts `?token=` query param because browser EventSource cannot set headers.
+    let query_tok = if method == "GET" && path == "/api/events" {
+        extract_query_param(query, "token")
+    } else {
+        None
+    };
+    let provided = token_hdr
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(query_tok.as_deref())
+        .unwrap_or("");
     if !nodedeck_core::platform::constant_time_eq(provided.as_bytes(), ui_token.as_bytes()) {
         let bytes = serde_json::to_vec(&json!({ "ok": false, "error": "Unauthorized: missing or invalid X-NodeDeck-UI-Token" }))?;
         write_response(&mut stream, 401, "application/json; charset=utf-8", &bytes).await?;
         return Ok(());
+    }
+
+    // Real-time Server-Sent Events stream for Flutter Desktop / Web UI
+    if method == "GET" && path == "/api/events" {
+        return handle_sse_stream(stream, state).await;
     }
 
     let req_json: Value = if body.is_empty() {
@@ -193,7 +262,7 @@ async fn handle_conn(
         serde_json::from_slice(&body).unwrap_or_else(|_| Value::Object(Default::default()))
     };
 
-    let res = dispatch_api(method, path, req_json, &state).await;
+    let res = dispatch_api(method, path, query, req_json, &state).await;
     match res {
         Ok(val) => {
             let bytes = serde_json::to_vec(&val)?;
@@ -202,6 +271,68 @@ async fn handle_conn(
         Err(err) => {
             let bytes = serde_json::to_vec(&json!({ "ok": false, "error": err.to_string() }))?;
             write_response(&mut stream, 400, "application/json; charset=utf-8", &bytes).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_sse_stream(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
+    let header = "HTTP/1.1 200 OK\r\n\
+                  Content-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache, no-store\r\n\
+                  X-Frame-Options: DENY\r\n\
+                  X-Content-Type-Options: nosniff\r\n\
+                  X-Accel-Buffering: no\r\n\
+                  Connection: keep-alive\r\n\r\n";
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(b": connected\n\n").await?;
+    stream.flush().await?;
+
+    let mut rx = state.events_tx.subscribe();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip immediate first tick
+    keepalive.tick().await;
+
+    loop {
+        if state.is_shutting_down() {
+            break;
+        }
+        tokio::select! {
+            evt = rx.recv() => {
+                match evt {
+                    Ok(val) => {
+                        let event_name = val
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("message");
+                        let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                        let frame = format!("event: {event_name}\ndata: {payload}\n\n");
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let frame = "event: state_changed\ndata: {\"type\":\"state_changed\",\"data\":{\"lagged\":true}}\n\n";
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = keepalive.tick() => {
+                if stream.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if stream.flush().await.is_err() {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -218,7 +349,52 @@ fn require_account_creds(state: &AppState, err_msg: &str) -> Result<(String, Str
     optional_account_creds(state).ok_or_else(|| anyhow::anyhow!("{err_msg}"))
 }
 
-async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
+fn inspect_local_permissions(state: &AppState) -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        let screen_ok = unsafe { crate::macos_native::nd_macos_check_screen_recording() };
+        let ax_ok = unsafe { crate::macos_native::nd_macos_check_accessibility() };
+        let ssh_ok = nodedeck_core::platform::macos::is_local_port_open(22);
+        let mut last_log_hint: Option<&'static str> = None;
+        if let Ok(raw) = std::fs::read_to_string(nodedeck_core::platform::macos::host_log_path()) {
+            let tail = if raw.len() > 8192 {
+                &raw[raw.len() - 8192..]
+            } else {
+                &raw
+            };
+            if tail.contains("Found H.264 encoder") || tail.contains("Found HEVC encoder") {
+                last_log_hint = None;
+            } else if tail.contains("No screen capture permission") || tail.contains("TCC") {
+                last_log_hint = Some("TCC_DENIED");
+            } else if tail.contains("Unable to find display or encoder") {
+                last_log_hint = Some("ENCODER_FAILED");
+            }
+        }
+        return json!({
+            "ok": true,
+            "platform": "macos",
+            "screen_recording": screen_ok,
+            "accessibility": ax_ok,
+            "ssh_remote_login": ssh_ok,
+            "last_log_hint": last_log_hint,
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let lh = state.inspect_local_host();
+        json!({
+            "ok": true,
+            "platform": nodedeck_core::platform::current_platform_name(),
+            "screen_recording": true,
+            "accessibility": true,
+            "ssh_remote_login": lh.ssh_running,
+            "last_log_hint": Value::Null,
+        })
+    }
+}
+
+async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/state") => Ok(serde_json::to_value(state.snapshot())?),
 
@@ -237,12 +413,14 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
             let rec: HostRecord = serde_json::from_value(body["host"].clone())?;
             let write_ssh = body["write_ssh_config"].as_bool().unwrap_or(true);
             let saved = state.upsert_host_record(rec, write_ssh);
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "host": saved, "state": state.snapshot() }))
         }
 
         ("POST", "/api/hosts/delete") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let cloud_deleted = state.delete_host_with_cloud_sync(host_id).await?;
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "cloud_deleted": cloud_deleted, "state": state.snapshot() }))
         }
 
@@ -255,6 +433,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 }
             }
             state.save_hosts();
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
@@ -277,6 +456,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                 }
             }
             state.save_hosts();
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
@@ -1430,6 +1610,7 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
 
         ("POST", "/api/update/check") => {
             let upd = state.updater.check_latest(true).await?;
+            state.emit_event("update_progress", serde_json::to_value(&upd).unwrap_or_default());
             Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
         }
 
@@ -1441,12 +1622,401 @@ async fn dispatch_api(method: &str, path: &str, body: Value, state: &Arc<AppStat
                     st_quit.trigger_app_quit();
                 })
                 .await?;
-            Ok(json!({ "ok": true, "update": state.updater.snapshot(), "state": state.snapshot() }))
+            let upd = state.updater.snapshot();
+            state.emit_event("update_progress", serde_json::to_value(&upd).unwrap_or_default());
+            Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
         }
 
         ("POST", "/api/update/cancel") => {
             state.updater.cancel_download();
-            Ok(json!({ "ok": true, "update": state.updater.snapshot(), "state": state.snapshot() }))
+            let upd = state.updater.snapshot();
+            state.emit_event("update_progress", serde_json::to_value(&upd).unwrap_or_default());
+            Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
+        }
+
+        // ---- Local & Remote Display Privacy + Virtual Display Parity Endpoints ----
+
+        ("GET", "/api/local-host/display-privacy") => {
+            let state_dir = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || {
+                display_privacy::current_status(&state_dir, true, "")
+            })
+            .await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/local-host/privacy") => {
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let state_dir = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || {
+                display_privacy::set_privacy_screen(&state_dir, enabled)
+            })
+            .await?;
+            state.emit_state_changed();
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/local-host/virtual-display") => {
+            let req = VirtualDisplayRequest {
+                enabled: body["enabled"].as_bool().unwrap_or(false),
+                mode: body["mode"].as_str().unwrap_or("isolated").to_string(),
+                placement: body["placement"].as_str().unwrap_or("right").to_string(),
+                width: body["width"].as_u64().unwrap_or(1920) as u32,
+                height: body["height"].as_u64().unwrap_or(1200) as u32,
+                fps: body["fps"].as_u64().unwrap_or(60) as u32,
+                hidpi: body["hidpi"].as_bool().unwrap_or(true),
+            };
+            let state_dir = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || {
+                display_privacy::set_virtual_display(&state_dir, req)
+            })
+            .await?;
+            state.emit_state_changed();
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/hosts/privacy") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let is_self = state
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == host_id)
+                .map(|h| state.is_self_host(h))
+                .unwrap_or(false);
+            if is_self {
+                let state_dir = state.state_dir.clone();
+                let st = tokio::task::spawn_blocking(move || {
+                    display_privacy::set_privacy_screen(&state_dir, enabled)
+                })
+                .await?;
+                state.emit_state_changed();
+                return Ok(serde_json::to_value(st)?);
+            }
+            let peer_ip = state
+                .resolved_peer_address(host_id)
+                .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+            let peer_tok = state.current_peer_auth_token();
+            let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+            if !peer_tok.is_empty() && client_tok.is_empty() {
+                if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
+                    client_tok = tok;
+                }
+            }
+            let st = crate::peer_fs::peer_set_privacy_screen(&peer_ip, &peer_tok, &client_tok, enabled).await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
+        ("POST", "/api/hosts/virtual-display") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let mode = body["mode"].as_str().unwrap_or("isolated").to_string();
+            let placement = body["placement"].as_str().unwrap_or("right").to_string();
+            let width = body["width"].as_u64().unwrap_or(1920) as u32;
+            let height = body["height"].as_u64().unwrap_or(1200) as u32;
+            let fps = body["fps"].as_u64().unwrap_or(60) as u32;
+            let hidpi = body["hidpi"].as_bool().unwrap_or(true);
+            let is_self = state
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == host_id)
+                .map(|h| state.is_self_host(h))
+                .unwrap_or(false);
+            if is_self {
+                let state_dir = state.state_dir.clone();
+                let req = VirtualDisplayRequest {
+                    enabled,
+                    mode,
+                    placement,
+                    width,
+                    height,
+                    fps,
+                    hidpi,
+                };
+                let st = tokio::task::spawn_blocking(move || {
+                    display_privacy::set_virtual_display(&state_dir, req)
+                })
+                .await?;
+                state.emit_state_changed();
+                return Ok(serde_json::to_value(st)?);
+            }
+            let peer_ip = state
+                .resolved_peer_address(host_id)
+                .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+            let peer_tok = state.current_peer_auth_token();
+            let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+            if !peer_tok.is_empty() && client_tok.is_empty() {
+                if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
+                    client_tok = tok;
+                }
+            }
+            let st = crate::peer_fs::peer_set_virtual_display(
+                &peer_ip,
+                &peer_tok,
+                &client_tok,
+                enabled,
+                width,
+                height,
+                fps,
+                &mode,
+                &placement,
+                hidpi,
+            )
+            .await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
+        // ---- Local Host OS Permissions (macOS Screen Recording / Accessibility / Remote Login) ----
+
+        ("GET", "/api/local-host/permissions") => {
+            let st_arc = Arc::clone(state);
+            let val = tokio::task::spawn_blocking(move || inspect_local_permissions(&st_arc)).await?;
+            Ok(val)
+        }
+
+        ("POST", "/api/local-host/permissions/request") => {
+            let permission = body["permission"]
+                .as_str()
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let st_arc = Arc::clone(state);
+            let val = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    match permission.as_str() {
+                        "screen_recording" | "screen" => {
+                            let _ = unsafe { crate::macos_native::nd_macos_request_screen_recording() };
+                            ssh_ops::open_url_in_browser(
+                                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                            );
+                        }
+                        "accessibility" | "ax" => {
+                            unsafe { crate::macos_native::nd_macos_request_accessibility() };
+                            ssh_ops::open_url_in_browser(
+                                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                            );
+                        }
+                        "ssh" | "remote_login" => {
+                            ssh_ops::open_url_in_browser(
+                                "x-apple.systempreferences:com.apple.Sharing-Settings.extension",
+                            );
+                        }
+                        _ => {
+                            let _ = unsafe { crate::macos_native::nd_macos_request_screen_recording() };
+                            unsafe { crate::macos_native::nd_macos_request_accessibility() };
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = permission;
+                }
+                inspect_local_permissions(&st_arc)
+            })
+            .await?;
+            Ok(val)
+        }
+
+        // ---- Sunshine 4-Digit PIN Pairing ----
+
+        ("POST", "/api/hosts/pair-pin") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let pin = body["pin"].as_str().unwrap_or("").trim();
+            if pin.is_empty() {
+                anyhow::bail!("PIN 不能为空");
+            }
+            let (addr, http_port) = {
+                let hs = state.hosts.lock().unwrap();
+                let h = hs
+                    .iter()
+                    .find(|x| x.id == host_id)
+                    .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+                let port = if h.http_port > 0 { h.http_port } else { 47989 };
+                let resolved = state
+                    .resolved_peer_address(host_id)
+                    .unwrap_or_else(|| h.primary_address());
+                (resolved, port)
+            };
+            if addr.is_empty() {
+                anyhow::bail!("目标主机地址为空");
+            }
+            let server_name = crate::sunshine::pair_with_pin(&state.identity, &addr, http_port, pin).await?;
+            let _ = state.probe_host(host_id).await;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "hostname": server_name,
+                "state": state.snapshot(),
+            }))
+        }
+
+        // ---- VS Code Remote-SSH Workspaces Discovery ----
+
+        ("GET", "/api/ops/vscode/workspaces") => {
+            let host_id_filter = extract_query_param(query, "host_id")
+                .or_else(|| body["host_id"].as_str().map(ToString::to_string));
+            let hosts_snapshot = state.hosts.lock().unwrap().clone();
+            let (installed, workspaces) = tokio::task::spawn_blocking(move || {
+                let inst = crate::vscode_discovery::is_vscode_installed();
+                let ws = crate::vscode_discovery::discover_workspaces_for_hosts(
+                    &hosts_snapshot,
+                    host_id_filter.as_deref(),
+                    None,
+                );
+                (inst, ws)
+            })
+            .await?;
+            Ok(json!({
+                "ok": true,
+                "installed": installed,
+                "workspaces": workspaces,
+            }))
+        }
+
+        // ---- Open ~/.ssh/config in OS Editor ----
+
+        ("POST", "/api/ops/open_ssh_config") => {
+            let path = tokio::task::spawn_blocking(ssh_ops::open_ssh_config_in_editor).await??;
+            Ok(json!({ "ok": true, "path": path }))
+        }
+
+        // ---- Remote Folder Mounts (SMB / rclone SFTP / gio / net use) ----
+
+        ("GET", "/api/mounts") => {
+            let state_dir = state.state_dir.clone();
+            let (items, rclone_path) = tokio::task::spawn_blocking(move || {
+                let cfgs = mounts::load_mount_configs(&state_dir);
+                let items = mounts::build_mount_statuses(&cfgs);
+                let rclone = mounts::find_rclone_executable()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (items, rclone)
+            })
+            .await?;
+            Ok(json!({
+                "ok": true,
+                "rclone_available": !rclone_path.is_empty(),
+                "rclone_path": rclone_path,
+                "mounts": items,
+            }))
+        }
+
+        ("POST", "/api/mounts/upsert") => {
+            let mount_val = body.get("mount").cloned().unwrap_or(body.clone());
+            let mut cfg: FolderMountConfig = serde_json::from_value(mount_val)?;
+            if cfg.id.trim().is_empty() {
+                cfg.id = format!("mnt-{}", rand::random::<u64>());
+            }
+            let state_dir = state.state_dir.clone();
+            let saved = cfg.clone();
+            let items = tokio::task::spawn_blocking(move || -> Result<Vec<mounts::MountStatusItem>> {
+                let mut cfgs = mounts::load_mount_configs(&state_dir);
+                if let Some(ex) = cfgs.iter_mut().find(|c| c.id == cfg.id) {
+                    *ex = cfg;
+                } else {
+                    cfgs.push(cfg);
+                }
+                mounts::save_mount_configs(&state_dir, &cfgs)?;
+                Ok(mounts::build_mount_statuses(&cfgs))
+            })
+            .await??;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "mount": saved,
+                "mounts": items,
+            }))
+        }
+
+        ("POST", "/api/mounts/delete") => {
+            let id = body["id"].as_str().unwrap_or("").trim().to_string();
+            let state_dir = state.state_dir.clone();
+            let items = tokio::task::spawn_blocking(move || -> Result<Vec<mounts::MountStatusItem>> {
+                let mut cfgs = mounts::load_mount_configs(&state_dir);
+                if let Some(existing) = cfgs.iter().find(|c| c.id == id) {
+                    let expanded = mounts::expand_tilde(&existing.local_path);
+                    let norm = expanded.trim_end_matches(['/', '\\']);
+                    let is_mounted = mounts::list_active_system_mounts()
+                        .iter()
+                        .any(|m| m.local_path.trim_end_matches(['/', '\\']) == norm);
+                    if is_mounted {
+                        let _ = mounts::unmount_folder(&existing.local_path);
+                    }
+                }
+                cfgs.retain(|c| c.id != id);
+                mounts::save_mount_configs(&state_dir, &cfgs)?;
+                Ok(mounts::build_mount_statuses(&cfgs))
+            })
+            .await??;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "mounts": items,
+            }))
+        }
+
+        ("POST", "/api/mounts/mount") => {
+            let id = body["id"].as_str().unwrap_or("").trim().to_string();
+            let state_dir = state.state_dir.clone();
+            let cfgs = mounts::load_mount_configs(&state_dir);
+            let cfg = cfgs
+                .into_iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| anyhow::anyhow!("Mount config not found: {id}"))?;
+            let (ssh_host, ssh_user, ssh_port, identity_file) = {
+                let hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter().find(|h| h.alias.eq_ignore_ascii_case(&cfg.host_alias) || h.id == cfg.host_alias) {
+                    let addr = state
+                        .resolved_peer_address(&h.id)
+                        .unwrap_or_else(|| h.primary_address());
+                    (addr, h.ssh_user.clone(), h.ssh_port, h.identity_file.clone())
+                } else {
+                    (cfg.host_alias.clone(), String::new(), 22, String::new())
+                }
+            };
+            let (msg, items) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<mounts::MountStatusItem>)> {
+                let msg = mounts::mount_folder(&cfg, &ssh_host, &ssh_user, ssh_port, &identity_file)?;
+                let all = mounts::load_mount_configs(&state_dir);
+                Ok((msg, mounts::build_mount_statuses(&all)))
+            })
+            .await??;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "message": msg,
+                "mounts": items,
+            }))
+        }
+
+        ("POST", "/api/mounts/unmount") => {
+            let id = body["id"].as_str().unwrap_or("").trim().to_string();
+            let local_path_arg = body["local_path"].as_str().unwrap_or("").trim().to_string();
+            let state_dir = state.state_dir.clone();
+            let (msg, items) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<mounts::MountStatusItem>)> {
+                let all = mounts::load_mount_configs(&state_dir);
+                let target_path = if !local_path_arg.is_empty() {
+                    local_path_arg
+                } else {
+                    all.iter()
+                        .find(|c| c.id == id)
+                        .map(|c| c.local_path.clone())
+                        .ok_or_else(|| anyhow::anyhow!("Mount config not found: {id}"))?
+                };
+                let msg = mounts::unmount_folder(&target_path)?;
+                Ok((msg, mounts::build_mount_statuses(&all)))
+            })
+            .await??;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "message": msg,
+                "mounts": items,
+            }))
         }
 
         _ => Err(anyhow::anyhow!("Unknown API endpoint: {method} {path}")),
@@ -1549,5 +2119,130 @@ mod local_api_security_tests {
         )
         .await;
         assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "Authenticated /api/state must succeed: {r_ok}");
+    }
+
+    #[tokio::test]
+    async fn sse_events_stream_authenticates_and_pushes_realtime_events() {
+        let tmp = std::env::temp_dir().join(format!("nd-sse-test-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState::new_with_state_dir");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        // 1. Unauthenticated SSE must be 401
+        let r_unauth = raw_http_request(
+            port,
+            &format!("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // 2. Authenticated via `?token=` query parameter streams initial comment + live events
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /api/events?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let n1 = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .expect("SSE headers timeout")
+            .unwrap();
+        let head = String::from_utf8_lossy(&buf[..n1]);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "unexpected SSE head: {head}");
+        assert!(head.contains("text/event-stream"));
+
+        // Emit a real-time event and verify it arrives over SSE
+        state.emit_event("state_changed", json!({ "source": "unit_test" }));
+        let mut received = head.to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !received.contains("unit_test") && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(400), s.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                received.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+        assert!(
+            received.contains("event: state_changed") && received.contains("unit_test"),
+            "expected state_changed SSE frame, got: {received}"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn engine_parity_endpoints_roundtrip_display_permissions_vscode_and_mounts() {
+        let tmp = std::env::temp_dir().join(format!("nd-parity-test-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        // 1. GET /api/local-host/display-privacy
+        let r_dp = raw_http_request(
+            port,
+            &format!("GET /api/local-host/display-privacy HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_dp.starts_with("HTTP/1.1 200 OK"), "display-privacy failed: {r_dp}");
+        assert!(r_dp.contains("\"privacy_active\""));
+
+        // 2. GET /api/local-host/permissions
+        let r_perm = raw_http_request(
+            port,
+            &format!("GET /api/local-host/permissions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_perm.starts_with("HTTP/1.1 200 OK"), "permissions failed: {r_perm}");
+        assert!(r_perm.contains("\"screen_recording\""));
+
+        // 3. GET /api/ops/vscode/workspaces
+        let r_vs = raw_http_request(
+            port,
+            &format!("GET /api/ops/vscode/workspaces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_vs.starts_with("HTTP/1.1 200 OK"), "vscode workspaces failed: {r_vs}");
+        assert!(r_vs.contains("\"workspaces\""));
+
+        // 4. POST /api/mounts/upsert -> GET /api/mounts -> POST /api/mounts/delete
+        let payload = json!({
+            "mount": {
+                "id": "mnt-smoke-1",
+                "hostAlias": "gpu-box",
+                "label": "Work",
+                "remotePath": "/home/dev/work",
+                "localPath": "/tmp/nd-smoke-mnt",
+                "autoMount": false
+            }
+        })
+        .to_string();
+        let r_up = raw_http_request(
+            port,
+            &format!("POST /api/mounts/upsert HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload),
+        )
+        .await;
+        assert!(r_up.starts_with("HTTP/1.1 200 OK"), "mounts upsert failed: {r_up}");
+        assert!(r_up.contains("mnt-smoke-1"));
+
+        let r_get = raw_http_request(
+            port,
+            &format!("GET /api/mounts HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_get.starts_with("HTTP/1.1 200 OK") && r_get.contains("mnt-smoke-1"));
+
+        let del_payload = json!({ "id": "mnt-smoke-1" }).to_string();
+        let r_del = raw_http_request(
+            port,
+            &format!("POST /api/mounts/delete HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", del_payload.len(), del_payload),
+        )
+        .await;
+        assert!(r_del.starts_with("HTTP/1.1 200 OK") && !r_del.contains("mnt-smoke-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

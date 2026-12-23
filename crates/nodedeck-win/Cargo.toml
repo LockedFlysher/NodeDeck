@@ -19,22 +19,11 @@ strip = true
 
 [dependencies]
 nodedeck-core = { path = "../nodedeck-core" }
-anyhow = "1"
-base64 = "0.22"
-dirs = "5"
-hex = "0.4"
-hostname = "0.4"
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
+nodedeck-engine = { path = "../nodedeck-engine" }
 serde_json = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util", "sync", "signal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tao = "0.30"
 wry = "0.47"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-[build-dependencies]
-cc = "1"

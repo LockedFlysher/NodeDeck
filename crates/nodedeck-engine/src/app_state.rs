@@ -465,12 +465,17 @@ pub struct AppState {
     pub room_voice: crate::room_voice::RoomVoiceEngine,
     pub cached_local_host: Mutex<Option<LocalHostStatus>>,
     pub cached_daemon_running: AtomicBool,
+    pub events_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
 impl AppState {
     pub fn new() -> Result<Arc<Self>> {
+        Self::new_with_state_dir(None)
+    }
+
+    pub fn new_with_state_dir(override_dir: Option<PathBuf>) -> Result<Arc<Self>> {
         let paths = default_platform_paths();
-        let state_dir = paths.state_dir;
+        let state_dir = override_dir.unwrap_or(paths.state_dir);
         fs::create_dir_all(&state_dir)?;
         let identity = crypto::ensure_client_identity(&state_dir)?;
 
@@ -484,11 +489,11 @@ impl AppState {
         let account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
             .ok()
             .or_else(|| {
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "linux")]
                 {
                     fs::read_to_string("/etc/nodedeck/account.json").ok()
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(not(target_os = "linux"))]
                 {
                     None
                 }
@@ -530,6 +535,10 @@ impl AppState {
             state_dir.join("remembered_host_tokens.json"),
         ));
 
+        let (events_tx, _) = tokio::sync::broadcast::channel(256);
+        let transfers = Arc::new(crate::peer_fs::TransferManager::default());
+        transfers.set_event_sender(events_tx.clone());
+
         let state = Arc::new(Self {
             state_dir,
             identity,
@@ -559,15 +568,32 @@ impl AppState {
             peer_server: Mutex::new(None),
             host_access,
             remembered_auth,
-            transfers: Arc::new(crate::peer_fs::TransferManager::default()),
+            transfers,
             updater: crate::updater::UpdateManager::new(),
             pending_deeplink: Mutex::new(None),
             room_voice: crate::room_voice::RoomVoiceEngine::default(),
             cached_local_host: Mutex::new(None),
             cached_daemon_running: AtomicBool::new(false),
+            events_tx,
         });
         state.save_hosts();
         Ok(state)
+    }
+
+    pub fn emit_event(&self, event_type: &str, data: serde_json::Value) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self.events_tx.send(serde_json::json!({
+            "type": event_type,
+            "data": data,
+            "ts": ts,
+        }));
+    }
+
+    pub fn emit_state_changed(&self) {
+        self.emit_event("state_changed", serde_json::json!({ "ok": true }));
     }
 
     pub fn current_peer_auth_token(&self) -> String {
@@ -660,6 +686,7 @@ impl AppState {
 
     pub fn trigger_window_show(&self) {
         self.pending_window_show.store(true, Ordering::SeqCst);
+        self.emit_event("window_show", serde_json::json!({ "show": true }));
         if let Some(ref cb) = *self.on_window_show.lock().unwrap() {
             cb();
         }
@@ -856,7 +883,7 @@ impl AppState {
             return;
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         {
             if std::process::Command::new("systemctl")
                 .args(["--user", "enable", "--now", "nodedeck-mesh.service"])
@@ -915,7 +942,7 @@ impl AppState {
                 return true;
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         {
             for args in [
                 &["--user", "is-active", "--quiet", "nodedeck-mesh.service"][..],
@@ -936,11 +963,22 @@ impl AppState {
         }
         let guard = self.mesh_daemon_pid.lock().unwrap();
         if let Some(pid) = *guard {
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             {
                 return Path::new(&format!("/proc/{pid}")).exists();
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(target_os = "macos")]
+            {
+                return std::process::Command::new("/bin/kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = pid;
                 return true;
@@ -985,12 +1023,15 @@ impl AppState {
                     .stderr(Stdio::null())
                     .status();
             }
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "stop", "nodedeck-mesh.service"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "stop", "nodedeck-mesh.service"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
 
@@ -1246,9 +1287,15 @@ impl AppState {
                 nodedeck_core::platform::linux::wake_display_and_prevent_sleep(35);
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if lh.running && nodedeck_core::platform::macos::has_active_stream_session(lh.port) {
+                nodedeck_core::platform::macos::wake_display_and_prevent_sleep(35);
+            }
+        }
 
         // Execute pending remote `activate_host` / `sync_certs` directly in the interactive GUI session
-        // so display-wake APIs (`SetThreadExecutionState`, `SendInput`, `xset dpms`, D-Bus) work reliably.
+        // so display-wake APIs (`SetThreadExecutionState`, `SendInput`, `xset dpms`, D-Bus, `caffeinate`) work reliably.
         if !pending_commands.is_empty() && !updated.token.is_empty() {
             let sun_http = lh.port;
             let sun_https = lh.port.saturating_sub(5).max(1);
@@ -1269,7 +1316,11 @@ impl AppState {
                             let _ = &state_dir;
                             nodedeck_core::platform::linux::activate_user_sunshine(sun_http)
                         }
-                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        #[cfg(target_os = "macos")]
+                        {
+                            nodedeck_core::platform::macos::activate_local_sunshine(&state_dir, sun_http)
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                         {
                             let _ = (&state_dir, sun_http);
                             true
@@ -1327,7 +1378,7 @@ impl AppState {
         self.refresh_peer_file_server_auth();
         self.save_account();
         self.save_hosts();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         {
             let _ = fs::remove_file("/etc/nodedeck/account.json");
         }
@@ -1464,6 +1515,15 @@ impl AppState {
 
     fn inspect_local_host_with_mesh(&self, mesh_running: bool) -> LocalHostStatus {
         let bin = resolve_local_host_exe();
+        #[cfg(target_os = "macos")]
+        let conf_path = [
+            self.state_dir.join("host").join("host.conf"),
+            self.state_dir.join("host.conf"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| self.state_dir.join("host").join("host.conf"));
+        #[cfg(not(target_os = "macos"))]
         let conf_path = [
             self.state_dir.join("host.conf"),
             self.state_dir.join("host").join("host.conf"),
@@ -1637,7 +1697,11 @@ impl AppState {
             let _ = self.sync_account_now().await;
             let lh = self.inspect_local_host();
             if include_openssh && !lh.ssh_running {
-                errors.push("OpenSSH server (sshd) is not listening on TCP 22 — run: sudo apt install -y openssh-server && sudo systemctl enable --now ssh".into());
+                if cfg!(target_os = "macos") {
+                    errors.push("Remote Login (SSH) is not listening on TCP 22 — enable it in System Settings -> General -> Sharing -> Remote Login".into());
+                } else {
+                    errors.push("OpenSSH server (sshd) is not listening on TCP 22 — run: sudo apt install -y openssh-server && sudo systemctl enable --now ssh".into());
+                }
             }
             return Ok(serde_json::json!({
                 "local_host": lh,
@@ -1858,14 +1922,21 @@ $out = @{{
     }
 
     pub fn save_local_host_config(&self, encoder: &str, port: u16, restart_if_running: bool) -> Result<LocalHostStatus> {
-        let conf_path = self.state_dir.join("host.conf");
+        #[cfg(target_os = "macos")]
+        let (conf_dir, conf_path) = (
+            self.state_dir.join("host"),
+            self.state_dir.join("host").join("host.conf"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (conf_dir, conf_path) = (self.state_dir.clone(), self.state_dir.join("host.conf"));
+
         let patch = HostConfPatch {
             encoder: Some(encoder.to_string()),
             capture: None,
             adapter_name: None,
             port: Some(if port > 0 { port } else { 47989 }),
         };
-        write_host_conf(&self.state_dir, &conf_path, &patch)?;
+        write_host_conf(&conf_dir, &conf_path, &patch)?;
         if restart_if_running && self.inspect_local_host().running {
             self.start_local_host(true)?;
         }
@@ -1876,14 +1947,23 @@ $out = @{{
         let Some(bin) = resolve_local_host_exe() else {
             bail!(if cfg!(target_os = "windows") {
                 "Bundled Windows host binary (host\\sunshine.exe) not found."
+            } else if cfg!(target_os = "macos") {
+                "Built-in macOS host binary (nodedeck-host / sunshine) not found."
             } else {
                 "Bundled Linux host binary (/opt/nodedeck/host/bin/nodedeck-host) not found."
             });
         };
-        let conf_path = self.state_dir.join("host.conf");
-        write_host_conf(&self.state_dir, &conf_path, &HostConfPatch::default())?;
+        #[cfg(target_os = "macos")]
+        let (conf_dir, conf_path) = (
+            self.state_dir.join("host"),
+            self.state_dir.join("host").join("host.conf"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (conf_dir, conf_path) = (self.state_dir.clone(), self.state_dir.join("host.conf"));
 
-        #[cfg(not(target_os = "windows"))]
+        write_host_conf(&conf_dir, &conf_path, &HostConfPatch::default())?;
+
+        #[cfg(target_os = "linux")]
         {
             let verb = if restart { "restart" } else { "start" };
             let ok = std::process::Command::new("systemctl")
@@ -1915,11 +1995,45 @@ $out = @{{
             self.stop_local_host();
             std::thread::sleep(Duration::from_millis(400));
         }
+
+        #[cfg(target_os = "macos")]
+        let (stdout_cfg, stderr_cfg, log_path_for_err) = {
+            let lp = nodedeck_core::platform::macos::host_log_path();
+            if let Some(p) = lp.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&lp)
+                .ok();
+            let (so, se) = match f {
+                Some(file) => match file.try_clone() {
+                    Ok(f2) => (Stdio::from(file), Stdio::from(f2)),
+                    Err(_) => (Stdio::from(file), Stdio::null()),
+                },
+                None => (Stdio::null(), Stdio::null()),
+            };
+            (so, se, lp)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (stdout_cfg, stderr_cfg, log_path_for_err) = (
+            Stdio::null(),
+            Stdio::null(),
+            self.state_dir.join("host.log"),
+        );
+
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg(&conf_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
+        #[cfg(target_os = "macos")]
+        {
+            cmd.current_dir(&conf_dir);
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(parent) = bin.parent() {
             let _ = fs::create_dir_all(parent.join("config"));
             cmd.current_dir(parent);
@@ -1937,12 +2051,12 @@ $out = @{{
             .and_then(|s| parse_host_conf(&s).get("port").and_then(|v| v.parse::<u16>().ok()))
             .filter(|&p| p > 0)
             .unwrap_or(47989);
-        let wait_secs = if cfg!(target_os = "windows") { 25 } else { 8 };
+        let wait_secs = if cfg!(target_os = "windows") { 25 } else { 10 };
         let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
         let mut ready = false;
         while std::time::Instant::now() < deadline {
             if let Ok(Some(exit_st)) = child.try_wait() {
-                let log_tail = fs::read_to_string(self.state_dir.join("host.log"))
+                let log_tail = fs::read_to_string(&log_path_for_err)
                     .ok()
                     .map(|s| s.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
                     .unwrap_or_default();
@@ -1965,7 +2079,7 @@ $out = @{{
         }
         *self.local_host_child.lock().unwrap() = Some(child);
         if !ready {
-            let log_tail = fs::read_to_string(self.state_dir.join("host.log"))
+            let log_tail = fs::read_to_string(&log_path_for_err)
                 .ok()
                 .map(|s| s.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
                 .unwrap_or_default();
@@ -1995,7 +2109,11 @@ $out = @{{
         {
             let _ = nodedeck_core::platform::windows::stop_local_sunshine();
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = nodedeck_core::platform::macos::stop_local_sunshine();
+        }
+        #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "stop", "nodedeck-host.service"])
@@ -2128,7 +2246,9 @@ $out = @{{
                 { nodedeck_core::platform::windows::has_active_stream_session(local_st.port) }
                 #[cfg(target_os = "linux")]
                 { nodedeck_core::platform::linux::has_active_stream_session(local_st.port) }
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                #[cfg(target_os = "macos")]
+                { nodedeck_core::platform::macos::has_active_stream_session(local_st.port) }
+                #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                 { false }
             } else {
                 false
@@ -3355,13 +3475,18 @@ $out = @{{
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(1);
-                        *state_arc.last_stream_notice.lock().unwrap() = Some(StreamExitNotice {
+                        let notice = StreamExitNotice {
                             id: now_ms,
                             host_alias: host_clone.alias.clone(),
                             code,
                             message_zh: zh,
                             message_en: en,
-                        });
+                        };
+                        *state_arc.last_stream_notice.lock().unwrap() = Some(notice.clone());
+                        state_arc.emit_event(
+                            "stream_notice",
+                            serde_json::to_value(&notice).unwrap_or_default(),
+                        );
                     }
                 }
             } else if let Some(st) = exit_status {
@@ -3371,7 +3496,7 @@ $out = @{{
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(1);
-                    *state_arc.last_stream_notice.lock().unwrap() = Some(StreamExitNotice {
+                    let notice = StreamExitNotice {
                         id: now_ms,
                         host_alias: host_clone.alias.clone(),
                         code,
@@ -3383,7 +3508,12 @@ $out = @{{
                             "Remote desktop ({}) exited unexpectedly (exit code {}). Check stream-last.log or reconnect.",
                             host_clone.alias, code
                         ),
-                    });
+                    };
+                    *state_arc.last_stream_notice.lock().unwrap() = Some(notice.clone());
+                    state_arc.emit_event(
+                        "stream_notice",
+                        serde_json::to_value(&notice).unwrap_or_default(),
+                    );
                 }
             }
         });
@@ -3403,6 +3533,10 @@ $out = @{{
     pub fn enqueue_deeplink(&self, raw: &str) -> Option<nodedeck_core::ParsedInviteLink> {
         let parsed = nodedeck_core::parse_nodedeck_invite(raw)?;
         *self.pending_deeplink.lock().unwrap() = Some(parsed.clone());
+        self.emit_event(
+            "deeplink",
+            serde_json::to_value(&parsed).unwrap_or_else(|_| serde_json::json!({ "raw": raw })),
+        );
         self.trigger_window_show();
         Some(parsed)
     }
@@ -4321,7 +4455,32 @@ fn resolve_stream_exe() -> Option<PathBuf> {
     {
         resolve_sibling_exe("nodedeck-stream.exe")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(p) = resolve_sibling_exe("nodedeck-stream") {
+            return Some(p);
+        }
+        let mut cands = Vec::new();
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            if let Some(contents) = exe_dir.parent() {
+                cands.push(contents.join("MacOS").join("nodedeck-stream"));
+                cands.push(contents.join("Helpers").join("nodedeck-stream"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            cands.push(cwd.join(".build").join("release").join("nodedeck-stream"));
+            cands.push(cwd.join(".build").join("debug").join("nodedeck-stream"));
+        }
+        cands.push(PathBuf::from("/Applications/NodeDeck.app/Contents/MacOS/nodedeck-stream"));
+        cands.push(PathBuf::from("/Applications/NodeDeck.app/Contents/Helpers/nodedeck-stream"));
+        cands.push(PathBuf::from("/opt/nodedeck/nodedeck-stream"));
+        cands.push(PathBuf::from("/usr/local/bin/nodedeck-stream"));
+        cands.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         resolve_sibling_exe("nodedeck-stream").or_else(|| {
             for p in [
@@ -4342,7 +4501,28 @@ fn resolve_mesh_daemon_exe() -> Option<PathBuf> {
     {
         resolve_sibling_exe("nodedeck-mesh-daemon.exe")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(p) = resolve_sibling_exe("nodedeck-mesh-daemon") {
+            return Some(p);
+        }
+        let mut cands = Vec::new();
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            if let Some(contents) = exe_dir.parent() {
+                cands.push(contents.join("MacOS").join("nodedeck-mesh-daemon"));
+                cands.push(contents.join("Helpers").join("nodedeck-mesh-daemon"));
+            }
+        }
+        cands.push(PathBuf::from("/Applications/NodeDeck.app/Contents/Helpers/nodedeck-mesh-daemon"));
+        cands.push(PathBuf::from("/Applications/NodeDeck.app/Contents/MacOS/nodedeck-mesh-daemon"));
+        cands.push(PathBuf::from("/opt/nodedeck/nodedeck-mesh-daemon"));
+        cands.push(PathBuf::from("/usr/local/bin/nodedeck-mesh-daemon"));
+        cands.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         resolve_sibling_exe("nodedeck-mesh-daemon").or_else(|| {
             for p in [
@@ -4374,7 +4554,11 @@ fn resolve_local_host_exe() -> Option<PathBuf> {
         }
         None
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        nodedeck_core::platform::macos::find_sunshine_bin()
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let mut cands = Vec::new();
         if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -4394,12 +4578,10 @@ fn default_device_name() -> String {
         .ok()
         .and_then(|s| s.into_string().ok())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(target_os = "windows") {
-                "Windows-PC".to_string()
-            } else {
-                "Linux-Host".to_string()
-            }
+        .unwrap_or_else(|| match current_platform_name() {
+            "windows" => "Windows-PC".to_string(),
+            "macos" => "Mac".to_string(),
+            _ => "Linux-Host".to_string(),
         })
 }
 
@@ -4416,7 +4598,7 @@ fn get_or_create_device_id(state_dir: &Path, device_name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
         .collect();
     let suffix: u32 = rand::random();
-    let prefix = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+    let prefix = current_platform_name();
     let id = format!("{prefix}-{clean}-{suffix:08x}");
     let _ = fs::write(id_file, &id);
     id
@@ -4752,7 +4934,12 @@ async fn icmp_ping_ms(addr: &str) -> Option<f64> {
             cmd.args(["-n", "1", "-w", "1000", &target]);
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            // macOS ping `-W` takes milliseconds (1000ms = 1s)
+            cmd.args(["-c", "1", "-W", "1000", &target]);
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             cmd.args(["-c", "1", "-W", "1", &target]);
         }
@@ -4816,7 +5003,33 @@ const WINDOWS_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersi
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_REG_VALUE: &str = "NodeDeck";
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_plist_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| {
+        h.join("Library")
+            .join("LaunchAgents")
+            .join("io.nodedeck.app.plist")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_resolved_app_executable() -> String {
+    let installed = PathBuf::from("/Applications/NodeDeck.app/Contents/MacOS/NodeDeck");
+    if installed.is_file() {
+        return installed.to_string_lossy().into_owned();
+    }
+    if let Some(home) = dirs::home_dir() {
+        let user_app = home.join("Applications/NodeDeck.app/Contents/MacOS/NodeDeck");
+        if user_app.is_file() {
+            return user_app.to_string_lossy().into_owned();
+        }
+    }
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/Applications/NodeDeck.app/Contents/MacOS/NodeDeck".to_string())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn linux_autostart_desktop_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let tr = xdg.trim();
@@ -4844,7 +5057,17 @@ pub fn read_os_launch_at_login() -> bool {
             _ => false,
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let Some(path) = macos_launch_agent_plist_path() else {
+            return false;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return false;
+        };
+        raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let Some(path) = linux_autostart_desktop_path() else {
             return false;
@@ -4904,7 +5127,62 @@ pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
         }
         Ok(read_os_launch_at_login())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let path = macos_launch_agent_plist_path()
+            .ok_or_else(|| anyhow!("无法定位 ~/Library/LaunchAgents 目录"))?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).context("create ~/Library/LaunchAgents")?;
+            }
+            let exec = macos_resolved_app_executable();
+            let log_path = dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("Library/Logs/nodedeck-autostart.log");
+            let silent_arg = if silent {
+                "        <string>--background</string>\n"
+            } else {
+                ""
+            };
+            let xml_esc = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\">\n\
+                 <dict>\n\
+                     <key>Label</key>\n\
+                     <string>io.nodedeck.app</string>\n\
+                     <key>ProgramArguments</key>\n\
+                     <array>\n\
+                         <string>{exec}</string>\n\
+                 {silent_arg}\
+                     </array>\n\
+                     <key>RunAtLoad</key>\n\
+                     <true/>\n\
+                     <key>KeepAlive</key>\n\
+                     <false/>\n\
+                     <key>ProcessType</key>\n\
+                     <string>Interactive</string>\n\
+                     <key>StandardOutPath</key>\n\
+                     <string>{log}</string>\n\
+                     <key>StandardErrorPath</key>\n\
+                     <string>{log}</string>\n\
+                 </dict>\n\
+                 </plist>\n",
+                exec = xml_esc(&exec),
+                log = xml_esc(&log_path.to_string_lossy()),
+            );
+            fs::write(&path, plist).context("write ~/Library/LaunchAgents/io.nodedeck.app.plist")?;
+        } else if path.exists() {
+            fs::remove_file(&path).context("remove ~/Library/LaunchAgents/io.nodedeck.app.plist")?;
+        }
+        Ok(read_os_launch_at_login())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let path = linux_autostart_desktop_path()
             .ok_or_else(|| anyhow!("无法定位 ~/.config/autostart 目录"))?;
@@ -5029,47 +5307,6 @@ mod tests {
         let raw = serde_json::to_string(&updated).expect("serialize");
         let parsed: AppSettings = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.accepted_terms_version, "2026-12-v1");
-    }
-
-    #[test]
-    fn embedded_ui_includes_first_launch_terms_and_oss_credits() {
-        let html = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
-        assert!(html.contains("openUserAgreementModal"), "must include user agreement modal");
-        assert!(html.contains("2026-12-v1"), "must include current terms version");
-        assert!(html.contains("Sunshine"), "must credit Sunshine");
-        assert!(html.contains("Moonlight"), "must credit Moonlight");
-        assert!(html.contains("EasyTier"), "must credit EasyTier");
-        assert!(html.contains("GPL-3.0"), "must include GPL-3.0 license attribution");
-        assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
-        assert!(html.contains("renderCoopRoomsBody"), "must include cross-user co-op rooms UI");
-        assert!(html.contains("/api/rooms/create"), "must wire room creation API");
-        assert!(html.contains("/api/rooms/guest-join"), "must wire accountless guest room join API");
-        assert!(html.contains("/api/collab/create"), "must wire collab invite creation API");
-        assert!(html.contains("/api/collab/accept"), "must wire collab invite accept API");
-        assert!(html.contains("/api/collab/end"), "must wire collab disconnect & revocation API");
-        assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
-        assert!(html.contains("renderRemoteAssistBody"), "must separate remote assistance into its own view");
-        assert!(html.contains("openStreamBusyModal") && html.contains("接管并连接"), "must include single-controller takeover confirmation modal");
-        assert!(!html.contains("onclick=\"closeModal();launchStreamNow(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside HTML onclick attributes");
-        assert!(!html.contains("onclick=\"coopCopy(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside coopCopy onclick attributes");
-        assert!(html.contains("_pendingStreamTakeover"), "stream takeover modal must dispatch via quote-safe callback");
-        assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
-        assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
-        // Performance & dead-UI regression guards (v3.2.1):
-        assert!(!html.contains("backdrop-filter: blur"), "software WebView2 must not use backdrop-filter blur");
-        assert!(!html.contains("openPairModal"), "obsolete SSH PIN pair modal must stay removed");
-        assert!(!html.contains("SSH 免 PIN"), "confusing legacy SSH PIN entry must stay removed");
-        // Phase 1 UX, button-busy & low-cognitive-load regression guards (v3.3.0):
-        assert!(html.contains("function runBtnAction("), "must provide universal button busy wrapper");
-        assert!(html.contains("id=\"toastContainer\""), "must render toasts in top-layer container above modals");
-        assert!(html.contains("function navigateView("), "must promote Rooms/Assist/Settings to sidebar inline views");
-        assert!(!html.contains("showBanner('ok',"), "must not have reversed showBanner('ok', ...) calls");
-        assert!(!html.contains("showBanner('err',"), "must not have reversed showBanner('err', ...) calls");
-        assert!(!html.contains("零信任临时隔离保障"), "redundant security disclaimer banner must stay removed");
-        assert!(!html.contains("安全隔离已启用"), "redundant security disclaimer banner must stay removed");
-        assert!(!html.contains("48025 / 47989"), "raw port dumps must not appear in primary UI copy");
-        assert!(!html.contains("selectedId"), "must not contain stale selectedId typo");
-        assert!(!html.contains("activeFilter"), "must not contain stale activeFilter typo");
     }
 
     #[test]

@@ -1,0 +1,628 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_ui/nodedeck_ui.dart';
+
+enum _AuthMode { login, register }
+
+/// Settings sub-tab 2: Account Sign-In/Register, Mesh status, Routing Mode,
+/// and Active Mesh Peers table.
+class AccountMeshTab extends StatefulWidget {
+  const AccountMeshTab({
+    super.key,
+    required this.store,
+    required this.toasts,
+  });
+
+  final NdAppStore store;
+  final NdToastController toasts;
+
+  @override
+  State<AccountMeshTab> createState() => _AccountMeshTabState();
+}
+
+class _AccountMeshTabState extends State<AccountMeshTab> {
+  _AuthMode _mode = _AuthMode.login;
+  bool _showPassword = false;
+  bool _showServerUrl = false;
+  String? _authError;
+
+  final TextEditingController _usernameCtrl = TextEditingController();
+  final TextEditingController _passwordCtrl = TextEditingController();
+  final TextEditingController _inviteCtrl = TextEditingController();
+  final TextEditingController _deviceCtrl = TextEditingController();
+  final TextEditingController _serverCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    final acc = widget.store.engineState.account;
+    _deviceCtrl.text = acc.deviceName;
+    _serverCtrl.text = acc.serverUrl;
+  }
+
+  @override
+  void dispose() {
+    _usernameCtrl.dispose();
+    _passwordCtrl.dispose();
+    _inviteCtrl.dispose();
+    _deviceCtrl.dispose();
+    _serverCtrl.dispose();
+    super.dispose();
+  }
+
+  String _friendlyError(Object e) {
+    if (e is EngineApiException) return e.message;
+    return e.toString();
+  }
+
+  Future<void> _submitAuth() async {
+    final l10n = widget.store.l10n;
+    final username = _usernameCtrl.text.trim();
+    final password = _passwordCtrl.text;
+    final deviceName = _deviceCtrl.text.trim();
+    final serverUrl = _serverCtrl.text.trim();
+    final inviteCode = _inviteCtrl.text.trim();
+
+    if (username.isEmpty || password.isEmpty) {
+      setState(() {
+        _authError = l10n.t('请输入用户名和密码', 'Username and password are required');
+      });
+      return;
+    }
+
+    setState(() => _authError = null);
+    try {
+      if (_mode == _AuthMode.register) {
+        await widget.store.register(
+          serverUrl: serverUrl,
+          username: username,
+          password: password,
+          inviteCode: inviteCode,
+          deviceName: deviceName,
+        );
+        widget.toasts.ok(l10n.t('注册并登录成功', 'Registered and signed in'));
+      } else {
+        await widget.store.login(
+          serverUrl: serverUrl,
+          username: username,
+          password: password,
+          deviceName: deviceName,
+        );
+        widget.toasts.ok(l10n.t('登录成功，正在同步组网节点', 'Signed in — syncing mesh nodes'));
+      }
+      _passwordCtrl.clear();
+    } catch (e) {
+      final msg = _friendlyError(e);
+      if (mounted) {
+        setState(() => _authError = msg);
+      }
+      widget.toasts.err(msg);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final l10n = store.l10n;
+    final account = store.engineState.account;
+
+    if (!account.loggedIn) {
+      return _buildSignedOutForm(context, l10n);
+    }
+    return _buildSignedInView(context, l10n, account);
+  }
+
+  Widget _buildSignedOutForm(BuildContext context, NdL10n l10n) {
+    final p = context.nd;
+    return Align(
+      alignment: Alignment.topLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: NdCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  NdIcon(NdIconData.user, size: 16, color: p.accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.t('账号与内置 P2P 组网', 'Account & Built-in Mesh'),
+                      style: NdTextStyles.ui(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                l10n.t(
+                  '登录账号后自动跨网打洞并同步名下全部设备。',
+                  'Sign in to automatically connect and sync all your mesh devices.',
+                ),
+                style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
+              ),
+              const SizedBox(height: 14),
+              NdSegmentedBar<_AuthMode>(
+                expand: true,
+                selected: _mode,
+                items: <NdSegmentItem<_AuthMode>>[
+                  NdSegmentItem<_AuthMode>(value: _AuthMode.login, label: l10n.login),
+                  NdSegmentItem<_AuthMode>(value: _AuthMode.register, label: l10n.register),
+                ],
+                onChanged: (m) => setState(() {
+                  _mode = m;
+                  _authError = null;
+                }),
+              ),
+              const SizedBox(height: 14),
+              _FormLabel(l10n.t('用户名', 'Username')),
+              TextField(
+                controller: _usernameCtrl,
+                textInputAction: TextInputAction.next,
+                style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
+                decoration: InputDecoration(
+                  hintText: l10n.t('输入用户名', 'Enter username'),
+                ),
+              ),
+              const SizedBox(height: 10),
+              _FormLabel(l10n.t('密码', 'Password')),
+              TextField(
+                controller: _passwordCtrl,
+                obscureText: !_showPassword,
+                textInputAction: _mode == _AuthMode.register
+                    ? TextInputAction.next
+                    : TextInputAction.done,
+                style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
+                decoration: InputDecoration(
+                  hintText: l10n.t('输入密码', 'Enter password'),
+                  suffixIcon: Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: NdButton(
+                      icon: _showPassword ? NdIconData.eyeOff : NdIconData.eye,
+                      variant: NdButtonVariant.iconOnly,
+                      size: NdButtonSize.small,
+                      onPressed: () => setState(() => _showPassword = !_showPassword),
+                    ),
+                  ),
+                  suffixIconConstraints: const BoxConstraints(maxHeight: 28, maxWidth: 32),
+                ),
+                onSubmitted: (_) => _submitAuth(),
+              ),
+              if (_mode == _AuthMode.register) ...[
+                const SizedBox(height: 10),
+                _FormLabel(l10n.t('邀请码（如有）', 'Invite Code (optional)')),
+                TextField(
+                  controller: _inviteCtrl,
+                  style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                  decoration: InputDecoration(
+                    hintText: l10n.t('可选邀请码', 'Optional invite code'),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              _FormLabel(l10n.t('本机设备名', 'Device Name')),
+              TextField(
+                controller: _deviceCtrl,
+                style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
+                decoration: InputDecoration(
+                  hintText: l10n.t('例如 MacBook-Pro', 'e.g. MacBook-Pro'),
+                ),
+              ),
+              const SizedBox(height: 10),
+              InkWell(
+                borderRadius: NdRadii.buttonBorder,
+                onTap: () => setState(() => _showServerUrl = !_showServerUrl),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    children: [
+                      NdIcon(
+                        _showServerUrl ? NdIconData.sliders : NdIconData.chevronRight,
+                        size: 13,
+                        color: p.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        l10n.t('高级：自定义服务器地址', 'Advanced: Custom Server URL'),
+                        style: NdTextStyles.ui(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: p.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_showServerUrl) ...[
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _serverCtrl,
+                  style: NdTextStyles.mono(fontSize: 12, color: p.textPrimary),
+                  decoration: const InputDecoration(
+                    hintText: 'https://nodedeck.example.com',
+                  ),
+                ),
+              ],
+              if (_authError != null && _authError!.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _authError!,
+                  style: NdTextStyles.ui(fontSize: 12, color: p.critical),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  NdAsyncButton(
+                    label: _mode == _AuthMode.register ? l10n.register : l10n.login,
+                    variant: NdButtonVariant.primary,
+                    onPressed: _submitAuth,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSignedInView(
+    BuildContext context,
+    NdL10n l10n,
+    AccountState account,
+  ) {
+    final p = context.nd;
+    final cidrOrIp =
+        account.virtualCidr.isNotEmpty ? account.virtualCidr : account.virtualIp;
+    final routingMode = account.routingMode.isNotEmpty
+        ? account.routingMode
+        : widget.store.engineState.settings.meshRoutingMode;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        NdCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              NdSectionHeader(
+                leading: NdIcon(NdIconData.userCheck, size: 15, color: p.accent),
+                title: l10n.t('当前账号与组网', 'Account & Mesh'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    NdAsyncButton(
+                      icon: NdIconData.refresh,
+                      label: l10n.syncAccount,
+                      size: NdButtonSize.small,
+                      onPressed: () async {
+                        try {
+                          await widget.store.syncAccount();
+                          widget.toasts.ok(l10n.t('节点已同步', 'Mesh nodes synced'));
+                        } catch (e) {
+                          widget.toasts.err(_friendlyError(e));
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    NdAsyncButton(
+                      icon: NdIconData.logOut,
+                      label: l10n.logout,
+                      variant: NdButtonVariant.danger,
+                      size: NdButtonSize.small,
+                      onPressed: () async {
+                        try {
+                          await widget.store.logout();
+                          widget.toasts.info(l10n.t('已退出登录', 'Signed out'));
+                        } catch (e) {
+                          widget.toasts.err(_friendlyError(e));
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              _InfoRow(
+                label: l10n.t('账号', 'Account'),
+                value: Text(
+                  account.effectiveName,
+                  style: NdTextStyles.ui(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _InfoRow(
+                label: l10n.t('本机名称', 'Device Name'),
+                value: Text(
+                  account.deviceName.isNotEmpty ? account.deviceName : '—',
+                  style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _InfoRow(
+                label: l10n.t('虚拟网段 / IP', 'Virtual CIDR / IP'),
+                value: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SelectableText(
+                      cidrOrIp.isNotEmpty ? cidrOrIp : '—',
+                      style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                    ),
+                    if (cidrOrIp.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      NdBriefBusyButton(
+                        icon: NdIconData.copy,
+                        size: NdButtonSize.small,
+                        variant: NdButtonVariant.iconOnly,
+                        tooltip: l10n.copy,
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: cidrOrIp));
+                          widget.toasts.ok(l10n.t('已复制组网地址', 'Copied mesh address'));
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              Divider(height: 20, color: p.divider),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          l10n.routingMode,
+                          style: NdTextStyles.ui(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          l10n.t(
+                            '平衡最低延迟打洞或更稳定的高码率中继链路',
+                            'Choose lowest-latency P2P preference or high-throughput stability.',
+                          ),
+                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  NdSegmentedBar<String>(
+                    compact: true,
+                    selected: routingMode == 'quality' ? 'quality' : 'latency',
+                    items: <NdSegmentItem<String>>[
+                      NdSegmentItem<String>(value: 'latency', label: l10n.latencyFirst),
+                      NdSegmentItem<String>(value: 'quality', label: l10n.qualityFirst),
+                    ],
+                    onChanged: (mode) async {
+                      try {
+                        await widget.store.updateSettings(meshRoutingMode: mode);
+                        widget.toasts.ok(
+                          l10n.t('路由策略已更新', 'Mesh routing policy updated'),
+                        );
+                      } catch (e) {
+                        widget.toasts.err(_friendlyError(e));
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: NdSpacing.md),
+        NdCard(
+          padding: EdgeInsets.zero,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                child: Row(
+                  children: [
+                    NdIcon(NdIconData.network, size: 15, color: p.accent),
+                    const SizedBox(width: 8),
+                    Text(
+                      l10n.t(
+                        '活跃组网节点 (${account.peers.length})',
+                        'Active Mesh Peers (${account.peers.length})',
+                      ),
+                      style: NdTextStyles.ui(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    NdBadge(
+                      label: account.daemonRunning ? l10n.running : l10n.stopped,
+                      tone: account.daemonRunning ? NdBadgeTone.online : NdBadgeTone.warning,
+                      compact: true,
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: p.divider),
+              if (account.peers.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    l10n.t('正在发现同账号组网节点…', 'Discovering active mesh peers…'),
+                    style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
+                  ),
+                )
+              else
+                Column(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      color: p.segmentedBg,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: Text(
+                              l10n.t('节点名称', 'Hostname'),
+                              style: NdTextStyles.ui(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: p.textTertiary,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            flex: 2,
+                            child: Text(
+                              'IPv4',
+                              style: NdTextStyles.ui(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: p.textTertiary,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            flex: 3,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: Text(
+                                l10n.t('链路状态', 'Route & RTT'),
+                                style: NdTextStyles.ui(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.textTertiary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    for (var i = 0; i < account.peers.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: p.divider),
+                      _PeerRow(peer: account.peers[i]),
+                    ],
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PeerRow extends StatelessWidget {
+  const _PeerRow({required this.peer});
+
+  final MeshPeer peer;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final proto = peer.tunnelProto.isNotEmpty ? peer.tunnelProto.toLowerCase() : 'udp';
+    final rtt = peer.latencyMs != null ? ' · ${peer.latencyMs!.round()}ms' : '';
+    final badgeLabel = '${peer.isP2p ? 'P2P' : 'Relay'} · $proto$rtt';
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Text(
+              peer.hostname.isNotEmpty ? peer.hostname : '—',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: NdTextStyles.ui(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
+              ),
+            ),
+          ),
+          Expanded(
+            flex: 2,
+            child: SelectableText(
+              peer.ipv4,
+              style: NdTextStyles.mono(fontSize: 12, color: p.textSecondary),
+            ),
+          ),
+          Expanded(
+            flex: 3,
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: NdBadge(
+                label: badgeLabel,
+                tone: peer.isP2p ? NdBadgeTone.online : NdBadgeTone.warning,
+                compact: true,
+                mono: true,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({required this.label, required this.value});
+
+  final String label;
+  final Widget value;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
+          ),
+        ),
+        value,
+      ],
+    );
+  }
+}
+
+class _FormLabel extends StatelessWidget {
+  const _FormLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 5),
+      child: Text(
+        text,
+        style: NdTextStyles.ui(
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          color: context.nd.textSecondary,
+        ),
+      ),
+    );
+  }
+}

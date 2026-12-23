@@ -25,7 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +69,7 @@ pub struct DisplayPrivacyStatus {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub struct VirtualDisplayRequest {
     pub enabled: bool,
     pub mode: String,
@@ -80,7 +80,7 @@ pub struct VirtualDisplayRequest {
     pub hidpi: bool,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl VirtualDisplayRequest {
     pub fn disabled() -> Self {
         Self {
@@ -97,6 +97,7 @@ impl VirtualDisplayRequest {
     pub fn normalized_mode(&self) -> &'static str {
         match self.mode.trim().to_ascii_lowercase().as_str() {
             "extend" | "secondary" | "wireless_secondary" => "extend",
+            "match_client" | "match-client" | "matchclient" | "fit_client" | "fill" => "match_client",
             _ => "isolated",
         }
     }
@@ -111,7 +112,7 @@ impl VirtualDisplayRequest {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub fn placement_zh(placement: &str) -> &'static str {
     match placement {
         "left" => "左侧",
@@ -121,7 +122,7 @@ pub fn placement_zh(placement: &str) -> &'static str {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 struct RuntimeState {
     privacy_active: bool,
@@ -147,15 +148,21 @@ struct RuntimeState {
     saved_ddc_vcp10: Option<u32>,
     #[cfg(target_os = "linux")]
     saved_xrandr_outputs: Vec<String>,
+    #[cfg(target_os = "macos")]
+    macos_saved_brightness: std::collections::HashMap<u32, f32>,
+    #[cfg(target_os = "macos")]
+    macos_virtual_display_name: String,
+    #[cfg(target_os = "macos")]
+    macos_host_bound: bool,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn state() -> &'static Mutex<RuntimeState> {
     static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VirtualDisplayMarker {
     os: String,
@@ -164,12 +171,12 @@ struct VirtualDisplayMarker {
     output_name: String,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn marker_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join("active_virtual_display.json")
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn write_virtual_display_marker(state_dir: &Path, os: &str, device_id: &str, mode: &str, output_name: &str) {
     let m = VirtualDisplayMarker {
         os: os.to_string(),
@@ -183,41 +190,55 @@ fn write_virtual_display_marker(state_dir: &Path, os: &str, device_id: &str, mod
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
 fn read_virtual_display_marker(state_dir: &Path) -> Option<VirtualDisplayMarker> {
     let raw = std::fs::read_to_string(marker_path(state_dir)).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn has_virtual_display_marker(state_dir: &Path) -> bool {
     marker_path(state_dir).exists()
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn remove_virtual_display_marker(state_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(state_dir));
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn resolve_host_conf_paths(state_dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![state_dir.join("host.conf")];
-    let nested = state_dir.join("host").join("host.conf");
-    if nested.is_file() {
-        paths.push(nested);
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths = vec![state_dir.join("host").join("host.conf")];
+        let flat = state_dir.join("host.conf");
+        if flat.is_file() {
+            paths.push(flat);
+        }
+        paths
     }
-    paths
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> std::io::Result<()> {
-    let primary = state_dir.join("host.conf");
-    let mut targets = vec![primary.clone()];
-    if output_name.is_none() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut paths = vec![state_dir.join("host.conf")];
         let nested = state_dir.join("host").join("host.conf");
         if nested.is_file() {
-            targets.push(nested);
+            paths.push(nested);
         }
+        paths
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let (primary, secondary) = (state_dir.join("host").join("host.conf"), state_dir.join("host.conf"));
+    #[cfg(not(target_os = "macos"))]
+    let (primary, secondary) = (state_dir.join("host.conf"), state_dir.join("host").join("host.conf"));
+
+    let mut targets = vec![primary.clone()];
+    if output_name.is_none() && secondary.is_file() {
+        targets.push(secondary);
     }
     let mut last_res = Ok(());
     for conf_path in targets {
@@ -250,7 +271,7 @@ fn update_host_conf_output_name(state_dir: &Path, output_name: Option<&str>) -> 
     last_res
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn read_configured_output_name(state_dir: &Path) -> Option<String> {
     for conf_path in resolve_host_conf_paths(state_dir) {
         let Ok(raw) = std::fs::read_to_string(&conf_path) else {
@@ -271,7 +292,7 @@ fn read_configured_output_name(state_dir: &Path) -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn read_configured_port(state_dir: &Path) -> u16 {
     for conf_path in resolve_host_conf_paths(state_dir) {
         if let Ok(raw) = std::fs::read_to_string(&conf_path) {
@@ -293,7 +314,7 @@ fn read_configured_port(state_dir: &Path) -> u16 {
     47989
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn is_local_sunshine_running(state_dir: &Path) -> bool {
     let port = read_configured_port(state_dir);
     #[cfg(target_os = "windows")]
@@ -304,9 +325,13 @@ fn is_local_sunshine_running(state_dir: &Path) -> bool {
     {
         nodedeck_core::platform::linux::is_local_port_open(port)
     }
+    #[cfg(target_os = "macos")]
+    {
+        nodedeck_core::platform::macos::is_local_port_open(port)
+    }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn restart_sunshine_host(state_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -323,13 +348,19 @@ fn restart_sunshine_host(state_dir: &Path) {
         let _ = state_dir;
         let _ = nodedeck_core::platform::linux::reload_user_sunshine(true);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = state_dir;
+        let port = read_configured_port(state_dir);
+        if nodedeck_core::platform::macos::start_local_sunshine(state_dir, true) {
+            let _ = nodedeck_core::platform::macos::wait_until_listening(
+                port,
+                std::time::Duration::from_secs(12),
+            );
+        }
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn restart_sunshine_host_if_running(state_dir: &Path) {
     if !is_local_sunshine_running(state_dir) {
         return;
@@ -342,6 +373,10 @@ fn restart_sunshine_host_if_running(state_dir: &Path) {
     {
         let _ = state_dir;
         let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        restart_sunshine_host(state_dir);
     }
 }
 
@@ -1976,10 +2011,347 @@ mod linux_impl {
 }
 
 // =============================================================================
+// macOS Implementation (NodeDeckDisplay.m + CoreGraphics)
+// =============================================================================
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use super::*;
+    use std::ffi::{c_char, CStr, CString};
+
+    type CGDirectDisplayID = u32;
+    type CGError = i32;
+
+    extern "C" {
+        // NodeDeckDisplay.m (Sources/CNodeDeckDisplay)
+        pub fn nd_vdisplay_create(
+            name: *const c_char,
+            width: u32,
+            height: u32,
+            refresh_rate: f64,
+            hi_dpi: bool,
+        ) -> u32;
+        pub fn nd_vdisplay_position(display_id: u32, placement: i32) -> i32;
+        pub fn nd_vdisplay_mirror_primary(display_id: u32) -> i32;
+        pub fn nd_vdisplay_destroy();
+        pub fn nd_vdisplay_current_id() -> u32;
+        pub fn nd_vdisplay_is_supported() -> bool;
+
+        pub fn nd_display_get_brightness(display_id: u32, out_brightness: *mut f32) -> i32;
+        pub fn nd_display_set_brightness(display_id: u32, brightness: f32) -> i32;
+        pub fn nd_display_set_blackout_lut(exclude_display_id: u32) -> i32;
+        pub fn nd_display_restore_lut();
+
+        pub fn nd_ddc_dim_all_external() -> i32;
+        pub fn nd_ddc_restore_all_external();
+
+        pub fn nd_privacy_register_escape_hotkey(callback: extern "C" fn());
+        pub fn nd_privacy_unregister_escape_hotkey();
+        pub fn nd_privacy_curtain_show(exclude_display_id: u32);
+        pub fn nd_privacy_curtain_hide();
+        pub fn nd_privacy_curtain_is_active() -> bool;
+
+        // CoreGraphics
+        fn CGGetOnlineDisplayList(
+            max_displays: u32,
+            online_displays: *mut CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> CGError;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> CGError;
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
+    }
+
+    extern "C" fn on_escape_hotkey() {
+        let _ = set_privacy(false);
+    }
+
+    pub fn placement_code(placement: &str) -> i32 {
+        match placement {
+            "left" => 1,
+            "top" => 2,
+            "bottom" => 3,
+            _ => 0, // right
+        }
+    }
+
+    pub fn active_display_ids() -> Vec<u32> {
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        let rc = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
+        if rc != 0 {
+            return Vec::new();
+        }
+        ids[..(count as usize).min(16)].to_vec()
+    }
+
+    pub fn online_display_ids() -> Vec<u32> {
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        let rc = unsafe { CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut count) };
+        if rc != 0 {
+            return Vec::new();
+        }
+        ids[..(count as usize).min(16)].to_vec()
+    }
+
+    fn display_name(did: u32, is_virtual: bool, is_builtin: bool) -> String {
+        let mut buf = [0u8; 256];
+        let len = unsafe {
+            crate::macos_native::nd_macos_display_name(
+                did,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            )
+        };
+        if len > 0 {
+            if let Ok(s) = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }.to_str() {
+                if !s.trim().is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+        if is_virtual {
+            "NodeDeck Virtual".to_string()
+        } else if is_builtin {
+            "Built-in Display".to_string()
+        } else {
+            format!("Display {did}")
+        }
+    }
+
+    pub fn list_displays() -> Vec<HostDisplayInfo> {
+        let ids = active_display_ids();
+        let main_id = unsafe { CGMainDisplayID() };
+        let active_vid = unsafe { nd_vdisplay_current_id() };
+        let mut out = Vec::with_capacity(ids.len());
+        for did in ids {
+            let is_builtin = unsafe { CGDisplayIsBuiltin(did) } != 0;
+            let is_virtual = active_vid != 0 && did == active_vid;
+            let mut b: f32 = -1.0;
+            let supports_backlight =
+                !is_virtual && unsafe { nd_display_get_brightness(did, &mut b) } == 0;
+            let width = unsafe { CGDisplayPixelsWide(did) } as i32;
+            let height = unsafe { CGDisplayPixelsHigh(did) } as i32;
+            out.push(HostDisplayInfo {
+                id: did.to_string(),
+                name: display_name(did, is_virtual, is_builtin),
+                width,
+                height,
+                is_virtual,
+                is_primary: did == main_id,
+                is_builtin,
+                supports_backlight,
+            });
+        }
+        out
+    }
+
+    pub fn primary_dims() -> (u32, u32) {
+        let main_id = unsafe { CGMainDisplayID() };
+        if main_id != 0 {
+            let w = unsafe { CGDisplayPixelsWide(main_id) } as u32;
+            let h = unsafe { CGDisplayPixelsHigh(main_id) } as u32;
+            if w > 0 && h > 0 {
+                let cw = w.clamp(1280, 3840) & !15;
+                let ch = h.clamp(720, 2160) & !15;
+                return (cw.max(1280), ch.max(720));
+            }
+        }
+        (1920, 1080)
+    }
+
+    /// 4-layer macOS Privacy Screen (gamma_lut + DisplayServices backlight + IOAVService DDC/CI + NSWindow curtain for isolated virtual display).
+    pub fn set_privacy(enabled: bool) -> (bool, String) {
+        if !enabled {
+            unsafe { nd_privacy_unregister_escape_hotkey() };
+            let to_restore: Vec<(u32, f32)> = {
+                let mut g = state().lock().unwrap();
+                let saved: Vec<(u32, f32)> = g.macos_saved_brightness.drain().collect();
+                g.privacy_active = false;
+                g.privacy_method = "none".to_string();
+                saved
+            };
+            unsafe {
+                nd_display_restore_lut();
+                for (did, level) in to_restore {
+                    let _ = nd_display_set_brightness(did, level);
+                }
+                nd_ddc_restore_all_external();
+                nd_privacy_curtain_hide();
+            }
+            return (true, "隐私屏已关闭，显示器已恢复".to_string());
+        }
+
+        let active_vid = unsafe { nd_vdisplay_current_id() };
+        let active_vmode = state().lock().unwrap().virtual_display_mode.clone();
+        let physical_ids: Vec<u32> = online_display_ids()
+            .into_iter()
+            .filter(|&id| active_vid == 0 || id != active_vid)
+            .collect();
+
+        // Layer 1: Hardware scan-out gamma LUT blackout on ALL online physical displays
+        let lut_blanked = unsafe { nd_display_set_blackout_lut(active_vid) };
+
+        // Layer 2: DisplayServices hardware backlight = 0.0 on built-in / Apple displays
+        let mut dimmed_count = 0i32;
+        let mut newly_saved: Vec<(u32, f32)> = Vec::new();
+        for &did in &physical_ids {
+            let mut cur: f32 = 0.75;
+            if unsafe { nd_display_get_brightness(did, &mut cur) } == 0 {
+                newly_saved.push((did, cur.max(0.05)));
+                if unsafe { nd_display_set_brightness(did, 0.0) } == 0 {
+                    dimmed_count += 1;
+                }
+            }
+        }
+
+        // Layer 3: External monitor DDC/CI VCP 0x10 backlight = 0
+        let ddc_dimmed = unsafe { nd_ddc_dim_all_external() };
+
+        // Layer 4: NSWindow black curtain only when Isolated (non-mirrored) virtual display is active
+        let mut used_curtain = false;
+        if active_vid != 0 && active_vmode == "isolated" {
+            unsafe {
+                nd_privacy_curtain_show(active_vid);
+                used_curtain = nd_privacy_curtain_is_active();
+            }
+        }
+
+        if lut_blanked > 0 || dimmed_count > 0 || ddc_dimmed > 0 || used_curtain {
+            let mut parts: Vec<&str> = Vec::new();
+            if lut_blanked > 0 {
+                parts.push("gamma_lut");
+            }
+            if dimmed_count > 0 {
+                parts.push("backlight");
+            }
+            if ddc_dimmed > 0 {
+                parts.push("ddc_backlight");
+            }
+            if used_curtain {
+                parts.push("virtual_curtain");
+            }
+            let method = parts.join("+");
+            {
+                let mut g = state().lock().unwrap();
+                for (k, v) in newly_saved {
+                    g.macos_saved_brightness.entry(k).or_insert(v);
+                }
+                g.privacy_active = true;
+                g.privacy_method = method;
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
+            }
+            unsafe { nd_privacy_register_escape_hotkey(on_escape_hotkey) };
+            let msg = if used_curtain {
+                "隐私屏已开启（隔离虚拟屏 + 物理显示器已彻底黑屏，按 Ctrl+Option+Shift+P 可本地退出）"
+            } else if ddc_dimmed > 0 || dimmed_count > 0 {
+                "隐私屏已开启（物理显示器已纯黑 + 背光归零，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
+            } else {
+                "隐私屏已开启（物理显示器硬件输出已纯黑，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
+            };
+            return (true, msg.to_string());
+        }
+
+        if physical_ids.is_empty() && active_vid != 0 {
+            let mut g = state().lock().unwrap();
+            g.privacy_active = true;
+            g.privacy_method = "headless_no_physical_display".to_string();
+            g.watchdog_saw_stream = false;
+            g.watchdog_idle_ticks = 0;
+            return (true, "当前 Mac 无物理显示器连接，画面仅向远程输出".to_string());
+        }
+
+        (
+            false,
+            "未检测到可控制的物理显示器（主机可能处于无头模式）".to_string(),
+        )
+    }
+
+    pub fn reassert_lut_if_active() {
+        let active = state().lock().map(|g| g.privacy_active).unwrap_or(false);
+        if active {
+            let vid = unsafe { nd_vdisplay_current_id() };
+            let _ = unsafe { nd_display_set_blackout_lut(vid) };
+        }
+    }
+
+    pub fn create_virtual_display(name: &str, w: u32, h: u32, fps: u32, hidpi: bool) -> u32 {
+        let cname = CString::new(name).unwrap_or_else(|_| CString::new("NodeDeck Virtual").unwrap());
+        unsafe { nd_vdisplay_create(cname.as_ptr(), w, h, fps as f64, hidpi) }
+    }
+}
+
+// =============================================================================
 // Unified Public API
 // =============================================================================
 
 pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPrivacyStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state_dir;
+        let displays = macos_impl::list_displays();
+        let vid = unsafe { macos_impl::nd_vdisplay_current_id() };
+        let supported = unsafe { macos_impl::nd_vdisplay_is_supported() };
+        let g = state().lock().unwrap();
+        let vd_active = vid != 0;
+        let vd_name = if vd_active {
+            if g.macos_virtual_display_name.is_empty() {
+                "NodeDeck Virtual".to_string()
+            } else {
+                g.macos_virtual_display_name.clone()
+            }
+        } else {
+            String::new()
+        };
+        return DisplayPrivacyStatus {
+            ok,
+            os: "macos".to_string(),
+            privacy_active: g.privacy_active,
+            privacy_method: if g.privacy_active {
+                g.privacy_method.clone()
+            } else {
+                "none".to_string()
+            },
+            virtual_display_active: vd_active,
+            virtual_display_supported: supported,
+            virtual_display_id: if vd_active { vid.to_string() } else { String::new() },
+            virtual_display_name: vd_name,
+            virtual_display_mode: if vd_active {
+                if g.virtual_display_mode.is_empty() {
+                    "isolated".to_string()
+                } else {
+                    g.virtual_display_mode.clone()
+                }
+            } else {
+                "none".to_string()
+            },
+            virtual_display_placement: if g.virtual_display_placement.is_empty() {
+                "right".to_string()
+            } else {
+                g.virtual_display_placement.clone()
+            },
+            virtual_display_width: if vd_active { g.virtual_display_width } else { 0 },
+            virtual_display_height: if vd_active { g.virtual_display_height } else { 0 },
+            virtual_display_fps: if vd_active { g.virtual_display_fps } else { 0 },
+            virtual_display_hidpi: g.virtual_display_hidpi,
+            virtual_display_backend: if supported {
+                "cg_virtual_display".to_string()
+            } else {
+                "none".to_string()
+            },
+            displays,
+            message: message.to_string(),
+        };
+    }
+
     #[cfg(target_os = "windows")]
     {
         let displays = win_impl::enumerate_displays();
@@ -2112,7 +2484,7 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
         };
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = state_dir;
         DisplayPrivacyStatus {
@@ -2138,6 +2510,12 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
 }
 
 pub fn set_privacy_screen(state_dir: &Path, enabled: bool) -> DisplayPrivacyStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let (ok, msg) = macos_impl::set_privacy(enabled);
+        return current_status(state_dir, ok, &msg);
+    }
+
     #[cfg(target_os = "windows")]
     {
         return match win_impl::set_privacy_overlay(enabled) {
@@ -2159,7 +2537,7 @@ pub fn set_privacy_screen(state_dir: &Path, enabled: bool) -> DisplayPrivacyStat
         return current_status(state_dir, ok, &msg);
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = enabled;
         current_status(state_dir, false, "Unsupported OS")
@@ -2170,12 +2548,161 @@ pub fn set_virtual_display(state_dir: &Path, req: VirtualDisplayRequest) -> Disp
     set_virtual_display_inner(state_dir, req, false)
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(unused_variables))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(unused_variables))]
 fn set_virtual_display_inner(
     state_dir: &Path,
     req: VirtualDisplayRequest,
     restart_only_if_running: bool,
 ) -> DisplayPrivacyStatus {
+    #[cfg(target_os = "macos")]
+    {
+        if !unsafe { macos_impl::nd_vdisplay_is_supported() } {
+            return current_status(state_dir, false, "当前 macOS 版本不支持 CGVirtualDisplay");
+        }
+        if !req.enabled {
+            let should_restore_privacy = state().lock().map(|g| g.privacy_active).unwrap_or(false)
+                || unsafe { macos_impl::nd_privacy_curtain_is_active() };
+            if should_restore_privacy {
+                let _ = macos_impl::set_privacy(false);
+            }
+            let had_virtual = unsafe { macos_impl::nd_vdisplay_current_id() } != 0;
+            let had_output = read_configured_output_name(state_dir).is_some();
+            let was_bound = {
+                let mut g = state().lock().unwrap();
+                let b = g.macos_host_bound;
+                g.virtual_display_pinned = false;
+                g.macos_host_bound = false;
+                g.macos_virtual_display_name.clear();
+                g.virtual_display_mode = "none".to_string();
+                g.virtual_display_width = 0;
+                g.virtual_display_height = 0;
+                g.virtual_display_fps = 0;
+                g.watchdog_saw_stream = false;
+                g.watchdog_idle_ticks = 0;
+                b
+            };
+            let _ = update_host_conf_output_name(state_dir, None);
+            remove_virtual_display_marker(state_dir);
+            unsafe { macos_impl::nd_vdisplay_destroy() };
+            if had_virtual || had_output || was_bound {
+                if restart_only_if_running {
+                    restart_sunshine_host_if_running(state_dir);
+                } else {
+                    restart_sunshine_host(state_dir);
+                }
+            }
+            return current_status(state_dir, true, "虚拟副屏已关闭，已切回默认物理显示器");
+        }
+
+        let mode = req.normalized_mode();
+        let placement = req.normalized_placement();
+        let clamped_w = req.width.clamp(800, 3840);
+        let clamped_h = req.height.clamp(600, 2160);
+        let clamped_fps = req.fps.clamp(24, 144);
+        let hidpi = req.hidpi;
+
+        // Fast path: live in-place repositioning/re-mode without tearing down or restarting Sunshine
+        let existing_id = unsafe { macos_impl::nd_vdisplay_current_id() };
+        let same_geom = {
+            let g = state().lock().unwrap();
+            existing_id != 0
+                && g.virtual_display_width == clamped_w
+                && g.virtual_display_height == clamped_h
+                && g.virtual_display_fps == clamped_fps
+                && g.virtual_display_hidpi == hidpi
+        };
+        if same_geom {
+            let rc = if mode == "match_client" {
+                unsafe { macos_impl::nd_vdisplay_mirror_primary(existing_id) }
+            } else {
+                unsafe { macos_impl::nd_vdisplay_position(existing_id, macos_impl::placement_code(placement)) }
+            };
+            {
+                let mut g = state().lock().unwrap();
+                g.virtual_display_mode = mode.to_string();
+                g.virtual_display_placement = placement.to_string();
+            }
+            if (mode == "extend" || mode == "match_client")
+                && unsafe { macos_impl::nd_privacy_curtain_is_active() }
+            {
+                unsafe { macos_impl::nd_privacy_curtain_hide() };
+            }
+            macos_impl::reassert_lut_if_active();
+            let msg = if rc == 0 {
+                match mode {
+                    "extend" => format!(
+                        "无线副屏已实时调整至主屏{} ({}×{}@{}Hz)",
+                        placement_zh(placement),
+                        clamped_w,
+                        clamped_h,
+                        clamped_fps
+                    ),
+                    "match_client" => format!("已匹配客户端比例 ({clamped_w}×{clamped_h}@{clamped_fps}Hz)"),
+                    _ => format!("独立虚拟显示器已更新 ({clamped_w}×{clamped_h}@{clamped_fps}Hz)"),
+                }
+            } else {
+                format!("虚拟副屏保持运行，但更新位置返回错误码 {rc}")
+            };
+            return current_status(state_dir, rc == 0, &msg);
+        }
+
+        if (mode == "extend" || mode == "match_client")
+            && unsafe { macos_impl::nd_privacy_curtain_is_active() }
+        {
+            unsafe { macos_impl::nd_privacy_curtain_hide() };
+        }
+
+        let name = match mode {
+            "extend" => "NodeDeck SideDisplay",
+            "match_client" => "NodeDeck MatchDisplay",
+            _ => "NodeDeck Virtual",
+        };
+        let did = macos_impl::create_virtual_display(name, clamped_w, clamped_h, clamped_fps, hidpi);
+        if did == 0 {
+            return current_status(state_dir, false, "创建 macOS 虚拟副屏失败");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+
+        if mode == "match_client" {
+            let _ = unsafe { macos_impl::nd_vdisplay_mirror_primary(did) };
+        } else {
+            let _ = unsafe { macos_impl::nd_vdisplay_position(did, macos_impl::placement_code(placement)) };
+        }
+        macos_impl::reassert_lut_if_active();
+
+        let did_str = did.to_string();
+        if let Err(e) = update_host_conf_output_name(state_dir, Some(&did_str)) {
+            return current_status(state_dir, false, &format!("虚拟副屏已创建 (ID {did})，但写入 host.conf 失败: {e}"));
+        }
+        write_virtual_display_marker(state_dir, "macos", &did_str, mode, &did_str);
+        {
+            let mut g = state().lock().unwrap();
+            g.virtual_display_pinned = true;
+            g.macos_host_bound = true;
+            g.macos_virtual_display_name = name.to_string();
+            g.virtual_display_mode = mode.to_string();
+            g.virtual_display_placement = placement.to_string();
+            g.virtual_display_width = clamped_w;
+            g.virtual_display_height = clamped_h;
+            g.virtual_display_fps = clamped_fps;
+            g.virtual_display_hidpi = hidpi;
+            g.watchdog_saw_stream = false;
+            g.watchdog_idle_ticks = 0;
+        }
+        restart_sunshine_host(state_dir);
+
+        let desc = match mode {
+            "extend" => format!("无线扩展副屏（主屏{}）", placement_zh(placement)),
+            "match_client" => "客户端比例匹配虚拟屏".to_string(),
+            _ => "独立虚拟显示器".to_string(),
+        };
+        return current_status(
+            state_dir,
+            true,
+            &format!("{desc}已开启 (ID {did}, {clamped_w}×{clamped_h}@{clamped_fps}Hz)"),
+        );
+    }
+
     #[cfg(target_os = "windows")]
     {
         if !req.enabled {
@@ -2469,7 +2996,7 @@ fn set_virtual_display_inner(
         );
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (state_dir, req);
         current_status(state_dir, false, "Unsupported OS")
@@ -2480,6 +3007,26 @@ fn set_virtual_display_inner(
 /// present, or `output_name` pinned in `host.conf` while no stream is active, detach/disable it,
 /// clear `output_name` & marker, and reload Sunshine if it is already running.
 pub fn cleanup_orphaned_virtual_output_on_boot(state_dir: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let port = read_configured_port(state_dir);
+        if nodedeck_core::platform::macos::has_active_stream_session(port) {
+            return;
+        }
+        let configured = read_configured_output_name(state_dir);
+        let marker_exists = has_virtual_display_marker(state_dir);
+        let active_ids = macos_impl::active_display_ids();
+        let orphaned_id = configured
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|id| !active_ids.contains(&id))
+            .unwrap_or(false);
+        if orphaned_id || marker_exists {
+            let _ = update_host_conf_output_name(state_dir, None);
+            remove_virtual_display_marker(state_dir);
+            restart_sunshine_host_if_running(state_dir);
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let port = read_configured_port(state_dir);
@@ -2546,7 +3093,7 @@ pub fn cleanup_orphaned_virtual_output_on_boot(state_dir: &Path) {
         remove_virtual_display_marker(state_dir);
         restart_sunshine_host_if_running(state_dir);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = state_dir;
     }
@@ -2555,13 +3102,22 @@ pub fn cleanup_orphaned_virtual_output_on_boot(state_dir: &Path) {
 /// Host-side safety watchdog: if Privacy Screen or Virtual Display was enabled by a remote client
 /// and that client crashes or disconnects abnormally, automatically restore physical displays
 /// once Sunshine has no active streaming session for consecutive ticks.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
+        // On macOS, re-assert scan-out blackout LUT on every tick while privacy is active so
+        // Night Shift / True Tone / display reconfiguration can never unblank physical monitors.
+        #[cfg(target_os = "macos")]
+        macos_impl::reassert_lut_if_active();
+
         let (should_restore_privacy, should_restore_vd) = {
             let mut g = state().lock().unwrap();
-            let active = g.privacy_active || g.virtual_display_pinned;
+            #[cfg(target_os = "macos")]
+            let vd_live = g.virtual_display_pinned || unsafe { macos_impl::nd_vdisplay_current_id() } != 0;
+            #[cfg(not(target_os = "macos"))]
+            let vd_live = g.virtual_display_pinned;
+            let active = g.privacy_active || vd_live;
             if !active {
                 g.watchdog_saw_stream = false;
                 g.watchdog_idle_ticks = 0;
@@ -2577,7 +3133,7 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
             let threshold = if g.watchdog_saw_stream { 2 } else { 4 };
             if g.watchdog_idle_ticks >= threshold {
                 let p = g.privacy_active;
-                let v = g.virtual_display_pinned;
+                let v = vd_live;
                 g.watchdog_saw_stream = false;
                 g.watchdog_idle_ticks = 0;
                 (p, v)
@@ -2592,7 +3148,7 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
             let _ = set_virtual_display_inner(state_dir, VirtualDisplayRequest::disabled(), true);
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (state_dir, has_active_stream);
     }
@@ -2601,6 +3157,10 @@ pub fn watchdog_tick(state_dir: &Path, has_active_stream: bool) {
 /// Detects the primary local monitor's real pixel dimensions (aligned to 16, clamped to sane streaming range)
 /// so `"native"` resolution reflects the real screen instead of a hardcoded 2560x1440 placeholder.
 pub fn detect_primary_monitor_dims() -> (u32, u32) {
+    #[cfg(target_os = "macos")]
+    {
+        return macos_impl::primary_dims();
+    }
     #[cfg(target_os = "windows")]
     {
         let displays = win_impl::enumerate_displays();
@@ -2625,7 +3185,7 @@ pub fn detect_primary_monitor_dims() -> (u32, u32) {
         }
         return (1920, 1080);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         (1920, 1080)
     }
@@ -2633,10 +3193,14 @@ pub fn detect_primary_monitor_dims() -> (u32, u32) {
 
 pub fn restore_all_on_exit(state_dir: &Path) {
     let _ = set_privacy_screen(state_dir, false);
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let was_vd = state().lock().map(|g| g.virtual_display_pinned).unwrap_or(false);
-        if was_vd || has_virtual_display_marker(state_dir) {
+        #[cfg(target_os = "macos")]
+        let has_live_mac_vd = unsafe { macos_impl::nd_vdisplay_current_id() } != 0;
+        #[cfg(not(target_os = "macos"))]
+        let has_live_mac_vd = false;
+        if was_vd || has_live_mac_vd || has_virtual_display_marker(state_dir) {
             let _ = set_virtual_display_inner(state_dir, VirtualDisplayRequest::disabled(), true);
         }
     }

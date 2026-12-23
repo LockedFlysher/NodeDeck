@@ -1,19 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod app_state;
-mod crypto;
-mod display_privacy;
-mod peer_fs;
-mod server;
-mod ssh_ops;
-mod sunshine;
-
-pub use nodedeck_core::{host_access, room_voice, updater};
-
-use app_state::AppState;
+use nodedeck_engine::{
+    display_privacy, run_headless, server, start_background_loops, AppState, EngineOptions,
+};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+const LEGACY_INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/bundled_index.html"));
 
 fn extract_cli_deeplink(args: &[String]) -> Option<String> {
     for arg in args.iter().skip(1) {
@@ -23,6 +18,18 @@ fn extract_cli_deeplink(args: &[String]) -> Option<String> {
             || trimmed.contains("[nodedeck][")
         {
             return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    for i in 1..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
         }
     }
     None
@@ -148,6 +155,26 @@ fn main() {
     let cli_deeplink = extract_cli_deeplink(&args);
     let cli_silent = args.iter().any(|a| a == "--silent" || a == "--background");
     let cli_show = args.iter().any(|a| a == "--show") || cli_deeplink.is_some();
+    let cli_headless = args.iter().any(|a| a == "--headless");
+
+    if cli_headless {
+        let port = parse_flag_value(&args, "--port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let state_dir = parse_flag_value(&args, "--state-dir").map(PathBuf::from);
+        let opts = EngineOptions {
+            headless: true,
+            port,
+            state_dir,
+            legacy_index_html: Some(LEGACY_INDEX_HTML),
+            cli_deeplink,
+        };
+        if let Err(e) = run_headless(opts) {
+            eprintln!("NodeDeck headless error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     #[cfg(target_os = "windows")]
     register_windows_url_scheme();
@@ -178,12 +205,8 @@ fn main() {
     }
 
     state.ensure_mesh_daemon_running();
-
-    // Boot self-healing: synchronously clean up any orphaned virtual display / host.conf output_name
-    // left by a prior crash BEFORE auto-starting the local Sunshine host!
     display_privacy::cleanup_orphaned_virtual_output_on_boot(&state.state_dir);
 
-    // Auto-resume local remote-desktop host if the user had enabled it before reboot/exit
     if state.settings.lock().unwrap().auto_start_host {
         let bg_host = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -193,95 +216,13 @@ fn main() {
         });
     }
 
-    // Start localhost API server, Zero-SSH Peer File Agent (TCP 48025), and background Mesh + Control Plane sync loop
-    let port: u16 = rt.block_on(async {
+    let (port, _token) = rt.block_on(async {
         state.start_peer_file_server();
-        let p = server::start_http_api(Arc::clone(&state))
+        server::start_http_api_with_options(Arc::clone(&state), 0, Some(LEGACY_INDEX_HTML))
             .await
-            .expect("Failed to bind NodeDeck UI API server");
-
-        let bg = Arc::clone(&state);
-        tokio::spawn(async move {
-            let bg_init = Arc::clone(&bg);
-            let _ = tokio::task::spawn_blocking(move || {
-                bg_init.refresh_mesh_peers();
-                bg_init.refresh_local_status_cache();
-            })
-            .await;
-            let _ = bg.sync_account_now().await;
-            // Silent initial host discovery on boot (non-blocking for UI startup)
-            let init_probe = Arc::clone(&bg);
-            tokio::spawn(async move {
-                init_probe.probe_all_hosts().await;
-            });
-
-            // Silent GitHub Release update check (8s after startup, then every 4 hours)
-            let upd_bg = Arc::clone(&bg);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                loop {
-                    let _ = upd_bg.updater.check_latest(false).await;
-                    tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
-                }
-            });
-
-            let mut tick: u64 = 0;
-            let mut stale_reaper = nodedeck_core::StaleSessionReaper::new();
-            loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                if bg.is_shutting_down() {
-                    break;
-                }
-                tick += 1;
-                let bg_mesh = Arc::clone(&bg);
-                let (local_busy, local_port) = tokio::task::spawn_blocking(move || {
-                    bg_mesh.refresh_mesh_peers();
-                    bg_mesh.refresh_local_status_cache();
-                    let lh_port = bg_mesh.inspect_local_host().port;
-                    let port = if lh_port >= 1024 { lh_port } else { 47989 };
-                    // Decoupled local display/privacy safety watchdog (runs even offline or if cloud heartbeat fails)
-                    #[cfg(target_os = "windows")]
-                    let busy = nodedeck_core::platform::windows::has_active_stream_session(port);
-                    #[cfg(target_os = "linux")]
-                    let busy = nodedeck_core::platform::linux::has_active_stream_session(port);
-                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                    let busy = false;
-                    display_privacy::watchdog_tick(&bg_mesh.state_dir, busy);
-                    (busy, port)
-                })
-                .await
-                .unwrap_or((false, 47989));
-                // Auto-cancel orphaned Sunshine Desktop sessions (`currentgame != 0` after CLIENT DISCONNECTED)
-                // so this host never gets stuck in "控制中 / In-Use" after a client crash or network drop.
-                if stale_reaper
-                    .tick(&bg.state_dir, local_port, None, local_busy)
-                    .await
-                {
-                    let bg_reap = Arc::clone(&bg);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        // Immediately restore privacy screen & virtual display (0 extra watchdog wait!)
-                        display_privacy::restore_all_on_exit(&bg_reap.state_dir);
-                        bg_reap.refresh_local_status_cache();
-                    })
-                    .await;
-                }
-                if bg.is_shutting_down() {
-                    break;
-                }
-                // Silent automatic background host probe every ~15s (zero manual refresh needed)
-                if tick % 3 == 0 {
-                    let probe_bg = Arc::clone(&bg);
-                    tokio::spawn(async move {
-                        probe_bg.probe_all_hosts().await;
-                    });
-                }
-                if tick % 2 == 0 {
-                    let _ = bg.sync_account_now().await;
-                }
-            }
-        });
-        p
+            .expect("Failed to bind NodeDeck UI API server")
     });
+    start_background_loops(&state, rt.handle());
 
     let url = format!("http://127.0.0.1:{port}/");
     let port_file = state.state_dir.join("ui-port.txt");
@@ -334,7 +275,7 @@ enum UserEvent {
 #[cfg(target_os = "windows")]
 mod win_tray {
     use super::UserEvent;
-    use crate::app_state::AppState;
+    use nodedeck_engine::AppState;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Arc, OnceLock};
     use tao::event_loop::EventLoopProxy;
@@ -609,8 +550,6 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
     let mut web_ctx = wry::WebContext::new(Some(user_data_dir));
     let url_for_closure = url.to_string();
     let create_webview = move |ctx: &mut wry::WebContext, win: &tao::window::Window| -> Result<wry::WebView, wry::Error> {
-        // Software-composited dashboard UI -> 0 MB Dedicated GPU VRAM even when open
-        // (remote desktop streaming uses native D3D11/SDL2 in separate `nodedeck-stream.exe`).
         WebViewBuilder::with_web_context(ctx)
             .with_additional_browser_args("--disable-gpu --disable-gpu-compositing --autoplay-policy=no-user-gesture-required")
             .with_background_color(bg_rgba)
@@ -618,7 +557,6 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
             .build(win)
     };
 
-    // Defer WebView2 creation completely on `--silent` tray boot (0 WebView2 processes, 0 MB VRAM, ~12 MB RAM).
     let mut webview: Option<wry::WebView> = if start_silent {
         None
     } else {
@@ -626,7 +564,6 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
             Ok(wv) => Some(wv),
             Err(err) => {
                 win_tray::shutdown();
-                // Graceful fallback to Edge App Mode if WebView2 fails to initialize
                 let edge_profile = state.state_dir.join("edge-app");
                 let _ = std::fs::create_dir_all(&edge_profile);
                 if let Ok(mut child) = std::process::Command::new("msedge.exe")
@@ -677,7 +614,6 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
                 ..
             } => {
                 if state_ref.settings.lock().unwrap().silent_start {
-                    // Release WebView2 & room voice UDP thread completely when minimized to tray -> 0 MB VRAM & ~12 MB RAM while idling.
                     state_ref.room_voice.stop();
                     webview = None;
                     window.set_visible(false);
@@ -691,4 +627,48 @@ fn run_windows_webview(url: &str, state: &Arc<AppState>, start_silent: bool) {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod legacy_webui_tests {
+    use super::LEGACY_INDEX_HTML;
+
+    #[test]
+    fn embedded_ui_includes_first_launch_terms_and_oss_credits() {
+        let html = LEGACY_INDEX_HTML;
+        assert!(html.contains("openUserAgreementModal"), "must include user agreement modal");
+        assert!(html.contains("2026-12-v1"), "must include current terms version");
+        assert!(html.contains("Sunshine"), "must credit Sunshine");
+        assert!(html.contains("Moonlight"), "must credit Moonlight");
+        assert!(html.contains("EasyTier"), "must credit EasyTier");
+        assert!(html.contains("GPL-3.0"), "must include GPL-3.0 license attribution");
+        assert!(html.contains("LGPL-3.0"), "must include LGPL-3.0 license attribution for EasyTier");
+        assert!(html.contains("renderCoopRoomsBody"), "must include cross-user co-op rooms UI");
+        assert!(html.contains("/api/rooms/create"), "must wire room creation API");
+        assert!(html.contains("/api/rooms/guest-join"), "must wire accountless guest room join API");
+        assert!(html.contains("/api/collab/create"), "must wire collab invite creation API");
+        assert!(html.contains("/api/collab/accept"), "must wire collab invite accept API");
+        assert!(html.contains("/api/collab/end"), "must wire collab disconnect & revocation API");
+        assert!(html.contains("/api/deeplink/pending"), "must poll incoming nodedeck:// deep links");
+        assert!(html.contains("renderRemoteAssistBody"), "must separate remote assistance into its own view");
+        assert!(html.contains("openStreamBusyModal") && html.contains("接管并连接"), "must include single-controller takeover confirmation modal");
+        assert!(!html.contains("onclick=\"closeModal();launchStreamNow(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside HTML onclick attributes");
+        assert!(!html.contains("onclick=\"coopCopy(${JSON.stringify("), "must never inject raw JSON.stringify double quotes inside coopCopy onclick attributes");
+        assert!(html.contains("_pendingStreamTakeover"), "stream takeover modal must dispatch via quote-safe callback");
+        assert!(html.contains("协作口令："), "must include friendly Chinese share invite copy");
+        assert!(html.contains("requestCoopDelete"), "must require explicit confirmation before disbanding a room");
+        assert!(!html.contains("backdrop-filter: blur"), "software WebView2 must not use backdrop-filter blur");
+        assert!(!html.contains("openPairModal"), "obsolete SSH PIN pair modal must stay removed");
+        assert!(!html.contains("SSH 免 PIN"), "confusing legacy SSH PIN entry must stay removed");
+        assert!(html.contains("function runBtnAction("), "must provide universal button busy wrapper");
+        assert!(html.contains("id=\"toastContainer\""), "must render toasts in top-layer container above modals");
+        assert!(html.contains("function navigateView("), "must promote Rooms/Assist/Settings to sidebar inline views");
+        assert!(!html.contains("showBanner('ok',"), "must not have reversed showBanner('ok', ...) calls");
+        assert!(!html.contains("showBanner('err',"), "must not have reversed showBanner('err', ...) calls");
+        assert!(!html.contains("零信任临时隔离保障"), "redundant security disclaimer banner must stay removed");
+        assert!(!html.contains("安全隔离已启用"), "redundant security disclaimer banner must stay removed");
+        assert!(!html.contains("48025 / 47989"), "raw port dumps must not appear in primary UI copy");
+        assert!(!html.contains("selectedId"), "must not contain stale selectedId typo");
+        assert!(!html.contains("activeFilter"), "must not contain stale activeFilter typo");
+    }
 }

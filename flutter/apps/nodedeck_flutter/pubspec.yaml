@@ -1,0 +1,23 @@
+name: nodedeck_flutter
+description: "NodeDeck Unified Desktop Client (macOS, Windows, Linux)"
+publish_to: 'none'
+version: 4.0.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  nodedeck_ui:
+    path: ../../packages/nodedeck_ui
+  nodedeck_client:
+    path: ../../packages/nodedeck_client
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

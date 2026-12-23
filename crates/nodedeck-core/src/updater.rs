@@ -135,6 +135,24 @@ pub fn select_platform_asset<'a>(assets: &'a [GhAsset], platform: &str) -> Optio
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
             })
+    } else if platform.eq_ignore_ascii_case("macos") {
+        assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("nodedeck-macos-arm64") && n.ends_with(".zip")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.starts_with("nodedeck-macos") && n.ends_with(".zip")
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+            })
     } else {
         assets
             .iter()
@@ -249,6 +267,8 @@ impl UpdateManager {
 
         let platform = if cfg!(target_os = "windows") {
             "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
         } else {
             "linux"
         };
@@ -459,7 +479,83 @@ fn launch_platform_installer(
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn launch_platform_installer(
+    pkg_path: &PathBuf,
+    on_request_quit: &(impl Fn() + Send + Sync + 'static),
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let staging_dir = pkg_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/tmp"));
+    let extract_dir = staging_dir.join("extracted");
+    let _ = fs::remove_dir_all(&extract_dir);
+    fs::create_dir_all(&extract_dir).context("create macOS update extract directory")?;
+
+    // Resolve target .app bundle: current enclosing .app if running inside one, else /Applications/NodeDeck.app
+    let target_app = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            let mut cur = exe.as_path();
+            while let Some(parent) = cur.parent() {
+                if parent.extension().and_then(|e| e.to_str()) == Some("app") {
+                    return Some(parent.to_path_buf());
+                }
+                cur = parent;
+            }
+            None
+        })
+        .unwrap_or_else(|| PathBuf::from("/Applications/NodeDeck.app"));
+
+    let script_path = staging_dir.join("nodedeck-apply-update.sh");
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+    let zip_esc = esc(pkg_path);
+    let ext_esc = esc(&extract_dir);
+    let target_esc = esc(&target_app);
+    let self_esc = esc(&script_path);
+    let pid = std::process::id();
+
+    let script = format!(
+        "#!/bin/sh\n\
+         set -e\n\
+         # Wait up to 8s for NodeDeck process to exit cleanly\n\
+         i=0\n\
+         while kill -0 {pid} 2>/dev/null && [ $i -lt 32 ]; do\n\
+           sleep 0.25\n\
+           i=$((i + 1))\n\
+         done\n\
+         /usr/bin/ditto -xk '{zip_esc}' '{ext_esc}'\n\
+         NEW_APP=\"$(/usr/bin/find '{ext_esc}' -maxdepth 3 -name '*.app' -type d | /usr/bin/head -n 1)\"\n\
+         if [ -z \"$NEW_APP\" ]; then\n\
+           exit 1\n\
+         fi\n\
+         /usr/bin/xattr -dr com.apple.quarantine \"$NEW_APP\" >/dev/null 2>&1 || true\n\
+         TARGET='{target_esc}'\n\
+         TARGET_DIR=\"$(/usr/bin/dirname \"$TARGET\")\"\n\
+         if [ -w \"$TARGET_DIR\" ]; then\n\
+           /bin/rm -rf \"$TARGET\"\n\
+           /bin/mv \"$NEW_APP\" \"$TARGET\"\n\
+         else\n\
+           /usr/bin/osascript -e \"do shell script \\\"rm -rf '$TARGET' && mv '$NEW_APP' '$TARGET'\\\" with administrator privileges\"\n\
+         fi\n\
+         /usr/bin/open -n \"$TARGET\"\n\
+         /bin/rm -rf '{ext_esc}' '{self_esc}'\n"
+    );
+    fs::write(&script_path, script).context("write macOS update script")?;
+    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("nohup '{}' >/dev/null 2>&1 &", self_esc)])
+        .spawn()
+        .context("launch macOS zip updater")?;
+
+    std::thread::sleep(Duration::from_millis(250));
+    on_request_quit();
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn launch_platform_installer(
     pkg_path: &PathBuf,
     on_request_quit: &(impl Fn() + Send + Sync + 'static),
@@ -551,5 +647,6 @@ e89e30421eb7479c5a5ba1a40260f6e3883f951ca9ee7ae2297f31c760e5dbc1 *nodedeck_2.3.9
         ];
         assert_eq!(select_platform_asset(&assets, "windows").map(|a| a.name.as_str()), Some("NodeDeck-windows-x86_64-v2.3.10.msi"));
         assert_eq!(select_platform_asset(&assets, "linux").map(|a| a.name.as_str()), Some("nodedeck_2.3.10_amd64.deb"));
+        assert_eq!(select_platform_asset(&assets, "macos").map(|a| a.name.as_str()), Some("NodeDeck-macos-arm64-v2.3.10.zip"));
     }
 }
