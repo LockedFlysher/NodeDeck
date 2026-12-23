@@ -638,4 +638,74 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'StreamSessionView HUD auto-hides to right edge (never blocks top forehead), supports pin & Light theme',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter(textureId: 99);
+      final controller = StreamTextureController(adapter: adapter);
+      await controller.createSession();
+      addTearDown(() async {
+        controller.dispose();
+        await adapter.close();
+      });
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.light(),
+          home: Scaffold(
+            body: StreamSessionView(
+              store: store,
+              toasts: toasts,
+              host: store.selectedHost!,
+              controller: controller,
+              autoHideDuration: const Duration(milliseconds: 500),
+              onDisconnect: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Initially expanded, positioned near mid-right (NOT blocking top forehead y < 120)
+      final expandedFinder = find.byKey(const ValueKey<String>('stream_toolbar_expanded'));
+      expect(expandedFinder, findsOneWidget);
+      final expandedRect = tester.getRect(expandedFinder);
+      expect(expandedRect.top, greaterThan(120.0));
+
+      // Auto-hides after autoHideDuration to compact right-edge handle
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      final pillFinder = find.byKey(const ValueKey<String>('stream_toolbar_collapsed_pill'));
+      expect(pillFinder, findsOneWidget);
+      final pillRect = tester.getRect(pillFinder);
+      expect(pillRect.right, closeTo(1440.0, 2.0));
+      expect(pillRect.top, greaterThan(120.0));
+
+      // Expanding and pinning prevents auto-hide
+      await tester.tap(pillFinder);
+      await tester.pump();
+      expect(expandedFinder, findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey<String>('stream_toolbar_pin_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(expandedFinder, findsOneWidget);
+    },
+  );
 }

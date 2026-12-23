@@ -396,6 +396,8 @@ class NdL10n {
   String get streamDisconnect => t('断开', 'Disconnect');
   String get streamCollapseToolbar => t('收起工具栏', 'Collapse Toolbar');
   String get streamExpandToolbar => t('展开控制栏', 'Expand Controls');
+  String get streamPinToolbar => t('固定控制栏', 'Pin Controls');
+  String get streamUnpinToolbar => t('取消固定（离开自动收起）', 'Unpin (Auto-hide)');
   String get streamStallOverlayTitle => t('画面停滞/连接中断', 'Stream Stalled or Interrupted');
   String get streamStallOverlayBody => t(
         '远程桌面视频帧已超时未更新，您可以立即尝试自动重连或断开当前会话。',

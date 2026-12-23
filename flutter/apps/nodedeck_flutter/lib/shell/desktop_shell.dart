@@ -552,7 +552,7 @@ class _DesktopShellState extends State<DesktopShell> {
               return NdToastHost(
                 controller: widget.toasts,
                 topOffset: (_activeStreamHost != null)
-                    ? 64.0
+                    ? 16.0
                     : (stallAlert != null ? 60.0 : 14.0),
                 child: (_activeStreamHost != null && _activeStreamController != null)
                     ? StreamSessionView(
