@@ -2471,6 +2471,7 @@ $out = @{{
                 });
             }
         }
+        self.emit_state_changed();
         resolved
     }
 
@@ -2562,6 +2563,7 @@ $out = @{{
                 last_error: String::new(),
             };
             self.probes.lock().unwrap().insert(host_id.to_string(), snap.clone());
+            self.emit_state_changed();
             return Ok(snap);
         }
 

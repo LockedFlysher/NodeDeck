@@ -160,6 +160,7 @@ pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime:
             }
             if tick % 2 == 0 {
                 let _ = bg.sync_account_now().await;
+                bg.emit_state_changed();
             }
         }
     });

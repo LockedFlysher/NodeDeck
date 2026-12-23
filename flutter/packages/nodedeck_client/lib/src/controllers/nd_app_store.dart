@@ -79,6 +79,8 @@ class NdAppStore extends ChangeNotifier {
   int _lastSeenNoticeId = 0;
 
   StreamSubscription<EngineEvent>? _eventSub;
+  Timer? _stateRefreshDebounce;
+  Timer? _heartbeatTimer;
   bool _disposed = false;
 
   // ---------------------------------------------------------------------------
@@ -209,8 +211,22 @@ class NdAppStore extends ChangeNotifier {
 
   Future<void> initialize() async {
     _eventSub ??= transport.events().listen(_handleEngineEvent);
+    _heartbeatTimer ??= Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_disposed) return;
+      unawaited(refreshState(silent: true));
+      unawaited(refreshLanPeers(silent: true));
+    });
     await refreshState();
     unawaited(refreshLanPeers(silent: true));
+  }
+
+  void _scheduleSilentStateRefresh() {
+    if (_disposed) return;
+    _stateRefreshDebounce?.cancel();
+    _stateRefreshDebounce = Timer(const Duration(milliseconds: 120), () {
+      if (_disposed) return;
+      unawaited(refreshState(silent: true));
+    });
   }
 
   void _handleEngineEvent(EngineEvent event) {
@@ -227,7 +243,7 @@ class NdAppStore extends ChangeNotifier {
               : event.data;
           _applyStateJson(raw);
         } else {
-          unawaited(refreshState(silent: true));
+          _scheduleSilentStateRefresh();
         }
       case 'lan_pair_request':
         _ingestLanPairRequestEvent(event.data);
@@ -1603,6 +1619,10 @@ class NdAppStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stateRefreshDebounce?.cancel();
+    _stateRefreshDebounce = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     unawaited(_eventSub?.cancel());
     _eventSub = null;
     super.dispose();
