@@ -250,6 +250,8 @@ class _DesktopShellState extends State<DesktopShell> {
     HostConfig host, {
     bool secondaryDisplay = false,
     String? placement,
+    bool forceTakeover = false,
+    String? overrideDisplayMode,
   }) async {
     if (_openingStreamSession) return;
     _openingStreamSession = true;
@@ -294,6 +296,7 @@ class _DesktopShellState extends State<DesktopShell> {
 
       final prep = await widget.store.prepareTextureStream(
         host.id,
+        forceTakeover: forceTakeover,
         secondaryDisplay: secondaryDisplay,
         placement: placement ?? (secondaryDisplay ? host.extendPlacement : null),
         texturePort: session.port,
@@ -316,7 +319,7 @@ class _DesktopShellState extends State<DesktopShell> {
         setState(() {
           _activeStreamHost = host;
           _activeStreamController = controller;
-          _activeStreamDisplayMode = prep.displayMode;
+          _activeStreamDisplayMode = overrideDisplayMode ?? prep.displayMode;
           _fileTransferHost = null;
           _ptyTerminalHost = null;
           _compactSidebarOpen = false;
@@ -559,6 +562,20 @@ class _DesktopShellState extends State<DesktopShell> {
                         controller: _activeStreamController!,
                         initialDisplayMode: _activeStreamDisplayMode,
                         onDisconnect: _closeEmbeddedStreamSession,
+                        onReconnectAfterDisplaySwitch: (mode) async {
+                          final h = _activeStreamHost;
+                          if (h == null) return;
+                          await Future<void>.delayed(
+                            const Duration(milliseconds: 900),
+                          );
+                          if (!mounted || _activeStreamHost?.id != h.id) return;
+                          await openEmbeddedStreamSession(
+                            h,
+                            secondaryDisplay: false,
+                            forceTakeover: true,
+                            overrideDisplayMode: mode,
+                          );
+                        },
                       )
                     : LayoutBuilder(
                   builder: (context, constraints) {

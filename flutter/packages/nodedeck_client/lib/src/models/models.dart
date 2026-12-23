@@ -2701,7 +2701,7 @@ class StreamPrepareResult {
   final int height;
   final int fps;
   final String codec;
-  final String displayMode; // 'primary' | 'extend_virtual' | 'only_virtual'
+  final String displayMode; // 'primary' | 'extend' | 'virtual_only'
   final String message;
   final bool promptRemember;
   final String code;
@@ -2710,19 +2710,45 @@ class StreamPrepareResult {
   bool get isEmbeddedTexture => mode == 'embedded_texture';
   bool get isExternalWindow => mode == 'external_window';
 
+  static String normalizeDisplayMode(String raw, {bool secondaryDisplay = false}) {
+    switch (raw.trim().toLowerCase()) {
+      case 'extend':
+      case 'extend_virtual':
+      case 'extend-virtual':
+      case 'secondary':
+        return 'extend';
+      case 'virtual_only':
+      case 'virtual-only':
+      case 'only_virtual':
+      case 'only-virtual':
+      case 'isolated':
+        return 'virtual_only';
+      case 'primary':
+      case 'off':
+      case 'disabled':
+        return 'primary';
+      default:
+        return secondaryDisplay ? 'extend' : 'primary';
+    }
+  }
+
   factory StreamPrepareResult.fromJson(Map<String, dynamic> json) {
+    final secondary = _asBool(json['secondary_display']);
     return StreamPrepareResult(
       ok: _asBool(json['ok'], true),
       mode: _asString(json['mode'], 'embedded_texture'),
       sessionId: _asString(json['session_id']),
       hostId: _asString(json['host_id']),
-      hostAlias: _asString(json['host_alias']),
+      hostAlias: _asString(json['host_alias'], _asString(json['host_name'])),
       texturePort: _asInt(json['texture_port']),
       width: _asInt(json['width'], 1920),
       height: _asInt(json['height'], 1080),
       fps: _asInt(json['fps'], 60),
       codec: _asString(json['codec']),
-      displayMode: _asString(json['display_mode'], 'primary'),
+      displayMode: normalizeDisplayMode(
+        _asString(json['display_mode']),
+        secondaryDisplay: secondary,
+      ),
       message: _asString(json['message']),
       promptRemember: _asBool(json['prompt_remember']),
       code: _asString(json['code']),

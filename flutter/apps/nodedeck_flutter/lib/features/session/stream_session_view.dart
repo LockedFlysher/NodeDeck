@@ -28,6 +28,7 @@ class StreamSessionView extends StatefulWidget {
     required this.host,
     required this.controller,
     required this.onDisconnect,
+    this.onReconnectAfterDisplaySwitch,
     this.initialDisplayMode = 'primary',
     this.initialShowGameKeys = false,
   });
@@ -37,6 +38,7 @@ class StreamSessionView extends StatefulWidget {
   final HostConfig host;
   final StreamTextureController controller;
   final VoidCallback onDisconnect;
+  final Future<void> Function(String displayMode)? onReconnectAfterDisplaySwitch;
   final String initialDisplayMode;
   final bool initialShowGameKeys;
 
@@ -69,7 +71,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   @override
   void initState() {
     super.initState();
-    _displayMode = widget.initialDisplayMode;
+    _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     _showGameKeys = widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
     _swapCmdCtrl = !kIsWeb && Platform.isMacOS;
@@ -79,6 +81,14 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         _keyboardFocusNode.requestFocus();
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant StreamSessionView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialDisplayMode != widget.initialDisplayMode) {
+      _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
+    }
   }
 
   @override
@@ -193,22 +203,32 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   Future<void> _switchDisplay(String mode) async {
     if (_busyDisplay) return;
     final l10n = widget.store.l10n;
+    final canonical = StreamPrepareResult.normalizeDisplayMode(mode);
     setState(() => _busyDisplay = true);
     try {
       final tel = widget.controller.telemetry;
       final res = await widget.store.switchStreamDisplay(
         widget.host.id,
-        mode: mode,
+        mode: canonical,
         width: tel.width > 0 ? tel.width : null,
         height: tel.height > 0 ? tel.height : null,
         fps: widget.host.fps > 0 ? widget.host.fps : null,
       );
+      if (!res.ok) {
+        widget.toasts.err(
+          res.message.isNotEmpty ? res.message : l10n.streamDisplaySwitched,
+        );
+        return;
+      }
       if (mounted) {
-        setState(() => _displayMode = mode);
+        setState(() => _displayMode = canonical);
       }
       widget.toasts.ok(
         res.message.isNotEmpty ? res.message : l10n.streamDisplaySwitched,
       );
+      if (widget.onReconnectAfterDisplaySwitch != null) {
+        await widget.onReconnectAfterDisplaySwitch!(canonical);
+      }
     } catch (e) {
       widget.toasts.err(e is EngineApiException ? e.message : e.toString());
     } finally {
@@ -659,8 +679,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                     onSelected: _switchDisplay,
                     itemBuilder: (_) => <PopupMenuEntry<String>>[
                       _displayMenuItem('primary', l10n.streamDisplayPrimary),
-                      _displayMenuItem('extend_virtual', l10n.streamDisplayExtendVirtual),
-                      _displayMenuItem('only_virtual', l10n.streamDisplayOnlyVirtual),
+                      _displayMenuItem('extend', l10n.streamDisplayExtendVirtual),
+                      _displayMenuItem('virtual_only', l10n.streamDisplayOnlyVirtual),
                     ],
                     child: _ToolbarChip(
                       icon: NdIconData.display2,
@@ -784,9 +804,9 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   String _displayLabel(NdL10n l10n, String mode) {
-    return switch (mode) {
-      'extend_virtual' => l10n.streamDisplayExtendVirtual,
-      'only_virtual' => l10n.streamDisplayOnlyVirtual,
+    return switch (StreamPrepareResult.normalizeDisplayMode(mode)) {
+      'extend' => l10n.streamDisplayExtendVirtual,
+      'virtual_only' => l10n.streamDisplayOnlyVirtual,
       _ => l10n.streamDisplayPrimary,
     };
   }

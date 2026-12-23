@@ -2989,11 +2989,48 @@ fn set_virtual_display_inner(
         if x99 {
             return current_status(state_dir, true, "独立虚拟显示器 (:99) 已在运行中");
         }
-        return current_status(
-            state_dir,
-            false,
-            "请在该 Linux 主机的「主机配置」中将显示模式切换为「独立虚拟屏 (:99)」并应用。",
-        );
+        // Fallback for Linux X11 hosts that have a VKMS/EVDI/Virtual-* output (e.g. Virtual-2-1):
+        // bind Sunshine exclusively to that virtual output and blank physical outputs via privacy screen.
+        match linux_impl::enable_x11_virtual_display(
+            target_w,
+            target_h,
+            target_fps,
+            placement,
+            true,
+        ) {
+            Ok((virt_name, virt_idx, eff_w, eff_h)) => {
+                let idx_str = virt_idx.to_string();
+                let _ = update_host_conf_output_name(state_dir, Some(&idx_str));
+                write_virtual_display_marker(state_dir, "linux", &virt_name, "isolated", &idx_str);
+                if let Ok(mut g) = state().lock() {
+                    g.virtual_display_pinned = true;
+                    g.linux_x11_virtual_output = virt_name.clone();
+                    g.virtual_display_mode = "isolated".to_string();
+                    g.virtual_display_placement = placement.to_string();
+                    g.virtual_display_width = eff_w;
+                    g.virtual_display_height = eff_h;
+                    g.virtual_display_fps = target_fps;
+                    g.virtual_display_hidpi = req.hidpi;
+                    g.watchdog_saw_stream = false;
+                    g.watchdog_idle_ticks = 0;
+                }
+                restart_sunshine_host(state_dir);
+                return current_status(
+                    state_dir,
+                    true,
+                    &format!(
+                        "Linux 仅虚拟屏已开启 ({virt_name} [id:{virt_idx}], {eff_w}×{eff_h}@{target_fps}Hz)"
+                    ),
+                );
+            }
+            Err(_) => {
+                return current_status(
+                    state_dir,
+                    false,
+                    "请在该 Linux 主机的「主机配置」中将显示模式切换为「独立虚拟屏 (:99)」并应用。",
+                );
+            }
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

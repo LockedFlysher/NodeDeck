@@ -490,6 +490,7 @@ pub struct PreparedStreamSession {
     pub bitrate_kbps: u32,
     pub codec: String,
     pub secondary_display: bool,
+    pub display_mode: String,
     pub privacy_active: bool,
     pub message: String,
     pub prompt_remember: bool,
@@ -3270,15 +3271,48 @@ $out = @{{
         let is_ephemeral_init = self.remembered_auth.is_ephemeral_only(&auth_key_refs);
         let ssh_target = host.ssh_target(Some(&addr));
 
-        let prev_session = {
+        let (prev_session, inherited_vd_mode) = {
             let mut active = self.active_stream_session.lock().unwrap();
             let prev = active.take();
+            let mut inh_enabled_vd = false;
+            let mut inh_vd_mode = vd_mode.to_string();
+            let mut inh_vd_w = width;
+            let mut inh_vd_h = height;
+            let mut inh_vd_fps = fps;
+            let mut inh_privacy = false;
             if let Some(ref old) = prev {
                 old.cancel_flag.store(true, Ordering::SeqCst);
                 if old.host_id == host.id || (!old.addr.is_empty() && old.addr == addr) {
                     old.replaced_by_newer.store(true, Ordering::SeqCst);
+                    if !secondary_display {
+                        inh_enabled_vd = old.enabled_vd;
+                        if old.enabled_vd && !old.vd_mode.is_empty() {
+                            inh_vd_mode = old.vd_mode.clone();
+                        }
+                        if old.vd_width >= 640 {
+                            inh_vd_w = old.vd_width;
+                        }
+                        if old.vd_height >= 480 {
+                            inh_vd_h = old.vd_height;
+                        }
+                        if old.vd_fps >= 24 {
+                            inh_vd_fps = old.vd_fps;
+                        }
+                        inh_privacy = old.enabled_privacy;
+                    }
                 }
             }
+            let inh_display_mode = if secondary_display {
+                "extend".to_string()
+            } else if inh_enabled_vd {
+                if inh_vd_mode == "extend" {
+                    "extend".to_string()
+                } else {
+                    "virtual_only".to_string()
+                }
+            } else {
+                "primary".to_string()
+            };
             *active = Some(ActiveStreamTeardown {
                 session_id,
                 pid: None,
@@ -3288,13 +3322,13 @@ $out = @{{
                 peer_tok: gate_peer_tok.clone(),
                 client_tok: gate_client_tok.clone(),
                 ephemeral: is_ephemeral_init,
-                enabled_vd: false,
-                vd_mode: vd_mode.to_string(),
+                enabled_vd: inh_enabled_vd,
+                vd_mode: inh_vd_mode,
                 vd_placement: vd_placement.clone(),
-                vd_width: width,
-                vd_height: height,
-                vd_fps: fps,
-                enabled_privacy: false,
+                vd_width: inh_vd_w,
+                vd_height: inh_vd_h,
+                vd_fps: inh_vd_fps,
+                enabled_privacy: inh_privacy,
                 ssh_target: Some(ssh_target.clone()),
                 collab_room_id: None,
                 collab_server_url: None,
@@ -3304,7 +3338,7 @@ $out = @{{
                 replaced_by_newer: Arc::clone(&replaced_by_newer),
                 teardown_done: Arc::clone(&teardown_done),
             });
-            prev
+            (prev, inh_display_mode)
         };
         if let Some(old) = prev_session {
             if let Some(old_pid) = old.pid {
@@ -4168,6 +4202,17 @@ $out = @{{
         let host_os = normalize_remote_os(&remote_os_hint);
         let codec = normalize_stream_codec(&host.codec, launched_codec_support);
         let prompt_remember = self.remembered_auth.is_ephemeral_only(&auth_key_refs);
+        let effective_display_mode = if secondary_display {
+            "extend".to_string()
+        } else if enabled_remote_virtual_display {
+            if vd_mode == "extend" {
+                "extend".to_string()
+            } else {
+                "virtual_only".to_string()
+            }
+        } else {
+            inherited_vd_mode
+        };
         Ok(PreparedStreamSession {
             ok: true,
             mode: stream_mode.to_string(),
@@ -4181,6 +4226,7 @@ $out = @{{
             bitrate_kbps: bitrate,
             codec,
             secondary_display,
+            display_mode: effective_display_mode,
             privacy_active: enabled_remote_privacy,
             message: summary,
             prompt_remember,
@@ -4203,8 +4249,8 @@ $out = @{{
         }
         let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
             "primary" | "off" | "disabled" => "primary",
-            "extend" | "secondary" => "extend",
-            "virtual_only" | "virtual-only" | "isolated" => "virtual_only",
+            "extend" | "extend_virtual" | "extend-virtual" | "secondary" => "extend",
+            "virtual_only" | "virtual-only" | "only_virtual" | "only-virtual" | "isolated" => "virtual_only",
             other => bail!("Invalid display mode '{other}' (expected 'primary', 'extend', or 'virtual_only')"),
         };
         let (enabled, vd_mode) = match normalized_mode {

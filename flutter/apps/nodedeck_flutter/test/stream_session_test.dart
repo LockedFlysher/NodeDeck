@@ -189,7 +189,7 @@ class _MockStreamTransport implements EngineTransport {
           'height': 1080,
           'fps': 60,
           'codec': 'HEVC',
-          'display_mode': body?['secondary_display'] == true ? 'extend_virtual' : 'primary',
+          'display_mode': body?['secondary_display'] == true ? 'extend' : 'primary',
           'message': prepareMode == 'external_window'
               ? 'External stream window launched'
               : 'Embedded texture stream ready',
@@ -385,7 +385,7 @@ void main() {
         transport.calls.any(
           (c) =>
               c.path == '/api/stream/switch-display' &&
-              c.body?['mode'] == 'extend_virtual',
+              c.body?['mode'] == 'extend',
         ),
         isTrue,
       );
