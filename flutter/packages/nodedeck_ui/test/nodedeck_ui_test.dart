@@ -219,4 +219,105 @@ void main() {
       expect(HostAvatar.inferIcon('db-01', 'linux'), NdIconData.server);
     });
   });
+
+  group('NdQrEncoder & NdQrCode', () {
+    void expectFinderPattern(NdQrMatrix m, int topRow, int leftCol) {
+      for (var r = 0; r < 7; r++) {
+        for (var c = 0; c < 7; c++) {
+          final isOuter = r == 0 || r == 6 || c == 0 || c == 6;
+          final isInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+          final expectedDark = isOuter || isInner;
+          expect(
+            m.isDark(topRow + r, leftCol + c),
+            expectedDark,
+            reason: 'Finder mismatch at (${topRow + r}, ${leftCol + c})',
+          );
+        }
+      }
+    }
+
+    test('selects ISO/IEC 18004 versions 1..10 accurately with correct dimensions', () {
+      final v1 = NdQrEncoder.encode('hello'); // 5 bytes <= 14 -> V1 (21x21)
+      expect(v1.version, 1);
+      expect(v1.size, 21);
+
+      final v2 = NdQrEncoder.encode('12345678901234567890'); // 20 bytes <= 26 -> V2 (25x25)
+      expect(v2.version, 2);
+      expect(v2.size, 25);
+
+      final v3 = NdQrEncoder.encode('A' * 35); // 35 bytes <= 42 -> V3 (29x29)
+      expect(v3.version, 3);
+      expect(v3.size, 29);
+
+      final v7 = NdQrEncoder.encode('B' * 115); // 115 bytes <= 122 -> V7 (45x45, with version info)
+      expect(v7.version, 7);
+      expect(v7.size, 45);
+
+      final v10 = NdQrEncoder.encode('C' * 200); // 200 bytes <= 213 -> V10 (57x57, 16-bit count)
+      expect(v10.version, 10);
+      expect(v10.size, 57);
+
+      expect(() => NdQrEncoder.encode('D' * 214), throwsArgumentError);
+    });
+
+    test('renders exact finder patterns, timing strips, dark module, quiet zone, and deterministic LAN pairing URL', () {
+      const pairUrl = 'nodedeck://lan-pair?ip=192.168.1.42&port=48025&name=Studio-Mac';
+      final m1 = NdQrEncoder.encode(pairUrl);
+      final m2 = NdQrEncoder.encode(pairUrl);
+
+      expect(m1.version, 4); // 60 bytes <= 62 -> V4 (33x33)
+      expect(m1.size, 33);
+      expect(m1.maskPattern, m2.maskPattern);
+      expect(m1.modules, orderedEquals(m2.modules));
+
+      // Three 7x7 finder patterns at corners
+      expectFinderPattern(m1, 0, 0);
+      expectFinderPattern(m1, 0, m1.size - 7);
+      expectFinderPattern(m1, m1.size - 7, 0);
+
+      // Separator light rings around finders
+      for (var i = 0; i < 8; i++) {
+        expect(m1.isDark(7, i), isFalse);
+        expect(m1.isDark(i, 7), isFalse);
+        expect(m1.isDark(7, m1.size - 1 - i), isFalse);
+        expect(m1.isDark(m1.size - 8, i), isFalse);
+      }
+
+      // Alternating timing strips at row 6 / col 6 between finders
+      for (var i = 8; i < m1.size - 8; i++) {
+        expect(m1.isDark(6, i), i.isEven);
+        expect(m1.isDark(i, 6), i.isEven);
+      }
+
+      // Mandatory dark module at (size - 8, 8)
+      expect(m1.isDark(m1.size - 8, 8), isTrue);
+
+      // Out-of-bounds coordinates behave as quiet zone (light)
+      expect(m1.isDark(-1, 0), isFalse);
+      expect(m1.isDark(0, -1), isFalse);
+      expect(m1.isDark(m1.size, 0), isFalse);
+      expect(m1.isDark(0, m1.size), isFalse);
+    });
+
+    testWidgets('NdQrCode widget paints cleanly in light and dark themes', (tester) async {
+      const url = 'nodedeck://lan-pair?ip=10.211.55.3&port=48025&name=DevBox';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: const Scaffold(
+            body: Center(
+              child: NdQrCode(
+                data: url,
+                size: 160,
+                quietZone: 4,
+                semanticLabel: 'LAN Pairing QR',
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(NdQrCode), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

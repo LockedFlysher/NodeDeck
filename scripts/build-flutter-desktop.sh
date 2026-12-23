@@ -35,6 +35,10 @@ case "$TARGET" in
 
     cp "$ROOT/target/release/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-engine"
     chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-engine"
+    if [[ -x "$ROOT/target/release/nodedeck-ctl" ]]; then
+      cp "$ROOT/target/release/nodedeck-ctl" "$DEST_APP/Contents/MacOS/nodedeck-ctl"
+      chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-ctl"
+    fi
     cp "$ROOT/.build/release/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-stream"
     chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-stream"
     cp "$ROOT/target/release/nodedeck-mesh-daemon" "$DEST_APP/Contents/Helpers/nodedeck-mesh-daemon"
@@ -68,7 +72,7 @@ case "$TARGET" in
     fi
     if [[ -n "$SIGN_IDENTITY" ]]; then
       echo "==> Signing $DEST_APP with $SIGN_IDENTITY"
-      for f in "$DEST_APP/Contents/MacOS/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-host" "$DEST_APP/Contents/Helpers/"*; do
+      for f in "$DEST_APP/Contents/MacOS/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-ctl" "$DEST_APP/Contents/MacOS/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-host" "$DEST_APP/Contents/Helpers/"*; do
         [[ -f "$f" ]] && codesign --force --sign "$SIGN_IDENTITY" "$f"
       done
       if [[ -d "$DEST_APP/Contents/MacOS/host-lib" ]]; then
@@ -93,6 +97,7 @@ case "$TARGET" in
     mkdir -p "$OUT_DIR"
     cp -a "$APP_DIR/build/linux/x64/release/bundle/." "$OUT_DIR/"
     cp "$ROOT/target/release/nodedeck-engine" "$OUT_DIR/nodedeck-engine"
+    [[ -x "$ROOT/target/release/nodedeck-ctl" ]] && cp "$ROOT/target/release/nodedeck-ctl" "$OUT_DIR/nodedeck-ctl"
     cp "$ROOT/target/release/nodedeck-mesh-daemon" "$OUT_DIR/nodedeck-mesh-daemon"
     [[ -x "$ROOT/.build/nodedeck-stream" ]] && cp "$ROOT/.build/nodedeck-stream" "$OUT_DIR/nodedeck-stream"
     echo "DONE: $OUT_DIR"

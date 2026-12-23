@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../diagnostics/ui_jank_monitor.dart';
 import '../i18n/nd_l10n.dart';
 import '../models/models.dart';
 import '../transport/engine_transport.dart';
@@ -62,6 +63,11 @@ class NdAppStore extends ChangeNotifier {
   VoiceState _voiceState = const VoiceState();
   List<LanPeer> _lanPeers = const <LanPeer>[];
   List<IncomingLanPairRequest> _pendingLanPairRequests = const <IncomingLanPairRequest>[];
+  String _lanLocalIp = '';
+  String _lanLocalName = '';
+  int _lanLocalPeerFsPort = 48025;
+  StreamStallAlert? _activeStreamStall;
+  final NdUiJankMonitor jankMonitor = NdUiJankMonitor();
 
   String? _selectedHostId;
   NdDestination _activeDestination = NdDestination.hosts;
@@ -99,6 +105,10 @@ class NdAppStore extends ChangeNotifier {
   VoiceState get voiceState => _voiceState;
   List<LanPeer> get lanPeers => _lanPeers;
   List<IncomingLanPairRequest> get pendingLanPairRequests => _pendingLanPairRequests;
+  String get lanLocalIp => _lanLocalIp;
+  String get lanLocalName => _lanLocalName;
+  int get lanLocalPeerFsPort => _lanLocalPeerFsPort;
+  StreamStallAlert? get activeStreamStall => _activeStreamStall;
 
   String? get selectedHostId => _selectedHostId;
   NdDestination get activeDestination => _activeDestination;
@@ -247,6 +257,14 @@ class NdAppStore extends ChangeNotifier {
         }
       case 'lan_pair_request':
         _ingestLanPairRequestEvent(event.data);
+      case 'stream_stall':
+        _activeStreamStall = StreamStallAlert.fromJson(event.data);
+        _notify();
+      case 'stream_recovered':
+        if (_activeStreamStall != null) {
+          _activeStreamStall = null;
+          _notify();
+        }
       case 'transfers':
       case 'transfer':
         if (event.data['tasks'] is List) {
@@ -363,6 +381,12 @@ class NdAppStore extends ChangeNotifier {
   void clearPendingRememberAuth() {
     if (_pendingRememberAuthHostId == null) return;
     _pendingRememberAuthHostId = null;
+    _notify();
+  }
+
+  void dismissStreamStall() {
+    if (_activeStreamStall == null) return;
+    _activeStreamStall = null;
     _notify();
   }
 
@@ -646,7 +670,45 @@ class NdAppStore extends ChangeNotifier {
     return _runBusy('stopStream', () async {
       await transport.call('POST', '/api/stream/stop');
       _pendingStreamConflict = null;
+      _activeStreamStall = null;
       _notify();
+    });
+  }
+
+  Future<StreamLaunchResult> reconnectStream({String? hostId}) {
+    final effectiveHostId = (hostId != null && hostId.isNotEmpty)
+        ? hostId
+        : (_activeStreamStall?.hostId ?? '');
+    return _runBusy('reconnectStream', () async {
+      final res = await transport.call('POST', '/api/stream/reconnect', <String, dynamic>{
+        if (effectiveHostId.isNotEmpty) 'host_id': effectiveHostId,
+      });
+      _activeStreamStall = null;
+      _notify();
+      return StreamLaunchResult.fromJson(res);
+    });
+  }
+
+  Future<String> lockLocalScreen() {
+    return _runBusy('lockLocalScreen', () async {
+      final res = await transport.call('POST', '/api/local-host/lock-screen');
+      return (res['message'] ?? '').toString();
+    });
+  }
+
+  Future<String> lockRemoteScreen(String hostId) {
+    return _runBusy('lockRemoteScreen:$hostId', () async {
+      final res = await transport.call('POST', '/api/hosts/lock-screen', <String, dynamic>{
+        'host_id': hostId,
+      });
+      return (res['message'] ?? '').toString();
+    });
+  }
+
+  Future<DiagnosticsExportResult> exportDiagnostics() {
+    return _runBusy('exportDiagnostics', () async {
+      final res = await transport.call('POST', '/api/diagnostics/export');
+      return DiagnosticsExportResult.fromJson(res);
     });
   }
 
@@ -1348,6 +1410,9 @@ class NdAppStore extends ChangeNotifier {
       final payload = LanPeersPayload.fromJson(res);
       _lanPeers = List<LanPeer>.unmodifiable(payload.peers);
       _pendingLanPairRequests = List<IncomingLanPairRequest>.unmodifiable(payload.pendingIncoming);
+      if (payload.localIp.isNotEmpty) _lanLocalIp = payload.localIp;
+      if (payload.localName.isNotEmpty) _lanLocalName = payload.localName;
+      if (payload.localPeerFsPort > 0) _lanLocalPeerFsPort = payload.localPeerFsPort;
       _notify();
       return payload;
     }
@@ -1588,6 +1653,7 @@ class NdAppStore extends ChangeNotifier {
     bool? launchAtLogin,
     bool? silentStart,
     bool? autoStartHost,
+    bool? autoLockOnDisconnect,
     String? acceptedTermsVersion,
   }) {
     return _runBusy('updateSettings', () async {
@@ -1598,6 +1664,7 @@ class NdAppStore extends ChangeNotifier {
         if (launchAtLogin != null) 'launch_at_login': launchAtLogin,
         if (silentStart != null) 'silent_start': silentStart,
         if (autoStartHost != null) 'auto_start_host': autoStartHost,
+        if (autoLockOnDisconnect != null) 'auto_lock_on_disconnect': autoLockOnDisconnect,
         if (acceptedTermsVersion != null) 'accepted_terms_version': acceptedTermsVersion,
       };
       final res = await transport.call('POST', '/api/settings', body);
@@ -1619,6 +1686,7 @@ class NdAppStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    jankMonitor.dispose();
     _stateRefreshDebounce?.cancel();
     _stateRefreshDebounce = null;
     _heartbeatTimer?.cancel();

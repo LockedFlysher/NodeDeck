@@ -816,4 +816,161 @@ void main() {
       expect(sseEvent.data['host_platform'], 'macos');
     });
   });
+
+  group('Stream Stall, Lock Screen, Diagnostics, LAN Deep-Link & Jank Monitor', () {
+    test('parses and builds nodedeck://lan-pair deep links accurately', () {
+      final link = buildLanPairDeepLink(
+        ip: '192.168.1.42',
+        port: 48025,
+        name: 'Studio Mac',
+      );
+      expect(link, startsWith('nodedeck://lan-pair?'));
+
+      final parsed = parseLanPairDeepLink(link);
+      expect(parsed, isNotNull);
+      expect(parsed!.ip, '192.168.1.42');
+      expect(parsed.port, 48025);
+      expect(parsed.name, 'Studio Mac');
+
+      // Default port fallback when omitted
+      final minimal = parseLanPairDeepLink('nodedeck://lan-pair?ip=10.211.55.3');
+      expect(minimal, isNotNull);
+      expect(minimal!.ip, '10.211.55.3');
+      expect(minimal.port, 48025);
+      expect(minimal.name, '');
+
+      // Invalid schemes / missing ip return null
+      expect(parseLanPairDeepLink('https://example.com/?ip=1.2.3.4'), isNull);
+      expect(parseLanPairDeepLink('nodedeck://collab?code=ABC123'), isNull);
+      expect(parseLanPairDeepLink('nodedeck://lan-pair?port=48025'), isNull);
+      expect(parseLanPairDeepLink('192.168.1.10'), isNull);
+    });
+
+    test('handles stream_stall, stream_recovered, dismissStreamStall, reconnectStream, lockScreen, autoLockOnDisconnect & exportDiagnostics', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+      transport.whenCall('POST', '/api/settings', (body) async {
+        final next = sampleEngineStateJson();
+        (next['settings'] as Map<String, dynamic>)['auto_lock_on_disconnect'] =
+            body?['auto_lock_on_disconnect'] == true;
+        return <String, dynamic>{'ok': true, 'state': next};
+      });
+      transport.whenCall('POST', '/api/local-host/lock-screen', (_) async {
+        return const <String, dynamic>{'ok': true, 'message': 'Local screen locked'};
+      });
+      transport.whenCall('POST', '/api/hosts/lock-screen', (body) async {
+        expect(body?['host_id'], 'h-online-b');
+        return const <String, dynamic>{'ok': true, 'message': 'Remote screen locked'};
+      });
+      transport.whenCall('POST', '/api/stream/reconnect', (body) async {
+        expect(body?['host_id'], 'h-online-b');
+        return const <String, dynamic>{'ok': true, 'message': 'Reconnecting'};
+      });
+      transport.whenCall('POST', '/api/diagnostics/export', (_) async {
+        return const <String, dynamic>{
+          'ok': true,
+          'path': '/tmp/nodedeck-diag-2026.json',
+          'bytes': 4096,
+        };
+      });
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      await store.initialize();
+      expect(store.engineState.settings.autoLockOnDisconnect, isFalse);
+
+      // 1. autoLockOnDisconnect update
+      await store.updateSettings(autoLockOnDisconnect: true);
+      expect(store.engineState.settings.autoLockOnDisconnect, isTrue);
+
+      // 2. Local & remote lock screen
+      expect(await store.lockLocalScreen(), 'Local screen locked');
+      expect(await store.lockRemoteScreen('h-online-b'), 'Remote screen locked');
+
+      // 3. Diagnostics export
+      final diag = await store.exportDiagnostics();
+      expect(diag.path, '/tmp/nodedeck-diag-2026.json');
+      expect(diag.bytes, 4096);
+
+      // 4. SSE stream_stall -> activeStreamStall -> stream_recovered clears it
+      expect(store.activeStreamStall, isNull);
+      transport.eventController.add(
+        const EngineEvent(
+          type: 'stream_stall',
+          data: <String, dynamic>{
+            'host_id': 'h-online-b',
+            'host_alias': 'Bravo-GPU',
+            'reason': 'no_frames',
+            'stall_ms': 4200,
+          },
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.activeStreamStall, isNotNull);
+      expect(store.activeStreamStall!.hostId, 'h-online-b');
+      expect(store.activeStreamStall!.hostAlias, 'Bravo-GPU');
+      expect(store.activeStreamStall!.stallMs, 4200);
+
+      transport.eventController.add(
+        const EngineEvent(type: 'stream_recovered', data: <String, dynamic>{'host_id': 'h-online-b'}),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.activeStreamStall, isNull);
+
+      // 5. Re-trigger stall -> dismissStreamStall clears it
+      transport.eventController.add(
+        const EngineEvent(
+          type: 'stream_stall',
+          data: <String, dynamic>{'host_id': 'h-online-b', 'host_alias': 'Bravo-GPU'},
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.activeStreamStall, isNotNull);
+      store.dismissStreamStall();
+      expect(store.activeStreamStall, isNull);
+
+      // 6. Re-trigger stall -> reconnectStream sends host_id and clears stall
+      transport.eventController.add(
+        const EngineEvent(
+          type: 'stream_stall',
+          data: <String, dynamic>{'host_id': 'h-online-b', 'host_alias': 'Bravo-GPU'},
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final reconnect = await store.reconnectStream();
+      expect(reconnect.ok, isTrue);
+      expect(store.activeStreamStall, isNull);
+    });
+
+    test('NdUiJankMonitor tracks total frames, slow frames (>32ms), P95, and FPS accurately', () {
+      final monitor = NdUiJankMonitor(notifyThrottle: Duration.zero);
+      addTearDown(monitor.dispose);
+
+      // 19 fast frames (8ms total) + 1 slow frame (48ms total)
+      for (var i = 0; i < 19; i++) {
+        monitor.recordSample(buildMs: 3.0, rasterMs: 5.0, frameIntervalMs: 16.67);
+      }
+      monitor.recordSample(buildMs: 20.0, rasterMs: 28.0, frameIntervalMs: 50.0);
+
+      final snap = monitor.snapshot;
+      expect(snap.totalFrames, 20);
+      expect(snap.slowFrames, 1);
+      expect(snap.p95Ms, closeTo(8.0, 0.01));
+      expect(snap.estimatedFps, greaterThan(45.0));
+      expect(snap.isHealthy, isTrue);
+
+      // Add another slow frame -> P95 now reflects 48ms
+      monitor.recordSample(buildMs: 25.0, rasterMs: 25.0, frameIntervalMs: 50.0);
+      expect(monitor.snapshot.slowFrames, 2);
+      expect(monitor.snapshot.p95Ms, greaterThanOrEqualTo(48.0));
+
+      monitor.reset();
+      expect(monitor.snapshot.totalFrames, 0);
+      expect(monitor.snapshot.slowFrames, 0);
+    });
+  });
 }

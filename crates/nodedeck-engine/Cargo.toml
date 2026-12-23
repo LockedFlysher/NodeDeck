@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "nodedeck-engine"
 path = "src/bin/nodedeck_engine.rs"
 
+[[bin]]
+name = "nodedeck-ctl"
+path = "src/bin/nodedeck_ctl.rs"
+
 [dependencies]
 nodedeck-core = { path = "../nodedeck-core" }
 anyhow = "1"

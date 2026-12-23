@@ -566,7 +566,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
             ),
         ],
 
-        // Trailing utility icon buttons: Refresh, Pin, Edit
+        // Trailing utility icon buttons: Refresh + overflow (...) menu
         Container(
           height: 20,
           width: 1,
@@ -586,25 +586,140 @@ class _HeroLaunchpadHeader extends StatelessWidget {
             }
           },
         ),
-        NdButton(
-          icon: host.pinned ? NdIconData.pinFilled : NdIconData.pin,
-          variant: NdButtonVariant.iconOnly,
-          tooltip: host.pinned ? l10n.unpin : l10n.pin,
-          onPressed: () async {
+        _HostOverflowMenuButton(
+          host: host,
+          canLockRemote: isOnline && !caps.isSelf && !caps.isMobile,
+          l10n: l10n,
+          onTogglePin: () async {
             try {
               await store.togglePin(host.id);
             } catch (e) {
               toasts.err(e.toString());
             }
           },
-        ),
-        NdButton(
-          icon: NdIconData.edit,
-          variant: NdButtonVariant.iconOnly,
-          tooltip: l10n.edit,
-          onPressed: () => onEditHost(host),
+          onEdit: () => onEditHost(host),
+          onLockRemoteScreen: () async {
+            try {
+              final msg = await store.lockRemoteScreen(host.id);
+              toasts.ok(
+                msg.isNotEmpty ? msg : l10n.lockRemoteScreenTriggered,
+              );
+            } catch (e) {
+              toasts.err(e is EngineApiException ? e.message : e.toString());
+            }
+          },
         ),
       ],
+    );
+  }
+}
+
+class _HostOverflowMenuButton extends StatefulWidget {
+  const _HostOverflowMenuButton({
+    required this.host,
+    required this.canLockRemote,
+    required this.l10n,
+    required this.onTogglePin,
+    required this.onEdit,
+    required this.onLockRemoteScreen,
+  });
+
+  final HostConfig host;
+  final bool canLockRemote;
+  final NdL10n l10n;
+  final Future<void> Function() onTogglePin;
+  final VoidCallback onEdit;
+  final Future<void> Function() onLockRemoteScreen;
+
+  @override
+  State<_HostOverflowMenuButton> createState() =>
+      _HostOverflowMenuButtonState();
+}
+
+class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final l10n = widget.l10n;
+
+    PopupMenuItem<String> entry(String value, NdIconData icon, String label) {
+      return PopupMenuItem<String>(
+        value: value,
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          children: [
+            NdIcon(icon, size: 13.5, color: p.textSecondary),
+            const SizedBox(width: 8),
+            Text(
+              label,
+              style: NdTextStyles.ui(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: p.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return PopupMenuButton<String>(
+      tooltip: l10n.moreActions,
+      padding: EdgeInsets.zero,
+      color: p.modalBg,
+      surfaceTintColor: Colors.transparent,
+      elevation: 10,
+      offset: const Offset(0, 32),
+      shape: RoundedRectangleBorder(
+        borderRadius: NdRadii.cardBorder,
+        side: BorderSide(color: p.border, width: 1),
+      ),
+      onSelected: (action) {
+        switch (action) {
+          case 'pin':
+            widget.onTogglePin();
+          case 'edit':
+            widget.onEdit();
+          case 'lock_remote':
+            widget.onLockRemoteScreen();
+        }
+      },
+      itemBuilder: (_) => <PopupMenuEntry<String>>[
+        entry(
+          'pin',
+          widget.host.pinned ? NdIconData.pinFilled : NdIconData.pin,
+          widget.host.pinned ? l10n.unpin : l10n.pin,
+        ),
+        entry('edit', NdIconData.edit, l10n.edit),
+        if (widget.canLockRemote) ...[
+          const PopupMenuDivider(height: 6),
+          entry('lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
+        ],
+      ],
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 100),
+          width: 28,
+          height: 28,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: _hovered ? p.cardHover : p.cardBg,
+            borderRadius: NdRadii.buttonBorder,
+            border: Border.all(color: p.border, width: 1),
+          ),
+          child: NdIcon(
+            NdIconData.moreHorizontal,
+            size: 14,
+            color: p.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 }

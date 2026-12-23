@@ -7,6 +7,13 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWindow* main_window;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  GtkStatusIcon* tray_icon;
+#pragma GCC diagnostic pop
+  GtkWidget* tray_menu;
+  gboolean quit_requested;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -16,12 +23,141 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+static void show_main_window(MyApplication* self) {
+  if (self->main_window == nullptr) {
+    return;
+  }
+  gtk_widget_show(GTK_WIDGET(self->main_window));
+  gtk_window_deiconify(self->main_window);
+  gtk_window_present(self->main_window);
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
+static void tray_activate_cb(GtkStatusIcon* /*status_icon*/,
+                             gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->main_window == nullptr) {
+    return;
+  }
+  if (gtk_widget_get_visible(GTK_WIDGET(self->main_window))) {
+    gtk_widget_hide(GTK_WIDGET(self->main_window));
+  } else {
+    show_main_window(self);
+  }
+}
+
+static void tray_menu_show_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  show_main_window(MY_APPLICATION(user_data));
+}
+
+static void tray_menu_quit_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  self->quit_requested = TRUE;
+  if (self->tray_icon != nullptr) {
+    gtk_status_icon_set_visible(self->tray_icon, FALSE);
+  }
+  if (self->main_window != nullptr) {
+    gtk_widget_destroy(GTK_WIDGET(self->main_window));
+    self->main_window = nullptr;
+  }
+  g_application_quit(G_APPLICATION(self));
+}
+
+static void tray_popup_menu_cb(GtkStatusIcon* status_icon,
+                               guint button,
+                               guint activate_time,
+                               gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->tray_menu == nullptr) {
+    return;
+  }
+  gtk_widget_show_all(self->tray_menu);
+  gtk_menu_popup(GTK_MENU(self->tray_menu), nullptr, nullptr,
+                 gtk_status_icon_position_menu, status_icon, button,
+                 activate_time);
+}
+
+static gboolean window_delete_event_cb(GtkWidget* widget,
+                                       GdkEvent* /*event*/,
+                                       gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (!self->quit_requested && self->tray_icon != nullptr &&
+      gtk_status_icon_is_embedded(self->tray_icon)) {
+    gtk_widget_hide(widget);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void window_destroy_cb(GtkWidget* /*widget*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  self->main_window = nullptr;
+}
+
+static void setup_system_tray(MyApplication* self) {
+  if (self->tray_icon != nullptr) {
+    return;
+  }
+
+  g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
+  g_autofree gchar* bundled_icon = nullptr;
+  if (exe_path != nullptr) {
+    g_autofree gchar* exe_dir = g_path_get_dirname(exe_path);
+    gchar* candidate =
+        g_build_filename(exe_dir, "data", "flutter_assets", "assets",
+                         "icon.png", nullptr);
+    if (g_file_test(candidate, G_FILE_TEST_IS_REGULAR)) {
+      bundled_icon = candidate;
+    } else {
+      g_free(candidate);
+    }
+  }
+
+  if (bundled_icon != nullptr) {
+    self->tray_icon = gtk_status_icon_new_from_file(bundled_icon);
+  } else {
+    self->tray_icon = gtk_status_icon_new_from_icon_name("network-workgroup");
+  }
+
+  gtk_status_icon_set_title(self->tray_icon, "NodeDeck");
+  gtk_status_icon_set_tooltip_text(self->tray_icon, "NodeDeck");
+  gtk_status_icon_set_visible(self->tray_icon, TRUE);
+
+  self->tray_menu = gtk_menu_new();
+  g_object_ref_sink(self->tray_menu);
+  GtkWidget* show_item = gtk_menu_item_new_with_label("Show NodeDeck");
+  GtkWidget* separator = gtk_separator_menu_item_new();
+  GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit NodeDeck");
+
+  g_signal_connect(show_item, "activate", G_CALLBACK(tray_menu_show_cb), self);
+  g_signal_connect(quit_item, "activate", G_CALLBACK(tray_menu_quit_cb), self);
+
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), show_item);
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), separator);
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), quit_item);
+
+  g_signal_connect(self->tray_icon, "activate", G_CALLBACK(tray_activate_cb),
+                   self);
+  g_signal_connect(self->tray_icon, "popup-menu",
+                   G_CALLBACK(tray_popup_menu_cb), self);
+}
+
+#pragma GCC diagnostic pop
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
 
+  if (self->main_window != nullptr) {
+    show_main_window(self);
+    return;
+  }
+
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  self->main_window = window;
   gtk_window_set_default_size(window, 1240, 820);
   gtk_widget_set_size_request(GTK_WIDGET(window), 860, 580);
 
@@ -48,6 +184,11 @@ static void my_application_activate(GApplication* application) {
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+
+  setup_system_tray(self);
+  g_signal_connect(window, "delete-event", G_CALLBACK(window_delete_event_cb),
+                   self);
+  g_signal_connect(window, "destroy", G_CALLBACK(window_destroy_cb), self);
 
   // Show the top-level window so GTK realizes the FlView and starts the Flutter
   // engine immediately on both desktop X11/Wayland and virtual Xorg displays.
@@ -103,6 +244,18 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  if (self->tray_icon != nullptr) {
+    gtk_status_icon_set_visible(self->tray_icon, FALSE);
+    g_clear_object(&self->tray_icon);
+  }
+#pragma GCC diagnostic pop
+  if (self->tray_menu != nullptr) {
+    gtk_widget_destroy(self->tray_menu);
+    g_clear_object(&self->tray_menu);
+  }
+  self->main_window = nullptr;
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

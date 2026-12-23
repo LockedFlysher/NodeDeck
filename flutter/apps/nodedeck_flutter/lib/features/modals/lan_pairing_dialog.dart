@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io' show InternetAddressType, NetworkInterface, Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -66,6 +69,8 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
   Timer? _pollTimer;
   Timer? _countdownTimer;
 
+  String _activeTab = 'peers'; // 'peers' | 'qr'
+  String _detectedLocalIp = '';
   LanPairChallenge? _challenge;
   String _pairStatus = 'idle'; // 'idle' | 'pending' | 'approved' | 'rejected' | 'expired' | 'error'
   int _remainingSec = 0;
@@ -76,10 +81,90 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
   void initState() {
     super.initState();
     unawaited(widget.store.refreshLanPeers(silent: true));
+    unawaited(_detectLocalLanIp());
     _peerRefreshTimer = Timer.periodic(widget.peerRefreshInterval, (_) {
       if (!mounted || _challenge != null) return;
       unawaited(widget.store.refreshLanPeers(silent: true));
     });
+  }
+
+  Future<void> _detectLocalLanIp() async {
+    if (kIsWeb) return;
+    try {
+      final virtualIp = widget.store.engineState.account.virtualIp.trim();
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      String? preferred;
+      String? fallback;
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          final ip = addr.address.trim();
+          if (ip.isEmpty || ip.startsWith('127.') || ip.startsWith('169.254.')) {
+            continue;
+          }
+          if (virtualIp.isNotEmpty && ip == virtualIp) {
+            fallback ??= ip;
+            continue;
+          }
+          final isPrivate = ip.startsWith('192.168.') ||
+              ip.startsWith('10.') ||
+              _is172Private(ip);
+          if (isPrivate) {
+            preferred ??= ip;
+          } else {
+            fallback ??= ip;
+          }
+        }
+      }
+      final resolved = preferred ?? fallback ?? '';
+      if (mounted && resolved.isNotEmpty) {
+        setState(() => _detectedLocalIp = resolved);
+      }
+    } catch (_) {
+      // Best-effort LAN IP detection; falls back cleanly to store metadata.
+    }
+  }
+
+  static bool _is172Private(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4 || parts[0] != '172') return false;
+    final second = int.tryParse(parts[1]) ?? -1;
+    return second >= 16 && second <= 31;
+  }
+
+  String _resolveLocalIp() {
+    final fromEngine = widget.store.lanLocalIp.trim();
+    if (fromEngine.isNotEmpty) return fromEngine;
+    if (_detectedLocalIp.isNotEmpty) return _detectedLocalIp;
+    for (final h in widget.store.engineState.hosts) {
+      if (widget.store.capabilitiesFor(h).isSelf && h.lanIp.isNotEmpty) {
+        return h.lanIp;
+      }
+    }
+    final vip = widget.store.engineState.account.virtualIp.trim();
+    if (vip.isNotEmpty) return vip;
+    return '127.0.0.1';
+  }
+
+  String _resolveLocalDeviceName() {
+    final fromEngine = widget.store.lanLocalName.trim();
+    if (fromEngine.isNotEmpty) return fromEngine;
+    final fromAccount = widget.store.engineState.account.deviceName.trim();
+    if (fromAccount.isNotEmpty) return fromAccount;
+    for (final h in widget.store.engineState.hosts) {
+      if (widget.store.capabilitiesFor(h).isSelf && h.alias.isNotEmpty) {
+        return h.alias;
+      }
+    }
+    if (!kIsWeb) {
+      try {
+        final host = Platform.localHostname.trim();
+        if (host.isNotEmpty) return host;
+      } catch (_) {}
+    }
+    return 'NodeDeck';
   }
 
   @override
@@ -98,14 +183,34 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
     _pollInFlight = false;
   }
 
-  Future<void> _startPairing(String lanIp, {int peerFsPort = 48025}) async {
+  Future<void> _startPairing(String lanIpOrLink, {int peerFsPort = 48025}) async {
     final l10n = widget.store.l10n;
-    final trimmedIp = lanIp.trim();
-    if (trimmedIp.isEmpty) {
+    final raw = lanIpOrLink.trim();
+    if (raw.isEmpty) {
       setState(() {
-        _error = l10n.t('请输入目标设备的局域网 IP 地址', 'Please enter a target LAN IP address');
+        _error = l10n.t(
+          '请输入目标设备的局域网 IP 地址或粘贴配对链接',
+          'Please enter a target LAN IP address or pairing link',
+        );
       });
       return;
+    }
+
+    var resolvedIp = raw;
+    var resolvedPort = peerFsPort;
+
+    final parsedLink = parseLanPairDeepLink(raw);
+    if (parsedLink != null) {
+      resolvedIp = parsedLink.ip;
+      resolvedPort = parsedLink.port;
+    } else if (raw.contains(':') && !raw.contains('://')) {
+      final idx = raw.lastIndexOf(':');
+      final hostPart = raw.substring(0, idx).trim();
+      final portPart = int.tryParse(raw.substring(idx + 1).trim());
+      if (hostPart.isNotEmpty && portPart != null && portPart >= 1024 && portPart <= 65535) {
+        resolvedIp = hostPart;
+        resolvedPort = portPart;
+      }
     }
 
     _stopChallengeTimers();
@@ -115,8 +220,8 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
 
     try {
       final challenge = await widget.store.requestLanPair(
-        lanIp: trimmedIp,
-        peerFsPort: peerFsPort,
+        lanIp: resolvedIp,
+        peerFsPort: resolvedPort,
       );
       if (!mounted) return;
       setState(() {
@@ -218,8 +323,8 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
           subtitle: challenge != null
               ? '${challenge.displayName} · ${challenge.lanIp}'
               : l10n.lanPairingSubtitle,
-          maxWidth: 520,
-          maxHeight: 620,
+          maxWidth: 560,
+          maxHeight: 640,
           body: challenge != null
               ? _buildChallengeBody(context, challenge, l10n)
               : _buildDiscoveryBody(context, l10n),
@@ -246,93 +351,108 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Discovered peers header + refresh button
-        Row(
+        // Tab switcher: Nearby LAN Peers | This Device QR Code
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            NdIcon(NdIconData.network, size: 14, color: p.accent),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                l10n.lanDiscoveredCount(peers.length),
-                style: NdTextStyles.ui(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: p.textPrimary,
+            NdSegmentedBar<String>(
+              compact: true,
+              selected: _activeTab,
+              onChanged: (v) => setState(() => _activeTab = v),
+              items: <NdSegmentItem<String>>[
+                NdSegmentItem<String>(
+                  value: 'peers',
+                  label: l10n.lanPeersTabLabel,
+                  icon: NdIconData.network,
+                  count: peers.length,
                 ),
+                NdSegmentItem<String>(
+                  value: 'qr',
+                  label: l10n.lanQrTabLabel,
+                  icon: NdIconData.link,
+                ),
+              ],
+            ),
+            if (_activeTab == 'peers')
+              NdButton(
+                label: l10n.refresh,
+                icon: NdIconData.refresh,
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.small,
+                loading: refreshing,
+                onPressed: () => unawaited(widget.store.refreshLanPeers()),
               ),
-            ),
-            NdButton(
-              label: l10n.refresh,
-              icon: NdIconData.refresh,
-              variant: NdButtonVariant.secondary,
-              size: NdButtonSize.small,
-              loading: refreshing,
-              onPressed: () => unawaited(widget.store.refreshLanPeers()),
-            ),
           ],
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
 
-        // Peer list or empty discovery hint
-        if (peers.isEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
-            decoration: BoxDecoration(
-              color: p.segmentedBg,
-              borderRadius: NdRadii.cardBorder,
-              border: Border.all(color: p.border, width: 1),
-            ),
-            child: Column(
+        if (_activeTab == 'qr')
+          _buildQrPairingCard(context, l10n)
+        else ...[
+          // Peer list or empty discovery hint
+          if (peers.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+              decoration: BoxDecoration(
+                color: p.segmentedBg,
+                borderRadius: NdRadii.cardBorder,
+                border: Border.all(color: p.border, width: 1),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  NdIcon(NdIconData.wave, size: 22, color: p.textTertiary),
+                  const SizedBox(height: 8),
+                  Text(
+                    l10n.lanNoPeersTitle,
+                    style: NdTextStyles.ui(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    l10n.lanNoPeersSub,
+                    textAlign: TextAlign.center,
+                    style: NdTextStyles.ui(
+                      fontSize: 12,
+                      color: p.textSecondary,
+                      height: 1.45,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                NdIcon(NdIconData.wave, size: 22, color: p.textTertiary),
-                const SizedBox(height: 8),
-                Text(
-                  l10n.lanNoPeersTitle,
-                  style: NdTextStyles.ui(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
+                for (var i = 0; i < peers.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 7),
+                  _LanPeerRow(
+                    peer: peers[i],
+                    l10n: l10n,
+                    onPair: () => _startPairing(
+                      peers[i].lanIp,
+                      peerFsPort: peers[i].peerFsPort,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  l10n.lanNoPeersSub,
-                  textAlign: TextAlign.center,
-                  style: NdTextStyles.ui(
-                    fontSize: 12,
-                    color: p.textSecondary,
-                    height: 1.45,
-                  ),
-                ),
+                ],
               ],
             ),
-          )
-        else
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < peers.length; i++) ...[
-                if (i > 0) const SizedBox(height: 7),
-                _LanPeerRow(
-                  peer: peers[i],
-                  l10n: l10n,
-                  onPair: () => _startPairing(
-                    peers[i].lanIp,
-                    peerFsPort: peers[i].peerFsPort,
-                  ),
-                ),
-              ],
-            ],
-          ),
+        ],
 
         const SizedBox(height: 16),
         Divider(height: 1, thickness: 1, color: p.divider),
         const SizedBox(height: 14),
 
-        // Direct LAN IP manual pairing row
+        // Direct LAN IP or nodedeck://lan-pair?... deep-link input row
         Text(
-          l10n.lanDirectIpLabel,
+          l10n.lanDirectIpOrLinkLabel,
           style: NdTextStyles.ui(
             fontSize: 12,
             fontWeight: FontWeight.w600,
@@ -349,7 +469,7 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
                   controller: _manualIpCtrl,
                   style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
                   decoration: InputDecoration(
-                    hintText: l10n.lanDirectIpHint,
+                    hintText: l10n.lanDirectIpOrLinkHint,
                     hintStyle: NdTextStyles.ui(fontSize: 12, color: p.textTertiary),
                     contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   ),
@@ -394,6 +514,93 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildQrPairingCard(BuildContext context, NdL10n l10n) {
+    final p = context.nd;
+    final localIp = _resolveLocalIp();
+    final deviceName = _resolveLocalDeviceName();
+    final pairPort = widget.store.lanLocalPeerFsPort;
+    final pairUri = buildLanPairDeepLink(
+      ip: localIp,
+      port: pairPort,
+      name: deviceName,
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: p.segmentedBg,
+        borderRadius: NdRadii.cardBorder,
+        border: Border.all(color: p.border, width: 1),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          NdQrCode(
+            data: pairUri,
+            size: 148,
+            quietZone: 4,
+            semanticLabel: l10n.lanQrCardTitle,
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  l10n.lanQrCardTitle,
+                  style: NdTextStyles.ui(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  l10n.lanQrCardSubtitle,
+                  style: NdTextStyles.ui(
+                    fontSize: 11.5,
+                    color: p.textSecondary,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: p.cardBg,
+                    borderRadius: NdRadii.controlBorder,
+                    border: Border.all(color: p.divider, width: 1),
+                  ),
+                  child: SelectableText(
+                    pairUri,
+                    style: NdTextStyles.mono(
+                      fontSize: 10.5,
+                      color: p.textSecondary,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                NdBriefBusyButton(
+                  icon: NdIconData.copy,
+                  label: l10n.lanCopyPairLink,
+                  feedbackLabel: l10n.copied,
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: () {
+                    unawaited(Clipboard.setData(ClipboardData(text: pairUri)));
+                    widget.toasts.ok(l10n.lanPairLinkCopied);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

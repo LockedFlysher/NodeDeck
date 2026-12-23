@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +28,8 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  AddTrayIcon();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +43,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
+
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -47,10 +52,117 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::AddTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || tray_icon_added_) {
+    return;
+  }
+
+  tray_icon_data_ = {};
+  tray_icon_data_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_icon_data_.hWnd = hwnd;
+  tray_icon_data_.uID = kTrayIconId;
+  tray_icon_data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  tray_icon_data_.uCallbackMessage = kTrayCallbackMessage;
+
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  HICON hicon = static_cast<HICON>(LoadImageW(
+      instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+      LR_DEFAULTCOLOR | LR_SHARED));
+  if (!hicon) {
+    hicon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
+  }
+  tray_icon_data_.hIcon = hicon;
+
+  constexpr int kTipCapacity =
+      static_cast<int>(sizeof(tray_icon_data_.szTip) /
+                       sizeof(tray_icon_data_.szTip[0]));
+  lstrcpynW(tray_icon_data_.szTip, L"NodeDeck", kTipCapacity);
+
+  if (Shell_NotifyIconW(NIM_ADD, &tray_icon_data_)) {
+    tray_icon_added_ = true;
+  }
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_icon_added_) {
+    return;
+  }
+  Shell_NotifyIconW(NIM_DELETE, &tray_icon_data_);
+  tray_icon_added_ = false;
+}
+
+void FlutterWindow::RestoreFromTray() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return;
+  }
+  ShowWindow(hwnd, SW_SHOW);
+  ShowWindow(hwnd, SW_RESTORE);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return;
+  }
+
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    return;
+  }
+
+  AppendMenuW(menu, MF_STRING, kTrayMenuShowId, L"Show NodeDeck");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kTrayMenuQuitId, L"Quit NodeDeck");
+
+  POINT cursor_pos{};
+  GetCursorPos(&cursor_pos);
+  SetForegroundWindow(hwnd);
+
+  UINT selected = TrackPopupMenu(
+      menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+      cursor_pos.x, cursor_pos.y, 0, hwnd, nullptr);
+  PostMessageW(hwnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+
+  if (selected == kTrayMenuShowId) {
+    RestoreFromTray();
+  } else if (selected == kTrayMenuQuitId) {
+    quit_requested_ = true;
+    RemoveTrayIcon();
+    DestroyWindow(hwnd);
+  }
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Intercept window close before Flutter's lifecycle handler so clicking the
+  // titlebar close button hides to the system tray and keeps nodedeck-engine
+  // alive in the background.
+  if (message == WM_CLOSE && !quit_requested_ && tray_icon_added_) {
+    ShowWindow(hwnd, SW_HIDE);
+    return 0;
+  }
+
+  if (message == kTrayCallbackMessage) {
+    switch (LOWORD(lparam)) {
+      case WM_LBUTTONUP:
+      case WM_LBUTTONDBLCLK:
+        RestoreFromTray();
+        return 0;
+      case WM_RBUTTONUP:
+      case WM_CONTEXTMENU:
+        ShowTrayContextMenu();
+        return 0;
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -62,8 +174,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_CLOSE:
+      RemoveTrayIcon();
+      break;
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

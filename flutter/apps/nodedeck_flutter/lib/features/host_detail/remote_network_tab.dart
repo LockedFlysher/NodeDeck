@@ -171,6 +171,13 @@ class _StreamSettingsCard extends StatelessWidget {
         } catch (e) {
           toasts.err(e.toString());
         }
+      case 'lock_remote':
+        try {
+          final msg = await store.lockRemoteScreen(host.id);
+          toasts.ok(msg.isNotEmpty ? msg : l10n.lockRemoteScreenTriggered);
+        } catch (e) {
+          toasts.err(e is EngineApiException ? e.message : e.toString());
+        }
     }
   }
 
@@ -251,6 +258,15 @@ class _StreamSettingsCard extends StatelessWidget {
                       NdIconData.externalLink,
                       l10n.t('打开 Web UI', 'Open Web UI'),
                     ),
+                    if ((probe?.online ?? false) && !caps.isSelf && !caps.isMobile) ...[
+                      const PopupMenuDivider(height: 6),
+                      _menuEntry(
+                        p,
+                        'lock_remote',
+                        NdIconData.lock,
+                        l10n.lockRemoteScreen,
+                      ),
+                    ],
                   ],
                   child: const _MenuIconSquare(icon: NdIconData.moreHorizontal),
                 ),

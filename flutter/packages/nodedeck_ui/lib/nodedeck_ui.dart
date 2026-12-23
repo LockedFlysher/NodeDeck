@@ -1,5 +1,6 @@
 library nodedeck_ui;
 
+export 'src/components/nd_qr_code.dart';
 export 'src/icons/nd_icons.dart';
 export 'src/primitives/nd_badges.dart';
 export 'src/primitives/nd_buttons.dart';

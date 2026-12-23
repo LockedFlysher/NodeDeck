@@ -924,6 +924,7 @@ class _SlurmClusterCardState extends State<_SlurmClusterCard> {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       flex: 2,
                       child: Text(
@@ -936,6 +937,7 @@ class _SlurmClusterCardState extends State<_SlurmClusterCard> {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       flex: 2,
                       child: Align(
@@ -947,6 +949,7 @@ class _SlurmClusterCardState extends State<_SlurmClusterCard> {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       flex: 2,
                       child: Text(
@@ -958,6 +961,7 @@ class _SlurmClusterCardState extends State<_SlurmClusterCard> {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       flex: 2,
                       child: Text(
@@ -969,6 +973,7 @@ class _SlurmClusterCardState extends State<_SlurmClusterCard> {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       flex: 3,
                       child: Text(
@@ -1048,6 +1053,7 @@ class _TopProcessesCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
                     flex: 2,
                     child: Text(
@@ -1060,6 +1066,7 @@ class _TopProcessesCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
                     flex: 2,
                     child: Text(
@@ -1072,6 +1079,7 @@ class _TopProcessesCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
                     flex: 2,
                     child: Padding(
@@ -1086,6 +1094,7 @@ class _TopProcessesCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
                     flex: 6,
                     child: Text(
@@ -1121,21 +1130,32 @@ class _TableHeaderRow extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 6),
       child: Row(
         children: [
-          for (final (label, flex, align) in columns)
+          for (var i = 0; i < columns.length; i++) ...[
             Expanded(
-              flex: flex,
-              child: Text(
-                label,
-                textAlign: align,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: NdTextStyles.ui(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: p.textTertiary,
+              flex: columns[i].$2,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  right: (columns[i].$3 == TextAlign.right &&
+                          i + 1 < columns.length &&
+                          columns[i + 1].$3 == TextAlign.left)
+                      ? 12
+                      : 0,
+                ),
+                child: Text(
+                  columns[i].$1,
+                  textAlign: columns[i].$3,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: p.textTertiary,
+                  ),
                 ),
               ),
             ),
+            if (i + 1 < columns.length) const SizedBox(width: 8),
+          ],
         ],
       ),
     );

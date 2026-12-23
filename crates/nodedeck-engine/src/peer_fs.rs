@@ -773,6 +773,35 @@ async fn handle_peer_conn(
             write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
         }
 
+        ("POST", "/peer/v1/lock-screen") => {
+            if content_len > 0 {
+                let _ = read_exact_body(&mut stream, initial_body, (content_len as usize).min(16 * 1024)).await;
+            }
+            match tokio::task::spawn_blocking(crate::diagnostics::lock_local_screen).await {
+                Ok(Ok(method)) => {
+                    write_peer_json(&mut stream, 200, "OK", json!({"ok": true, "method": method})).await?;
+                }
+                Ok(Err(e)) => {
+                    write_peer_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        json!({"ok": false, "error": e.to_string()}),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        json!({"ok": false, "error": e.to_string()}),
+                    )
+                    .await?;
+                }
+            }
+        }
+
         ("POST", "/peer/v1/privacy") => {
             let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(64 * 1024)).await?;
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
@@ -1728,6 +1757,33 @@ pub async fn peer_set_clipboard_on_port(
 
 pub async fn peer_set_clipboard(host: &str, auth_token: &str, client_token: &str, text: &str) -> Result<String> {
     peer_set_clipboard_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token, text).await
+}
+
+pub async fn peer_lock_screen_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<String> {
+    let v = peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/lock-screen",
+        Some(json!({})),
+        4000,
+    )
+    .await?;
+    Ok(v["method"]
+        .as_str()
+        .unwrap_or("remote_locked")
+        .to_string())
+}
+
+pub async fn peer_lock_screen(host: &str, auth_token: &str, client_token: &str) -> Result<String> {
+    peer_lock_screen_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
 }
 
 pub async fn peer_set_privacy_screen(
@@ -3479,6 +3535,49 @@ mod tests {
             .await
             .expect("pty/list with peer_token + client_token");
         assert_eq!(list_both["ok"].as_bool(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_lock_screen_requires_auth_and_succeeds_in_dry_run() {
+        std::env::set_var("NODEDECK_TEST_DRY_RUN_LOCK", "1");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let tok = derive_auth_token("nd-lock-test", "lock-secret-123");
+        let tmp = std::env::temp_dir().join(format!("nd-peer-lock-{}", rand::random::<u32>()));
+        let store = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        store.set_require_same_account_password(false);
+        let hooks = PeerServerHooks {
+            host_access: store,
+            state_dir: tmp.clone(),
+            cert_authorizer: None,
+            cert_revoker: None,
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            host_name_provider: None,
+        };
+        let auth_ref = Arc::new(Mutex::new(tok.clone()));
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((s, addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&auth_ref);
+                let hk = hooks.clone();
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(s, addr, t, hk).await;
+                });
+            }
+        });
+
+        // Wrong token must fail
+        assert!(peer_lock_screen_on_port("127.0.0.1", port, "wrong-token", "").await.is_err());
+
+        // Valid mesh auth succeeds and invokes dry-run lock
+        let method = peer_lock_screen_on_port("127.0.0.1", port, &tok, "")
+            .await
+            .expect("peer_lock_screen_on_port");
+        assert_eq!(method, "dry_run");
 
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();

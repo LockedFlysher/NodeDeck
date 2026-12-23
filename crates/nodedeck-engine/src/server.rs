@@ -506,6 +506,29 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(json!({ "ok": true, "stopped": true }))
         }
 
+        ("POST", "/api/stream/reconnect") => {
+            let host_id = body["host_id"].as_str();
+            match Box::pin(state.reconnect_stream(host_id)).await {
+                Ok((resolved_host_id, msg)) => Ok(json!({
+                    "ok": true,
+                    "host_id": resolved_host_id,
+                    "message": msg,
+                })),
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("HOST_AUTH_REQUIRED") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+
         ("GET", "/api/local-host/access-password") => {
             let clients = state.host_access.authorized_clients();
             let list: Vec<Value> = clients
@@ -1317,6 +1340,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 if let Some(v) = body["language"].as_str() { s.language = v.into(); }
                 if let Some(v) = body["mesh_routing_mode"].as_str() { s.mesh_routing_mode = v.into(); }
                 if let Some(v) = body["accepted_terms_version"].as_str() { s.accepted_terms_version = v.into(); }
+                if let Some(v) = body["auto_lock_on_disconnect"].as_bool() { s.auto_lock_on_disconnect = v; }
                 if let Some(v) = body["theme"].as_str() {
                     if matches!(v, "system" | "light" | "dark") {
                         s.theme = v.into();
@@ -1330,6 +1354,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             } else {
                 state.save_settings();
             }
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
@@ -1639,6 +1664,58 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let upd = state.updater.snapshot();
             state.emit_event("update_progress", serde_json::to_value(&upd).unwrap_or_default());
             Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
+        }
+
+        // ---- Local & Remote Screen Lock + One-Click Sanitized Diagnostic Export ----
+
+        ("POST", "/api/local-host/lock-screen") => {
+            let method = tokio::task::spawn_blocking(crate::diagnostics::lock_local_screen).await??;
+            Ok(json!({ "ok": true, "local": true, "method": method }))
+        }
+
+        ("POST", "/api/hosts/lock-screen") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            if is_self_pty_target(state, host_id) {
+                let method = tokio::task::spawn_blocking(crate::diagnostics::lock_local_screen).await??;
+                return Ok(json!({
+                    "ok": true,
+                    "local": true,
+                    "host_id": if host_id.is_empty() { "self" } else { host_id },
+                    "method": method,
+                }));
+            }
+            let peer_ip = state
+                .resolved_peer_address(host_id)
+                .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
+            let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+            if !peer_tok.is_empty() && client_tok.is_empty() {
+                if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
+                    client_tok = tok;
+                }
+            }
+            let method = crate::peer_fs::peer_lock_screen(&peer_ip, &peer_tok, &client_tok).await?;
+            Ok(json!({
+                "ok": true,
+                "local": false,
+                "host_id": host_id,
+                "method": method,
+            }))
+        }
+
+        ("POST", "/api/diagnostics/export") => {
+            let out_path = body["output_path"].as_str().map(ToString::to_string);
+            let st_arc = Arc::clone(state);
+            let res = tokio::task::spawn_blocking(move || {
+                crate::diagnostics::export_diagnostics(&st_arc, out_path.as_deref())
+            })
+            .await??;
+            Ok(json!({
+                "ok": true,
+                "path": res.path,
+                "bytes": res.bytes,
+                "summary": res.summary,
+            }))
         }
 
         // ---- Local & Remote Display Privacy + Virtual Display Parity Endpoints ----
@@ -2580,6 +2657,157 @@ mod local_api_security_tests {
         .await;
         assert!(r_pty_close.starts_with("HTTP/1.1 200 OK") && r_pty_close.contains("\"closed\":true"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn v4_security_diagnostics_lock_settings_and_reconnect_endpoints() {
+        std::env::set_var("NODEDECK_TEST_DRY_RUN_LOCK", "1");
+        let tmp = std::env::temp_dir().join(format!("nd-v4-sec-test-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        // 1. auto_lock_on_disconnect persists via POST /api/settings across reloads
+        let set_body = json!({ "auto_lock_on_disconnect": true }).to_string();
+        let r_set = raw_http_request(
+            port,
+            &format!(
+                "POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                set_body.len(),
+                set_body
+            ),
+        )
+        .await;
+        assert!(r_set.starts_with("HTTP/1.1 200 OK"), "settings update failed: {r_set}");
+        assert!(r_set.contains("\"auto_lock_on_disconnect\":true"));
+        let reloaded = AppState::new_with_state_dir(Some(tmp.clone())).expect("reload AppState");
+        assert!(reloaded.settings.lock().unwrap().auto_lock_on_disconnect);
+
+        // 2. POST /api/local-host/lock-screen & POST /api/hosts/lock-screen (self) work in dry-run mode
+        let r_lock_local = raw_http_request(
+            port,
+            &format!(
+                "POST /api/local-host/lock-screen HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            r_lock_local.starts_with("HTTP/1.1 200 OK") && r_lock_local.contains("\"method\":\"dry_run\""),
+            "local lock-screen failed: {r_lock_local}"
+        );
+
+        let lock_self_body = json!({ "host_id": "self" }).to_string();
+        let r_lock_self = raw_http_request(
+            port,
+            &format!(
+                "POST /api/hosts/lock-screen HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                lock_self_body.len(),
+                lock_self_body
+            ),
+        )
+        .await;
+        assert!(
+            r_lock_self.starts_with("HTTP/1.1 200 OK") && r_lock_self.contains("\"method\":\"dry_run\""),
+            "hosts lock-screen self failed: {r_lock_self}"
+        );
+
+        // 3. POST /api/diagnostics/export scrubs secrets and rejects system paths
+        std::fs::write(
+            tmp.join("stream-last.log"),
+            "FIRST_FRAME_DECODED\nAuthorization: Bearer top_secret_leak_check\n",
+        )
+        .unwrap();
+        let diag_out = tmp.join("api-exported-diag.json");
+        let diag_body = json!({ "output_path": diag_out.to_string_lossy() }).to_string();
+        let r_diag = raw_http_request(
+            port,
+            &format!(
+                "POST /api/diagnostics/export HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                diag_body.len(),
+                diag_body
+            ),
+        )
+        .await;
+        assert!(r_diag.starts_with("HTTP/1.1 200 OK"), "diagnostics export failed: {r_diag}");
+        assert!(r_diag.contains("\"ok\":true") && r_diag.contains("\"bytes\":"));
+        let exported_raw = std::fs::read_to_string(&diag_out).expect("read exported diagnostics");
+        let exported_json: Value = serde_json::from_str(&exported_raw).expect("valid JSON");
+        assert_eq!(exported_json["engine_version"].as_str(), Some("4.0.0"));
+        assert_eq!(exported_json["local_host"]["auto_lock_on_disconnect"].as_bool(), Some(true));
+        assert!(!exported_raw.contains("top_secret_leak_check"));
+
+        let bad_diag_body = json!({ "output_path": "/etc/nodedeck-bad.json" }).to_string();
+        let r_bad_diag = raw_http_request(
+            port,
+            &format!(
+                "POST /api/diagnostics/export HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_diag_body.len(),
+                bad_diag_body
+            ),
+        )
+        .await;
+        assert!(r_bad_diag.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 4. POST /api/stream/reconnect routes cleanly (errors with explicit message when no prior stream)
+        let r_reconn = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/reconnect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            r_reconn.starts_with("HTTP/1.1 400 Bad Request")
+                && r_reconn.contains("No active or previous stream session"),
+            "unexpected reconnect response: {r_reconn}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stream_stall_and_recovered_sse_events_deliver_expected_payload() {
+        let tmp = std::env::temp_dir().join(format!("nd-stall-sse-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /api/events?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let n1 = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .expect("SSE headers timeout")
+            .unwrap();
+        let mut received = String::from_utf8_lossy(&buf[..n1]).to_string();
+        assert!(received.starts_with("HTTP/1.1 200 OK"));
+
+        state.emit_stream_stall("host-1", "gpu-box", "0 FPS for 7s", 7, true);
+        state.emit_stream_recovered("host-1", "gpu-box");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (!received.contains("event: stream_stall")
+            || !received.contains("event: stream_recovered"))
+            && tokio::time::Instant::now() < deadline
+        {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), s.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                received.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+        assert!(received.contains("event: stream_stall"), "missing stream_stall: {received}");
+        assert!(received.contains("\"stall_sec\":7") && received.contains("\"recoverable\":true"));
+        assert!(received.contains("event: stream_recovered"), "missing stream_recovered: {received}");
+        drop(s);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

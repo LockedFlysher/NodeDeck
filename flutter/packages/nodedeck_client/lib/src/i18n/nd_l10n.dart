@@ -295,4 +295,45 @@ class NdL10n {
       );
   String get ptySend => t('发送', 'Send');
   String get ptyCloseSession => t('关闭会话', 'Close Session');
+
+  // Lock Screen, Stream Stall Recovery, Diagnostics & QR Pairing
+  String get autoLockOnDisconnect => t('远控断开后自动锁屏', 'Auto-lock screen on disconnect');
+  String get autoLockOnDisconnectSub => t(
+        '当远程桌面会话结束或意外断开时自动锁定本机屏幕，防止离开后桌面暴露。',
+        'Automatically lock this computer when a remote desktop session disconnects.',
+      );
+  String get lockScreenNow => t('立即锁屏', 'Lock Screen Now');
+  String get lockRemoteScreen => t('锁定远端屏幕', 'Lock Remote Screen');
+  String get lockScreenTriggered => t('已锁定本机屏幕', 'Local screen locked');
+  String get lockRemoteScreenTriggered => t('已发送远端锁屏指令', 'Remote screen lock command sent');
+  String get moreActions => t('更多操作', 'More Actions');
+
+  String get diagnosticsTitle => t('诊断与性能', 'Diagnostics & Performance');
+  String get uiFrameHealth => t('界面帧率健康度', 'UI Frame Health');
+  String get uiFramesSlow => t('慢帧数', 'Slow Frames');
+  String get uiFrameP95 => t('P95 耗时', 'P95 Frame Time');
+  String get exportDiagnostics => t('导出脱敏诊断报告', 'Export Redacted Diagnostics');
+  String get exportingDiagnostics => t('正在导出…', 'Exporting…');
+  String diagnosticsExported(String path) =>
+      isZh ? '诊断报告已保存至 $path' : 'Diagnostics exported to $path';
+
+  String get streamStallBannerTitle =>
+      t('检测到远控画面卡顿/中断', 'Remote stream stall or interruption detected');
+  String get reconnectNow => t('立即重连', 'Reconnect Now');
+  String get reconnectingStream => t('正在重连…', 'Reconnecting…');
+  String get streamReconnectStarted => t('已发起远控画面重连', 'Stream reconnect initiated');
+
+  String get lanPeersTabLabel => t('附近设备', 'Nearby Devices');
+  String get lanQrTabLabel => t('本机二维码', 'This Device QR');
+  String get lanQrCardTitle => t('扫码或复制链接快速配对本机', 'Scan QR or Copy Link to Pair This Device');
+  String get lanQrCardSubtitle => t(
+        '另一台同局域网设备扫描此二维码，或粘贴下方配对链接即可直接发起 6 位数字确认配对。',
+        'Scan this QR code from another device on the same LAN or paste the link below to start 6-digit pairing.',
+      );
+  String get lanCopyPairLink => t('复制配对链接', 'Copy Pairing Link');
+  String get lanPairLinkCopied => t('局域网配对链接已复制', 'LAN pairing link copied');
+  String get lanDirectIpOrLinkLabel =>
+      t('输入局域网 IP 或粘贴配对链接 (nodedeck://lan-pair?...)', 'Direct Pair by LAN IP or Pairing Link');
+  String get lanDirectIpOrLinkHint =>
+      t('例如 192.168.1.100 或 nodedeck://lan-pair?ip=...', 'e.g. 192.168.1.100 or nodedeck://lan-pair?ip=...');
 }

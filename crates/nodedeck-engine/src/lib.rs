@@ -6,6 +6,7 @@
 
 pub mod app_state;
 pub mod crypto;
+pub mod diagnostics;
 pub mod display_privacy;
 pub mod lan_discovery;
 pub mod mounts;
@@ -141,9 +142,13 @@ pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime:
                 .tick(&bg.state_dir, local_port, None, local_busy)
                 .await
             {
+                let auto_lock = bg.settings.lock().unwrap().auto_lock_on_disconnect;
                 let bg_reap = Arc::clone(&bg);
                 let _ = tokio::task::spawn_blocking(move || {
                     display_privacy::restore_all_on_exit(&bg_reap.state_dir);
+                    if auto_lock {
+                        let _ = diagnostics::lock_local_screen();
+                    }
                     bg_reap.refresh_local_status_cache();
                 })
                 .await;

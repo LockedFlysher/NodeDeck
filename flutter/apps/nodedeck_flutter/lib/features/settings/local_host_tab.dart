@@ -609,6 +609,56 @@ class _LocalHostTabState extends State<LocalHostTab> {
             },
           ),
           Divider(height: 16, color: p.divider),
+          _SwitchSettingRow(
+            title: l10n.autoLockOnDisconnect,
+            subtitle: l10n.autoLockOnDisconnectSub,
+            value: widget.store.engineState.settings.autoLockOnDisconnect,
+            busy: widget.store.isBusy('updateSettings'),
+            onChanged: (val) async {
+              try {
+                await widget.store.updateSettings(autoLockOnDisconnect: val);
+                widget.toasts.ok(
+                  val
+                      ? l10n.t('已开启远控断开后自动锁屏', 'Auto-lock on disconnect enabled')
+                      : l10n.t('已关闭远控断开后自动锁屏', 'Auto-lock on disconnect disabled'),
+                );
+              } catch (e) {
+                widget.toasts.err(_friendlyError(e));
+              }
+            },
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.t(
+                    '手动立即锁定当前系统会话，保护本机屏幕隐私。',
+                    'Immediately lock the local OS session to protect screen privacy.',
+                  ),
+                  style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
+                ),
+              ),
+              const SizedBox(width: 12),
+              NdAsyncButton(
+                icon: NdIconData.lock,
+                label: l10n.lockScreenNow,
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.small,
+                onPressed: () async {
+                  try {
+                    final msg = await widget.store.lockLocalScreen();
+                    widget.toasts.ok(
+                      msg.isNotEmpty ? msg : l10n.lockScreenTriggered,
+                    );
+                  } catch (e) {
+                    widget.toasts.err(_friendlyError(e));
+                  }
+                },
+              ),
+            ],
+          ),
+          Divider(height: 16, color: p.divider),
           Text(
             l10n.t(
               '本机访问密码仅存于本机（永不上传服务器）；开启二次密码后远控与文件传输均需验证。',

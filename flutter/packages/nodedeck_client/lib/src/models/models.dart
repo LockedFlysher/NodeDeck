@@ -904,6 +904,7 @@ class AppSettings {
     this.launchAtLogin = false,
     this.silentStart = false,
     this.autoStartHost = false,
+    this.autoLockOnDisconnect = false,
     this.acceptedTermsVersion = '',
   });
 
@@ -913,6 +914,7 @@ class AppSettings {
   final bool launchAtLogin;
   final bool silentStart;
   final bool autoStartHost;
+  final bool autoLockOnDisconnect;
   final String acceptedTermsVersion;
 
   NdLocale get locale => NdLocale.fromCode(language);
@@ -925,6 +927,7 @@ class AppSettings {
       launchAtLogin: _asBool(json['launch_at_login']),
       silentStart: _asBool(json['silent_start']),
       autoStartHost: _asBool(json['auto_start_host']),
+      autoLockOnDisconnect: _asBool(json['auto_lock_on_disconnect']),
       acceptedTermsVersion: _asString(json['accepted_terms_version']),
     );
   }
@@ -936,6 +939,7 @@ class AppSettings {
         'launch_at_login': launchAtLogin,
         'silent_start': silentStart,
         'auto_start_host': autoStartHost,
+        'auto_lock_on_disconnect': autoLockOnDisconnect,
         'accepted_terms_version': acceptedTermsVersion,
       };
 
@@ -946,6 +950,7 @@ class AppSettings {
     bool? launchAtLogin,
     bool? silentStart,
     bool? autoStartHost,
+    bool? autoLockOnDisconnect,
     String? acceptedTermsVersion,
   }) {
     return AppSettings(
@@ -955,6 +960,7 @@ class AppSettings {
       launchAtLogin: launchAtLogin ?? this.launchAtLogin,
       silentStart: silentStart ?? this.silentStart,
       autoStartHost: autoStartHost ?? this.autoStartHost,
+      autoLockOnDisconnect: autoLockOnDisconnect ?? this.autoLockOnDisconnect,
       acceptedTermsVersion: acceptedTermsVersion ?? this.acceptedTermsVersion,
     );
   }
@@ -2225,15 +2231,24 @@ class LanPeersPayload {
   const LanPeersPayload({
     this.peers = const <LanPeer>[],
     this.pendingIncoming = const <IncomingLanPairRequest>[],
+    this.localIp = '',
+    this.localName = '',
+    this.localPeerFsPort = 48025,
   });
 
   final List<LanPeer> peers;
   final List<IncomingLanPairRequest> pendingIncoming;
+  final String localIp;
+  final String localName;
+  final int localPeerFsPort;
 
   factory LanPeersPayload.fromJson(Map<String, dynamic> json) {
     return LanPeersPayload(
       peers: _asModelList(json['peers'], LanPeer.fromJson),
       pendingIncoming: _asModelList(json['pending_incoming'], IncomingLanPairRequest.fromJson),
+      localIp: _asString(json['local_ip']),
+      localName: _asString(json['local_name']),
+      localPeerFsPort: _asInt(json['local_peer_fs_port'], 48025),
     );
   }
 }
@@ -2439,4 +2454,132 @@ class PtyPollResult {
       exitCode: _asNullableInt(json['exit_code']),
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Stall Recovery, Diagnostics Export & LAN QR Pairing Deep-Links
+// ---------------------------------------------------------------------------
+
+@immutable
+class StreamStallAlert {
+  const StreamStallAlert({
+    this.hostId = '',
+    this.hostAlias = '',
+    this.reason = '',
+    this.stallMs,
+    this.detectedAtEpoch = 0,
+    this.message = '',
+  });
+
+  final String hostId;
+  final String hostAlias;
+  final String reason;
+  final int? stallMs;
+  final int detectedAtEpoch;
+  final String message;
+
+  factory StreamStallAlert.fromJson(Map<String, dynamic> json) {
+    final nested = json['alert'] is Map
+        ? _asMap(json['alert'])
+        : (json['data'] is Map ? _asMap(json['data']) : json);
+    return StreamStallAlert(
+      hostId: _asString(nested['host_id'], _asString(json['host_id'])),
+      hostAlias: _asString(nested['host_alias'], _asString(json['host_alias'])),
+      reason: _asString(nested['reason'], _asString(json['reason'])),
+      stallMs: _asNullableInt(nested['stall_ms'] ?? json['stall_ms']),
+      detectedAtEpoch: _asInt(
+        nested['detected_at_epoch'] ?? nested['timestamp'] ?? json['detected_at_epoch'],
+      ),
+      message: _asString(nested['message'], _asString(json['message'])),
+    );
+  }
+}
+
+@immutable
+class DiagnosticsExportResult {
+  const DiagnosticsExportResult({
+    required this.path,
+    this.bytes = 0,
+    this.message = '',
+  });
+
+  final String path;
+  final int bytes;
+  final String message;
+
+  factory DiagnosticsExportResult.fromJson(Map<String, dynamic> json) {
+    final src = json['result'] is Map ? _asMap(json['result']) : json;
+    return DiagnosticsExportResult(
+      path: _asString(src['path'], _asString(src['file_path'])),
+      bytes: _asInt(src['bytes'] ?? src['size_bytes'] ?? src['size']),
+      message: _asString(src['message'], _asString(json['message'])),
+    );
+  }
+}
+
+@immutable
+class LanPairDeepLink {
+  const LanPairDeepLink({
+    required this.ip,
+    this.port = 48025,
+    this.name = '',
+  });
+
+  final String ip;
+  final int port;
+  final String name;
+
+  String toUriString() => buildLanPairDeepLink(ip: ip, port: port, name: name);
+}
+
+/// Builds a canonical `nodedeck://lan-pair?ip=<ip>&port=<port>&name=<name>` URI.
+String buildLanPairDeepLink({
+  required String ip,
+  int port = 48025,
+  String name = '',
+}) {
+  final cleanIp = ip.trim();
+  final validPort = (port >= 1024 && port <= 65535) ? port : 48025;
+  final cleanName = name.trim();
+  final params = <String, String>{
+    'ip': cleanIp,
+    'port': '$validPort',
+    if (cleanName.isNotEmpty) 'name': cleanName,
+  };
+  return Uri(
+    scheme: 'nodedeck',
+    host: 'lan-pair',
+    queryParameters: params,
+  ).toString();
+}
+
+/// Parses a `nodedeck://lan-pair?ip=<ip>&port=48025&name=<name>` deep-link URI.
+///
+/// Returns `null` when [raw] is not a valid NodeDeck LAN pairing link or lacks
+/// a usable IP/host address.
+LanPairDeepLink? parseLanPairDeepLink(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null) return null;
+  if (uri.scheme.toLowerCase() != 'nodedeck') return null;
+
+  final host = uri.host.toLowerCase();
+  final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '').toLowerCase();
+  final isLanPair = host == 'lan-pair' || (host.isEmpty && normalizedPath == 'lan-pair');
+  if (!isLanPair) return null;
+
+  final ip = (uri.queryParameters['ip'] ?? '').trim();
+  if (ip.isEmpty) return null;
+
+  final rawPort = int.tryParse((uri.queryParameters['port'] ?? '').trim());
+  final port = (rawPort != null && rawPort >= 1024 && rawPort <= 65535) ? rawPort : 48025;
+  final name = (uri.queryParameters['name'] ?? '').trim();
+
+  return LanPairDeepLink(
+    ip: ip,
+    port: port,
+    name: name,
+  );
 }

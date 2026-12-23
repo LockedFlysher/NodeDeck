@@ -49,6 +49,7 @@ class _DesktopShellState extends State<DesktopShell> {
   void initState() {
     super.initState();
     widget.store.addListener(_onStoreChanged);
+    widget.store.jankMonitor.start();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _checkReactiveDialogs();
     });
@@ -61,6 +62,7 @@ class _DesktopShellState extends State<DesktopShell> {
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
       widget.store.addListener(_onStoreChanged);
+      widget.store.jankMonitor.start();
     }
   }
 
@@ -316,125 +318,140 @@ class _DesktopShellState extends State<DesktopShell> {
         autofocus: true,
         child: Scaffold(
           backgroundColor: p.windowBg,
-          body: NdToastHost(
-            controller: widget.toasts,
-            child: ListenableBuilder(
-              listenable: store,
-              builder: (context, _) {
-                final sidebar = SidebarView(
-                  store: store,
-                  toasts: widget.toasts,
-                  onAddHost: _openAddHost,
-                  onEditHost: _openEditHost,
-                  onOpenFileTransfer: _openFileTransfer,
-                  onOpenPtyTerminal: _openPtyTerminal,
-                  onOpenLanPairing: _openLanPairing,
-                  onPairPin: _openPairPin,
-                  onOpenEncoderSettings: _openEncoderSettings,
-                );
+          body: ListenableBuilder(
+            listenable: store,
+            builder: (context, _) {
+              final sidebar = SidebarView(
+                store: store,
+                toasts: widget.toasts,
+                onAddHost: _openAddHost,
+                onEditHost: _openEditHost,
+                onOpenFileTransfer: _openFileTransfer,
+                onOpenPtyTerminal: _openPtyTerminal,
+                onOpenLanPairing: _openLanPairing,
+                onPairPin: _openPairPin,
+                onOpenEncoderSettings: _openEncoderSettings,
+              );
 
-                final destination = switch (store.activeDestination) {
-                  NdDestination.hosts => HostDetailView(
-                      store: store,
-                      toasts: widget.toasts,
-                      onAddHost: _openAddHost,
-                      onEditHost: _openEditHost,
-                      onOpenFileTransfer: _openFileTransfer,
-                      onOpenPtyTerminal: _openPtyTerminal,
-                      onPairPin: _openPairPin,
-                      onAddForward: () {
-                        final h = store.selectedHost;
-                        if (h != null) _openAddForward(h);
-                      },
-                      onOpenEncoderSettings: _openEncoderSettings,
-                      onAddMount: () {
-                        final h = store.selectedHost;
-                        if (h != null) _openAddMount(h);
-                      },
-                    ),
-                  NdDestination.rooms => CoopRoomsView(
-                      store: store,
-                      toasts: widget.toasts,
-                    ),
-                  NdDestination.assist => RemoteAssistView(
-                      store: store,
-                      toasts: widget.toasts,
-                    ),
-                  NdDestination.settings => SettingsView(
-                      store: store,
-                      toasts: widget.toasts,
-                      onOpenUpdater: _openUpdater,
-                      onOpenAgreement: _openAgreement,
-                      onQuitRequested: widget.onQuitRequested,
-                    ),
-                };
+              final destination = switch (store.activeDestination) {
+                NdDestination.hosts => HostDetailView(
+                    store: store,
+                    toasts: widget.toasts,
+                    onAddHost: _openAddHost,
+                    onEditHost: _openEditHost,
+                    onOpenFileTransfer: _openFileTransfer,
+                    onOpenPtyTerminal: _openPtyTerminal,
+                    onPairPin: _openPairPin,
+                    onAddForward: () {
+                      final h = store.selectedHost;
+                      if (h != null) _openAddForward(h);
+                    },
+                    onOpenEncoderSettings: _openEncoderSettings,
+                    onAddMount: () {
+                      final h = store.selectedHost;
+                      if (h != null) _openAddMount(h);
+                    },
+                  ),
+                NdDestination.rooms => CoopRoomsView(
+                    store: store,
+                    toasts: widget.toasts,
+                  ),
+                NdDestination.assist => RemoteAssistView(
+                    store: store,
+                    toasts: widget.toasts,
+                  ),
+                NdDestination.settings => SettingsView(
+                    store: store,
+                    toasts: widget.toasts,
+                    onOpenUpdater: _openUpdater,
+                    onOpenAgreement: _openAgreement,
+                    onQuitRequested: widget.onQuitRequested,
+                  ),
+              };
 
-                final detailWithOverlay = Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    destination,
-                    if (_fileTransferHost != null)
-                      Positioned.fill(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: p.modalBg,
-                              borderRadius: NdRadii.modalBorder,
-                              border: Border.all(color: p.border, width: 1),
-                              boxShadow: <BoxShadow>[
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: p.isDark ? 0.45 : 0.16),
-                                  blurRadius: 24,
-                                  offset: const Offset(0, 8),
-                                ),
-                              ],
-                            ),
-                            child: ClipRRect(
-                              borderRadius: NdRadii.modalBorder,
-                              child: FileTransferOverlay(
-                                store: store,
-                                toasts: widget.toasts,
-                                host: _fileTransferHost!,
-                                onClose: _closeFileTransfer,
+              final stallAlert = store.activeStreamStall;
+              final detailContent = Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (stallAlert != null)
+                    _StreamStallBanner(
+                      alert: stallAlert,
+                      store: store,
+                      toasts: widget.toasts,
+                    ),
+                  Expanded(child: destination),
+                ],
+              );
+
+              final detailWithOverlay = Stack(
+                fit: StackFit.expand,
+                children: [
+                  detailContent,
+                  if (_fileTransferHost != null)
+                    Positioned.fill(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: p.modalBg,
+                            borderRadius: NdRadii.modalBorder,
+                            border: Border.all(color: p.border, width: 1),
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: p.isDark ? 0.45 : 0.16),
+                                blurRadius: 24,
+                                offset: const Offset(0, 8),
                               ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: NdRadii.modalBorder,
+                            child: FileTransferOverlay(
+                              store: store,
+                              toasts: widget.toasts,
+                              host: _fileTransferHost!,
+                              onClose: _closeFileTransfer,
                             ),
                           ),
                         ),
                       ),
-                    if (_ptyTerminalHost != null)
-                      Positioned.fill(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF0F1419),
-                              borderRadius: NdRadii.modalBorder,
-                              border: Border.all(color: const Color(0xFF28303B), width: 1),
-                              boxShadow: <BoxShadow>[
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: p.isDark ? 0.55 : 0.22),
-                                  blurRadius: 24,
-                                  offset: const Offset(0, 8),
-                                ),
-                              ],
-                            ),
-                            child: ClipRRect(
-                              borderRadius: NdRadii.modalBorder,
-                              child: PtyTerminalView(
-                                store: store,
-                                toasts: widget.toasts,
-                                host: _ptyTerminalHost!,
-                                onClose: _closePtyTerminal,
+                    ),
+                  if (_ptyTerminalHost != null)
+                    Positioned.fill(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0F1419),
+                            borderRadius: NdRadii.modalBorder,
+                            border: Border.all(color: const Color(0xFF28303B), width: 1),
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: p.isDark ? 0.55 : 0.22),
+                                blurRadius: 24,
+                                offset: const Offset(0, 8),
                               ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: NdRadii.modalBorder,
+                            child: PtyTerminalView(
+                              store: store,
+                              toasts: widget.toasts,
+                              host: _ptyTerminalHost!,
+                              onClose: _closePtyTerminal,
                             ),
                           ),
                         ),
                       ),
-                  ],
-                );
+                    ),
+                ],
+              );
 
-                return NdSplitView(
+              return NdToastHost(
+                controller: widget.toasts,
+                topOffset: stallAlert != null ? 60.0 : 14.0,
+                child: NdSplitView(
                   sidebar: sidebar,
                   detail: detailWithOverlay,
                   initialSidebarWidth: 296.0,
@@ -442,11 +459,104 @@ class _DesktopShellState extends State<DesktopShell> {
                   onCompactSidebarOpenChanged: (open) {
                     setState(() => _compactSidebarOpen = open);
                   },
-                );
-              },
-            ),
+                ),
+              );
+            },
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _StreamStallBanner extends StatelessWidget {
+  const _StreamStallBanner({
+    required this.alert,
+    required this.store,
+    required this.toasts,
+  });
+
+  final StreamStallAlert alert;
+  final NdAppStore store;
+  final NdToastController toasts;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final l10n = store.l10n;
+    final detailParts = <String>[
+      if (alert.hostAlias.isNotEmpty) alert.hostAlias,
+      if (alert.stallMs != null && alert.stallMs! > 0)
+        '${(alert.stallMs! / 1000.0).toStringAsFixed(1)}s',
+      if (alert.message.isNotEmpty) alert.message,
+    ];
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+      decoration: BoxDecoration(
+        color: p.warning.withValues(alpha: p.isDark ? 0.18 : 0.12),
+        border: Border(
+          bottom: BorderSide(
+            color: p.warning.withValues(alpha: p.isDark ? 0.45 : 0.32),
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          NdIcon(NdIconData.warning, size: 15, color: p.warning),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  l10n.streamStallBannerTitle,
+                  style: NdTextStyles.ui(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                if (detailParts.isNotEmpty)
+                  Text(
+                    detailParts.join(' · '),
+                    style: NdTextStyles.mono(
+                      fontSize: 11.5,
+                      color: p.textSecondary,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          NdAsyncButton(
+            icon: NdIconData.refresh,
+            label: l10n.reconnectNow,
+            busyLabel: l10n.reconnectingStream,
+            variant: NdButtonVariant.primary,
+            size: NdButtonSize.small,
+            onPressed: () async {
+              try {
+                final res = await store.reconnectStream(hostId: alert.hostId);
+                toasts.ok(
+                  res.message.isNotEmpty ? res.message : l10n.streamReconnectStarted,
+                );
+              } catch (e) {
+                toasts.err(e is EngineApiException ? e.message : e.toString());
+              }
+            },
+          ),
+          const SizedBox(width: 6),
+          NdButton(
+            label: l10n.close,
+            variant: NdButtonVariant.ghost,
+            size: NdButtonSize.small,
+            onPressed: store.dismissStreamStall,
+          ),
+        ],
       ),
     );
   }

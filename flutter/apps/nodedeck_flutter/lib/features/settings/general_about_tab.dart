@@ -153,6 +153,13 @@ class GeneralAboutTab extends StatelessWidget {
           ),
         ),
         const SizedBox(height: NdSpacing.md),
+        _DiagnosticsPerformanceCard(
+          store: store,
+          toasts: toasts,
+          l10n: l10n,
+          friendlyError: _friendlyError,
+        ),
+        const SizedBox(height: NdSpacing.md),
         NdCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -330,6 +337,134 @@ class _ToggleRow extends StatelessWidget {
         ),
         const SizedBox(width: 12),
         Switch(value: value, onChanged: onChanged),
+      ],
+    );
+  }
+}
+
+class _DiagnosticsPerformanceCard extends StatelessWidget {
+  const _DiagnosticsPerformanceCard({
+    required this.store,
+    required this.toasts,
+    required this.l10n,
+    required this.friendlyError,
+  });
+
+  final NdAppStore store;
+  final NdToastController toasts;
+  final NdL10n l10n;
+  final String Function(Object e) friendlyError;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return NdCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          NdSectionHeader(
+            leading: NdIcon(NdIconData.gauge, size: 15, color: p.accent),
+            title: l10n.diagnosticsTitle,
+            trailing: NdAsyncButton(
+              icon: NdIconData.downloadCircle,
+              label: l10n.exportDiagnostics,
+              busyLabel: l10n.exportingDiagnostics,
+              variant: NdButtonVariant.secondary,
+              size: NdButtonSize.small,
+              onPressed: () async {
+                try {
+                  final result = await store.exportDiagnostics();
+                  final savedPath = result.path.isNotEmpty
+                      ? result.path
+                      : l10n.t('默认诊断目录', 'diagnostics folder');
+                  toasts.ok(l10n.diagnosticsExported(savedPath));
+                } catch (e) {
+                  toasts.err(friendlyError(e));
+                }
+              },
+            ),
+          ),
+          ListenableBuilder(
+            listenable: store.jankMonitor,
+            builder: (context, _) {
+              final snap = store.jankMonitor.snapshot;
+              final fpsLabel = snap.totalFrames > 0
+                  ? '${snap.estimatedFps.toStringAsFixed(0)} FPS'
+                  : '60 FPS';
+              final p95Label = '${snap.p95Ms.toStringAsFixed(1)} ms';
+              final slowLabel = '${snap.slowFrames} / ${snap.totalFrames}';
+
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: p.segmentedBg,
+                  borderRadius: NdRadii.controlBorder,
+                  border: Border.all(color: p.divider, width: 1),
+                ),
+                child: Wrap(
+                  spacing: 16,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        NdStatusDot(
+                          status: snap.isHealthy ? NdStatusKind.online : NdStatusKind.warning,
+                          size: 7,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          l10n.uiFrameHealth,
+                          style: NdTextStyles.ui(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: p.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    _DiagMetricChip(label: 'FPS', value: fpsLabel),
+                    _DiagMetricChip(label: l10n.uiFramesSlow, value: slowLabel),
+                    _DiagMetricChip(label: l10n.uiFrameP95, value: p95Label),
+                  ],
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DiagMetricChip extends StatelessWidget {
+  const _DiagMetricChip({
+    required this.label,
+    required this.value,
+  });
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$label ',
+          style: NdTextStyles.ui(fontSize: 11.5, color: p.textTertiary),
+        ),
+        Text(
+          value,
+          style: NdTextStyles.mono(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: p.textPrimary,
+          ),
+        ),
       ],
     );
   }

@@ -1,9 +1,10 @@
 //! Zero-SSH Persistent OS PTY Terminal Manager (`pty_terminal.rs`)
 //!
 //! Provides real OS interactive shells (Unix `libc::openpty` with `setsid` + `TIOCSCTTY` +
-//! `TIOCSWINSZ`, Windows `powershell.exe` with `CREATE_NO_WINDOW` + UTF-8 pipes) backed by a
-//! 256 KB append-only scrollback ring buffer and `tokio::sync::Notify` waiters so clients can
-//! disconnect and reconnect seamlessly without losing terminal output.
+//! `TIOCSWINSZ`, Windows native Win32 ConPTY via `CreatePseudoConsole` with automatic piped
+//! `powershell.exe` fallback on pre-Win10 1809) backed by a 256 KB append-only scrollback ring
+//! buffer and `tokio::sync::Notify` waiters so clients can disconnect and reconnect seamlessly
+//! without losing terminal output.
 
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -175,9 +176,475 @@ struct PlatformPty {
 }
 
 #[cfg(target_os = "windows")]
-struct PlatformPty {
-    stdin: Mutex<Option<std::process::ChildStdin>>,
-    child_pid: u32,
+mod win_conpty {
+    use anyhow::{anyhow, bail, Result};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    type Handle = *mut c_void;
+    type Hpcon = *mut c_void;
+    type Hmodule = isize;
+    type Hresult = i32;
+    type Bool = i32;
+    type Dword = u32;
+    type Word = u16;
+    type Lpcwstr = *const u16;
+    type Lpwstr = *mut u16;
+    type Lpcstr = *const i8;
+    type Lpvoid = *mut c_void;
+    type Lpcvoid = *const c_void;
+    type SizeT = usize;
+    type PProcThreadAttributeList = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
+    const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
+    const INFINITE: Dword = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: Dword,
+        lp_security_descriptor: Lpvoid,
+        b_inherit_handle: Bool,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: Dword,
+        lp_reserved: Lpwstr,
+        lp_desktop: Lpwstr,
+        lp_title: Lpwstr,
+        dw_x: Dword,
+        dw_y: Dword,
+        dw_x_size: Dword,
+        dw_y_size: Dword,
+        dw_x_count_chars: Dword,
+        dw_y_count_chars: Dword,
+        dw_fill_attribute: Dword,
+        dw_flags: Dword,
+        w_show_window: Word,
+        cb_reserved2: Word,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: PProcThreadAttributeList,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: Dword,
+        dw_thread_id: Dword,
+    }
+
+    type CreatePseudoConsoleFn = unsafe extern "system" fn(
+        size: Coord,
+        h_input: Handle,
+        h_output: Handle,
+        dw_flags: Dword,
+        ph_pc: *mut Hpcon,
+    ) -> Hresult;
+
+    type ResizePseudoConsoleFn = unsafe extern "system" fn(h_pc: Hpcon, size: Coord) -> Hresult;
+
+    type ClosePseudoConsoleFn = unsafe extern "system" fn(h_pc: Hpcon);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: Lpcwstr) -> Hmodule;
+        fn GetProcAddress(h_module: Hmodule, lp_proc_name: Lpcstr) -> Lpcvoid;
+        fn CreatePipe(
+            h_read_pipe: *mut Handle,
+            h_write_pipe: *mut Handle,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: Dword,
+        ) -> Bool;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: Lpvoid,
+            n_number_of_bytes_to_read: Dword,
+            lp_number_of_bytes_read: *mut Dword,
+            lp_overlapped: Lpvoid,
+        ) -> Bool;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: Lpcvoid,
+            n_number_of_bytes_to_write: Dword,
+            lp_number_of_bytes_written: *mut Dword,
+            lp_overlapped: Lpvoid,
+        ) -> Bool;
+        fn CloseHandle(h_object: Handle) -> Bool;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: PProcThreadAttributeList,
+            dw_attribute_count: Dword,
+            dw_flags: Dword,
+            lp_size: *mut SizeT,
+        ) -> Bool;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: PProcThreadAttributeList,
+            dw_flags: Dword,
+            attribute: SizeT,
+            lp_value: Lpvoid,
+            cb_size: SizeT,
+            lp_previous_value: Lpvoid,
+            lp_return_size: *mut SizeT,
+        ) -> Bool;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: PProcThreadAttributeList);
+        fn CreateProcessW(
+            lp_application_name: Lpcwstr,
+            lp_command_line: Lpwstr,
+            lp_process_attributes: *const SecurityAttributes,
+            lp_thread_attributes: *const SecurityAttributes,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: Lpvoid,
+            lp_current_directory: Lpcwstr,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
+    }
+
+    pub(super) struct OwnedWinHandle(Handle);
+
+    // Win32 kernel handles are safe to transfer and reference across threads.
+    unsafe impl Send for OwnedWinHandle {}
+    unsafe impl Sync for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        fn new(raw: Handle) -> Option<Self> {
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(raw))
+            }
+        }
+
+        fn raw(&self) -> Handle {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct ConPtyHandle {
+        hpcon: Hpcon,
+        resize_fn: ResizePseudoConsoleFn,
+        close_fn: ClosePseudoConsoleFn,
+    }
+
+    // Access to HPCON is synchronized by a Mutex.
+    unsafe impl Send for ConPtyHandle {}
+
+    impl ConPtyHandle {
+        pub(super) fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+            let coord = Coord {
+                x: cols.min(i16::MAX as u16) as i16,
+                y: rows.min(i16::MAX as u16) as i16,
+            };
+            let hr = unsafe { (self.resize_fn)(self.hpcon, coord) };
+            if hr < 0 {
+                bail!("ResizePseudoConsole failed (HRESULT=0x{:08X})", hr as u32);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ConPtyHandle {
+        fn drop(&mut self) {
+            if !self.hpcon.is_null() {
+                unsafe {
+                    (self.close_fn)(self.hpcon);
+                }
+                self.hpcon = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct AttrListGuard {
+        ptr: PProcThreadAttributeList,
+    }
+
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
+                }
+            }
+        }
+    }
+
+    pub(super) struct SpawnedConPty {
+        pub(super) conpty: ConPtyHandle,
+        pub(super) in_write: OwnedWinHandle,
+        pub(super) out_read: OwnedWinHandle,
+        pub(super) process: OwnedWinHandle,
+    }
+
+    fn create_pipe_pair() -> Result<(OwnedWinHandle, OwnedWinHandle)> {
+        let mut r: Handle = std::ptr::null_mut();
+        let mut w: Handle = std::ptr::null_mut();
+        let ok = unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) };
+        if ok == 0 {
+            bail!("CreatePipe failed: {}", std::io::Error::last_os_error());
+        }
+        let rh = OwnedWinHandle::new(r).ok_or_else(|| anyhow!("Invalid read pipe handle"))?;
+        let wh = OwnedWinHandle::new(w).ok_or_else(|| anyhow!("Invalid write pipe handle"))?;
+        Ok((rh, wh))
+    }
+
+    pub(super) fn spawn_conpty(
+        cols: u16,
+        rows: u16,
+        cwd: Option<PathBuf>,
+    ) -> Result<SpawnedConPty> {
+        let k32_wide: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let h_mod = unsafe { GetModuleHandleW(k32_wide.as_ptr()) };
+        if h_mod == 0 {
+            bail!(
+                "GetModuleHandleW(kernel32.dll) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let p_create =
+            unsafe { GetProcAddress(h_mod, b"CreatePseudoConsole\0".as_ptr() as Lpcstr) };
+        let p_resize =
+            unsafe { GetProcAddress(h_mod, b"ResizePseudoConsole\0".as_ptr() as Lpcstr) };
+        let p_close = unsafe { GetProcAddress(h_mod, b"ClosePseudoConsole\0".as_ptr() as Lpcstr) };
+        if p_create.is_null() || p_resize.is_null() || p_close.is_null() {
+            bail!("Win32 ConPTY APIs unavailable in kernel32.dll");
+        }
+
+        let create_fn: CreatePseudoConsoleFn = unsafe { std::mem::transmute(p_create) };
+        let resize_fn: ResizePseudoConsoleFn = unsafe { std::mem::transmute(p_resize) };
+        let close_fn: ClosePseudoConsoleFn = unsafe { std::mem::transmute(p_close) };
+
+        let (in_read, in_write) = create_pipe_pair()?;
+        let (out_read, out_write) = create_pipe_pair()?;
+
+        let mut h_pc: Hpcon = std::ptr::null_mut();
+        let coord = Coord {
+            x: cols.min(i16::MAX as u16) as i16,
+            y: rows.min(i16::MAX as u16) as i16,
+        };
+        let hr = unsafe { (create_fn)(coord, in_read.raw(), out_write.raw(), 0, &mut h_pc) };
+        if hr < 0 || h_pc.is_null() {
+            bail!("CreatePseudoConsole failed (HRESULT=0x{:08X})", hr as u32);
+        }
+        let conpty = ConPtyHandle {
+            hpcon: h_pc,
+            resize_fn,
+            close_fn,
+        };
+
+        let mut attr_size: SizeT = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+        }
+        if attr_size == 0 {
+            bail!(
+                "InitializeProcThreadAttributeList size query failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let word_len = attr_size.div_ceil(std::mem::size_of::<usize>());
+        let mut attr_buf = vec![0usize; word_len];
+        let attr_ptr = attr_buf.as_mut_ptr() as PProcThreadAttributeList;
+
+        let ok_init = unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) };
+        if ok_init == 0 {
+            bail!(
+                "InitializeProcThreadAttributeList failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let _attr_guard = AttrListGuard { ptr: attr_ptr };
+
+        // Win32 ConPTY contract: lpValue is the HPCON handle value itself (not &hpcon).
+        let ok_upd = unsafe {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                conpty.hpcon,
+                std::mem::size_of::<Hpcon>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_upd == 0 {
+            bail!(
+                "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let mut si_ex: StartupInfoExW = unsafe { std::mem::zeroed() };
+        si_ex.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
+        // CRITICAL: When the parent (nodedeck-engine.exe) has redirected stdio pipes (e.g. spawned
+        // by Flutter Process.start), Windows leaks those pipes into the child's PEB unless
+        // STARTF_USESTDHANDLES is set with NULL std handles so ConPTY attaches stdin/stdout/stderr.
+        si_ex.startup_info.dw_flags = STARTF_USESTDHANDLES;
+        si_ex.lp_attribute_list = attr_ptr;
+
+        let mut cmd_line: Vec<u16> = "powershell.exe -NoLogo\0".encode_utf16().collect();
+        let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0u16))
+                .collect()
+        });
+        let cwd_ptr = cwd_wide
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null());
+
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        // Per Win32 ConPTY docs, pass EXTENDED_STARTUPINFO_PRESENT ONLY (never CREATE_NO_WINDOW,
+        // which detaches the child from the pseudoconsole and yields 0 output bytes).
+        let ok_spawn = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                cmd_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null_mut(),
+                cwd_ptr,
+                &si_ex.startup_info,
+                &mut pi,
+            )
+        };
+        drop(_attr_guard);
+        if ok_spawn == 0 {
+            bail!(
+                "CreateProcessW(powershell.exe -NoLogo) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        // Parent closes the ConPTY-side pipe ends immediately after spawning so out_read observes
+        // clean EOF when the ConPTY shuts down.
+        drop(in_read);
+        drop(out_write);
+        let _thread_handle = OwnedWinHandle::new(pi.h_thread);
+        let process = OwnedWinHandle::new(pi.h_process)
+            .ok_or_else(|| anyhow!("CreateProcessW returned invalid process handle"))?;
+
+        Ok(SpawnedConPty {
+            conpty,
+            in_write,
+            out_read,
+            process,
+        })
+    }
+
+    pub(super) fn read_handle(handle: &OwnedWinHandle, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut read_bytes: Dword = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle.raw(),
+                buf.as_mut_ptr() as Lpvoid,
+                buf.len().min(Dword::MAX as usize) as Dword,
+                &mut read_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(read_bytes as usize)
+        }
+    }
+
+    pub(super) fn write_all_handle(handle: &OwnedWinHandle, data: &[u8]) -> Result<usize> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = &data[offset..];
+            let mut written: Dword = 0;
+            let ok = unsafe {
+                WriteFile(
+                    handle.raw(),
+                    chunk.as_ptr() as Lpcvoid,
+                    chunk.len().min(Dword::MAX as usize) as Dword,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                bail!(
+                    "ConPTY WriteFile failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if written == 0 {
+                break;
+            }
+            offset += written as usize;
+        }
+        Ok(offset)
+    }
+
+    pub(super) fn wait_process_exit(handle: &OwnedWinHandle) -> Option<i32> {
+        unsafe {
+            WaitForSingleObject(handle.raw(), INFINITE);
+        }
+        let mut code: Dword = 0;
+        let ok = unsafe { GetExitCodeProcess(handle.raw(), &mut code) };
+        if ok != 0 {
+            Some(code as i32)
+        } else {
+            Some(-1)
+        }
+    }
+
+    pub(super) fn terminate_process(handle: &OwnedWinHandle) {
+        unsafe {
+            TerminateProcess(handle.raw(), 1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+enum PlatformPty {
+    ConPty {
+        hpcon: Arc<Mutex<Option<win_conpty::ConPtyHandle>>>,
+        in_write: Mutex<Option<win_conpty::OwnedWinHandle>>,
+        process: Arc<win_conpty::OwnedWinHandle>,
+    },
+    Piped {
+        stdin: Mutex<Option<std::process::ChildStdin>>,
+        child_pid: u32,
+    },
 }
 
 pub struct PtySession {
@@ -379,6 +846,108 @@ impl PtySession {
 
     #[cfg(target_os = "windows")]
     fn spawn(session_id: String, cols: u16, rows: u16, cwd: Option<&str>) -> Result<Arc<Self>> {
+        match Self::spawn_windows_conpty(session_id.clone(), cols, rows, cwd) {
+            Ok(sess) => Ok(sess),
+            Err(conpty_err) => {
+                eprintln!(
+                    "[pty_terminal] Win32 ConPTY unavailable for session {session_id} ({conpty_err}); falling back to piped PowerShell"
+                );
+                Self::spawn_windows_piped(session_id, cols, rows, cwd)
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn spawn_windows_conpty(
+        session_id: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let spawned = win_conpty::spawn_conpty(cols, rows, expand_cwd(cwd))?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let exit_code = Arc::new(Mutex::new(None));
+        let exited_at = Arc::new(Mutex::new(None));
+        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let hpcon = Arc::new(Mutex::new(Some(spawned.conpty)));
+        let process = Arc::new(spawned.process);
+        let out_read = spawned.out_read;
+
+        let rd_ring = Arc::clone(&ring);
+        let rd_notify = Arc::clone(&notify);
+        let reader_handle = std::thread::Builder::new()
+            .name(format!("nd-conpty-rd-{session_id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match win_conpty::read_handle(&out_read, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut g) = rd_ring.lock() {
+                                g.push(&buf[..n]);
+                            }
+                            rd_notify.notify_waiters();
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let wait_proc = Arc::clone(&process);
+        let wait_hpcon = Arc::clone(&hpcon);
+        let wait_alive = Arc::clone(&alive);
+        let wait_exit = Arc::clone(&exit_code);
+        let wait_exited_at = Arc::clone(&exited_at);
+        let wait_notify = Arc::clone(&notify);
+        let _ = std::thread::Builder::new()
+            .name(format!("nd-conpty-wait-{session_id}"))
+            .spawn(move || {
+                let code = win_conpty::wait_process_exit(&wait_proc);
+                // Close HPCON so ConPTY flushes remaining output and closes out_read cleanly.
+                if let Ok(mut g) = wait_hpcon.lock() {
+                    *g = None;
+                }
+                if let Some(rh) = reader_handle {
+                    let _ = rh.join();
+                }
+                if let Ok(mut ec) = wait_exit.lock() {
+                    *ec = code;
+                }
+                if let Ok(mut ea) = wait_exited_at.lock() {
+                    *ea = Some(Instant::now());
+                }
+                wait_alive.store(false, Ordering::SeqCst);
+                wait_notify.notify_waiters();
+            });
+
+        Ok(Arc::new(Self {
+            session_id,
+            title: "powershell".to_string(),
+            created_at: now_epoch_secs(),
+            cols: AtomicU16::new(cols),
+            rows: AtomicU16::new(rows),
+            alive,
+            exit_code,
+            exited_at,
+            ring,
+            notify,
+            platform: PlatformPty::ConPty {
+                hpcon,
+                in_write: Mutex::new(Some(spawned.in_write)),
+                process,
+            },
+        }))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn spawn_windows_piped(
+        session_id: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<&str>,
+    ) -> Result<Arc<Self>> {
         use std::io::{Read, Write};
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
@@ -412,7 +981,7 @@ impl PtySession {
             .take()
             .ok_or_else(|| anyhow!("Failed to capture PowerShell stderr"))?;
 
-        // Configure UTF-8 input/output encoding cleanly without WinSDK ConPTY header requirements.
+        // Configure UTF-8 input/output encoding for piped PowerShell fallback.
         let _ = stdin.write_all(
             b"[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding\r\n",
         );
@@ -497,7 +1066,7 @@ impl PtySession {
             exited_at,
             ring,
             notify,
-            platform: PlatformPty {
+            platform: PlatformPty::Piped {
                 stdin: Mutex::new(Some(stdin)),
                 child_pid,
             },
@@ -573,23 +1142,34 @@ impl PtySession {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::io::Write;
-            let mut guard = self.platform.stdin.lock().unwrap();
-            let Some(ref mut stdin) = *guard else {
-                bail!("PTY stdin closed");
-            };
-            // Normalize standalone CR to CRLF for piped PowerShell execution.
-            let mut normalized = Vec::with_capacity(data.len() + 8);
-            for i in 0..data.len() {
-                if data[i] == b'\r' && data.get(i + 1) != Some(&b'\n') {
-                    normalized.extend_from_slice(b"\r\n");
-                } else {
-                    normalized.push(data[i]);
+            match &self.platform {
+                PlatformPty::ConPty { in_write, .. } => {
+                    let guard = in_write.lock().unwrap();
+                    let Some(ref handle) = *guard else {
+                        bail!("ConPTY input pipe closed");
+                    };
+                    win_conpty::write_all_handle(handle, data)
+                }
+                PlatformPty::Piped { stdin, .. } => {
+                    use std::io::Write;
+                    let mut guard = stdin.lock().unwrap();
+                    let Some(ref mut stdin) = *guard else {
+                        bail!("PTY stdin closed");
+                    };
+                    // Normalize standalone CR to CRLF for piped PowerShell fallback.
+                    let mut normalized = Vec::with_capacity(data.len() + 8);
+                    for i in 0..data.len() {
+                        if data[i] == b'\r' && data.get(i + 1) != Some(&b'\n') {
+                            normalized.extend_from_slice(b"\r\n");
+                        } else {
+                            normalized.push(data[i]);
+                        }
+                    }
+                    stdin.write_all(&normalized)?;
+                    stdin.flush()?;
+                    Ok(data.len())
                 }
             }
-            stdin.write_all(&normalized)?;
-            stdin.flush()?;
-            Ok(data.len())
         }
     }
 
@@ -618,6 +1198,17 @@ impl PtySession {
                     let err = std::io::Error::last_os_error();
                     if self.alive.load(Ordering::SeqCst) {
                         bail!("PTY resize failed: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.alive.load(Ordering::SeqCst) {
+                if let PlatformPty::ConPty { hpcon, .. } = &self.platform {
+                    let guard = hpcon.lock().unwrap();
+                    if let Some(ref pc) = *guard {
+                        pc.resize(c, r)?;
                     }
                 }
             }
@@ -689,16 +1280,39 @@ impl PtySession {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            if let Ok(mut g) = self.platform.stdin.lock() {
-                *g = None;
-            }
-            if self.alive.load(Ordering::SeqCst) {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &self.platform.child_pid.to_string()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+            match &self.platform {
+                PlatformPty::ConPty {
+                    hpcon,
+                    in_write,
+                    process,
+                } => {
+                    if let Ok(mut g) = in_write.lock() {
+                        *g = None;
+                    }
+                    if self.alive.load(Ordering::SeqCst) {
+                        win_conpty::terminate_process(process);
+                        let deadline = Instant::now() + Duration::from_millis(120);
+                        while self.alive.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                    if let Ok(mut g) = hpcon.lock() {
+                        *g = None;
+                    }
+                }
+                PlatformPty::Piped { stdin, child_pid } => {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    if let Ok(mut g) = stdin.lock() {
+                        *g = None;
+                    }
+                    if self.alive.load(Ordering::SeqCst) {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    }
+                }
             }
         }
         self.notify.notify_waiters();
@@ -721,6 +1335,28 @@ impl PtySession {
             return None;
         }
         self.exited_at.lock().ok().and_then(|g| *g)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if let PlatformPty::ConPty {
+            hpcon,
+            in_write,
+            process,
+        } = &self.platform
+        {
+            if let Ok(mut g) = in_write.lock() {
+                *g = None;
+            }
+            if self.alive.load(Ordering::SeqCst) {
+                win_conpty::terminate_process(process);
+            }
+            if let Ok(mut g) = hpcon.lock() {
+                *g = None;
+            }
+        }
     }
 }
 

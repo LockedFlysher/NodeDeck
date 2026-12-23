@@ -258,6 +258,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub auto_start_host: bool,
     #[serde(default)]
+    pub auto_lock_on_disconnect: bool,
+    #[serde(default)]
     pub accepted_terms_version: String,
 }
 
@@ -274,6 +276,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             silent_start: false,
             auto_start_host: false,
+            auto_lock_on_disconnect: false,
             accepted_terms_version: String::new(),
         }
     }
@@ -403,6 +406,76 @@ pub fn apply_probe_hysteresis(
     (candidate, false)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastStreamLaunchArgs {
+    pub host_id: String,
+    pub host_name: String,
+    pub app_title: Option<String>,
+    pub secondary_display: bool,
+    pub placement_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StreamMonitorState {
+    pub active_stream_host_id: Option<String>,
+    pub active_stream_args: Option<LastStreamLaunchArgs>,
+    pub last_stream_args: Option<LastStreamLaunchArgs>,
+    pub last_frame_at: Option<std::time::Instant>,
+    pub stall_emitted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamLogSignal {
+    HealthyFrame,
+    StallWarning(String),
+    Neutral,
+}
+
+/// Parses a single `nodedeck-stream` stdout/stderr log line to distinguish active decoded frames
+/// from 0-FPS stalls or decode/network warnings.
+pub fn classify_stream_log_line(line: &str) -> StreamLogSignal {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return StreamLogSignal::Neutral;
+    }
+    if trimmed.contains("FIRST_FRAME_DECODED") {
+        return StreamLogSignal::HealthyFrame;
+    }
+    if let Some(pos) = trimmed.find("STATS ") {
+        let rest = &trimmed[pos + 6..];
+        let mut fps_val: Option<u32> = None;
+        let mut frames_val: Option<u64> = None;
+        for tok in rest.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("fps=") {
+                fps_val = v.parse::<u32>().ok();
+            } else if let Some(v) = tok.strip_prefix("frames=") {
+                frames_val = v.parse::<u64>().ok();
+            }
+        }
+        if fps_val.unwrap_or(0) > 0 || frames_val.unwrap_or(0) > 0 {
+            return StreamLogSignal::HealthyFrame;
+        }
+        if fps_val == Some(0) && frames_val.unwrap_or(0) == 0 {
+            return StreamLogSignal::StallWarning(
+                "Stream receiving 0 FPS (network or encoder stall)".to_string(),
+            );
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("stream terminated by remote/network") {
+        return StreamLogSignal::StallWarning(trimmed.to_string());
+    }
+    if low.contains("decode stall")
+        || low.contains("network stall")
+        || low.contains("no video frames")
+        || low.contains("video decode failed")
+        || low.contains("requesting idr keyframe")
+    {
+        return StreamLogSignal::StallWarning(trimmed.to_string());
+    }
+    StreamLogSignal::Neutral
+}
+
 #[derive(Clone)]
 pub struct ActiveStreamTeardown {
     pub session_id: u64,
@@ -449,6 +522,7 @@ pub struct AppState {
     pub active_stream_pid: Mutex<Option<u32>>,
     pub stream_session_seq: AtomicU64,
     pub active_stream_session: Mutex<Option<ActiveStreamTeardown>>,
+    pub stream_monitor: Mutex<StreamMonitorState>,
     pub local_host_child: Mutex<Option<std::process::Child>>,
     pub last_stream_notice: Mutex<Option<StreamExitNotice>>,
     pub pending_window_show: AtomicBool,
@@ -566,6 +640,7 @@ impl AppState {
             active_stream_pid: Mutex::new(None),
             stream_session_seq: AtomicU64::new(0),
             active_stream_session: Mutex::new(None),
+            stream_monitor: Mutex::new(StreamMonitorState::default()),
             local_host_child: Mutex::new(None),
             last_stream_notice: Mutex::new(None),
             pending_window_show: AtomicBool::new(false),
@@ -604,6 +679,54 @@ impl AppState {
 
     pub fn emit_state_changed(&self) {
         self.emit_event("state_changed", serde_json::json!({ "ok": true }));
+    }
+
+    pub fn emit_stream_stall(
+        &self,
+        host_id: &str,
+        host_name: &str,
+        reason: &str,
+        stall_sec: u64,
+        recoverable: bool,
+    ) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "host_id": host_id,
+            "host_name": host_name,
+            "reason": reason,
+            "stall_sec": stall_sec,
+            "recoverable": recoverable,
+        });
+        let _ = self.events_tx.send(serde_json::json!({
+            "type": "stream_stall",
+            "host_id": host_id,
+            "host_name": host_name,
+            "reason": reason,
+            "stall_sec": stall_sec,
+            "recoverable": recoverable,
+            "data": payload,
+            "ts": ts,
+        }));
+    }
+
+    pub fn emit_stream_recovered(&self, host_id: &str, host_name: &str) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self.events_tx.send(serde_json::json!({
+            "type": "stream_recovered",
+            "host_id": host_id,
+            "host_name": host_name,
+            "data": {
+                "host_id": host_id,
+                "host_name": host_name,
+            },
+            "ts": ts,
+        }));
     }
 
     pub fn current_peer_auth_token(&self) -> String {
@@ -2843,6 +2966,22 @@ $out = @{{
             .cloned()
             .ok_or_else(|| anyhow!("Host not found"))?;
 
+        let launch_args = LastStreamLaunchArgs {
+            host_id: host.id.clone(),
+            host_name: host.alias.clone(),
+            app_title: app_title.map(ToString::to_string),
+            secondary_display,
+            placement_override: placement_override.map(ToString::to_string),
+        };
+        {
+            let mut mon = self.stream_monitor.lock().unwrap();
+            mon.active_stream_host_id = Some(host.id.clone());
+            mon.active_stream_args = Some(launch_args.clone());
+            mon.last_stream_args = Some(launch_args);
+            mon.last_frame_at = Some(std::time::Instant::now());
+            mon.stall_emitted = false;
+        }
+
         let stream_bin = resolve_stream_exe()
             .ok_or_else(|| anyhow!(if cfg!(target_os = "windows") {
                 "nodedeck-stream.exe not found next to NodeDeck.exe"
@@ -3492,11 +3631,19 @@ $out = @{{
         };
 
         // Background task: seamless Zero-SSH + SSH-fallback bidirectional clipboard sync while stream runs,
+        // real-time stream stall monitoring (>6s without frames/stats or abnormal exit),
         // update route file, surface forced-disconnect reason, and restore privacy/virtual display on exit.
+        let initial_log_offset = fs::metadata(&stream_log_path).map(|m| m.len()).unwrap_or(0);
+        {
+            let mut mon = self.stream_monitor.lock().unwrap();
+            mon.last_frame_at = Some(std::time::Instant::now());
+            mon.stall_emitted = false;
+        }
         let state_arc = Arc::clone(self);
         let host_clone = host.clone();
         let addr_clone = addr.clone();
         let exit_file_clone = exit_file.clone();
+        let stream_log_watch = stream_log_path.clone();
         let vd_mode_owned = vd_mode.to_string();
         let vd_placement_clone = vd_placement.clone();
         let gate_peer_tok_clone = gate_peer_tok.clone();
@@ -3517,6 +3664,10 @@ $out = @{{
             let mut peer_unavailable_until = std::time::Instant::now();
             let mut exit_status: Option<std::process::ExitStatus> = None;
             let mut tick: u64 = 0;
+            let mut log_offset: u64 = initial_log_offset;
+            let mut last_frame_at = std::time::Instant::now();
+            let mut stall_emitted = false;
+            let mut last_stall_reason: Option<String> = None;
 
             // If user already had text on local clipboard when starting stream, push it once on start
             let initial_peer_tok = state_arc.peer_auth_token_for_host(&host_clone.id, &addr_clone);
@@ -3557,6 +3708,64 @@ $out = @{{
                     }
                     Err(_) => break,
                     Ok(None) => {}
+                }
+
+                // Real-time stream stall & recovery monitor (checks incremental stream-last.log output every ~0.9s)
+                if tick % 2 == 0 {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    if let Ok(mut f) = fs::File::open(&stream_log_watch) {
+                        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        if file_len < log_offset {
+                            log_offset = 0;
+                        }
+                        if file_len > log_offset && f.seek(SeekFrom::Start(log_offset)).is_ok() {
+                            let mut chunk = String::new();
+                            if f.read_to_string(&mut chunk).is_ok() {
+                                log_offset = file_len;
+                                for line in chunk.lines() {
+                                    match classify_stream_log_line(line) {
+                                        StreamLogSignal::HealthyFrame => {
+                                            last_frame_at = std::time::Instant::now();
+                                            last_stall_reason = None;
+                                            if let Ok(mut mon) = state_arc.stream_monitor.lock() {
+                                                mon.last_frame_at = Some(last_frame_at);
+                                                mon.stall_emitted = false;
+                                            }
+                                            if stall_emitted {
+                                                stall_emitted = false;
+                                                state_arc.emit_stream_recovered(
+                                                    &host_clone.id,
+                                                    &host_clone.alias,
+                                                );
+                                            }
+                                        }
+                                        StreamLogSignal::StallWarning(reason) => {
+                                            last_stall_reason = Some(reason);
+                                        }
+                                        StreamLogSignal::Neutral => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let stall_sec = last_frame_at.elapsed().as_secs();
+                    if stall_sec > 6 && !stall_emitted && !cancel_flag_watch.load(Ordering::SeqCst) {
+                        stall_emitted = true;
+                        if let Ok(mut mon) = state_arc.stream_monitor.lock() {
+                            mon.stall_emitted = true;
+                        }
+                        let reason = last_stall_reason.clone().unwrap_or_else(|| {
+                            format!("No video frames or stats received for {stall_sec}s")
+                        });
+                        state_arc.emit_stream_stall(
+                            &host_clone.id,
+                            &host_clone.alias,
+                            &reason,
+                            stall_sec,
+                            true,
+                        );
+                    }
                 }
 
                 // Update live route file for floating HUD every ~1.8s
@@ -3714,6 +3923,13 @@ $out = @{{
                     *active_pid = None;
                 }
             }
+            {
+                let mut mon = state_arc.stream_monitor.lock().unwrap();
+                if mon.active_stream_host_id.as_deref() == Some(host_clone.id.as_str()) {
+                    mon.active_stream_host_id = None;
+                    mon.active_stream_args = None;
+                }
+            }
             let taken_td = state_arc.take_active_stream_if(session_id);
             let was_current_stream = taken_td.is_some();
             let was_replaced = replaced_watch.load(Ordering::SeqCst);
@@ -3773,22 +3989,35 @@ $out = @{{
                             host_alias: host_clone.alias.clone(),
                             code,
                             message_zh: zh,
-                            message_en: en,
+                            message_en: en.clone(),
                         };
                         *state_arc.last_stream_notice.lock().unwrap() = Some(notice.clone());
                         state_arc.emit_event(
                             "stream_notice",
                             serde_json::to_value(&notice).unwrap_or_default(),
                         );
+                        if !td.cancel_flag.load(Ordering::SeqCst) && !was_replaced {
+                            state_arc.emit_stream_stall(
+                                &host_clone.id,
+                                &host_clone.alias,
+                                &en,
+                                last_frame_at.elapsed().as_secs(),
+                                true,
+                            );
+                        }
                     }
                 }
             } else if let Some(st) = exit_status {
-                if !st.success() && !td.cancel_flag.load(Ordering::SeqCst) {
+                if !st.success() && !td.cancel_flag.load(Ordering::SeqCst) && !was_replaced {
                     let code = st.code().unwrap_or(-1);
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(1);
+                    let en_msg = format!(
+                        "Remote desktop ({}) exited unexpectedly (exit code {}). Check stream-last.log or reconnect.",
+                        host_clone.alias, code
+                    );
                     let notice = StreamExitNotice {
                         id: now_ms,
                         host_alias: host_clone.alias.clone(),
@@ -3797,15 +4026,19 @@ $out = @{{
                             "远程桌面（{}）异常退出（进程退出码 {}），请查看 stream-last.log 或重试连接。",
                             host_clone.alias, code
                         ),
-                        message_en: format!(
-                            "Remote desktop ({}) exited unexpectedly (exit code {}). Check stream-last.log or reconnect.",
-                            host_clone.alias, code
-                        ),
+                        message_en: en_msg.clone(),
                     };
                     *state_arc.last_stream_notice.lock().unwrap() = Some(notice.clone());
                     state_arc.emit_event(
                         "stream_notice",
                         serde_json::to_value(&notice).unwrap_or_default(),
+                    );
+                    state_arc.emit_stream_stall(
+                        &host_clone.id,
+                        &host_clone.alias,
+                        &en_msg,
+                        last_frame_at.elapsed().as_secs(),
+                        true,
                     );
                 }
             }
@@ -4075,6 +4308,66 @@ $out = @{{
         if let Some(td) = td_opt {
             self.teardown_stream_session(&td, false, false).await;
         }
+        {
+            let mut mon = self.stream_monitor.lock().unwrap();
+            mon.active_stream_host_id = None;
+            mon.active_stream_args = None;
+            mon.stall_emitted = false;
+        }
+    }
+
+    /// Cleanly stops any active/wedged stream and relaunches the last stream session
+    /// with the same parameters (`host_id`, `app_title`, `secondary_display`, `placement_override`).
+    pub async fn reconnect_stream(
+        self: &Arc<Self>,
+        requested_host_id: Option<&str>,
+    ) -> Result<(String, String)> {
+        let req_id = requested_host_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let saved_args = {
+            let mon = self.stream_monitor.lock().unwrap();
+            mon.active_stream_args
+                .clone()
+                .or_else(|| mon.last_stream_args.clone())
+        };
+
+        let target_args = match (req_id, saved_args) {
+            (Some(hid), Some(prev)) if prev.host_id == hid => prev,
+            (Some(hid), _) => {
+                let alias = self
+                    .hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|h| h.id == hid)
+                    .map(|h| h.alias.clone())
+                    .ok_or_else(|| anyhow!("Host not found: {hid}"))?;
+                LastStreamLaunchArgs {
+                    host_id: hid.to_string(),
+                    host_name: alias,
+                    app_title: None,
+                    secondary_display: false,
+                    placement_override: None,
+                }
+            }
+            (None, Some(prev)) => prev,
+            (None, None) => bail!("No active or previous stream session to reconnect"),
+        };
+
+        self.stop_active_stream().await;
+        let msg = self
+            .start_stream(
+                &target_args.host_id,
+                target_args.app_title.as_deref(),
+                true,
+                target_args.secondary_display,
+                target_args.placement_override.as_deref(),
+            )
+            .await?;
+        self.emit_stream_recovered(&target_args.host_id, &target_args.host_name);
+        Ok((target_args.host_id, msg))
     }
 
     pub fn kill_active_stream(&self) {
@@ -5595,16 +5888,44 @@ mod tests {
 
     #[test]
     fn app_settings_terms_version_defaults_empty_and_roundtrips() {
-        // Legacy settings.json without accepted_terms_version must deserialize cleanly as ""
+        // Legacy settings.json without accepted_terms_version or auto_lock_on_disconnect must deserialize cleanly
         let legacy: AppSettings = serde_json::from_str(r#"{"launch_at_login":true}"#).expect("legacy json");
         assert!(legacy.accepted_terms_version.is_empty());
+        assert!(!legacy.auto_lock_on_disconnect);
 
         let mut updated = AppSettings::default();
         assert!(updated.accepted_terms_version.is_empty());
+        assert!(!updated.auto_lock_on_disconnect);
         updated.accepted_terms_version = "2026-12-v1".to_string();
+        updated.auto_lock_on_disconnect = true;
         let raw = serde_json::to_string(&updated).expect("serialize");
         let parsed: AppSettings = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.accepted_terms_version, "2026-12-v1");
+        assert!(parsed.auto_lock_on_disconnect);
+    }
+
+    #[test]
+    fn classify_stream_log_line_detects_healthy_frames_and_stalls() {
+        assert_eq!(
+            classify_stream_log_line("FIRST_FRAME_DECODED width=1920 height=1080 backend=VideoToolbox"),
+            StreamLogSignal::HealthyFrame
+        );
+        assert_eq!(
+            classify_stream_log_line("STATS fps=60 mbps=12.4 rtt=3 backend=VideoToolbox frames=60 submitted=60"),
+            StreamLogSignal::HealthyFrame
+        );
+        assert!(matches!(
+            classify_stream_log_line("STATS fps=0 mbps=0.0 rtt=42 backend=VideoToolbox frames=0 submitted=0"),
+            StreamLogSignal::StallWarning(_)
+        ));
+        assert!(matches!(
+            classify_stream_log_line("[nodedeck-stream] Stream terminated by remote/network (code -100)"),
+            StreamLogSignal::StallWarning(_)
+        ));
+        assert_eq!(
+            classify_stream_log_line("[nodedeck-stream] window resized to 1440x900"),
+            StreamLogSignal::Neutral
+        );
     }
 
     #[test]
