@@ -33,12 +33,20 @@ jobs:
             Pop-Location
           }
 
-      - name: Build Windows x64 Release
+      - name: Build Windows x64 Release (with bundled MSVC CRT DLLs)
         shell: pwsh
         working-directory: flutter/apps/nodedeck_flutter
         run: |
           flutter build windows --release
-          Get-ChildItem build/windows/x64/runner/Release
+          $outDir = "build/windows/x64/runner/Release"
+          $sys32 = "$env:SystemRoot\System32"
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $src = Join-Path $sys32 $dll
+            if (Test-Path $src) {
+              Copy-Item -Force $src (Join-Path $outDir $dll)
+            }
+          }
+          Get-ChildItem $outDir
 
       - name: Upload Windows Flutter Release bundle
         uses: actions/upload-artifact@v4
