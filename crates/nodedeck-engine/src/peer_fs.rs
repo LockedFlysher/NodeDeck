@@ -141,6 +141,7 @@ pub struct PeerServerHooks {
     pub cert_revoker: Option<CertRevokerFn>,
     pub lan_discovery: Option<Arc<crate::lan_discovery::LanDiscoveryManager>>,
     pub pty: Arc<crate::pty_terminal::PtyManager>,
+    pub remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
     pub host_name_provider: Option<HostNameProviderFn>,
 }
 
@@ -194,6 +195,7 @@ impl PeerFileServerHandle {
         state_dir: PathBuf,
         lan_discovery: Arc<crate::lan_discovery::LanDiscoveryManager>,
         pty: Arc<crate::pty_terminal::PtyManager>,
+        remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
         host_name_provider: HostNameProviderFn,
     ) -> Self {
         nodedeck_core::warm_local_metrics_cache();
@@ -228,6 +230,7 @@ impl PeerFileServerHandle {
             })),
             lan_discovery: Some(lan_discovery),
             pty,
+            remote_mic,
             host_name_provider: Some(host_name_provider),
         };
         let auth_token = Arc::new(Mutex::new(initial_token));
@@ -1255,6 +1258,123 @@ async fn handle_peer_conn(
             write_peer_json(&mut stream, 200, "OK", json!({"ok": true, "closed": closed})).await?;
         }
 
+        // ---- Remote Desktop Microphone Passthrough (Host Receiver Side) ----
+        ("POST", "/peer/v1/mic/state") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(16 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let Some(enabled) = v["enabled"].as_bool() else {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "error": "Missing enabled field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            let sample_rate = v["sample_rate"]
+                .as_u64()
+                .unwrap_or(crate::remote_mic::DEFAULT_MIC_SAMPLE_RATE as u64) as u32;
+            let channels = v["channels"]
+                .as_u64()
+                .unwrap_or(crate::remote_mic::DEFAULT_MIC_CHANNELS as u64) as u16;
+            let st = hooks
+                .remote_mic
+                .set_receiver_state(enabled, sample_rate, channels);
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "active": st.active,
+                    "sample_rate": st.sample_rate,
+                    "channels": st.channels,
+                    "packets_rx": st.packets_rx,
+                    "bytes_rx": st.bytes_rx,
+                    "level": st.level,
+                    "sink_name": st.sink_name,
+                }),
+            )
+            .await?;
+        }
+
+        ("POST", "/peer/v1/mic/push") => {
+            let max_body = (crate::remote_mic::MAX_PCM_B64_LEN + 4096) as u64;
+            if content_len > max_body {
+                write_peer_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"ok": false, "error": "PCM frame exceeds maximum size"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = read_exact_body(&mut stream, initial_body, content_len as usize).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let Some(pcm_b64) = v["pcm_b64"].as_str() else {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "error": "Missing pcm_b64 field"}),
+                )
+                .await?;
+                return Ok(());
+            };
+            let seq = v["seq"].as_u64().unwrap_or(0);
+            let sample_rate = v["sample_rate"].as_u64().map(|x| x as u32);
+            match hooks.remote_mic.push_receiver_frame(seq, pcm_b64, sample_rate) {
+                Ok(res) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "packets_rx": res.packets_rx,
+                            "bytes_rx": res.bytes_rx,
+                            "level": res.level,
+                            "buffered_samples": res.buffered_samples,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let (code, reason) = if msg.contains("not active") {
+                        (409, "Conflict")
+                    } else {
+                        (400, "Bad Request")
+                    };
+                    write_peer_json(&mut stream, code, reason, json!({"ok": false, "error": msg})).await?;
+                }
+            }
+        }
+
+        ("GET", "/peer/v1/mic/status") => {
+            let st = hooks.remote_mic.receiver_status();
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "active": st.active,
+                    "packets_rx": st.packets_rx,
+                    "bytes_rx": st.bytes_rx,
+                    "level": st.level,
+                    "sample_rate": st.sample_rate,
+                    "channels": st.channels,
+                    "buffered_samples": st.buffered_samples,
+                    "max_buffer_samples": st.max_buffer_samples,
+                    "sink_name": st.sink_name,
+                }),
+            )
+            .await?;
+        }
+
         _ => {
             write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Unknown endpoint"})).await?;
         }
@@ -2179,6 +2299,129 @@ pub async fn peer_pty_close(
         session_id,
     )
     .await
+}
+
+// ---- Remote Desktop Microphone Passthrough PeerFS Client Helpers ----
+
+#[allow(clippy::too_many_arguments)]
+pub async fn peer_mic_set_state_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    enabled: bool,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/mic/state",
+        Some(json!({
+            "enabled": enabled,
+            "sample_rate": sample_rate,
+            "channels": channels,
+        })),
+        4000,
+    )
+    .await
+}
+
+pub async fn peer_mic_set_state(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    enabled: bool,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Value> {
+    peer_mic_set_state_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        enabled,
+        sample_rate,
+        channels,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn peer_mic_push_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    seq: u64,
+    pcm_b64: &str,
+    sample_rate: u32,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/mic/push",
+        Some(json!({
+            "seq": seq,
+            "pcm_b64": pcm_b64,
+            "sample_rate": sample_rate,
+        })),
+        3000,
+    )
+    .await
+}
+
+pub async fn peer_mic_push(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    seq: u64,
+    pcm_b64: &str,
+    sample_rate: u32,
+) -> Result<Value> {
+    peer_mic_push_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        seq,
+        pcm_b64,
+        sample_rate,
+    )
+    .await
+}
+
+pub async fn peer_mic_status_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "GET",
+        "/peer/v1/mic/status",
+        None,
+        3000,
+    )
+    .await
+}
+
+pub async fn peer_mic_status(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_mic_status_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
 }
 
 // =============================================================================
@@ -3107,6 +3350,42 @@ fn compute_local_dir_size(path: &Path) -> u64 {
 }
 
 #[cfg(test)]
+pub async fn spawn_test_peer_server(
+    auth_token: String,
+    remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
+    state_dir: PathBuf,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test peer server");
+    let port = listener.local_addr().unwrap().port();
+    let store = Arc::new(HostAccessStore::load_or_create(state_dir.join("host_access.json")));
+    store.set_require_same_account_password(false);
+    let hooks = PeerServerHooks {
+        host_access: store,
+        state_dir,
+        cert_authorizer: None,
+        cert_revoker: None,
+        lan_discovery: None,
+        pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+        remote_mic,
+        host_name_provider: None,
+    };
+    let tok_srv = Arc::new(Mutex::new(auth_token));
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer_addr)) = listener.accept().await else {
+                break;
+            };
+            let t = Arc::clone(&tok_srv);
+            let hk = hooks.clone();
+            tokio::spawn(async move {
+                let _ = handle_peer_conn(stream, peer_addr, t, hk).await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3194,6 +3473,7 @@ mod tests {
             cert_revoker: Some(Arc::new(|_| {})),
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
@@ -3292,6 +3572,7 @@ mod tests {
             })),
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
@@ -3333,6 +3614,7 @@ mod tests {
             })),
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: None,
         };
         let tok_srv2 = Arc::new(Mutex::new(tok.clone()));
@@ -3377,6 +3659,7 @@ mod tests {
             cert_revoker: Some(Arc::new(|_| {})),
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
@@ -3434,6 +3717,7 @@ mod tests {
             cert_revoker: Some(Arc::new(|_| {})),
             lan_discovery: Some(Arc::clone(&lan_discovery)),
             pty: Arc::clone(&pty),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: Some(Arc::new(|| "Studio-Mac".to_string())),
         };
         let srv = tokio::spawn(async move {
@@ -3556,6 +3840,7 @@ mod tests {
             cert_revoker: None,
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
             host_name_provider: None,
         };
         let auth_ref = Arc::new(Mutex::new(tok.clone()));
@@ -3578,6 +3863,95 @@ mod tests {
             .await
             .expect("peer_lock_screen_on_port");
         assert_eq!(method, "dry_run");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_mic_state_push_status_authenticated_loopback_roundtrip() {
+        use base64::Engine;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let tok = derive_auth_token("nd-mic-test", "mic-secret-456");
+        let tmp = std::env::temp_dir().join(format!("nd-peer-mic-{}", rand::random::<u32>()));
+        let store = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        store.set_require_same_account_password(false);
+        let remote_mic = Arc::new(crate::remote_mic::RemoteMicManager::new());
+
+        let hooks = PeerServerHooks {
+            host_access: store,
+            state_dir: tmp.clone(),
+            cert_authorizer: None,
+            cert_revoker: None,
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::clone(&remote_mic),
+            host_name_provider: None,
+        };
+        let auth_ref = Arc::new(Mutex::new(tok.clone()));
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((s, addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&auth_ref);
+                let hk = hooks.clone();
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(s, addr, t, hk).await;
+                });
+            }
+        });
+
+        // 1. Wrong auth token must be rejected
+        assert!(peer_mic_status_on_port("127.0.0.1", port, "bad-token", "").await.is_err());
+
+        // 2. Initial status is inactive
+        let st0 = peer_mic_status_on_port("127.0.0.1", port, &tok, "").await.unwrap();
+        assert_eq!(st0["ok"].as_bool(), Some(true));
+        assert_eq!(st0["active"].as_bool(), Some(false));
+        assert_eq!(st0["packets_rx"].as_u64(), Some(0));
+
+        // 3. Pushing while inactive must fail cleanly (409)
+        let pcm = crate::remote_mic::generate_test_sine_pcm16le(48_000, 20, 440.0, 0.5);
+        let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+        assert!(peer_mic_push_on_port("127.0.0.1", port, &tok, "", 1, &pcm_b64, 48_000).await.is_err());
+
+        // 4. Enable receiver via POST /peer/v1/mic/state
+        let opened = peer_mic_set_state_on_port("127.0.0.1", port, &tok, "", true, 48_000, 1)
+            .await
+            .expect("mic state enable");
+        assert_eq!(opened["ok"].as_bool(), Some(true));
+        assert_eq!(opened["active"].as_bool(), Some(true));
+        assert_eq!(opened["sample_rate"].as_u64(), Some(48_000));
+        assert_eq!(opened["sink_name"].as_str(), Some("buffer"));
+
+        // 5. Push two authenticated PCM16LE frames and verify level + counters
+        let p1 = peer_mic_push_on_port("127.0.0.1", port, &tok, "", 1, &pcm_b64, 48_000)
+            .await
+            .expect("push 1");
+        assert_eq!(p1["ok"].as_bool(), Some(true));
+        assert_eq!(p1["packets_rx"].as_u64(), Some(1));
+        let lvl1 = p1["level"].as_f64().unwrap();
+        assert!(lvl1 > 0.30 && lvl1 < 0.40, "unexpected RMS level: {lvl1}");
+
+        let p2 = peer_mic_push_on_port("127.0.0.1", port, &tok, "", 2, &pcm_b64, 48_000)
+            .await
+            .expect("push 2");
+        assert_eq!(p2["packets_rx"].as_u64(), Some(2));
+        assert_eq!(p2["bytes_rx"].as_u64(), Some((pcm.len() * 2) as u64));
+
+        // 6. GET /peer/v1/mic/status reflects live counters & buffered samples
+        let st1 = peer_mic_status_on_port("127.0.0.1", port, &tok, "").await.unwrap();
+        assert_eq!(st1["active"].as_bool(), Some(true));
+        assert_eq!(st1["packets_rx"].as_u64(), Some(2));
+        assert_eq!(st1["bytes_rx"].as_u64(), Some((pcm.len() * 2) as u64));
+        assert_eq!(st1["buffered_samples"].as_u64(), Some(960 * 2));
+
+        // 7. Close receiver via POST /peer/v1/mic/state (enabled: false)
+        let closed = peer_mic_set_state_on_port("127.0.0.1", port, &tok, "", false, 48_000, 1)
+            .await
+            .expect("mic state disable");
+        assert_eq!(closed["active"].as_bool(), Some(false));
 
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();

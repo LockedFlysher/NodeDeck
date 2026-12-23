@@ -257,6 +257,12 @@ public struct StreamCLIConfig: Equatable, Sendable {
     public let peerPort: Int
     public let peerToken: String?
     public let peerClientToken: String
+    public let texturePort: UInt16
+    public let textureToken: String
+
+    public var isTexturePipeMode: Bool {
+        texturePort > 0
+    }
 
     public var displayName: String {
         alias.isEmpty ? host : alias
@@ -342,6 +348,10 @@ public struct StreamCLIConfig: Equatable, Sendable {
       --peer-token <tok>          Mesh auth token (X-NodeDeck-Mesh-Auth)
       --peer-client-token <ctok>  Optional client token (X-NodeDeck-Client-Token)
 
+    Headless Embedded Texture-Pipe Mode (Flutter Unified Viewport):
+      --texture-port <uint16>     Loopback TCP port on 127.0.0.1 for headless BGRA texture pipe (0 = standalone NSWindow)
+      --texture-token <hex>       Optional 32-hex auth token sent as `AUTH <token>\\n`
+
     General:
       -h, --help                  Show this help text and exit 0
     """
@@ -423,6 +433,8 @@ public enum StreamCLIParser {
         var peerPort = 48025
         var peerToken: String?
         var peerClientToken = ""
+        var texturePort: UInt16 = 0
+        var textureToken = ""
 
         var i = 0
         func nextValue(for flag: String) -> String? {
@@ -529,6 +541,15 @@ public enum StreamCLIParser {
             case "--peer-client-token":
                 guard let v = nextValue(for: flag) else { return .error("Missing value for \(flag)") }
                 peerClientToken = v
+            case "--texture-port":
+                guard let v = nextValue(for: flag) else { return .error("Missing value for \(flag)") }
+                guard let parsed = UInt16(v) else {
+                    return .error("Invalid --texture-port value '\(v)' (expected uint16 0..65535)")
+                }
+                texturePort = parsed
+            case "--texture-token":
+                guard let v = nextValue(for: flag) else { return .error("Missing value for \(flag)") }
+                textureToken = v.trimmingCharacters(in: .whitespacesAndNewlines)
             default:
                 return .error("Unknown argument: \(flag)")
             }
@@ -578,7 +599,9 @@ public enum StreamCLIParser {
             peerHost: peerHost,
             peerPort: peerPort,
             peerToken: peerToken,
-            peerClientToken: peerClientToken
+            peerClientToken: peerClientToken,
+            texturePort: texturePort,
+            textureToken: textureToken
         )
         return .run(config)
     }

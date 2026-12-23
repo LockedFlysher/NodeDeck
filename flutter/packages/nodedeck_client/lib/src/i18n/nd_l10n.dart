@@ -369,4 +369,37 @@ class NdL10n {
         'Drag any key to reposition; tap a key to customize scale, shape, binding, or delete',
       );
   String get keyLayoutSaved => t('虚拟键位布局已保存', 'Virtual key layout saved');
+
+  // Unified In-Flutter Remote Stream Session
+  String get streamSessionConnecting => t('正在建立视频画面通道…', 'Connecting video stream…');
+  String get streamSessionWaitingFrame => t('等待远端首帧画面…', 'Waiting for first video frame…');
+  String get streamDisplaySwitcher => t('显示器', 'Display');
+  String get streamDisplayPrimary => t('主显示器', 'Primary Display');
+  String get streamDisplayExtendVirtual => t('扩展虚拟副屏', 'Extend Virtual Display');
+  String get streamDisplayOnlyVirtual => t('仅虚拟副屏', 'Virtual Display Only');
+  String get streamDisplaySwitched => t('已切换远端显示模式', 'Remote display mode updated');
+  String get streamPrivacyShort => t('隐私屏', 'Privacy');
+  String get streamPrivacyEnabled => t('已开启远端隐私屏', 'Remote privacy screen enabled');
+  String get streamPrivacyDisabled => t('已关闭远端隐私屏', 'Remote privacy screen disabled');
+  String get streamRemoteMic => t('远程麦克风', 'Remote Mic');
+  String get streamRemoteMicEnabled => t('远程麦克风已开启', 'Remote microphone active');
+  String get streamRemoteMicDisabled => t('远程麦克风已关闭', 'Remote microphone stopped');
+  String get streamGameKeys => t('虚拟键位', 'Game Keys');
+  String get streamEditKeyLayout => t('编辑布局', 'Edit Layout');
+  String get streamQuickActions => t('快捷操作', 'Quick Actions');
+  String get streamCtrlAltDel => 'Ctrl+Alt+Del';
+  String get streamCtrlAltDelSent => t('已发送 Ctrl+Alt+Del', 'Sent Ctrl+Alt+Del');
+  String get streamSwapCmdCtrl => t('Cmd/Ctrl 互换', 'Swap Cmd / Ctrl');
+  String get streamSyncClipboard => t('同步剪贴板', 'Sync Clipboard');
+  String get streamClipboardSynced => t('剪贴板已同步至远端', 'Clipboard sent to remote host');
+  String get streamClipboardEmpty => t('本地剪贴板为空', 'Local clipboard is empty');
+  String get streamDisconnect => t('断开', 'Disconnect');
+  String get streamCollapseToolbar => t('收起工具栏', 'Collapse Toolbar');
+  String get streamExpandToolbar => t('展开控制栏', 'Expand Controls');
+  String get streamStallOverlayTitle => t('画面停滞/连接中断', 'Stream Stalled or Interrupted');
+  String get streamStallOverlayBody => t(
+        '远程桌面视频帧已超时未更新，您可以立即尝试自动重连或断开当前会话。',
+        'Remote video frames stopped arriving. Reconnect immediately or disconnect this session.',
+      );
+  String get streamDisconnectedNotice => t('远程桌面会话已断开', 'Remote desktop session disconnected');
 }

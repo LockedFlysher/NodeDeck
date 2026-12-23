@@ -1,0 +1,641 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/gestures.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_flutter/features/mobile_controls/key_layout_editor_view.dart';
+import 'package:nodedeck_flutter/features/session/stream_session_view.dart';
+import 'package:nodedeck_flutter/features/session/stream_texture_controller.dart';
+import 'package:nodedeck_flutter/shell/desktop_shell.dart';
+import 'package:nodedeck_ui/nodedeck_ui.dart';
+
+class _FakeTextureAdapter implements StreamTextureChannelAdapter {
+  _FakeTextureAdapter({
+    this.textureId = 42,
+    this.port = 51234,
+    this.throwMissingPlugin = false,
+  });
+
+  final int textureId;
+  final int port;
+  final String token = '0123456789abcdef0123456789abcdef';
+  final bool supported = true;
+  final bool throwMissingPlugin;
+
+  final StreamController<dynamic> eventController =
+      StreamController<dynamic>.broadcast();
+  final List<Map<String, dynamic>> sentInputs = <Map<String, dynamic>>[];
+  int createCalls = 0;
+  int destroyCalls = 0;
+
+  @override
+  Future<Map<String, dynamic>?> createSession() async {
+    createCalls++;
+    if (throwMissingPlugin) {
+      throw MissingPluginException('No implementation found for createSession');
+    }
+    return <String, dynamic>{
+      'textureId': textureId,
+      'port': port,
+      'token': token,
+      'supported': supported,
+    };
+  }
+
+  @override
+  Future<bool> sendInput(Map<String, dynamic> event) async {
+    sentInputs.add(Map<String, dynamic>.from(event));
+    return true;
+  }
+
+  @override
+  Future<void> destroySession() async {
+    destroyCalls++;
+  }
+
+  @override
+  Stream<dynamic> events() => eventController.stream;
+
+  void emitEvent(Map<String, dynamic> event) {
+    if (!eventController.isClosed) {
+      eventController.add(event);
+    }
+  }
+
+  Future<void> close() => eventController.close();
+}
+
+class _RecordedCall {
+  const _RecordedCall(this.method, this.path, this.body);
+  final String method;
+  final String path;
+  final Map<String, dynamic>? body;
+}
+
+class _MockStreamTransport implements EngineTransport {
+  _MockStreamTransport({
+    this.prepareMode = 'embedded_texture',
+  });
+
+  String prepareMode;
+  final List<_RecordedCall> calls = <_RecordedCall>[];
+  final StreamController<EngineEvent> _events =
+      StreamController<EngineEvent>.broadcast();
+
+  bool _privacyActive = false;
+  bool _micActive = false;
+
+  void emitEvent(String type, Map<String, dynamic> data) {
+    _events.add(
+      EngineEvent(
+        type: type,
+        data: data,
+        receivedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  Map<String, dynamic> _stateJson() => <String, dynamic>{
+        'host_platform': 'macos',
+        'settings': <String, dynamic>{
+          'language': 'zh',
+          'mesh_routing_mode': 'latency',
+          'theme': 'dark',
+          'accepted_terms_version': NdAppStore.currentTermsVersion,
+        },
+        'account': <String, dynamic>{
+          'logged_in': true,
+          'username': 'dev',
+          'display_name': 'Dev',
+          'virtual_ip': '10.144.0.10',
+          'daemon_running': true,
+        },
+        'local_host': <String, dynamic>{
+          'available': true,
+          'running': true,
+          'encoder': 'auto',
+          'port': 47989,
+          'full_ready': true,
+        },
+        'hosts': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 'h-win-workstation',
+            'alias': 'Win-RTX4090',
+            'hostname': '10.144.0.42',
+            'virtual_ip': '10.144.0.42',
+            'ssh_user': 'admin',
+            'ssh_port': 22,
+            'http_port': 47989,
+            'source': 'account',
+            'device_id': 'dev-win-4090',
+            'platform': 'windows',
+            'resolution': '1080p',
+            'fps': 60,
+            'privacy_screen': _privacyActive,
+          },
+        ],
+        'probes': <String, dynamic>{
+          'h-win-workstation': <String, dynamic>{
+            'host_id': 'h-win-workstation',
+            'online': true,
+            'ssh_reachable': true,
+            'mesh_reachable': true,
+            'sunshine_reachable': true,
+            'sunshine_paired': true,
+            'is_p2p': true,
+            'route_badge': 'P2P',
+            'latency_ms': 8.2,
+          },
+        },
+        'port_forwards': const <Map<String, dynamic>>[],
+        'active_forward_ids': const <String>[],
+        'update': const <String, dynamic>{
+          'current_version': '4.0.0',
+          'latest_version': '4.0.0',
+          'has_update': false,
+          'state': 'up_to_date',
+        },
+      };
+
+  @override
+  Future<Map<String, dynamic>> call(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) async {
+    calls.add(_RecordedCall(method, path, body == null ? null : Map<String, dynamic>.from(body)));
+    switch (path) {
+      case '/api/state':
+        return _stateJson();
+      case '/api/lan/peers':
+        return const <String, dynamic>{
+          'ok': true,
+          'peers': <Map<String, dynamic>>[],
+          'pending_requests': <Map<String, dynamic>>[],
+        };
+      case '/api/stream/prepare':
+        return <String, dynamic>{
+          'ok': true,
+          'mode': prepareMode,
+          'session_id': 'sess-001',
+          'host_id': body?['host_id'] ?? 'h-win-workstation',
+          'host_alias': 'Win-RTX4090',
+          'texture_port': body?['texture_port'] ?? 51234,
+          'width': 1920,
+          'height': 1080,
+          'fps': 60,
+          'codec': 'HEVC',
+          'display_mode': body?['secondary_display'] == true ? 'extend_virtual' : 'primary',
+          'message': prepareMode == 'external_window'
+              ? 'External stream window launched'
+              : 'Embedded texture stream ready',
+        };
+      case '/api/stream/start':
+        return const <String, dynamic>{
+          'ok': true,
+          'message': 'External stream started',
+        };
+      case '/api/stream/teardown':
+        _micActive = false;
+        return const <String, dynamic>{'ok': true};
+      case '/api/stream/stop':
+        _micActive = false;
+        return const <String, dynamic>{'ok': true};
+      case '/api/stream/reconnect':
+        return const <String, dynamic>{
+          'ok': true,
+          'message': 'Reconnecting stream',
+        };
+      case '/api/stream/switch-display':
+        return <String, dynamic>{
+          'ok': true,
+          'virtual_display_active': body?['mode'] != 'primary',
+          'virtual_display_mode': body?['mode'] ?? 'primary',
+          'message': 'Display switched to ${body?['mode']}',
+        };
+      case '/api/hosts/privacy-screen':
+        _privacyActive = body?['enabled'] == true;
+        return <String, dynamic>{
+          'ok': true,
+          'privacy_active': _privacyActive,
+          'state': _stateJson(),
+        };
+      case '/api/stream/mic/start':
+        _micActive = true;
+        return <String, dynamic>{
+          'ok': true,
+          'active': true,
+          'host_id': body?['host_id'] ?? 'h-win-workstation',
+          'codec': 'opus',
+          'sample_rate': 48000,
+        };
+      case '/api/stream/mic/stop':
+        _micActive = false;
+        return const <String, dynamic>{
+          'ok': true,
+          'active': false,
+        };
+      case '/api/stream/mic/status':
+        return <String, dynamic>{
+          'ok': true,
+          'active': _micActive,
+        };
+      case '/api/hosts/lock-screen':
+        return const <String, dynamic>{
+          'ok': true,
+          'message': 'Remote screen locked',
+        };
+      default:
+        return const <String, dynamic>{'ok': true};
+    }
+  }
+
+  @override
+  Stream<EngineEvent> events() => _events.stream;
+
+  @override
+  Future<void> dispose() async {
+    await _events.close();
+  }
+}
+
+void main() {
+  testWidgets(
+    'StreamSessionView renders Texture, live telemetry HUD, collapsible toolbar, privacy/mic/display/game-keys, input forwarding, stall overlay, and teardown',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter(textureId: 42);
+      final controller = StreamTextureController(adapter: adapter);
+      await controller.createSession();
+      addTearDown(() async {
+        controller.dispose();
+        await adapter.close();
+      });
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      var disconnectedCount = 0;
+      final host = store.selectedHost!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: NdToastHost(
+              controller: toasts,
+              topOffset: 64.0,
+              child: StreamSessionView(
+                store: store,
+                toasts: toasts,
+                host: host,
+                controller: controller,
+                onDisconnect: () => disconnectedCount++,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Renders Texture(textureId: 42) inside full-bleed dark stage
+      final textureFinder = find.byType(Texture);
+      expect(textureFinder, findsOneWidget);
+      final textureWidget = tester.widget<Texture>(textureFinder);
+      expect(textureWidget.textureId, 42);
+      expect(find.text('Win-RTX4090'), findsOneWidget);
+
+      // 2. Live telemetry HUD updates from native EventChannel
+      adapter.emitEvent(<String, dynamic>{
+        'type': 'telemetry',
+        'json': jsonEncode(<String, dynamic>{
+          'fps': 60.0,
+          'rtt_ms': 12.4,
+          'decode_ms': 1.8,
+          'bitrate_mbps': 18.5,
+          'codec': 'HEVC',
+          'width': 1920,
+          'height': 1080,
+          'dropped': 0,
+        }),
+      });
+      await tester.pump();
+      expect(find.byKey(const ValueKey<String>('stream_telemetry_badge')), findsOneWidget);
+      expect(find.text('60 FPS · 12ms · HEVC · 18.5 Mbps'), findsOneWidget);
+
+      // 3. Collapsible floating toolbar collapses to compact pill and expands back
+      await tester.tap(find.byKey(const ValueKey<String>('stream_toolbar_collapse_btn')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey<String>('stream_toolbar_collapsed_pill')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('stream_toolbar_expanded')), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_toolbar_collapsed_pill')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey<String>('stream_toolbar_expanded')), findsOneWidget);
+
+      // 4. Remote Privacy toggle invokes POST /api/hosts/privacy-screen
+      await tester.tap(find.byKey(const ValueKey<String>('stream_privacy_toggle')));
+      await tester.pumpAndSettle();
+      expect(
+        transport.calls.any(
+          (c) => c.path == '/api/hosts/privacy-screen' && c.body?['enabled'] == true,
+        ),
+        isTrue,
+      );
+
+      // 5. Remote Mic toggle invokes start & stop endpoints
+      await tester.tap(find.byKey(const ValueKey<String>('stream_mic_toggle')));
+      await tester.pumpAndSettle();
+      expect(store.remoteMicStatus.active, isTrue);
+      expect(
+        transport.calls.any((c) => c.path == '/api/stream/mic/start'),
+        isTrue,
+      );
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_mic_toggle')));
+      await tester.pumpAndSettle();
+      expect(store.remoteMicStatus.active, isFalse);
+      expect(
+        transport.calls.any((c) => c.path == '/api/stream/mic/stop'),
+        isTrue,
+      );
+
+      // 6. Display switcher calls POST /api/stream/switch-display
+      await tester.tap(find.byKey(const ValueKey<String>('stream_display_switcher')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('扩展虚拟副屏'));
+      await tester.pumpAndSettle();
+      expect(
+        transport.calls.any(
+          (c) =>
+              c.path == '/api/stream/switch-display' &&
+              c.body?['mode'] == 'extend_virtual',
+        ),
+        isTrue,
+      );
+
+      // 7. Pointer & Keyboard input forwarding
+      final surfaceFinder = find.byKey(const ValueKey<String>('stream_video_input_surface'));
+      final surfaceCenter = tester.getCenter(surfaceFinder);
+      final mouse = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      await mouse.addPointer(location: surfaceCenter);
+      await mouse.down(surfaceCenter);
+      await tester.pump();
+      await mouse.up();
+      await tester.pump();
+      await mouse.removePointer();
+
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'mouse_abs' && e['w'] == 1920 && e['h'] == 1080),
+        isTrue,
+      );
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'mouse_btn' && e['button'] == 1 && e['down'] == true),
+        isTrue,
+      );
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'mouse_btn' && e['button'] == 1 && e['down'] == false),
+        isTrue,
+      );
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x41 && e['down'] == true),
+        isTrue,
+      );
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x41 && e['down'] == false),
+        isTrue,
+      );
+
+      // 8. VirtualKeyOverlay toggle over video + virtual key forwarding + layout editor launch
+      await tester.tap(find.byKey(const ValueKey<String>('stream_game_keys_toggle')));
+      await tester.pump();
+      expect(find.byType(VirtualKeyOverlay), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('stream_edit_key_layout_btn')), findsOneWidget);
+
+      final wKeyFinder = find.byKey(const ValueKey<String>('overlay_vkey_wasd_w'));
+      expect(wKeyFinder, findsOneWidget);
+      final wGesture = await tester.startGesture(tester.getCenter(wKeyFinder));
+      await tester.pump();
+      await wGesture.up();
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x57 && e['down'] == true),
+        isTrue,
+      );
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x57 && e['down'] == false),
+        isTrue,
+      );
+
+      // Open KeyLayoutEditorView from toolbar button and dismiss
+      await tester.tap(find.byKey(const ValueKey<String>('stream_edit_key_layout_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byType(KeyLayoutEditorView), findsOneWidget);
+      await tester.tap(find.text('完成保存'));
+      await tester.pumpAndSettle();
+      expect(find.byType(KeyLayoutEditorView), findsNothing);
+
+      // 9. Quick Actions: Ctrl+Alt+Del
+      adapter.sentInputs.clear();
+      await tester.tap(find.byKey(const ValueKey<String>('stream_quick_actions_menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ctrl+Alt+Del'));
+      await tester.pumpAndSettle();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x2E && e['down'] == true),
+        isTrue,
+      );
+
+      // 10. Integrated Stream Stall Recovery Overlay
+      transport.emitEvent('stream_stall', <String, dynamic>{
+        'host_id': 'h-win-workstation',
+        'host_alias': 'Win-RTX4090',
+        'stall_ms': 4200,
+        'message': 'No video frames for 4.2s',
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(find.byKey(const ValueKey<String>('stream_stall_overlay')), findsOneWidget);
+      expect(find.text('画面停滞/连接中断'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_stall_reconnect_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        transport.calls.any((c) => c.path == '/api/stream/reconnect'),
+        isTrue,
+      );
+      expect(find.byKey(const ValueKey<String>('stream_stall_overlay')), findsNothing);
+
+      // 11. Disconnect tears down native texture + calls /api/stream/teardown
+      await tester.tap(find.byKey(const ValueKey<String>('stream_disconnect_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+      expect(adapter.destroyCalls, 1);
+      expect(
+        transport.calls.any((c) => c.path == '/api/stream/teardown'),
+        isTrue,
+      );
+      expect(disconnectedCount, 1);
+    },
+  );
+
+  testWidgets(
+    'DesktopShell opens embedded StreamSessionView on [远程桌面] click and falls back cleanly when plugin is missing',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1360, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // Case A: Native plugin available + embedded_texture -> mounts StreamSessionView
+      final transport = _MockStreamTransport(prepareMode: 'embedded_texture');
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter(textureId: 99, port: 54321);
+      addTearDown(adapter.close);
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: DesktopShell(
+            store: store,
+            toasts: toasts,
+            streamTextureControllerFactory: () =>
+                StreamTextureController(adapter: adapter),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Zero duplicate buttons: exactly one [远程桌面] button on HostDetailView
+      expect(find.text('远程桌面'), findsOneWidget);
+
+      await tester.tap(find.text('远程桌面'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.byType(StreamSessionView), findsOneWidget);
+      expect(find.byType(Texture), findsOneWidget);
+      expect(
+        transport.calls.any(
+          (c) =>
+              c.path == '/api/stream/prepare' &&
+              c.body?['texture_port'] == 54321 &&
+              c.body?['texture_token'] == adapter.token,
+        ),
+        isTrue,
+      );
+
+      // Disconnect returns cleanly to DesktopShell HostDetailView
+      await tester.tap(find.byKey(const ValueKey<String>('stream_disconnect_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+      expect(find.byType(StreamSessionView), findsNothing);
+      expect(find.text('远程桌面'), findsOneWidget);
+
+      // Case B: MissingPluginException falls back cleanly to POST /api/stream/start
+      final fallbackTransport = _MockStreamTransport();
+      final fallbackStore = NdAppStore(fallbackTransport);
+      await fallbackStore.initialize();
+      addTearDown(() async {
+        fallbackStore.dispose();
+        await fallbackTransport.dispose();
+      });
+      final missingAdapter = _FakeTextureAdapter(throwMissingPlugin: true);
+      addTearDown(missingAdapter.close);
+
+      final fallbackToasts = NdToastController();
+      addTearDown(fallbackToasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: DesktopShell(
+            store: fallbackStore,
+            toasts: fallbackToasts,
+            streamTextureControllerFactory: () =>
+                StreamTextureController(adapter: missingAdapter),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('远程桌面'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(StreamSessionView), findsNothing);
+      expect(
+        fallbackTransport.calls.any((c) => c.path == '/api/stream/start'),
+        isTrue,
+      );
+
+      // Case C: Engine returns mode: "external_window" -> cleans up texture & does not mount StreamSessionView
+      final extTransport = _MockStreamTransport(prepareMode: 'external_window');
+      final extStore = NdAppStore(extTransport);
+      await extStore.initialize();
+      addTearDown(() async {
+        extStore.dispose();
+        await extTransport.dispose();
+      });
+      final extAdapter = _FakeTextureAdapter(textureId: 101, port: 55555);
+      addTearDown(extAdapter.close);
+      final extToasts = NdToastController();
+      addTearDown(extToasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: DesktopShell(
+            store: extStore,
+            toasts: extToasts,
+            streamTextureControllerFactory: () =>
+                StreamTextureController(adapter: extAdapter),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('远程桌面'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(StreamSessionView), findsNothing);
+      expect(extAdapter.destroyCalls, 1);
+      expect(
+        extTransport.calls.any((c) => c.path == '/api/stream/prepare'),
+        isTrue,
+      );
+    },
+  );
+}

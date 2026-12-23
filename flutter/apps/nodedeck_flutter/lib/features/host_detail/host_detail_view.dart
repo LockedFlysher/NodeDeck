@@ -29,6 +29,7 @@ class HostDetailView extends StatelessWidget {
     required this.onAddForward,
     required this.onOpenEncoderSettings,
     required this.onAddMount,
+    this.onStartStream,
     this.compactMode = false,
   });
 
@@ -42,6 +43,11 @@ class HostDetailView extends StatelessWidget {
   final VoidCallback onAddForward;
   final void Function(HostConfig host) onOpenEncoderSettings;
   final VoidCallback onAddMount;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
   final bool compactMode;
 
   @override
@@ -144,6 +150,7 @@ class HostDetailView extends StatelessWidget {
                       onEditHost: onEditHost,
                       onOpenFileTransfer: onOpenFileTransfer,
                       onOpenPtyTerminal: onOpenPtyTerminal,
+                      onStartStream: onStartStream,
                     ),
                     if (tabs.length > 1) ...[
                       const SizedBox(height: 14),
@@ -190,6 +197,7 @@ class HostDetailView extends StatelessWidget {
                             onPairPin: onPairPin,
                             onAddForward: onAddForward,
                             onOpenEncoderSettings: onOpenEncoderSettings,
+                            onStartStream: onStartStream,
                           ),
                         NdHostTab.ops => WorkspaceTab(
                             store: store,
@@ -222,6 +230,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     required this.onEditHost,
     required this.onOpenFileTransfer,
     required this.onOpenPtyTerminal,
+    this.onStartStream,
   });
 
   final NdAppStore store;
@@ -233,11 +242,24 @@ class _HeroLaunchpadHeader extends StatelessWidget {
   final void Function(HostConfig host) onEditHost;
   final void Function(HostConfig host) onOpenFileTransfer;
   final void Function(HostConfig host) onOpenPtyTerminal;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
 
   Future<void> _startStream({
     bool secondaryDisplay = false,
     String? placement,
   }) async {
+    if (onStartStream != null) {
+      await onStartStream!(
+        host,
+        secondaryDisplay: secondaryDisplay,
+        placement: placement,
+      );
+      return;
+    }
     try {
       final res = secondaryDisplay
           ? await store.startSecondaryDisplay(

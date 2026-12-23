@@ -69,10 +69,74 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=IOKit");
+    } else if target_os == "ios" {
+        let openssl_prefix = detect_ios_openssl_prefix(root);
+        if let Some(ref prefix) = openssl_prefix {
+            crypto_build.include(prefix.join("include"));
+        }
+        crypto_build.compile("nd_engine_crypto");
+
+        if let Some(ref prefix) = openssl_prefix {
+            let lib_dir = prefix.join("lib");
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            if lib_dir.join("libcrypto.a").is_file() {
+                println!("cargo:rustc-link-lib=static=crypto");
+            } else {
+                println!("cargo:rustc-link-lib=crypto");
+            }
+        } else {
+            println!("cargo:rustc-link-lib=crypto");
+        }
+    } else if target_os == "android" {
+        let openssl_prefix = detect_android_openssl_prefix(root);
+        if let Some(ref prefix) = openssl_prefix {
+            crypto_build.include(prefix.join("include"));
+        }
+        crypto_build.compile("nd_engine_crypto");
+
+        if let Some(ref prefix) = openssl_prefix {
+            let lib_dir = prefix.join("lib");
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            if lib_dir.join("libcrypto.a").is_file() {
+                println!("cargo:rustc-link-lib=static=crypto");
+            } else {
+                println!("cargo:rustc-link-lib=crypto");
+            }
+        } else {
+            println!("cargo:rustc-link-lib=crypto");
+        }
     } else {
         crypto_build.compile("nd_engine_crypto");
         println!("cargo:rustc-link-lib=crypto");
     }
+}
+
+fn detect_ios_openssl_prefix(root: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("OPENSSL_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.join("include").is_dir() {
+            return Some(p);
+        }
+    }
+    let bundled = root.join(".build").join("ios-deps").join("arm64");
+    if bundled.join("include").is_dir() {
+        return Some(bundled);
+    }
+    None
+}
+
+fn detect_android_openssl_prefix(root: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("OPENSSL_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.join("include").is_dir() {
+            return Some(p);
+        }
+    }
+    let bundled = root.join(".build").join("android-deps").join("arm64-v8a");
+    if bundled.join("include").is_dir() {
+        return Some(bundled);
+    }
+    None
 }
 
 fn detect_macos_openssl_prefix() -> Option<PathBuf> {

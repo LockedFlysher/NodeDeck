@@ -2,17 +2,21 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 /// Connection details for a running local `nodedeck-engine` instance.
 class EngineConnectionInfo {
   const EngineConnectionInfo({
     required this.baseUrl,
     required this.token,
     this.ownedProcess,
+    this.isEmbeddedMobile = false,
   });
 
   final String baseUrl;
   final String token;
   final Process? ownedProcess;
+  final bool isEmbeddedMobile;
 }
 
 /// Discovers, attaches to, or spawns the unified Rust `nodedeck-engine`
@@ -30,6 +34,8 @@ class DesktopEngineLauncher {
 
   static const String _dartDefineUrl = String.fromEnvironment('NODEDECK_ENGINE_URL');
   static const String _dartDefineToken = String.fromEnvironment('NODEDECK_ENGINE_TOKEN');
+  static const MethodChannel _mobileEngineChannel =
+      MethodChannel('com.nodedeck.app/engine');
 
   /// Standard loopback ports probed for an embedded mobile engine bridge.
   static const List<int> mobileLoopbackPorts = <int>[47980, 47988];
@@ -142,8 +148,14 @@ class DesktopEngineLauncher {
       return existing;
     }
 
-    // 3. Mobile (iOS / Android): never spawn a desktop subprocess binary.
+    // 3. Mobile (iOS / Android): auto-boot embedded in-process Rust engine via
+    // MethodChannel("com.nodedeck.app/engine") before falling back to saved/loopback
+    // endpoints. Never spawn a desktop subprocess binary.
     if (isMobilePlatform) {
+      final embedded = await _tryStartEmbeddedMobileEngine(timeout: timeout);
+      if (embedded != null) {
+        return embedded;
+      }
       final saved = await _tryReadSavedMobileEndpoint(stateDir);
       if (saved != null) {
         return saved;
@@ -276,6 +288,36 @@ class DesktopEngineLauncher {
     return null;
   }
 
+  Future<EngineConnectionInfo?> _tryStartEmbeddedMobileEngine({
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    try {
+      final raw = await _mobileEngineChannel
+          .invokeMethod<Map<Object?, Object?>>('startEngine')
+          .timeout(timeout);
+      if (raw == null) return null;
+      final baseUrl = _normalizeBaseUrl((raw['baseUrl'] ?? '').toString());
+      final token = (raw['token'] ?? '').toString().trim();
+      if (baseUrl.isEmpty || token.isEmpty) return null;
+
+      for (var i = 0; i < 12; i++) {
+        if (await _probeEngine(baseUrl, token)) {
+          return EngineConnectionInfo(
+            baseUrl: baseUrl,
+            token: token,
+            isEmbeddedMobile: true,
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+      return null;
+    } catch (_) {
+      // MissingPluginException in host unit tests or unavailable native channel:
+      // fall through cleanly to saved endpoint / loopback probes.
+      return null;
+    }
+  }
+
   Future<EngineConnectionInfo?> _tryReadSavedMobileEndpoint(String stateDir) async {
     final file = File('$stateDir${Platform.pathSeparator}mobile-engine.json');
     if (!await file.exists()) return null;
@@ -355,6 +397,16 @@ class DesktopEngineLauncher {
   }
 
   Future<void> shutdownOwned(EngineConnectionInfo? info) async {
+    if (info?.isEmbeddedMobile == true) {
+      try {
+        await _mobileEngineChannel
+            .invokeMethod<void>('stopEngine')
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {
+        // Ignore platform channel errors on teardown.
+      }
+      return;
+    }
     final proc = info?.ownedProcess;
     if (proc == null) return;
     try {

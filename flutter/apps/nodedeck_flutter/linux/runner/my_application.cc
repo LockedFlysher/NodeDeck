@@ -3,6 +3,7 @@
 #include <flutter_linux/flutter_linux.h>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "stream_texture_plugin.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -198,6 +199,12 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  g_autoptr(FlPluginRegistrar) stream_texture_registrar =
+      fl_plugin_registry_get_registrar_for_plugin(FL_PLUGIN_REGISTRY(view),
+                                                  "StreamTexturePlugin");
+  if (stream_texture_registrar != nullptr) {
+    stream_texture_plugin_register_with_registrar(stream_texture_registrar);
+  }
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

@@ -12,6 +12,7 @@ pub mod lan_discovery;
 pub mod mounts;
 pub mod peer_fs;
 pub mod pty_terminal;
+pub mod remote_mic;
 pub mod server;
 pub mod ssh_ops;
 pub mod sunshine;

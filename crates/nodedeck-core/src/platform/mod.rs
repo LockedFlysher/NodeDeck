@@ -35,6 +35,10 @@ pub fn current_platform_name() -> &'static str {
     {
         "android"
     }
+    #[cfg(target_os = "ios")]
+    {
+        "ios"
+    }
     #[cfg(target_os = "windows")]
     {
         "windows"
@@ -43,6 +47,7 @@ pub fn current_platform_name() -> &'static str {
         target_os = "macos",
         target_os = "linux",
         target_os = "android",
+        target_os = "ios",
         target_os = "windows"
     )))]
     {

@@ -14,7 +14,8 @@ final class StreamSession: ObservableObject {
     }
 
     let config: StreamCLIConfig
-    let pipeline = StreamMediaPipeline()
+    let texturePipe: StreamTexturePipeClient?
+    let pipeline: StreamMediaPipeline
     var displayLayer: AVSampleBufferDisplayLayer { pipeline.displayLayer }
 
     @Published var state: ConnectionState
@@ -64,8 +65,10 @@ final class StreamSession: ObservableObject {
     }
     var canUsePeerAPI: Bool { config.hasPeerAPI }
 
-    init(config: StreamCLIConfig) {
+    init(config: StreamCLIConfig, texturePipe: StreamTexturePipeClient? = nil) {
         self.config = config
+        self.texturePipe = texturePipe
+        self.pipeline = StreamMediaPipeline(texturePipe: texturePipe, hwaccel: config.hwaccel)
         self.swapCmdToCtrl = config.defaultSwapCmdToCtrl
         self.fillScreen = config.fillScreen
 
@@ -97,6 +100,16 @@ final class StreamSession: ObservableObject {
         )
 
         pipeline.setFillScreen(config.fillScreen)
+        texturePipe?.onMuteChanged = { [weak self] muted in
+            Task { @MainActor [weak self] in
+                self?.isAudioMuted = muted
+            }
+        }
+        texturePipe?.onCtrlAltDel = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.sendCtrlAltDel()
+            }
+        }
         pipeline.onFirstFrameDecoded = { [weak self] w, h in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -289,26 +302,64 @@ final class StreamSession: ObservableObject {
         shutdown(remoteTerminated: true, errorCode: errorCode, exitCode: 0)
     }
 
-    // MARK: - Periodic 1s Telemetry & Stall Recovery
+    // MARK: - Periodic Telemetry (500ms Texture-Pipe + 1s Stdout STATS) & Stall Recovery
 
     private func startStatsPolling() {
         statsTask?.cancel()
+        let isTexturePipe = (texturePipe != nil)
+        let tickNs: UInt64 = isTexturePipe ? 500_000_000 : 1_000_000_000
+
         statsTask = Task { [weak self] in
             var zeroInitialSecs = 0
             var activeStallSecs = 0
+            var halfTickCount = 0
+            var accumFrames1s = 0
+            var accumSubmitted1s = 0
+
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: tickNs)
                 guard !Task.isCancelled, let self, !self.hasShutDown else { break }
 
                 let sample = self.pipeline.sampleIntervalStats()
+
+                if let pipe = self.texturePipe {
+                    let telemetry = TextureTelemetryPayload(
+                        fps: (sample.fpsDouble * 10.0).rounded() / 10.0,
+                        rttMs: Double(sample.rttMs),
+                        decodeMs: (sample.decodeMs * 100.0).rounded() / 100.0,
+                        bitrateMbps: (sample.bitrateMbps * 100.0).rounded() / 100.0,
+                        codec: sample.shortCodec,
+                        width: sample.width,
+                        height: sample.height,
+                        dropped: sample.droppedFrames
+                    )
+                    pipe.enqueueTelemetry(telemetry)
+
+                    accumFrames1s += sample.framesInInterval
+                    accumSubmitted1s += sample.submittedInInterval
+                    halfTickCount += 1
+                    if halfTickCount < 2 {
+                        continue
+                    }
+                    halfTickCount = 0
+                } else {
+                    accumFrames1s = sample.framesInInterval
+                    accumSubmitted1s = sample.submittedInInterval
+                }
+
+                let framesThisSec = accumFrames1s
+                let submittedThisSec = accumSubmitted1s
+                accumFrames1s = 0
+                accumSubmitted1s = 0
+
                 StreamStdout.writeLine(
                     String(
                         format: "STATS fps=%d mbps=%.1f rtt=%d backend=VideoToolbox frames=%d submitted=%d",
-                        sample.fps,
+                        isTexturePipe ? framesThisSec : sample.fps,
                         sample.bitrateMbps,
                         sample.rttMs,
-                        sample.framesInInterval,
-                        sample.submittedInInterval
+                        framesThisSec,
+                        submittedThisSec
                     )
                 )
 
@@ -316,7 +367,7 @@ final class StreamSession: ObservableObject {
                 updated.codec = sample.codec
                 updated.resolution = sample.resolution
                 updated.videoAspectRatio = sample.aspectRatio
-                updated.fps = sample.fps
+                updated.fps = isTexturePipe ? framesThisSec : sample.fps
                 updated.bitrateMbps = sample.bitrateMbps
                 updated.hostLatencyMs = sample.hostLatencyMs
                 updated.networkRttMs = sample.rttMs
@@ -337,7 +388,7 @@ final class StreamSession: ObservableObject {
                     }
                 } else {
                     zeroInitialSecs = 0
-                    if sample.framesInInterval == 0 {
+                    if framesThisSec == 0 {
                         activeStallSecs += 1
                         if activeStallSecs == 2 || activeStallSecs == 4 || activeStallSecs == 7
                             || (activeStallSecs > 7 && (activeStallSecs - 7) % 3 == 0)
@@ -637,6 +688,9 @@ final class StreamSession: ObservableObject {
                 : .userDisconnect()
             try? report.write(toPath: exitPath)
         }
+
+        // Close headless texture pipe before stopping Limelight so Flutter observes clean disconnect promptly
+        texturePipe?.close()
 
         // Release all held remote modifiers & cleanly stop Limelight C threads
         LimelightLifecycle.shared.stopConnectionSync(timeoutSeconds: 2.0)

@@ -37,6 +37,7 @@ class MobileShell extends StatefulWidget {
     required this.onAddMount,
     required this.onOpenUpdater,
     required this.onOpenAgreement,
+    this.onStartStream,
     this.onQuitRequested,
     this.stallBanner,
   });
@@ -59,6 +60,11 @@ class MobileShell extends StatefulWidget {
   final void Function(HostConfig host) onAddMount;
   final VoidCallback onOpenUpdater;
   final VoidCallback onOpenAgreement;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
   final VoidCallback? onQuitRequested;
   final Widget? stallBanner;
 
@@ -556,6 +562,7 @@ class _MobileShellState extends State<MobileShell> {
             onAddForward: () => widget.onAddForward(host),
             onOpenEncoderSettings: widget.onOpenEncoderSettings,
             onAddMount: () => widget.onAddMount(host),
+            onStartStream: widget.onStartStream,
           ),
         ),
       ],

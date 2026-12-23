@@ -476,6 +476,25 @@ pub fn classify_stream_log_line(line: &str) -> StreamLogSignal {
     StreamLogSignal::Neutral
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedStreamSession {
+    pub ok: bool,
+    pub mode: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub host_os: String,
+    pub active_ip: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: String,
+    pub secondary_display: bool,
+    pub privacy_active: bool,
+    pub message: String,
+    pub prompt_remember: bool,
+}
+
 #[derive(Clone)]
 pub struct ActiveStreamTeardown {
     pub session_id: u64,
@@ -536,6 +555,7 @@ pub struct AppState {
     pub transfers: Arc<crate::peer_fs::TransferManager>,
     pub lan_discovery: Arc<crate::lan_discovery::LanDiscoveryManager>,
     pub pty: Arc<crate::pty_terminal::PtyManager>,
+    pub remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
     pub updater: Arc<crate::updater::UpdateManager>,
     pub pending_deeplink: Mutex<Option<nodedeck_core::ParsedInviteLink>>,
     pub room_voice: crate::room_voice::RoomVoiceEngine,
@@ -620,6 +640,7 @@ impl AppState {
             events_tx.clone(),
         ));
         let pty = Arc::new(crate::pty_terminal::PtyManager::new());
+        let remote_mic = Arc::new(crate::remote_mic::RemoteMicManager::new());
 
         let state = Arc::new(Self {
             state_dir,
@@ -654,6 +675,7 @@ impl AppState {
             transfers,
             lan_discovery,
             pty,
+            remote_mic,
             updater: crate::updater::UpdateManager::new(),
             pending_deeplink: Mutex::new(None),
             room_voice: crate::room_voice::RoomVoiceEngine::default(),
@@ -794,6 +816,7 @@ impl AppState {
                 self.state_dir.clone(),
                 Arc::clone(&self.lan_discovery),
                 Arc::clone(&self.pty),
+                Arc::clone(&self.remote_mic),
                 Arc::new(move || hn.clone()),
             ));
         }
@@ -2947,7 +2970,7 @@ $out = @{{
         None
     }
 
-    // ---- Stream Launch (Spawns 100% Native Hardware-Accelerated `nodedeck-stream.exe`) ----
+    // ---- Stream Launch (Spawns 100% Native Hardware-Accelerated `nodedeck-stream`) ----
 
     pub async fn start_stream(
         self: &Arc<Self>,
@@ -2957,6 +2980,62 @@ $out = @{{
         secondary_display: bool,
         placement_override: Option<&str>,
     ) -> Result<String> {
+        let prepared = Box::pin(self.start_stream_internal(
+            host_id,
+            app_title,
+            force_takeover,
+            secondary_display,
+            placement_override,
+            None,
+            None,
+        ))
+        .await?;
+        Ok(prepared.message)
+    }
+
+    /// Prepares & launches a stream session for Flutter's unified `StreamSessionView`.
+    /// Runs the exact same pre-flight checks as `start_stream` (host lookup, PeerFS auth /
+    /// `HOST_AUTH_REQUIRED`, `HOST_STREAM_BUSY` guard, adaptive bitrate/resolution, virtual
+    /// display + privacy screen setup) and spawns `nodedeck-stream` with `--texture-port` +
+    /// `--texture-token` when supported by the native streamer binary; otherwise cleanly falls
+    /// back to `"external_window"` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_texture_stream(
+        self: &Arc<Self>,
+        host_id: &str,
+        app_title: Option<&str>,
+        force_takeover: bool,
+        secondary_display: bool,
+        placement_override: Option<&str>,
+        texture_port: Option<u16>,
+        texture_token: Option<&str>,
+    ) -> Result<PreparedStreamSession> {
+        Box::pin(self.start_stream_internal(
+            host_id,
+            app_title,
+            force_takeover,
+            secondary_display,
+            placement_override,
+            texture_port,
+            texture_token,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_stream_internal(
+        self: &Arc<Self>,
+        host_id: &str,
+        app_title: Option<&str>,
+        force_takeover: bool,
+        secondary_display: bool,
+        placement_override: Option<&str>,
+        texture_port: Option<u16>,
+        texture_token: Option<&str>,
+    ) -> Result<PreparedStreamSession> {
+        if host_id.trim().is_empty() {
+            bail!("host_id is required");
+        }
         let host = self
             .hosts
             .lock()
@@ -2988,6 +3067,31 @@ $out = @{{
             } else {
                 "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
             }))?;
+
+        let embedded_texture_args: Option<(u16, String)> = match (
+            texture_port.filter(|&p| p > 0),
+            texture_token.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(tport), Some(ttok)) => {
+                let bin_probe = stream_bin.clone();
+                let supported = tokio::task::spawn_blocking(move || {
+                    stream_binary_supports_texture_port(&bin_probe)
+                })
+                .await
+                .unwrap_or(false);
+                if supported {
+                    Some((tport, ttok.to_string()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let stream_mode = if embedded_texture_args.is_some() {
+            "embedded_texture"
+        } else {
+            "external_window"
+        };
 
         let probe = self.probes.lock().unwrap().get(host_id).cloned();
         let addr = probe
@@ -3338,6 +3442,7 @@ $out = @{{
         let mut verified_child: Option<(std::process::Child, u32)> = None;
         let mut last_attempt_err: Option<String> = pre_launch_err;
         let mut launched_https_port: u16 = host.https_port;
+        let mut launched_codec_support: i32 = 0;
 
         if last_attempt_err.is_none() {
             for attempt in 0..2 {
@@ -3371,6 +3476,7 @@ $out = @{{
                 {
                     Ok(l) => {
                         launched_https_port = l.https_port;
+                        launched_codec_support = l.server_codec_mode_support;
                         self.update_active_stream(session_id, |s| {
                             s.https_port = l.https_port;
                         });
@@ -3441,6 +3547,14 @@ $out = @{{
                 ]);
                 if secondary_display {
                     cmd.args(["--fullscreen", "--secondary-display"]);
+                }
+                if let Some((tport, ref ttok)) = embedded_texture_args {
+                    cmd.args([
+                        "--texture-port",
+                        &tport.to_string(),
+                        "--texture-token",
+                        ttok,
+                    ]);
                 }
                 let log_file_out = fs::File::create(&stream_log_path).ok();
                 let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
@@ -4051,7 +4165,230 @@ $out = @{{
         if !launch_warnings.is_empty() {
             summary.push_str(&format!(" · 注意：{}", launch_warnings.join("；")));
         }
-        Ok(summary)
+        let host_os = normalize_remote_os(&remote_os_hint);
+        let codec = normalize_stream_codec(&host.codec, launched_codec_support);
+        let prompt_remember = self.remembered_auth.is_ephemeral_only(&auth_key_refs);
+        Ok(PreparedStreamSession {
+            ok: true,
+            mode: stream_mode.to_string(),
+            host_id: host.id.clone(),
+            host_name: host.alias.clone(),
+            host_os,
+            active_ip: addr,
+            width,
+            height,
+            fps,
+            bitrate_kbps: bitrate,
+            codec,
+            secondary_display,
+            privacy_active: enabled_remote_privacy,
+            message: summary,
+            prompt_remember,
+        })
+    }
+
+    /// Switches or toggles the display layout (`primary` | `extend` | `virtual_only`) for an active
+    /// or target host session via PeerFS `/peer/v1/virtual-display` (or local virtual display).
+    pub async fn switch_stream_display(
+        self: &Arc<Self>,
+        host_id: &str,
+        mode: &str,
+        width_override: Option<u32>,
+        height_override: Option<u32>,
+        fps_override: Option<u32>,
+    ) -> Result<serde_json::Value> {
+        let trimmed_id = host_id.trim();
+        if trimmed_id.is_empty() {
+            bail!("host_id is required");
+        }
+        let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "primary" | "off" | "disabled" => "primary",
+            "extend" | "secondary" => "extend",
+            "virtual_only" | "virtual-only" | "isolated" => "virtual_only",
+            other => bail!("Invalid display mode '{other}' (expected 'primary', 'extend', or 'virtual_only')"),
+        };
+        let (enabled, vd_mode) = match normalized_mode {
+            "primary" => (false, "isolated"),
+            "extend" => (true, "extend"),
+            _ => (true, "isolated"),
+        };
+
+        let host_opt = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == trimmed_id)
+            .cloned();
+        let is_self = trimmed_id.eq_ignore_ascii_case("self")
+            || host_opt.as_ref().map(|h| self.is_self_host(h)).unwrap_or(false);
+
+        let (default_w, default_h, default_fps, placement) = if let Some(ref h) = host_opt {
+            let (rw, rh) = h.resolution_dims();
+            let place = if h.extend_placement.trim().is_empty() {
+                "right".to_string()
+            } else {
+                h.extend_placement.clone()
+            };
+            (rw, rh, h.fps.max(30), place)
+        } else {
+            let (mw, mh) = crate::display_privacy::detect_primary_monitor_dims();
+            (mw.max(1280), mh.max(720), 60, "right".to_string())
+        };
+        let width = width_override.filter(|&v| v >= 640).unwrap_or(default_w);
+        let height = height_override.filter(|&v| v >= 480).unwrap_or(default_h);
+        let fps = fps_override.filter(|&v| v >= 24).unwrap_or(default_fps);
+
+        let st = if is_self {
+            let state_dir = self.state_dir.clone();
+            let req = crate::display_privacy::VirtualDisplayRequest {
+                enabled,
+                mode: vd_mode.to_string(),
+                placement: placement.clone(),
+                width,
+                height,
+                fps,
+                hidpi: true,
+            };
+            tokio::task::spawn_blocking(move || {
+                crate::display_privacy::set_virtual_display(&state_dir, req)
+            })
+            .await?
+        } else {
+            let peer_ip = self
+                .resolved_peer_address(trimmed_id)
+                .ok_or_else(|| anyhow!("Host not found or no reachable address: {trimmed_id}"))?;
+            let peer_tok = self.peer_auth_token_for_host(trimmed_id, &peer_ip);
+            let mut client_tok = self.client_token_for_host(trimmed_id, &peer_ip);
+            if !peer_tok.is_empty() && client_tok.is_empty() {
+                if let Some((tok, _)) = self
+                    .ensure_same_account_auto_auth(trimmed_id, &peer_ip, &peer_tok)
+                    .await
+                {
+                    client_tok = tok;
+                }
+            }
+            crate::peer_fs::peer_set_virtual_display(
+                &peer_ip,
+                &peer_tok,
+                &client_tok,
+                enabled,
+                width,
+                height,
+                fps,
+                vd_mode,
+                &placement,
+                true,
+            )
+            .await?
+        };
+
+        // Keep active stream teardown metadata synchronized so disconnect always cleans up accurately.
+        {
+            let mut active = self.active_stream_session.lock().unwrap();
+            if let Some(ref mut s) = *active {
+                if s.host_id == trimmed_id {
+                    s.enabled_vd = st.virtual_display_active;
+                    s.vd_mode = vd_mode.to_string();
+                    if st.virtual_display_width >= 640 {
+                        s.vd_width = st.virtual_display_width;
+                    }
+                    if st.virtual_display_height >= 480 {
+                        s.vd_height = st.virtual_display_height;
+                    }
+                    if st.virtual_display_fps >= 24 {
+                        s.vd_fps = st.virtual_display_fps;
+                    }
+                }
+            }
+        }
+        self.emit_state_changed();
+
+        Ok(serde_json::json!({
+            "ok": st.ok,
+            "mode": normalized_mode,
+            "active": st.virtual_display_active,
+            "width": if st.virtual_display_width > 0 { st.virtual_display_width } else { width },
+            "height": if st.virtual_display_height > 0 { st.virtual_display_height } else { height },
+            "fps": if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps },
+            "message": st.message,
+        }))
+    }
+
+    /// Resolves PeerFS connection + auth credentials for remote desktop microphone passthrough.
+    pub async fn resolve_remote_mic_target(
+        self: &Arc<Self>,
+        host_id: &str,
+        sample_rate: u32,
+        channels: u16,
+        port_override: Option<u16>,
+    ) -> Result<crate::remote_mic::RemoteMicTarget> {
+        let resolved_id = {
+            let t = host_id.trim();
+            if !t.is_empty() {
+                t.to_string()
+            } else {
+                self.stream_monitor
+                    .lock()
+                    .unwrap()
+                    .active_stream_host_id
+                    .clone()
+                    .unwrap_or_default()
+            }
+        };
+        if resolved_id.is_empty() {
+            bail!("host_id is required");
+        }
+
+        let peer_port = port_override
+            .filter(|&p| p > 0)
+            .unwrap_or(crate::peer_fs::PEER_FILE_AGENT_PORT);
+        let is_self = resolved_id.eq_ignore_ascii_case("self")
+            || self
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == resolved_id)
+                .map(|h| self.is_self_host(h))
+                .unwrap_or(false);
+
+        if is_self {
+            let peer_tok = self.peer_auth_token_for_host(&resolved_id, "127.0.0.1");
+            let client_tok = self.client_token_for_host(&resolved_id, "127.0.0.1");
+            return Ok(crate::remote_mic::RemoteMicTarget {
+                host_id: resolved_id,
+                peer_ip: "127.0.0.1".to_string(),
+                peer_port,
+                peer_token: peer_tok,
+                client_token: client_tok,
+                sample_rate: crate::remote_mic::clamp_sample_rate(sample_rate),
+                channels: crate::remote_mic::clamp_channels(channels),
+            });
+        }
+
+        let peer_ip = self
+            .resolved_peer_address(&resolved_id)
+            .ok_or_else(|| anyhow!("Host not found or no reachable address: {resolved_id}"))?;
+        let peer_tok = self.peer_auth_token_for_host(&resolved_id, &peer_ip);
+        let mut client_tok = self.client_token_for_host(&resolved_id, &peer_ip);
+        if !peer_tok.is_empty() && client_tok.is_empty() {
+            if let Some((tok, _)) = self
+                .ensure_same_account_auto_auth(&resolved_id, &peer_ip, &peer_tok)
+                .await
+            {
+                client_tok = tok;
+            }
+        }
+        Ok(crate::remote_mic::RemoteMicTarget {
+            host_id: resolved_id,
+            peer_ip,
+            peer_port,
+            peer_token: peer_tok,
+            client_token: client_tok,
+            sample_rate: crate::remote_mic::clamp_sample_rate(sample_rate),
+            channels: crate::remote_mic::clamp_channels(channels),
+        })
     }
 
     // ---- v3.0.0 Deep Links, Accountless Guest Rooms & Cross-User Remote Collaboration ----
@@ -4168,6 +4505,18 @@ $out = @{{
     ) {
         if td.teardown_done.swap(true, Ordering::SeqCst) {
             return;
+        }
+
+        // 0. Stop any active remote microphone passthrough targeting this session host.
+        if !skip_remote_display_restore {
+            let mic_matches = self
+                .remote_mic
+                .active_sender_target()
+                .map(|t| td.host_id.is_empty() || t.host_id == td.host_id)
+                .unwrap_or(false);
+            if mic_matches {
+                let _ = self.remote_mic.stop().await;
+            }
         }
 
         // 1. Cancel Sunshine session first so host transitions to FREE immediately.
@@ -4308,6 +4657,8 @@ $out = @{{
         if let Some(td) = td_opt {
             self.teardown_stream_session(&td, false, false).await;
         }
+        // Always ensure remote microphone passthrough stops on stream stop/teardown.
+        let _ = self.remote_mic.stop().await;
         {
             let mut mon = self.stream_monitor.lock().unwrap();
             mon.active_stream_host_id = None;
@@ -4899,7 +5250,8 @@ $out = @{{
         // while EasyTier is STILL alive!
         let has_stream = self.active_stream_session.lock().unwrap().is_some()
             || self.active_stream_pid.lock().unwrap().is_some();
-        if has_stream {
+        let has_mic = self.remote_mic.sender_status().active;
+        if has_stream || has_mic {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -4916,6 +5268,7 @@ $out = @{{
                 });
             });
         }
+        self.remote_mic.stop_all_sync();
         self.room_voice.stop();
         self.pty.close_all();
         self.transfers.cancel_all();
@@ -5039,6 +5392,68 @@ fn resolve_sibling_exe(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn normalize_remote_os(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("mac") || low.contains("darwin") {
+        "macos".to_string()
+    } else if low.contains("win") {
+        "windows".to_string()
+    } else if low.contains("linux")
+        || low.contains("ubuntu")
+        || low.contains("debian")
+        || low.contains("fedora")
+        || low.contains("arch")
+    {
+        "linux".to_string()
+    } else if low.is_empty() {
+        "linux".to_string()
+    } else {
+        low
+    }
+}
+
+fn normalize_stream_codec(pref: &str, server_codec_mode_support: i32) -> String {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => "hevc".to_string(),
+        "h264" | "h.264" | "avc" => "h264".to_string(),
+        "av1" => "av1".to_string(),
+        _ => {
+            if (server_codec_mode_support & 0x0100) != 0 || server_codec_mode_support == 0 {
+                "hevc".to_string()
+            } else {
+                "h264".to_string()
+            }
+        }
+    }
+}
+
+fn stream_binary_supports_texture_port(bin: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return stdout.contains("--texture-port") || stderr.contains("--texture-port");
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = bin;
+        false
+    }
 }
 
 fn resolve_stream_exe() -> Option<PathBuf> {

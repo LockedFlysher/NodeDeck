@@ -266,6 +266,8 @@ async fn handle_conn(
         Box::pin(dispatch_lan_api(method, path, req_json, &state)).await
     } else if path.starts_with("/api/pty/") {
         Box::pin(dispatch_pty_api(method, path, req_json, &state)).await
+    } else if path.starts_with("/api/stream/") {
+        Box::pin(dispatch_stream_api(method, path, req_json, &state)).await
     } else {
         Box::pin(dispatch_api(method, path, query, req_json, &state)).await
     };
@@ -400,6 +402,301 @@ fn inspect_local_permissions(state: &AppState) -> Value {
     }
 }
 
+async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
+    match (method, path) {
+        ("POST", "/api/stream/start") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let app_title = body["app_title"].as_str();
+            let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
+            let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
+            let placement = body["placement"].as_str();
+            match Box::pin(state.start_stream(host_id, app_title, force_takeover, secondary_display, placement)).await {
+                Ok(msg) => {
+                    let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
+                    let keys = state.host_auth_keys(host_id, &peer_ip);
+                    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                    let prompt_remember = state.remembered_auth.is_ephemeral_only(&refs);
+                    Ok(json!({ "ok": true, "message": msg, "prompt_remember": prompt_remember }))
+                }
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("HOST_AUTH_REQUIRED") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else if s.contains("HOST_STREAM_BUSY") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_STREAM_BUSY",
+                            "error": "该主机当前已有其他设备正在远程控制。同一主机不支持多人同时控制，继续连接将接管当前会话并断开原控制端。"
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+
+        ("POST", "/api/stream/stop") => {
+            state.stop_active_stream().await;
+            state.emit_state_changed();
+            Ok(json!({ "ok": true, "stopped": true }))
+        }
+
+        ("POST", "/api/stream/prepare") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            if host_id.is_empty() {
+                anyhow::bail!("host_id is required");
+            }
+            let app_title = body["app_title"].as_str();
+            let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
+            let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
+            let placement = body["placement"].as_str();
+            let texture_port = body["texture_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0);
+            let texture_token = body["texture_token"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match Box::pin(state.prepare_texture_stream(
+                host_id,
+                app_title,
+                force_takeover,
+                secondary_display,
+                placement,
+                texture_port,
+                texture_token,
+            ))
+            .await
+            {
+                Ok(sess) => {
+                    state.emit_state_changed();
+                    Ok(serde_json::to_value(sess)?)
+                }
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("HOST_AUTH_REQUIRED") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else if s.contains("HOST_STREAM_BUSY") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_STREAM_BUSY",
+                            "error": "该主机当前已有其他设备正在远程控制。同一主机不支持多人同时控制，继续连接将接管当前会话并断开原控制端。"
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+
+        ("POST", "/api/stream/teardown") => {
+            let req_host_id = body["host_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let should_stop_stream = match req_host_id {
+                None => true,
+                Some(hid) => {
+                    let active_id = state
+                        .active_stream_session
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| s.host_id.clone());
+                    active_id.is_none() || active_id.as_deref() == Some(hid)
+                }
+            };
+            if should_stop_stream {
+                state.stop_active_stream().await;
+                state.emit_state_changed();
+                Ok(json!({ "ok": true, "stopped": true }))
+            } else {
+                if let Some(hid) = req_host_id {
+                    let mic_matches = state
+                        .remote_mic
+                        .active_sender_target()
+                        .map(|t| t.host_id == hid)
+                        .unwrap_or(false);
+                    if mic_matches {
+                        let _ = state.remote_mic.stop().await;
+                        state.emit_state_changed();
+                    }
+                }
+                Ok(json!({ "ok": true, "stopped": false }))
+            }
+        }
+
+        ("POST", "/api/stream/switch-display") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let mode = body["mode"].as_str().unwrap_or("");
+            let width = body["width"].as_u64().map(|v| v as u32);
+            let height = body["height"].as_u64().map(|v| v as u32);
+            let fps = body["fps"].as_u64().map(|v| v as u32);
+            Box::pin(state.switch_stream_display(host_id, mode, width, height, fps)).await
+        }
+
+        ("POST", "/api/stream/mic/start") => {
+            let host_id = body["host_id"].as_str().unwrap_or("");
+            let sample_rate = body["sample_rate"]
+                .as_u64()
+                .unwrap_or(crate::remote_mic::DEFAULT_MIC_SAMPLE_RATE as u64) as u32;
+            let channels = body["channels"]
+                .as_u64()
+                .unwrap_or(crate::remote_mic::DEFAULT_MIC_CHANNELS as u64) as u16;
+            let peer_port = body["peer_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0);
+            let target = Box::pin(state.resolve_remote_mic_target(
+                host_id,
+                sample_rate,
+                channels,
+                peer_port,
+            ))
+            .await?;
+            let st = state.remote_mic.start_sender(target).await?;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "active": st.active,
+                "host_id": st.host_id,
+                "level": st.level,
+                "packets_tx": st.packets_tx,
+                "sink_name": st.sink_name,
+                "sample_rate": st.sample_rate,
+                "channels": st.channels,
+                "error": st.error,
+            }))
+        }
+
+        ("POST", "/api/stream/mic/stop") => {
+            let st = state.remote_mic.stop().await;
+            state.emit_state_changed();
+            Ok(json!({
+                "ok": true,
+                "active": st.active,
+                "host_id": st.host_id,
+                "level": st.level,
+                "packets_tx": st.packets_tx,
+                "sink_name": st.sink_name,
+                "error": st.error,
+            }))
+        }
+
+        ("GET", "/api/stream/mic/status") => {
+            let st = state.remote_mic.sender_status();
+            Ok(json!({
+                "ok": true,
+                "active": st.active,
+                "host_id": st.host_id,
+                "level": st.level,
+                "packets_tx": st.packets_tx,
+                "sink_name": st.sink_name,
+                "error": st.error,
+            }))
+        }
+
+        ("POST", "/api/stream/mic/push-test") => {
+            use base64::Engine;
+            let sample_rate = crate::remote_mic::clamp_sample_rate(
+                body["sample_rate"]
+                    .as_u64()
+                    .unwrap_or(crate::remote_mic::DEFAULT_MIC_SAMPLE_RATE as u64) as u32,
+            );
+            let channels = crate::remote_mic::clamp_channels(
+                body["channels"]
+                    .as_u64()
+                    .unwrap_or(crate::remote_mic::DEFAULT_MIC_CHANNELS as u64) as u16,
+            );
+            let seq = body["seq"].as_u64();
+            let pcm_b64 = body["pcm_b64"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let raw = crate::remote_mic::generate_test_sine_pcm16le(sample_rate, 20, 440.0, 0.5);
+                    base64::engine::general_purpose::STANDARD.encode(raw)
+                });
+
+            let target = if let Some(ip) = body["peer_ip"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let peer_port = body["peer_port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(crate::peer_fs::PEER_FILE_AGENT_PORT);
+                crate::remote_mic::RemoteMicTarget {
+                    host_id: body["host_id"].as_str().unwrap_or("test").to_string(),
+                    peer_ip: ip.to_string(),
+                    peer_port,
+                    peer_token: body["auth_token"].as_str().unwrap_or("").to_string(),
+                    client_token: body["client_token"].as_str().unwrap_or("").to_string(),
+                    sample_rate,
+                    channels,
+                }
+            } else if let Some(active) = state.remote_mic.active_sender_target() {
+                active
+            } else {
+                let host_id = body["host_id"].as_str().unwrap_or("");
+                let peer_port = body["peer_port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                Box::pin(state.resolve_remote_mic_target(
+                    host_id,
+                    sample_rate,
+                    channels,
+                    peer_port,
+                ))
+                .await?
+            };
+
+            state
+                .remote_mic
+                .push_test_frame(&target, &pcm_b64, seq)
+                .await
+        }
+
+        ("POST", "/api/stream/reconnect") => {
+            let host_id = body["host_id"].as_str();
+            match Box::pin(state.reconnect_stream(host_id)).await {
+                Ok((resolved_host_id, msg)) => Ok(json!({
+                    "ok": true,
+                    "host_id": resolved_host_id,
+                    "message": msg,
+                })),
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("HOST_AUTH_REQUIRED") {
+                        Ok(json!({
+                            "ok": false,
+                            "code": "HOST_AUTH_REQUIRED",
+                            "error": "需要输入此主机的访问密码后才能远程控制"
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+
+        _ => anyhow::bail!("Unknown API route: {method} {path}"),
+    }
+}
+
 async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/state") => Ok(serde_json::to_value(state.snapshot())?),
@@ -464,69 +761,6 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             state.save_hosts();
             state.emit_state_changed();
             Ok(json!({ "ok": true, "state": state.snapshot() }))
-        }
-
-        ("POST", "/api/stream/start") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            let app_title = body["app_title"].as_str();
-            let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
-            let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
-            let placement = body["placement"].as_str();
-            match Box::pin(state.start_stream(host_id, app_title, force_takeover, secondary_display, placement)).await {
-                Ok(msg) => {
-                    let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
-                    let keys = state.host_auth_keys(host_id, &peer_ip);
-                    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                    let prompt_remember = state.remembered_auth.is_ephemeral_only(&refs);
-                    Ok(json!({ "ok": true, "message": msg, "prompt_remember": prompt_remember }))
-                }
-                Err(e) => {
-                    let s = e.to_string();
-                    if s.contains("HOST_AUTH_REQUIRED") {
-                        Ok(json!({
-                            "ok": false,
-                            "code": "HOST_AUTH_REQUIRED",
-                            "error": "需要输入此主机的访问密码后才能远程控制"
-                        }))
-                    } else if s.contains("HOST_STREAM_BUSY") {
-                        Ok(json!({
-                            "ok": false,
-                            "code": "HOST_STREAM_BUSY",
-                            "error": "该主机当前已有其他设备正在远程控制。同一主机不支持多人同时控制，继续连接将接管当前会话并断开原控制端。"
-                        }))
-                    } else {
-                        Err(e)
-                    }
-                }
-            }
-        }
-
-        ("POST", "/api/stream/stop") => {
-            state.stop_active_stream().await;
-            Ok(json!({ "ok": true, "stopped": true }))
-        }
-
-        ("POST", "/api/stream/reconnect") => {
-            let host_id = body["host_id"].as_str();
-            match Box::pin(state.reconnect_stream(host_id)).await {
-                Ok((resolved_host_id, msg)) => Ok(json!({
-                    "ok": true,
-                    "host_id": resolved_host_id,
-                    "message": msg,
-                })),
-                Err(e) => {
-                    let s = e.to_string();
-                    if s.contains("HOST_AUTH_REQUIRED") {
-                        Ok(json!({
-                            "ok": false,
-                            "code": "HOST_AUTH_REQUIRED",
-                            "error": "需要输入此主机的访问密码后才能远程控制"
-                        }))
-                    } else {
-                        Err(e)
-                    }
-                }
-            }
         }
 
         ("GET", "/api/local-host/access-password") => {
@@ -2808,6 +3042,189 @@ mod local_api_security_tests {
         assert!(received.contains("\"stall_sec\":7") && received.contains("\"recoverable\":true"));
         assert!(received.contains("event: stream_recovered"), "missing stream_recovered: {received}");
         drop(s);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stream_prepare_teardown_switch_display_and_remote_mic_api_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nd-stream-mic-api-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        // 1. POST /api/stream/prepare validation: empty host_id & unknown host_id -> 400
+        let empty_prep = json!({ "host_id": "", "texture_port": 12345, "texture_token": "abcd" }).to_string();
+        let r_prep_empty = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/prepare HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                empty_prep.len(),
+                empty_prep
+            ),
+        )
+        .await;
+        assert!(r_prep_empty.starts_with("HTTP/1.1 400 Bad Request"), "expected 400: {r_prep_empty}");
+
+        let bad_prep = json!({ "host_id": "nonexistent-host", "texture_port": 12345, "texture_token": "abcd" }).to_string();
+        let r_prep_bad = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/prepare HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_prep.len(),
+                bad_prep
+            ),
+        )
+        .await;
+        assert!(
+            r_prep_bad.starts_with("HTTP/1.1 400 Bad Request") && r_prep_bad.contains("Host not found"),
+            "unexpected prepare response: {r_prep_bad}"
+        );
+
+        // 2. POST /api/stream/switch-display rejects invalid display mode cleanly
+        let bad_disp = json!({ "host_id": "self", "mode": "bogus_mode" }).to_string();
+        let r_disp_bad = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/switch-display HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_disp.len(),
+                bad_disp
+            ),
+        )
+        .await;
+        assert!(
+            r_disp_bad.starts_with("HTTP/1.1 400 Bad Request") && r_disp_bad.contains("Invalid display mode"),
+            "unexpected switch-display response: {r_disp_bad}"
+        );
+
+        // 3. GET /api/stream/mic/status returns inactive baseline
+        let r_mic0 = raw_http_request(
+            port,
+            &format!("GET /api/stream/mic/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            r_mic0.starts_with("HTTP/1.1 200 OK")
+                && r_mic0.contains("\"ok\":true")
+                && r_mic0.contains("\"active\":false")
+                && r_mic0.contains("\"packets_tx\":0"),
+            "unexpected mic status: {r_mic0}"
+        );
+
+        // 4. End-to-end loopback: PeerFS receiver + Engine /api/stream/mic/{start,push-test,status,stop} + /api/stream/teardown
+        let peer_tok = crate::peer_fs::derive_auth_token("e2e-mic-net", "e2e-mic-sec");
+        let peer_dir = tmp.join("peer-rx");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        let rx_mic = Arc::new(crate::remote_mic::RemoteMicManager::new());
+        let (peer_port, peer_srv) = crate::peer_fs::spawn_test_peer_server(
+            peer_tok.clone(),
+            Arc::clone(&rx_mic),
+            peer_dir,
+        )
+        .await;
+
+        // Register a mock remote host pointing to 127.0.0.1 with the LAN peer_token
+        let h: HostRecord = serde_json::from_value(json!({
+            "id": "mic-loopback-host",
+            "alias": "LoopbackHost",
+            "hostname": "127.0.0.1",
+            "lan_ip": "127.0.0.1",
+            "platform": "macos"
+        }))
+        .expect("HostRecord");
+        state.upsert_host_record(h, false);
+        state.remembered_auth.save_remembered(
+            &peer_tok,
+            &["peer_token:mic-loopback-host", "peer_token:127.0.0.1"],
+        );
+
+        // Start remote mic via Engine API
+        let start_body = json!({
+            "host_id": "mic-loopback-host",
+            "sample_rate": 48000,
+            "channels": 1,
+            "peer_port": peer_port
+        })
+        .to_string();
+        let r_start = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/mic/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                start_body.len(),
+                start_body
+            ),
+        )
+        .await;
+        assert!(
+            r_start.starts_with("HTTP/1.1 200 OK")
+                && r_start.contains("\"active\":true")
+                && r_start.contains("\"sink_name\":\"buffer\""),
+            "mic start failed: {r_start}"
+        );
+        assert!(rx_mic.receiver_status().active);
+
+        // Push a real PCM16LE sine test frame through Engine API -> PeerFS receiver
+        let push_body = json!({ "host_id": "mic-loopback-host" }).to_string();
+        let r_push = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/mic/push-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                push_body.len(),
+                push_body
+            ),
+        )
+        .await;
+        assert!(
+            r_push.starts_with("HTTP/1.1 200 OK")
+                && r_push.contains("\"ok\":true")
+                && r_push.contains("\"bytes\":1920"),
+            "mic push-test failed: {r_push}"
+        );
+        assert!(rx_mic.receiver_status().packets_rx >= 1);
+        assert!(rx_mic.receiver_status().bytes_rx >= 1920);
+
+        // Verify GET /api/stream/mic/status reports active + non-zero packets_tx
+        let r_mic1 = raw_http_request(
+            port,
+            &format!("GET /api/stream/mic/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            r_mic1.starts_with("HTTP/1.1 200 OK")
+                && r_mic1.contains("\"active\":true")
+                && r_mic1.contains("\"host_id\":\"mic-loopback-host\""),
+            "unexpected active mic status: {r_mic1}"
+        );
+
+        // POST /api/stream/teardown MUST stop remote mic passthrough AND close remote receiver!
+        let r_td = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/teardown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            r_td.starts_with("HTTP/1.1 200 OK") && r_td.contains("\"stopped\":true"),
+            "stream teardown failed: {r_td}"
+        );
+        assert!(!state.remote_mic.sender_status().active);
+        assert!(!rx_mic.receiver_status().active);
+
+        // POST /api/stream/mic/stop is also cleanly idempotent
+        let r_stop = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/mic/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            r_stop.starts_with("HTTP/1.1 200 OK") && r_stop.contains("\"active\":false"),
+            "mic stop failed: {r_stop}"
+        );
+
+        peer_srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

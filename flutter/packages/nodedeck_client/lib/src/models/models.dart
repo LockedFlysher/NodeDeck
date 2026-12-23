@@ -2583,3 +2583,193 @@ LanPairDeepLink? parseLanPairDeepLink(String raw) {
     name: name,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Unified In-Flutter Texture Stream Session & Remote Mic Models
+// ---------------------------------------------------------------------------
+
+@immutable
+class StreamTelemetry {
+  const StreamTelemetry({
+    this.fps = 0.0,
+    this.rttMs = 0.0,
+    this.decodeMs = 0.0,
+    this.bitrateMbps = 0.0,
+    this.codec = '',
+    this.width = 0,
+    this.height = 0,
+    this.dropped = 0,
+  });
+
+  final double fps;
+  final double rttMs;
+  final double decodeMs;
+  final double bitrateMbps;
+  final String codec;
+  final int width;
+  final int height;
+  final int dropped;
+
+  bool get hasMetrics =>
+      fps > 0 || rttMs > 0 || bitrateMbps > 0 || codec.isNotEmpty || (width > 0 && height > 0);
+
+  double get aspectRatio => (width > 0 && height > 0) ? (width / height) : (16.0 / 9.0);
+
+  String formatCompactBadge() {
+    final parts = <String>[];
+    if (fps > 0) parts.add('${fps.round()} FPS');
+    if (rttMs > 0) parts.add('${rttMs.round()}ms');
+    if (codec.isNotEmpty) parts.add(codec.toUpperCase());
+    if (bitrateMbps > 0) parts.add('${bitrateMbps.toStringAsFixed(1)} Mbps');
+    return parts.join(' · ');
+  }
+
+  factory StreamTelemetry.fromJson(Map<String, dynamic> json) {
+    return StreamTelemetry(
+      fps: _asDouble(json['fps']),
+      rttMs: _asDouble(json['rtt_ms'] ?? json['rttMs']),
+      decodeMs: _asDouble(json['decode_ms'] ?? json['decodeMs']),
+      bitrateMbps: _asDouble(json['bitrate_mbps'] ?? json['bitrateMbps']),
+      codec: _asString(json['codec']),
+      width: _asInt(json['width']),
+      height: _asInt(json['height']),
+      dropped: _asInt(json['dropped']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'fps': fps,
+        'rtt_ms': rttMs,
+        'decode_ms': decodeMs,
+        'bitrate_mbps': bitrateMbps,
+        'codec': codec,
+        'width': width,
+        'height': height,
+        'dropped': dropped,
+      };
+
+  StreamTelemetry copyWith({
+    double? fps,
+    double? rttMs,
+    double? decodeMs,
+    double? bitrateMbps,
+    String? codec,
+    int? width,
+    int? height,
+    int? dropped,
+  }) {
+    return StreamTelemetry(
+      fps: fps ?? this.fps,
+      rttMs: rttMs ?? this.rttMs,
+      decodeMs: decodeMs ?? this.decodeMs,
+      bitrateMbps: bitrateMbps ?? this.bitrateMbps,
+      codec: codec ?? this.codec,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      dropped: dropped ?? this.dropped,
+    );
+  }
+}
+
+@immutable
+class StreamPrepareResult {
+  const StreamPrepareResult({
+    this.ok = true,
+    this.mode = 'embedded_texture',
+    this.sessionId = '',
+    this.hostId = '',
+    this.hostAlias = '',
+    this.texturePort = 0,
+    this.width = 1920,
+    this.height = 1080,
+    this.fps = 60,
+    this.codec = '',
+    this.displayMode = 'primary',
+    this.message = '',
+    this.promptRemember = false,
+    this.code = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final String mode; // 'embedded_texture' | 'external_window'
+  final String sessionId;
+  final String hostId;
+  final String hostAlias;
+  final int texturePort;
+  final int width;
+  final int height;
+  final int fps;
+  final String codec;
+  final String displayMode; // 'primary' | 'extend_virtual' | 'only_virtual'
+  final String message;
+  final bool promptRemember;
+  final String code;
+  final String error;
+
+  bool get isEmbeddedTexture => mode == 'embedded_texture';
+  bool get isExternalWindow => mode == 'external_window';
+
+  factory StreamPrepareResult.fromJson(Map<String, dynamic> json) {
+    return StreamPrepareResult(
+      ok: _asBool(json['ok'], true),
+      mode: _asString(json['mode'], 'embedded_texture'),
+      sessionId: _asString(json['session_id']),
+      hostId: _asString(json['host_id']),
+      hostAlias: _asString(json['host_alias']),
+      texturePort: _asInt(json['texture_port']),
+      width: _asInt(json['width'], 1920),
+      height: _asInt(json['height'], 1080),
+      fps: _asInt(json['fps'], 60),
+      codec: _asString(json['codec']),
+      displayMode: _asString(json['display_mode'], 'primary'),
+      message: _asString(json['message']),
+      promptRemember: _asBool(json['prompt_remember']),
+      code: _asString(json['code']),
+      error: _asString(json['error']),
+    );
+  }
+}
+
+@immutable
+class RemoteMicStatus {
+  const RemoteMicStatus({
+    this.ok = true,
+    this.active = false,
+    this.hostId = '',
+    this.hostAlias = '',
+    this.sampleRate = 48000,
+    this.channels = 1,
+    this.codec = 'opus',
+    this.deviceName = '',
+    this.message = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final bool active;
+  final String hostId;
+  final String hostAlias;
+  final int sampleRate;
+  final int channels;
+  final String codec;
+  final String deviceName;
+  final String message;
+  final String error;
+
+  factory RemoteMicStatus.fromJson(Map<String, dynamic> json) {
+    final src = json['mic'] is Map ? _asMap(json['mic']) : json;
+    return RemoteMicStatus(
+      ok: _asBool(json['ok'], true),
+      active: _asBool(src['active'] ?? src['running']),
+      hostId: _asString(src['host_id']),
+      hostAlias: _asString(src['host_alias']),
+      sampleRate: _asInt(src['sample_rate'], 48000),
+      channels: _asInt(src['channels'], 1),
+      codec: _asString(src['codec'], 'opus'),
+      deviceName: _asString(src['device_name']),
+      message: _asString(src['message'], _asString(json['message'])),
+      error: _asString(src['error'], _asString(json['error'])),
+    );
+  }
+}

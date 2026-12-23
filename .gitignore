@@ -16,3 +16,7 @@ android/**/.cxx/
 # Rust workspace build artifacts
 target/
 **/target/
+
+# Generated embedded mobile FFI libraries (rebuilt via scripts/build-mobile-ffi.sh)
+flutter/apps/nodedeck_flutter/ios/Frameworks/*.a
+flutter/apps/nodedeck_flutter/android/app/src/main/jniLibs/**/*.so

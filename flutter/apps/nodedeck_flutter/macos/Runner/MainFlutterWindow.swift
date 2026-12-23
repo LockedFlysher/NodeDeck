@@ -14,6 +14,7 @@ class MainFlutterWindow: NSWindow {
     self.center()
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    StreamTexturePlugin.register(with: flutterViewController.registrar(forPlugin: "StreamTexturePlugin"))
 
     super.awakeFromNib()
   }

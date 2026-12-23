@@ -155,13 +155,19 @@ final class LimelightLifecycle: @unchecked Sendable {
 
 struct PipelineIntervalSample: Sendable {
     let codec: String
+    let shortCodec: String
     let resolution: String
+    let width: Int
+    let height: Int
     let aspectRatio: Double
     let fps: Int
+    let fpsDouble: Double
     let bitrateMbps: Double
     let hostLatencyMs: Double
+    let decodeMs: Double
     let rttMs: Int
     let jitterMs: Int
+    let droppedFrames: Int
     let rendererStatus: String
     let framesInInterval: Int
     let submittedInInterval: Int
@@ -172,9 +178,12 @@ struct PipelineIntervalSample: Sendable {
 
 final class StreamMediaPipeline: @unchecked Sendable {
     let displayLayer = AVSampleBufferDisplayLayer()
+    private let texturePipe: StreamTexturePipeClient?
+    private let hwaccel: StreamHWAccelPreference
 
     private let renderLock = NSLock()
     private var formatDescription: CMVideoFormatDescription?
+    private var vtSession: VTDecompressionSession?
     private var videoFormat: Int32 = 0
     private var configuredWidth: Int32 = 1920
     private var configuredHeight: Int32 = 1080
@@ -192,6 +201,9 @@ final class StreamMediaPipeline: @unchecked Sendable {
     private var bytesCounter: Int = 0
     private var lastHostLatencySumMs: Double = 0
     private var lastHostLatencyCount: Int = 0
+    private var lastDecodeLatencySumMs: Double = 0
+    private var lastDecodeLatencyCount: Int = 0
+    private var vtDroppedFrames: Int = 0
     private var lastSampleTime: CFTimeInterval = CACurrentMediaTime()
     private var lastRendererStatus: String = "Ready"
 
@@ -206,13 +218,22 @@ final class StreamMediaPipeline: @unchecked Sendable {
 
     var onFirstFrameDecoded: (@Sendable (Int, Int) -> Void)?
 
-    init() {
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = NSColor.black.cgColor
-        configureTimebase()
+    init(texturePipe: StreamTexturePipeClient? = nil, hwaccel: StreamHWAccelPreference = .auto) {
+        self.texturePipe = texturePipe
+        self.hwaccel = hwaccel
+        if texturePipe == nil {
+            displayLayer.videoGravity = .resizeAspect
+            displayLayer.backgroundColor = NSColor.black.cgColor
+            configureTimebase()
+        }
+    }
+
+    deinit {
+        cleanupVideoDecoder()
     }
 
     func setFillScreen(_ fill: Bool) {
+        guard texturePipe == nil else { return }
         DispatchQueue.main.async { [weak self] in
             self?.displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         }
@@ -231,8 +252,21 @@ final class StreamMediaPipeline: @unchecked Sendable {
         }
     }
 
+    func cleanupVideoDecoder() {
+        renderLock.lock()
+        let oldSession = vtSession
+        vtSession = nil
+        renderLock.unlock()
+
+        if let oldSession {
+            VTDecompressionSessionInvalidate(oldSession)
+        }
+    }
+
     func resetVideoState() {
         renderLock.lock()
+        let oldSession = vtSession
+        vtSession = nil
         formatDescription = nil
         vpsData = nil
         spsData = nil
@@ -245,16 +279,27 @@ final class StreamMediaPipeline: @unchecked Sendable {
         bytesCounter = 0
         lastHostLatencySumMs = 0
         lastHostLatencyCount = 0
+        lastDecodeLatencySumMs = 0
+        lastDecodeLatencyCount = 0
+        vtDroppedFrames = 0
         lastRendererStatus = "Ready"
         renderLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        if let oldSession {
+            VTDecompressionSessionInvalidate(oldSession)
+        }
+
+        if texturePipe == nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            }
         }
     }
 
     func handleVideoSetup(videoFormat: Int32, width: Int32, height: Int32) -> Int32 {
         renderLock.lock()
+        let oldSession = vtSession
+        vtSession = nil
         self.videoFormat = videoFormat
         self.configuredWidth = width > 0 ? width : 1920
         self.configuredHeight = height > 0 ? height : 1080
@@ -270,9 +315,22 @@ final class StreamMediaPipeline: @unchecked Sendable {
         self.submittedCounter = 0
         self.totalDecodedFrames = 0
         self.bytesCounter = 0
+        self.lastHostLatencySumMs = 0
+        self.lastHostLatencyCount = 0
+        self.lastDecodeLatencySumMs = 0
+        self.lastDecodeLatencyCount = 0
+        self.vtDroppedFrames = 0
         self.lastSampleTime = CACurrentMediaTime()
         self.lastRendererStatus = "Initialized"
         renderLock.unlock()
+
+        if let oldSession {
+            VTDecompressionSessionInvalidate(oldSession)
+        }
+        texturePipe?.updateVideoDimensions(
+            width: Int(width > 0 ? width : 1920),
+            height: Int(height > 0 ? height : 1080)
+        )
         return 0
     }
 
@@ -289,10 +347,14 @@ final class StreamMediaPipeline: @unchecked Sendable {
         let bytes = bytesCounter
         let total = totalDecodedFrames
         let avgHostMs = lastHostLatencyCount > 0 ? (lastHostLatencySumMs / Double(lastHostLatencyCount)) : 0
+        let avgDecodeMs = lastDecodeLatencyCount > 0 ? (lastDecodeLatencySumMs / Double(lastDecodeLatencyCount)) : 0
+        let isAV1 = (videoFormat & Int32(VIDEO_FORMAT_MASK_AV1)) != 0
         let isHEVC = (videoFormat & Int32(VIDEO_FORMAT_MASK_H265)) != 0
-        let codec = isHEVC ? "HEVC (VideoToolbox)" : "H.264 (VideoToolbox)"
+        let shortCodec = isAV1 ? "AV1" : (isHEVC ? "HEVC" : "H.264")
+        let codec = "\(shortCodec) (VideoToolbox)"
         let w = decodedWidth
         let h = decodedHeight
+        let droppedVT = vtDroppedFrames
         let statusStr = lastRendererStatus
 
         frameCounter = 0
@@ -300,22 +362,32 @@ final class StreamMediaPipeline: @unchecked Sendable {
         bytesCounter = 0
         lastHostLatencySumMs = 0
         lastHostLatencyCount = 0
+        lastDecodeLatencySumMs = 0
+        lastDecodeLatencyCount = 0
         lastSampleTime = now
         renderLock.unlock()
 
-        let measuredFPS = Int(round(Double(frames) / elapsed))
+        let rawFPS = Double(frames) / elapsed
+        let measuredFPS = Int(round(rawFPS))
         let mbps = (Double(bytes) * 8.0) / (elapsed * 1_000_000.0)
         let aspect = (w > 0 && h > 0) ? (Double(w) / Double(h)) : (16.0 / 9.0)
+        let totalDropped = droppedVT + (texturePipe?.droppedFrames ?? 0)
 
         return PipelineIntervalSample(
             codec: codec,
+            shortCodec: shortCodec,
             resolution: "\(w)×\(h)",
+            width: Int(w),
+            height: Int(h),
             aspectRatio: aspect,
             fps: measuredFPS,
+            fpsDouble: rawFPS,
             bitrateMbps: mbps,
             hostLatencyMs: avgHostMs,
+            decodeMs: avgDecodeMs,
             rttMs: Int(rttVal),
             jitterMs: Int(rttVar),
+            droppedFrames: totalDropped,
             rendererStatus: statusStr,
             framesInInterval: frames,
             submittedInInterval: submitted,
@@ -394,7 +466,27 @@ final class StreamMediaPipeline: @unchecked Sendable {
             decodedHeight = dims.height
         }
 
-        let enqueueResult = enqueueAVCCFrame(avccData, formatDescription: fmtDesc, isIDR: isIDR)
+        let enqueueResult: (ok: Bool, statusText: String)
+        if let pipe = texturePipe {
+            let vtResult = decodeAVCCFrameToTexturePipe(
+                avccData,
+                formatDescription: fmtDesc,
+                isIDR: isIDR,
+                pipe: pipe
+            )
+            if vtResult.decodedWidth > 0 && vtResult.decodedHeight > 0 {
+                decodedWidth = vtResult.decodedWidth
+                decodedHeight = vtResult.decodedHeight
+            }
+            if vtResult.ok && vtResult.decodeMs >= 0 {
+                lastDecodeLatencySumMs += vtResult.decodeMs
+                lastDecodeLatencyCount += 1
+            }
+            enqueueResult = (vtResult.ok, vtResult.statusText)
+        } else {
+            enqueueResult = enqueueAVCCFrame(avccData, formatDescription: fmtDesc, isIDR: isIDR)
+        }
+
         var firstFrameDims: (Int, Int)?
         if enqueueResult.ok {
             frameCounter += 1
@@ -416,11 +508,175 @@ final class StreamMediaPipeline: @unchecked Sendable {
         renderLock.unlock()
 
         if let (fw, fh) = firstFrameDims {
+            texturePipe?.updateVideoDimensions(width: fw, height: fh)
             StreamStdout.writeLine("FIRST_FRAME_DECODED width=\(fw) height=\(fh) backend=VideoToolbox")
             onFirstFrameDecoded?(fw, fh)
         }
 
         return enqueueResult.ok ? Int32(DR_OK) : Int32(DR_NEED_IDR)
+    }
+
+    /// Creates or reuses a hardware-accelerated `VTDecompressionSession` outputting `kCVPixelFormatType_32BGRA`.
+    /// Must be called with `renderLock` held.
+    private func ensureVTDecompressionSession(for formatDescription: CMVideoFormatDescription) -> VTDecompressionSession? {
+        if let existing = vtSession,
+           VTDecompressionSessionCanAcceptFormatDescription(existing, formatDescription: formatDescription)
+        {
+            return existing
+        }
+
+        if let old = vtSession {
+            vtSession = nil
+            VTDecompressionSessionInvalidate(old)
+        }
+
+        var decoderSpec: CFDictionary?
+        if hwaccel != .none {
+            let specDict: [CFString: Any] = [
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
+            ]
+            decoderSpec = specDict as CFDictionary
+        }
+
+        // Apple Silicon VideoToolbox converts NV12/P010 -> 32BGRA directly on GPU/media engine (zero SW conversion).
+        let destImageBufferAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
+        ]
+
+        var sessionOut: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: formatDescription,
+            decoderSpecification: decoderSpec,
+            imageBufferAttributes: destImageBufferAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &sessionOut
+        )
+        guard status == noErr, let created = sessionOut else {
+            return nil
+        }
+
+        _ = VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        vtSession = created
+        return created
+    }
+
+    /// Hardware-decodes an AVCC/HVCC sample via `VTDecompressionSession` into `32BGRA` and enqueues it onto `pipe`.
+    /// Must be called with `renderLock` held.
+    private func decodeAVCCFrameToTexturePipe(
+        _ data: Data,
+        formatDescription: CMVideoFormatDescription,
+        isIDR: Bool,
+        pipe: StreamTexturePipeClient
+    ) -> (ok: Bool, statusText: String, decodedWidth: Int32, decodedHeight: Int32, decodeMs: Double) {
+        guard let session = ensureVTDecompressionSession(for: formatDescription) else {
+            vtDroppedFrames += 1
+            return (false, "VT session create failed", 0, 0, 0)
+        }
+
+        let count = data.count
+        var blockBuffer: CMBlockBuffer?
+        let status1 = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status1 == kCMBlockBufferNoErr, let block = blockBuffer else {
+            vtDroppedFrames += 1
+            return (false, "CMBlockBuffer err \(status1)", 0, 0, 0)
+        }
+
+        let status2 = data.withUnsafeBytes { rawPtr in
+            CMBlockBufferReplaceDataBytes(
+                with: rawPtr.baseAddress!,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: count
+            )
+        }
+        guard status2 == kCMBlockBufferNoErr else {
+            vtDroppedFrames += 1
+            return (false, "ReplaceBytes err \(status2)", 0, 0, 0)
+        }
+
+        let nowSec = CACurrentMediaTime()
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMTime(value: Int64(nowSec * 1_000_000.0), timescale: 1_000_000),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = count
+        var sampleBuffer: CMSampleBuffer?
+        let status3 = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: formatDescription,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status3 == noErr, let sb = sampleBuffer else {
+            vtDroppedFrames += 1
+            return (false, "CMSampleBuffer err \(status3)", 0, 0, 0)
+        }
+
+        if !isIDR, let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        let decodeStart = CACurrentMediaTime()
+        var infoFlags = VTDecodeInfoFlags()
+        var callbackStatus: OSStatus = noErr
+        var gotFrame = false
+        var outWidth: Int32 = 0
+        var outHeight: Int32 = 0
+
+        let decodeStatus = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sb,
+            flags: [],
+            infoFlagsOut: &infoFlags
+        ) { status, outFlags, imageBuffer, _, _ in
+            callbackStatus = status
+            if status == noErr, !outFlags.contains(.frameDropped), let pixelBuffer = imageBuffer {
+                outWidth = Int32(CVPixelBufferGetWidth(pixelBuffer))
+                outHeight = Int32(CVPixelBufferGetHeight(pixelBuffer))
+                gotFrame = true
+                pipe.enqueueFrame(pixelBuffer)
+            }
+        }
+
+        let decodeMs = (CACurrentMediaTime() - decodeStart) * 1000.0
+
+        if decodeStatus != noErr || callbackStatus != noErr || !gotFrame {
+            vtDroppedFrames += 1
+            let errCode = decodeStatus != noErr ? decodeStatus : callbackStatus
+            if errCode == kVTInvalidSessionErr {
+                if let old = vtSession {
+                    vtSession = nil
+                    VTDecompressionSessionInvalidate(old)
+                }
+            }
+            return (false, "VT decode err \(errCode)", 0, 0, decodeMs)
+        }
+
+        return (true, "VideoToolbox BGRA", outWidth, outHeight, decodeMs)
     }
 
     private func enqueueAVCCFrame(
@@ -742,7 +998,10 @@ func cliVideoSetup(
     return pipeline?.handleVideoSetup(videoFormat: videoFormat, width: width, height: height) ?? 0
 }
 
-func cliVideoCleanup() {}
+func cliVideoCleanup() {
+    let pipeline = ActiveStreamBridge.shared.lock.withLock { ActiveStreamBridge.shared.pipeline }
+    pipeline?.cleanupVideoDecoder()
+}
 
 func cliSubmitDecodeUnit(_ decodeUnit: PDECODE_UNIT?) -> Int32 {
     let pipeline = ActiveStreamBridge.shared.lock.withLock { ActiveStreamBridge.shared.pipeline }

@@ -11,6 +11,8 @@ import '../features/file_transfer/file_transfer_view.dart';
 import '../features/host_detail/host_detail_view.dart';
 import '../features/modals/modals.dart';
 import '../features/remote_assist/remote_assist_view.dart';
+import '../features/session/stream_session_view.dart';
+import '../features/session/stream_texture_controller.dart';
 import '../features/settings/settings_view.dart';
 import '../features/sidebar/sidebar_view.dart';
 import '../features/terminal/pty_terminal_view.dart';
@@ -25,11 +27,13 @@ class DesktopShell extends StatefulWidget {
     required this.store,
     required this.toasts,
     this.onQuitRequested,
+    this.streamTextureControllerFactory,
   });
 
   final NdAppStore store;
   final NdToastController toasts;
   final VoidCallback? onQuitRequested;
+  final StreamTextureController Function()? streamTextureControllerFactory;
 
   @override
   State<DesktopShell> createState() => _DesktopShellState();
@@ -38,6 +42,10 @@ class DesktopShell extends StatefulWidget {
 class _DesktopShellState extends State<DesktopShell> {
   HostConfig? _fileTransferHost;
   HostConfig? _ptyTerminalHost;
+  HostConfig? _activeStreamHost;
+  StreamTextureController? _activeStreamController;
+  String _activeStreamDisplayMode = 'primary';
+  bool _openingStreamSession = false;
   bool _compactSidebarOpen = false;
 
   bool _showingAuthDialog = false;
@@ -70,6 +78,8 @@ class _DesktopShellState extends State<DesktopShell> {
   @override
   void dispose() {
     widget.store.removeListener(_onStoreChanged);
+    _activeStreamController?.dispose();
+    _activeStreamController = null;
     super.dispose();
   }
 
@@ -211,6 +221,162 @@ class _DesktopShellState extends State<DesktopShell> {
     setState(() => _ptyTerminalHost = null);
   }
 
+  Future<void> _fallbackExternalStream(
+    HostConfig host, {
+    bool secondaryDisplay = false,
+    String? placement,
+  }) async {
+    try {
+      final res = secondaryDisplay
+          ? await widget.store.startSecondaryDisplay(
+              host.id,
+              placement: placement ?? host.extendPlacement,
+            )
+          : await widget.store.startStream(host.id);
+      if (res.message.isNotEmpty) {
+        widget.toasts.ok(res.message);
+      }
+    } on EngineApiException catch (e) {
+      if (e.isHostAuthRequired || e.isHostStreamBusy || e.isLocalStreamActive) {
+        return;
+      }
+      widget.toasts.err(e.message);
+    } catch (e) {
+      widget.toasts.err(e.toString());
+    }
+  }
+
+  Future<void> openEmbeddedStreamSession(
+    HostConfig host, {
+    bool secondaryDisplay = false,
+    String? placement,
+  }) async {
+    if (_openingStreamSession) return;
+    _openingStreamSession = true;
+
+    StreamTextureController? controller;
+    try {
+      controller = (widget.streamTextureControllerFactory ??
+          StreamTextureController.new)();
+      StreamTextureSessionInfo? session;
+      try {
+        session = await controller.createSession();
+      } on MissingPluginException {
+        controller.dispose();
+        controller = null;
+        await _fallbackExternalStream(
+          host,
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        );
+        return;
+      } on PlatformException {
+        controller.dispose();
+        controller = null;
+        await _fallbackExternalStream(
+          host,
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        );
+        return;
+      }
+
+      if (session == null || !session.supported) {
+        controller.dispose();
+        controller = null;
+        await _fallbackExternalStream(
+          host,
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        );
+        return;
+      }
+
+      final prep = await widget.store.prepareTextureStream(
+        host.id,
+        secondaryDisplay: secondaryDisplay,
+        placement: placement ?? (secondaryDisplay ? host.extendPlacement : null),
+        texturePort: session.port,
+        textureToken: session.token,
+      );
+
+      if (!mounted) {
+        await controller.destroySession();
+        controller.dispose();
+        return;
+      }
+
+      if (prep.isEmbeddedTexture) {
+        controller.seedMetadata(
+          width: prep.width,
+          height: prep.height,
+          codec: prep.codec,
+        );
+        final previous = _activeStreamController;
+        setState(() {
+          _activeStreamHost = host;
+          _activeStreamController = controller;
+          _activeStreamDisplayMode = prep.displayMode;
+          _fileTransferHost = null;
+          _ptyTerminalHost = null;
+          _compactSidebarOpen = false;
+        });
+        if (previous != null && previous != controller) {
+          unawaited(previous.destroySession().whenComplete(previous.dispose));
+        }
+        controller = null;
+        return;
+      }
+
+      // Clean fallback when engine returns mode: "external_window"
+      await controller.destroySession();
+      controller.dispose();
+      controller = null;
+      if (prep.message.isNotEmpty) {
+        widget.toasts.ok(prep.message);
+      }
+    } on EngineApiException catch (e) {
+      if (controller != null) {
+        await controller.destroySession();
+        controller.dispose();
+        controller = null;
+      }
+      if (e.isHostAuthRequired || e.isHostStreamBusy || e.isLocalStreamActive) {
+        return;
+      }
+      if (e.statusCode == 404 ||
+          e.statusCode == 405 ||
+          e.code == 'NOT_FOUND' ||
+          e.code == 'UNSUPPORTED') {
+        await _fallbackExternalStream(
+          host,
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        );
+        return;
+      }
+      widget.toasts.err(e.message);
+    } catch (e) {
+      if (controller != null) {
+        await controller.destroySession();
+        controller.dispose();
+        controller = null;
+      }
+      widget.toasts.err(e.toString());
+    } finally {
+      _openingStreamSession = false;
+    }
+  }
+
+  void _closeEmbeddedStreamSession() {
+    final prev = _activeStreamController;
+    setState(() {
+      _activeStreamHost = null;
+      _activeStreamController = null;
+    });
+    prev?.dispose();
+  }
+
   void _openLanPairing() {
     unawaited(
       showLanPairingDialog(
@@ -307,7 +473,7 @@ class _DesktopShellState extends State<DesktopShell> {
     final store = widget.store;
 
     return CallbackShortcuts(
-      bindings: _ptyTerminalHost != null
+      bindings: (_ptyTerminalHost != null || _activeStreamHost != null)
           ? const <ShortcutActivator, VoidCallback>{}
           : <ShortcutActivator, VoidCallback>{
               const SingleActivator(LogicalKeyboardKey.keyN, meta: true): _openAddHost,
@@ -352,6 +518,7 @@ class _DesktopShellState extends State<DesktopShell> {
                       final h = store.selectedHost;
                       if (h != null) _openAddMount(h);
                     },
+                    onStartStream: openEmbeddedStreamSession,
                   ),
                 NdDestination.rooms => CoopRoomsView(
                     store: store,
@@ -381,8 +548,19 @@ class _DesktopShellState extends State<DesktopShell> {
 
               return NdToastHost(
                 controller: widget.toasts,
-                topOffset: stallAlert != null ? 60.0 : 14.0,
-                child: LayoutBuilder(
+                topOffset: (_activeStreamHost != null)
+                    ? 64.0
+                    : (stallAlert != null ? 60.0 : 14.0),
+                child: (_activeStreamHost != null && _activeStreamController != null)
+                    ? StreamSessionView(
+                        store: store,
+                        toasts: widget.toasts,
+                        host: _activeStreamHost!,
+                        controller: _activeStreamController!,
+                        initialDisplayMode: _activeStreamDisplayMode,
+                        onDisconnect: _closeEmbeddedStreamSession,
+                      )
+                    : LayoutBuilder(
                   builder: (context, constraints) {
                     if (constraints.maxWidth < 760.0) {
                       return MobileShell(
@@ -403,6 +581,7 @@ class _DesktopShellState extends State<DesktopShell> {
                         onAddMount: _openAddMount,
                         onOpenUpdater: _openUpdater,
                         onOpenAgreement: _openAgreement,
+                        onStartStream: openEmbeddedStreamSession,
                         onQuitRequested: widget.onQuitRequested,
                         stallBanner: stallBanner,
                       );

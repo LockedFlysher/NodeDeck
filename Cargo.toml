@@ -5,6 +5,7 @@ members = [
     "crates/nodedeck-engine",
     "crates/nodedeck-mesh-daemon",
     "crates/nodedeck-ffi",
+    "crates/nodedeck-mobile-ffi",
 ]
 
 [workspace.package]

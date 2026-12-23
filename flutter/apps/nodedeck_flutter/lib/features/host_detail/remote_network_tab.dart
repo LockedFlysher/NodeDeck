@@ -22,6 +22,7 @@ class RemoteNetworkTab extends StatelessWidget {
     required this.onPairPin,
     required this.onAddForward,
     required this.onOpenEncoderSettings,
+    this.onStartStream,
   });
 
   final NdAppStore store;
@@ -32,6 +33,11 @@ class RemoteNetworkTab extends StatelessWidget {
   final void Function(HostConfig host) onPairPin;
   final VoidCallback onAddForward;
   final void Function(HostConfig host) onOpenEncoderSettings;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
 
   @override
   Widget build(BuildContext context) {
@@ -51,6 +57,7 @@ class RemoteNetworkTab extends StatelessWidget {
             l10n: l10n,
             onPairPin: onPairPin,
             onOpenEncoderSettings: onOpenEncoderSettings,
+            onStartStream: onStartStream,
           ),
           if (caps.supportsSsh) const SizedBox(height: 14),
         ],
@@ -77,6 +84,7 @@ class _StreamSettingsCard extends StatelessWidget {
     required this.l10n,
     required this.onPairPin,
     required this.onOpenEncoderSettings,
+    this.onStartStream,
   });
 
   final NdAppStore store;
@@ -87,6 +95,11 @@ class _StreamSettingsCard extends StatelessWidget {
   final NdL10n l10n;
   final void Function(HostConfig host) onPairPin;
   final void Function(HostConfig host) onOpenEncoderSettings;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
 
   Future<void> _updatePrefs({
     String? resolution,
@@ -128,14 +141,22 @@ class _StreamSettingsCard extends StatelessWidget {
           if (!host.privacyScreen) {
             await store.updateHostPrefs(host.id, privacyScreen: true);
           }
-          final res = await store.startStream(host.id);
-          if (res.message.isNotEmpty) toasts.ok(res.message);
+          if (onStartStream != null) {
+            await onStartStream!(host);
+          } else {
+            final res = await store.startStream(host.id);
+            if (res.message.isNotEmpty) toasts.ok(res.message);
+          }
         case 'vd_connect':
           if (!host.virtualDisplay) {
             await store.updateHostPrefs(host.id, virtualDisplay: true);
           }
-          final res = await store.startStream(host.id);
-          if (res.message.isNotEmpty) toasts.ok(res.message);
+          if (onStartStream != null) {
+            await onStartStream!(host);
+          } else {
+            final res = await store.startStream(host.id);
+            if (res.message.isNotEmpty) toasts.ok(res.message);
+          }
         case 'toggle_privacy':
           final next = !host.privacyScreen;
           final st = await store.toggleRemotePrivacy(host.id, next);

@@ -10,6 +10,7 @@ final class StreamAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let config: StreamCLIConfig
     private var window: NSWindow?
     private var session: StreamSession?
+    private var texturePipe: StreamTexturePipeClient?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private var isExiting = false
@@ -20,8 +21,14 @@ final class StreamAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installMainMenu()
         installSignalHandlers()
+
+        if config.isTexturePipeMode {
+            launchHeadlessTexturePipeSession()
+            return
+        }
+
+        installMainMenu()
 
         let streamSession = StreamSession(config: config)
         self.session = streamSession
@@ -67,6 +74,41 @@ final class StreamAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
 
+        streamSession.start()
+    }
+
+    private func launchHeadlessTexturePipeSession() {
+        let pipe = StreamTexturePipeClient(
+            port: config.texturePort,
+            token: config.textureToken,
+            initialWidth: config.width,
+            initialHeight: config.height
+        )
+        do {
+            try pipe.connectAndAuthenticate()
+        } catch {
+            fputs("[nodedeck-stream] Headless texture pipe failed: \(error)\n", stderr)
+            fflush(stderr)
+            finishAndExit(code: 4)
+            return
+        }
+
+        self.texturePipe = pipe
+        StreamStdout.writeLine(
+            "[nodedeck-stream] Headless texture pipe connected on 127.0.0.1:\(config.texturePort)"
+        )
+
+        let streamSession = StreamSession(config: config, texturePipe: pipe)
+        self.session = streamSession
+        streamSession.onRequestAppExit = { [weak self] code in
+            self?.finishAndExit(code: code)
+        }
+        pipe.onStopRequested = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.triggerUserShutdown()
+            }
+        }
+        pipe.startReceiving()
         streamSession.start()
     }
 
@@ -143,6 +185,8 @@ final class StreamAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         isExiting = true
         sigTermSource?.cancel()
         sigIntSource?.cancel()
+        texturePipe?.close()
+        texturePipe = nil
         window?.delegate = nil
         window?.orderOut(nil)
         fflush(stdout)
@@ -158,6 +202,8 @@ enum NodeDeckStreamMain {
     static func main() {
         // Line-buffer stdout so FIRST_FRAME_DECODED and STATS flush immediately when piped/redirected.
         setvbuf(stdout, nil, _IOLBF, 0)
+        // Never crash on broken loopback texture pipe writes.
+        signal(SIGPIPE, SIG_IGN)
 
         switch StreamCLIParser.parse(arguments: CommandLine.arguments, includesExecutableName: true) {
         case .help(let usage):
@@ -172,7 +218,7 @@ enum NodeDeckStreamMain {
         case .run(let config):
             MainActor.assumeIsolated {
                 let app = NSApplication.shared
-                app.setActivationPolicy(.regular)
+                app.setActivationPolicy(config.isTexturePipeMode ? .prohibited : .regular)
                 let delegate = StreamAppDelegate(config: config)
                 app.delegate = delegate
                 withExtendedLifetime(delegate) {

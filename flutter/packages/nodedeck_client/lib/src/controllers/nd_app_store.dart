@@ -67,6 +67,7 @@ class NdAppStore extends ChangeNotifier {
   String _lanLocalName = '';
   int _lanLocalPeerFsPort = 48025;
   StreamStallAlert? _activeStreamStall;
+  RemoteMicStatus _remoteMicStatus = const RemoteMicStatus();
   final NdUiJankMonitor jankMonitor = NdUiJankMonitor();
 
   String? _selectedHostId;
@@ -109,6 +110,7 @@ class NdAppStore extends ChangeNotifier {
   String get lanLocalName => _lanLocalName;
   int get lanLocalPeerFsPort => _lanLocalPeerFsPort;
   StreamStallAlert? get activeStreamStall => _activeStreamStall;
+  RemoteMicStatus get remoteMicStatus => _remoteMicStatus;
 
   String? get selectedHostId => _selectedHostId;
   NdDestination get activeDestination => _activeDestination;
@@ -671,8 +673,137 @@ class NdAppStore extends ChangeNotifier {
       await transport.call('POST', '/api/stream/stop');
       _pendingStreamConflict = null;
       _activeStreamStall = null;
+      _remoteMicStatus = const RemoteMicStatus();
       _notify();
     });
+  }
+
+  Future<StreamPrepareResult> prepareTextureStream(
+    String hostId, {
+    String? appTitle,
+    bool forceTakeover = false,
+    bool secondaryDisplay = false,
+    String? placement,
+    required int texturePort,
+    required String textureToken,
+  }) async {
+    _isConnectingStream = true;
+    _notify();
+    try {
+      final res = await transport.call('POST', '/api/stream/prepare', <String, dynamic>{
+        'host_id': hostId,
+        if (appTitle != null) 'app_title': appTitle,
+        'force_takeover': forceTakeover,
+        'secondary_display': secondaryDisplay,
+        if (placement != null) 'placement': placement,
+        'texture_port': texturePort,
+        'texture_token': textureToken,
+      });
+      final result = StreamPrepareResult.fromJson(res);
+      _pendingStreamConflict = null;
+      if (result.promptRemember) {
+        _pendingRememberAuthHostId = hostId;
+      }
+      _notify();
+      return result;
+    } on EngineApiException catch (e) {
+      if (e.isHostAuthRequired) {
+        _pendingAuthHostId = hostId;
+        _notify();
+      } else if (e.isHostStreamBusy || e.isLocalStreamActive) {
+        _pendingStreamConflict = StreamConflictInfo(
+          hostId: hostId,
+          code: e.code,
+          message: e.message,
+          appTitle: appTitle,
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        );
+        _notify();
+      }
+      rethrow;
+    } finally {
+      _isConnectingStream = false;
+      _notify();
+    }
+  }
+
+  Future<void> teardownStream({String? hostId}) {
+    return _runBusy('teardownStream', () async {
+      await transport.call('POST', '/api/stream/teardown', <String, dynamic>{
+        if (hostId != null && hostId.isNotEmpty) 'host_id': hostId,
+      });
+      _pendingStreamConflict = null;
+      _activeStreamStall = null;
+      _remoteMicStatus = const RemoteMicStatus();
+      _notify();
+    });
+  }
+
+  Future<DisplayPrivacyStatus> switchStreamDisplay(
+    String hostId, {
+    required String mode,
+    int? width,
+    int? height,
+    int? fps,
+  }) {
+    return _runBusy('switchDisplay:$hostId', () async {
+      final res = await transport.call('POST', '/api/stream/switch-display', <String, dynamic>{
+        'host_id': hostId,
+        'mode': mode,
+        if (width != null) 'width': width,
+        if (height != null) 'height': height,
+        if (fps != null) 'fps': fps,
+      });
+      _applyStateFromResponse(res);
+      return DisplayPrivacyStatus.fromJson(res);
+    });
+  }
+
+  Future<RemoteMicStatus> startRemoteMic(String hostId) {
+    return _runBusy('remoteMic:$hostId', () async {
+      final res = await transport.call('POST', '/api/stream/mic/start', <String, dynamic>{
+        'host_id': hostId,
+      });
+      _remoteMicStatus = RemoteMicStatus.fromJson(res);
+      if (!_remoteMicStatus.active && res['ok'] != false && !res.containsKey('active')) {
+        _remoteMicStatus = RemoteMicStatus(
+          ok: true,
+          active: true,
+          hostId: hostId,
+          message: _remoteMicStatus.message,
+        );
+      }
+      _notify();
+      return _remoteMicStatus;
+    });
+  }
+
+  Future<RemoteMicStatus> stopRemoteMic() {
+    return _runBusy('remoteMic:stop', () async {
+      final res = await transport.call('POST', '/api/stream/mic/stop');
+      final parsed = RemoteMicStatus.fromJson(res);
+      _remoteMicStatus = RemoteMicStatus(
+        ok: parsed.ok,
+        active: false,
+        hostId: parsed.hostId,
+        hostAlias: parsed.hostAlias,
+        message: parsed.message,
+      );
+      _notify();
+      return _remoteMicStatus;
+    });
+  }
+
+  Future<RemoteMicStatus> refreshRemoteMicStatus() async {
+    try {
+      final res = await transport.call('GET', '/api/stream/mic/status');
+      _remoteMicStatus = RemoteMicStatus.fromJson(res);
+      _notify();
+      return _remoteMicStatus;
+    } catch (_) {
+      return _remoteMicStatus;
+    }
   }
 
   Future<StreamLaunchResult> reconnectStream({String? hostId}) {
@@ -733,6 +864,9 @@ class NdAppStore extends ChangeNotifier {
       return DisplayPrivacyStatus.fromJson(res);
     });
   }
+
+  Future<DisplayPrivacyStatus> setRemotePrivacy(String hostId, bool enabled) =>
+      toggleRemotePrivacy(hostId, enabled);
 
   Future<DisplayPrivacyStatus> setRemoteVirtualDisplay(
     String hostId, {

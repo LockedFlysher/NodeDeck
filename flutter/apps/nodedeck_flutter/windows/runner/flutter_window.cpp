@@ -4,6 +4,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
+#include "stream_texture_plugin.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -26,6 +27,13 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  if (auto* registrar =
+          flutter::PluginRegistrarManager::GetInstance()
+              ->GetRegistrar<flutter::PluginRegistrarWindows>(
+                  flutter_controller_->engine()->GetRegistrarForPlugin(
+                      "StreamTexturePlugin"))) {
+    StreamTexturePlugin::RegisterWithRegistrar(registrar);
+  }
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   AddTrayIcon();
