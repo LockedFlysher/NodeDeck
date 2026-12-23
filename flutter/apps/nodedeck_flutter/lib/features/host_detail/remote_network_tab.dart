@@ -3,6 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../mobile_controls/key_layout_editor_view.dart';
+import '../mobile_controls/virtual_key_models.dart';
+
 /// Desktop & Network tab inside [HostDetailView]:
 /// - Stream Settings card (strict zero-duplicate buttons: never repeats
 ///   `host.alias` and never duplicates primary Remote Desktop / Side Display
@@ -448,6 +451,25 @@ class _StreamSettingsCard extends StatelessWidget {
                 value: host.matchClientAspect,
                 onChanged: (v) => _updatePrefs(matchClientAspect: v),
               ),
+              NdButton(
+                label: l10n.touchGameKeyLayout,
+                icon: NdIconData.gamepad,
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.small,
+                onPressed: () async {
+                  final initial = VirtualKeyLayoutRegistry.layoutForHost(host.id);
+                  final saved = await openKeyLayoutEditor(
+                    context,
+                    initialLayout: initial,
+                    l10n: l10n,
+                    hostAlias: host.alias,
+                  );
+                  if (saved != null) {
+                    VirtualKeyLayoutRegistry.saveLayoutForHost(host.id, saved);
+                    toasts.ok(l10n.keyLayoutSaved);
+                  }
+                },
+              ),
             ],
           ),
         ],
@@ -537,20 +559,23 @@ class _LabeledControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          label,
-          style: NdTextStyles.ui(
-            fontSize: 12,
-            fontWeight: FontWeight.w500,
-            color: p.textSecondary,
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: NdTextStyles.ui(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: p.textSecondary,
+            ),
           ),
-        ),
-        const SizedBox(width: 7),
-        child,
-      ],
+          const SizedBox(width: 7),
+          child,
+        ],
+      ),
     );
   }
 }

@@ -55,6 +55,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
   bool _hadEphemeralAuth = false;
   bool _hadActiveTasks = false;
   bool _closing = false;
+  bool _mobileViewingRemote = true;
   Timer? _transferPollTimer;
 
   @override
@@ -486,6 +487,48 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
   }
 
+  List<(String label, String path)> _breadcrumbSegments(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty || trimmed == '~') {
+      return const <(String, String)>[('~', '~')];
+    }
+    final usesBackslash = trimmed.contains('\\') && !trimmed.contains('/');
+    if (usesBackslash) {
+      final parts = trimmed.split('\\').where((s) => s.isNotEmpty).toList();
+      if (parts.isEmpty) return <(String, String)>[(trimmed, trimmed)];
+      final out = <(String, String)>[];
+      var acc = '';
+      for (var i = 0; i < parts.length; i++) {
+        final seg = parts[i];
+        if (i == 0 && seg.endsWith(':')) {
+          acc = '$seg\\';
+          out.add((seg, acc));
+        } else {
+          acc = acc.endsWith('\\') ? '$acc$seg' : (acc.isEmpty ? seg : '$acc\\$seg');
+          out.add((seg, acc));
+        }
+      }
+      return out;
+    }
+
+    final isAbsolute = trimmed.startsWith('/');
+    final parts = trimmed.split('/').where((s) => s.isNotEmpty).toList();
+    final out = <(String, String)>[];
+    if (isAbsolute) {
+      out.add(('/', '/'));
+    }
+    var acc = isAbsolute ? '' : '';
+    for (final seg in parts) {
+      if (isAbsolute) {
+        acc = '$acc/$seg';
+      } else {
+        acc = acc.isEmpty ? seg : '$acc/$seg';
+      }
+      out.add((seg, acc));
+    }
+    return out.isEmpty ? const <(String, String)>[('/', '/')] : out;
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -495,70 +538,211 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
         final l10n = widget.store.l10n;
         final tasks = widget.store.transferTasks;
 
-        return Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1040, maxHeight: 680),
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: p.modalBg,
-                  borderRadius: NdRadii.modalBorder,
-                  border: Border.all(color: p.border, width: 1),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: p.isDark ? 0.45 : 0.16),
-                      blurRadius: 28,
-                      offset: const Offset(0, 12),
-                    ),
-                  ],
-                ),
-                clipBehavior: Clip.antiAlias,
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final isCompact = constraints.maxWidth < 760.0;
+            if (isCompact) {
+              return Material(
+                color: p.modalBg,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _buildDeviceHeaderBar(context, p, l10n),
+                    _buildCompactHeaderBar(context, p, l10n),
                     Divider(height: 1, thickness: 1, color: p.divider),
-                    Expanded(
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                       child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           Expanded(
-                            child: _buildFilePane(
-                              context,
-                              p,
-                              l10n,
-                              isRemote: false,
-                              pane: _local,
-                              pathCtrl: _localPathCtrl,
+                            child: NdSegmentedBar<bool>(
+                              expand: true,
+                              compact: true,
+                              selected: _mobileViewingRemote,
+                              onChanged: (v) => setState(() => _mobileViewingRemote = v),
+                              items: <NdSegmentItem<bool>>[
+                                NdSegmentItem<bool>(
+                                  value: false,
+                                  label: l10n.localFiles,
+                                  icon: NdIconData.phone,
+                                ),
+                                NdSegmentItem<bool>(
+                                  value: true,
+                                  label: l10n.remoteFiles,
+                                  icon: NdIconData.server,
+                                ),
+                              ],
                             ),
                           ),
-                          VerticalDivider(width: 1, thickness: 1, color: p.divider),
-                          Expanded(
-                            child: _buildFilePane(
-                              context,
-                              p,
-                              l10n,
-                              isRemote: true,
-                              pane: _remote,
-                              pathCtrl: _remotePathCtrl,
-                            ),
+                          const SizedBox(width: 8),
+                          NdAsyncButton(
+                            label: _mobileViewingRemote ? l10n.download : l10n.upload,
+                            icon: _mobileViewingRemote
+                                ? NdIconData.sendLeft
+                                : NdIconData.sendRight,
+                            variant: NdButtonVariant.primary,
+                            size: NdButtonSize.small,
+                            enabled: _mobileViewingRemote
+                                ? _remote.selectedPaths.isNotEmpty
+                                : _local.selectedPaths.isNotEmpty,
+                            onPressed: () =>
+                                _sendSelected(upload: !_mobileViewingRemote),
                           ),
                         ],
                       ),
                     ),
                     Divider(height: 1, thickness: 1, color: p.divider),
-                    SizedBox(
-                      height: 185,
-                      child: _buildTransferQueue(context, p, l10n, tasks),
+                    Expanded(
+                      child: _buildFilePane(
+                        context,
+                        p,
+                        l10n,
+                        isRemote: _mobileViewingRemote,
+                        pane: _mobileViewingRemote ? _remote : _local,
+                        pathCtrl: _mobileViewingRemote
+                            ? _remotePathCtrl
+                            : _localPathCtrl,
+                        compactPane: true,
+                      ),
                     ),
+                    if (tasks.isNotEmpty) ...[
+                      Divider(height: 1, thickness: 1, color: p.divider),
+                      SizedBox(
+                        height: 132,
+                        child: _buildTransferQueue(
+                          context,
+                          p,
+                          l10n,
+                          tasks,
+                          compact: true,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
+              );
+            }
+
+            return Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1040, maxHeight: 680),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: p.modalBg,
+                      borderRadius: NdRadii.modalBorder,
+                      border: Border.all(color: p.border, width: 1),
+                      boxShadow: <BoxShadow>[
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: p.isDark ? 0.45 : 0.16),
+                          blurRadius: 28,
+                          offset: const Offset(0, 12),
+                        ),
+                      ],
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildDeviceHeaderBar(context, p, l10n),
+                        Divider(height: 1, thickness: 1, color: p.divider),
+                        Expanded(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                child: _buildFilePane(
+                                  context,
+                                  p,
+                                  l10n,
+                                  isRemote: false,
+                                  pane: _local,
+                                  pathCtrl: _localPathCtrl,
+                                ),
+                              ),
+                              VerticalDivider(width: 1, thickness: 1, color: p.divider),
+                              Expanded(
+                                child: _buildFilePane(
+                                  context,
+                                  p,
+                                  l10n,
+                                  isRemote: true,
+                                  pane: _remote,
+                                  pathCtrl: _remotePathCtrl,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Divider(height: 1, thickness: 1, color: p.divider),
+                        SizedBox(
+                          height: 185,
+                          child: _buildTransferQueue(context, p, l10n, tasks),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
+    );
+  }
+
+  Widget _buildCompactHeaderBar(BuildContext context, NdPalette p, NdL10n l10n) {
+    final remoteTransport = _remote.transport;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      color: p.sidebarBg,
+      child: Row(
+        children: [
+          NdButton(
+            icon: NdIconData.arrowLeft,
+            variant: NdButtonVariant.iconOnly,
+            size: NdButtonSize.small,
+            tooltip: l10n.close,
+            onPressed: () => unawaited(_handleClose()),
+          ),
+          const SizedBox(width: 8),
+          NdIcon(NdIconData.transfer, size: 15, color: p.accent),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  widget.host.alias,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                Text(
+                  l10n.fileTransfer,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(fontSize: 11, color: p.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          if (remoteTransport.isNotEmpty)
+            NdBadge(
+              label: remoteTransport == 'peer_agent' ? 'P2P' : 'SFTP',
+              tone: remoteTransport == 'peer_agent'
+                  ? NdBadgeTone.online
+                  : NdBadgeTone.ssh,
+              mono: true,
+              compact: true,
+            ),
+        ],
+      ),
     );
   }
 
@@ -698,14 +882,18 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     required bool isRemote,
     required _PaneState pane,
     required TextEditingController pathCtrl,
+    bool compactPane = false,
   }) {
     final sorted = _sortedEntries(pane);
+    final breadcrumbs = _breadcrumbSegments(pane.cwd);
+    final paneTag = isRemote ? 'remote' : 'local';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Pane navigation bar
+        // Pinned pane navigation bar (Back / Up / Home / Path / Actions) — outside scrolling ListView
         Container(
+          key: ValueKey<String>('ft_nav_$paneTag'),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
           color: p.windowBg,
           child: Row(
@@ -789,8 +977,60 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
             ],
           ),
         ),
+        // Pinned clickable breadcrumb trail — stays sticky above the scrolling file list
+        Container(
+          key: ValueKey<String>('ft_breadcrumb_$paneTag'),
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          color: p.sidebarBg.withValues(alpha: p.isDark ? 0.55 : 0.65),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (var i = 0; i < breadcrumbs.length; i++) ...[
+                  if (i > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 3),
+                      child: NdIcon(
+                        NdIconData.chevronRight,
+                        size: 10,
+                        color: p.textTertiary,
+                      ),
+                    ),
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        final targetPath = breadcrumbs[i].$2;
+                        if (targetPath != pane.cwd) {
+                          unawaited(_loadPane(isRemote: isRemote, path: targetPath));
+                        }
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                        child: Text(
+                          breadcrumbs[i].$1,
+                          style: NdTextStyles.mono(
+                            fontSize: 11,
+                            fontWeight: i == breadcrumbs.length - 1
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: i == breadcrumbs.length - 1
+                                ? p.textPrimary
+                                : p.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
         Divider(height: 1, thickness: 1, color: p.divider),
-        // Sortable table column header
+        // Pinned sortable table column header
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           color: p.cardBg,
@@ -815,24 +1055,34 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                   onTap: () => _toggleSort(pane, _SortColumn.size),
                 ),
               ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 112,
-                child: _SortHeaderCell(
-                  label: l10n.t('修改时间', 'Modified'),
-                  alignRight: true,
-                  active: pane.sortColumn == _SortColumn.modified,
-                  ascending: pane.sortAscending,
-                  onTap: () => _toggleSort(pane, _SortColumn.modified),
+              if (!compactPane) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 112,
+                  child: _SortHeaderCell(
+                    label: l10n.t('修改时间', 'Modified'),
+                    alignRight: true,
+                    active: pane.sortColumn == _SortColumn.modified,
+                    ascending: pane.sortAscending,
+                    onTap: () => _toggleSort(pane, _SortColumn.modified),
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
         Divider(height: 1, thickness: 1, color: p.divider),
         // File list or error / guidance state
         Expanded(
-          child: _buildPaneBody(context, p, l10n, isRemote: isRemote, pane: pane, sorted: sorted),
+          child: _buildPaneBody(
+            context,
+            p,
+            l10n,
+            isRemote: isRemote,
+            pane: pane,
+            sorted: sorted,
+            compactPane: compactPane,
+          ),
         ),
       ],
     );
@@ -845,6 +1095,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     required bool isRemote,
     required _PaneState pane,
     required List<FsEntry> sorted,
+    bool compactPane = false,
   }) {
     if (pane.isProtectedPathError) {
       return Center(
@@ -1047,7 +1298,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
 
     return ListView.builder(
       itemCount: sorted.length,
-      itemExtent: 30,
+      itemExtent: compactPane ? 38 : 30,
       itemBuilder: (context, index) {
         final entry = sorted[index];
         final selected = pane.selectedPaths.contains(entry.path);
@@ -1056,6 +1307,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
           selected: selected,
           sizeText: entry.isDir ? '—' : _formatBytes(entry.size),
           modifiedText: _formatTimestamp(entry.modified),
+          showModified: !compactPane,
           onToggleCheckbox: () => _handleRowTap(pane, sorted, index, forceToggle: true),
           onTap: () => _handleRowTap(pane, sorted, index),
           onDoubleTap: entry.isDir
@@ -1070,8 +1322,9 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     BuildContext context,
     NdPalette p,
     NdL10n l10n,
-    List<TransferTask> tasks,
-  ) {
+    List<TransferTask> tasks, {
+    bool compact = false,
+  }) {
     final activeCount = tasks.where((t) => t.isActive).length;
 
     return Container(
@@ -1103,31 +1356,33 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                   compact: true,
                 ),
                 const Spacer(),
-                Text(
-                  l10n.t('同名冲突：', 'Conflict:'),
-                  style: NdTextStyles.ui(fontSize: 11, color: p.textTertiary),
-                ),
-                const SizedBox(width: 6),
-                NdSegmentedBar<String>(
-                  compact: true,
-                  selected: _conflictPolicy,
-                  onChanged: (v) => setState(() => _conflictPolicy = v),
-                  items: <NdSegmentItem<String>>[
-                    NdSegmentItem<String>(
-                      value: 'overwrite',
-                      label: l10n.t('覆盖', 'Overwrite'),
-                    ),
-                    NdSegmentItem<String>(
-                      value: 'skip',
-                      label: l10n.t('跳过', 'Skip'),
-                    ),
-                    NdSegmentItem<String>(
-                      value: 'rename',
-                      label: l10n.t('重命名', 'Rename'),
-                    ),
-                  ],
-                ),
-                const SizedBox(width: 8),
+                if (!compact) ...[
+                  Text(
+                    l10n.t('同名冲突：', 'Conflict:'),
+                    style: NdTextStyles.ui(fontSize: 11, color: p.textTertiary),
+                  ),
+                  const SizedBox(width: 6),
+                  NdSegmentedBar<String>(
+                    compact: true,
+                    selected: _conflictPolicy,
+                    onChanged: (v) => setState(() => _conflictPolicy = v),
+                    items: <NdSegmentItem<String>>[
+                      NdSegmentItem<String>(
+                        value: 'overwrite',
+                        label: l10n.t('覆盖', 'Overwrite'),
+                      ),
+                      NdSegmentItem<String>(
+                        value: 'skip',
+                        label: l10n.t('跳过', 'Skip'),
+                      ),
+                      NdSegmentItem<String>(
+                        value: 'rename',
+                        label: l10n.t('重命名', 'Rename'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 NdAsyncButton(
                   label: l10n.clearCompleted,
                   variant: NdButtonVariant.ghost,
@@ -1336,6 +1591,7 @@ class _FileEntryRow extends StatefulWidget {
     required this.selected,
     required this.sizeText,
     required this.modifiedText,
+    this.showModified = true,
     required this.onToggleCheckbox,
     required this.onTap,
     this.onDoubleTap,
@@ -1345,6 +1601,7 @@ class _FileEntryRow extends StatefulWidget {
   final bool selected;
   final String sizeText;
   final String modifiedText;
+  final bool showModified;
   final VoidCallback onToggleCheckbox;
   final VoidCallback onTap;
   final VoidCallback? onDoubleTap;
@@ -1430,16 +1687,18 @@ class _FileEntryRowState extends State<_FileEntryRow> {
                   style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
                 ),
               ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 112,
-                child: Text(
-                  widget.modifiedText,
-                  textAlign: TextAlign.right,
-                  maxLines: 1,
-                  style: NdTextStyles.mono(fontSize: 10.5, color: p.textTertiary),
+              if (widget.showModified) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 112,
+                  child: Text(
+                    widget.modifiedText,
+                    textAlign: TextAlign.right,
+                    maxLines: 1,
+                    style: NdTextStyles.mono(fontSize: 10.5, color: p.textTertiary),
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),

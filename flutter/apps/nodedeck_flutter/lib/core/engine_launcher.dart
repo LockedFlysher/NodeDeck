@@ -16,11 +16,26 @@ class EngineConnectionInfo {
 }
 
 /// Discovers, attaches to, or spawns the unified Rust `nodedeck-engine`
-/// sidecar on macOS, Windows, and Linux.
+/// sidecar on macOS, Windows, and Linux, or connects to an engine URL /
+/// local embedded loopback bridge on iOS and Android without spawning
+/// desktop subprocess binaries.
 class DesktopEngineLauncher {
-  DesktopEngineLauncher({this.overrideStateDir});
+  DesktopEngineLauncher({
+    this.overrideStateDir,
+    this.isMobileOverride,
+  });
 
   final String? overrideStateDir;
+  final bool? isMobileOverride;
+
+  static const String _dartDefineUrl = String.fromEnvironment('NODEDECK_ENGINE_URL');
+  static const String _dartDefineToken = String.fromEnvironment('NODEDECK_ENGINE_TOKEN');
+
+  /// Standard loopback ports probed for an embedded mobile engine bridge.
+  static const List<int> mobileLoopbackPorts = <int>[47980, 47988];
+
+  bool get isMobilePlatform =>
+      isMobileOverride ?? (Platform.isIOS || Platform.isAndroid);
 
   String resolveStateDir() {
     if (overrideStateDir != null && overrideStateDir!.trim().isNotEmpty) {
@@ -29,6 +44,15 @@ class DesktopEngineLauncher {
     final envDir = Platform.environment['NODEDECK_STATE_DIR'];
     if (envDir != null && envDir.trim().isNotEmpty) {
       return envDir.trim();
+    }
+    if (isMobilePlatform) {
+      final home = Platform.environment['HOME'];
+      if (home != null && home.trim().isNotEmpty) {
+        return Platform.isIOS
+            ? '$home/Documents/NodeDeck'
+            : '$home/nodedeck';
+      }
+      return '${Directory.systemTemp.path}${Platform.pathSeparator}nodedeck';
     }
     final home =
         Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '.';
@@ -43,15 +67,69 @@ class DesktopEngineLauncher {
     return '$xdg/nodedeck';
   }
 
-  /// Attaches to an already-running engine (via env vars or `ui-port.txt` +
-  /// `ui-token.txt`), or spawns `nodedeck-engine --headless` automatically.
+  /// Persists a user-configured engine endpoint for mobile reconnects.
+  Future<void> saveMobileEngineEndpoint(String baseUrl, String token) async {
+    final normalized = _normalizeBaseUrl(baseUrl);
+    if (normalized.isEmpty) return;
+    try {
+      final stateDir = Directory(resolveStateDir());
+      if (!await stateDir.exists()) {
+        await stateDir.create(recursive: true);
+      }
+      final file = File('${stateDir.path}${Platform.pathSeparator}mobile-engine.json');
+      await file.writeAsString(
+        jsonEncode(<String, String>{
+          'base_url': normalized,
+          'token': token.trim(),
+        }),
+      );
+    } catch (_) {
+      // Non-fatal on read-only/sandboxed mobile test paths.
+    }
+  }
+
+  String _normalizeBaseUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final withScheme = trimmed.startsWith('http://') || trimmed.startsWith('https://')
+        ? trimmed
+        : 'http://$trimmed';
+    return withScheme.endsWith('/')
+        ? withScheme.substring(0, withScheme.length - 1)
+        : withScheme;
+  }
+
+  /// Attaches to an already-running engine (via explicit URL, env vars,
+  /// `--dart-define`, saved mobile config, or `ui-port.txt` + `ui-token.txt`).
+  ///
+  /// On desktop (macOS/Windows/Linux), spawns `nodedeck-engine --headless` if
+  /// no existing instance is reachable. On mobile (iOS/Android), probes the
+  /// configured endpoint and local embedded loopback bridge without spawning
+  /// any subprocess binary.
   Future<EngineConnectionInfo> connectOrStart({
     Duration timeout = const Duration(seconds: 15),
+    String? engineUrl,
+    String? engineToken,
   }) async {
-    // 1. Explicit env override (hot-reload / automated tests)
-    final envUrl = Platform.environment['NODEDECK_ENGINE_URL']?.trim();
-    final envTok = Platform.environment['NODEDECK_ENGINE_TOKEN']?.trim();
-    if (envUrl != null && envUrl.isNotEmpty && envTok != null && envTok.isNotEmpty) {
+    // 0. Explicit runtime endpoint (e.g. entered in mobile connection settings)
+    final explicitUrl = _normalizeBaseUrl(engineUrl ?? '');
+    if (explicitUrl.isNotEmpty) {
+      final tok = (engineToken ?? '').trim();
+      if (await _probeEngine(explicitUrl, tok)) {
+        if (isMobilePlatform) {
+          await saveMobileEngineEndpoint(explicitUrl, tok);
+        }
+        return EngineConnectionInfo(baseUrl: explicitUrl, token: tok);
+      }
+      throw StateError('Could not reach NodeDeck engine at $explicitUrl');
+    }
+
+    // 1. Explicit env / dart-define override (hot-reload / mobile / automated tests)
+    final envUrl = _normalizeBaseUrl(
+      Platform.environment['NODEDECK_ENGINE_URL'] ?? _dartDefineUrl,
+    );
+    final envTok = (Platform.environment['NODEDECK_ENGINE_TOKEN'] ?? _dartDefineToken).trim();
+    if (envUrl.isNotEmpty) {
       if (await _probeEngine(envUrl, envTok)) {
         return EngineConnectionInfo(baseUrl: envUrl, token: envTok);
       }
@@ -64,7 +142,25 @@ class DesktopEngineLauncher {
       return existing;
     }
 
-    // 3. Locate and spawn `nodedeck-engine`
+    // 3. Mobile (iOS / Android): never spawn a desktop subprocess binary.
+    if (isMobilePlatform) {
+      final saved = await _tryReadSavedMobileEndpoint(stateDir);
+      if (saved != null) {
+        return saved;
+      }
+      for (final port in mobileLoopbackPorts) {
+        final loopbackUrl = 'http://127.0.0.1:$port';
+        if (await _probeEngine(loopbackUrl, envTok)) {
+          return EngineConnectionInfo(baseUrl: loopbackUrl, token: envTok);
+        }
+      }
+      throw StateError(
+        'No local NodeDeck mobile bridge detected. '
+        'Connect to a running NodeDeck engine URL or configure NODEDECK_ENGINE_URL.',
+      );
+    }
+
+    // 4. Desktop: locate and spawn `nodedeck-engine`
     final binaryPath = _findEngineBinary();
     if (binaryPath == null) {
       throw StateError(
@@ -180,11 +276,31 @@ class DesktopEngineLauncher {
     return null;
   }
 
+  Future<EngineConnectionInfo?> _tryReadSavedMobileEndpoint(String stateDir) async {
+    final file = File('$stateDir${Platform.pathSeparator}mobile-engine.json');
+    if (!await file.exists()) return null;
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return null;
+      final baseUrl = _normalizeBaseUrl((decoded['base_url'] ?? '').toString());
+      final token = (decoded['token'] ?? '').toString().trim();
+      if (baseUrl.isEmpty) return null;
+      if (await _probeEngine(baseUrl, token)) {
+        return EngineConnectionInfo(baseUrl: baseUrl, token: token);
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
   Future<bool> _probeEngine(String baseUrl, String token) async {
     final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 800);
     try {
       final req = await client.getUrl(Uri.parse('$baseUrl/api/state'));
-      req.headers.set('X-NodeDeck-UI-Token', token);
+      if (token.isNotEmpty) {
+        req.headers.set('X-NodeDeck-UI-Token', token);
+      }
       final res = await req.close().timeout(const Duration(milliseconds: 1200));
       await res.drain<void>();
       return res.statusCode == 200;

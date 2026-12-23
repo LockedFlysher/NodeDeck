@@ -730,85 +730,123 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
     NdL10n l10n,
     int roomCount,
   ) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
-      color: p.windowBg,
-      child: Row(
-        children: [
-          Container(
-            width: 32,
-            height: 32,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: p.accent.withValues(alpha: p.isDark ? 0.18 : 0.12),
-              borderRadius: NdRadii.cardBorder,
-              border: Border.all(
-                color: p.accent.withValues(alpha: p.isDark ? 0.36 : 0.28),
-              ),
-            ),
-            child: NdIcon(NdIconData.gamepad, size: 17, color: p.accent),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  l10n.coopRooms,
-                  style: NdTextStyles.ui(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
-                  ),
-                ),
-                Text(
-                  l10n.t(
-                    '低延迟 P2P 虚拟局域网联机与房间语音',
-                    'Low-latency P2P virtual LAN rooms & voice chat',
-                  ),
-                  style: NdTextStyles.ui(
-                    fontSize: 11.5,
-                    color: p.textSecondary,
-                  ),
-                ),
-              ],
+    final titleRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 32,
+          height: 32,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: p.accent.withValues(alpha: p.isDark ? 0.18 : 0.12),
+            borderRadius: NdRadii.cardBorder,
+            border: Border.all(
+              color: p.accent.withValues(alpha: p.isDark ? 0.36 : 0.28),
             ),
           ),
-          NdSegmentedBar<_CoopSubTab>(
-            selected: _tab,
-            onChanged: (next) => setState(() => _tab = next),
-            items: <NdSegmentItem<_CoopSubTab>>[
-              NdSegmentItem<_CoopSubTab>(
-                value: _CoopSubTab.rooms,
-                label: l10n.t('房间', 'Rooms'),
-                count: roomCount,
+          child: NdIcon(NdIconData.gamepad, size: 17, color: p.accent),
+        ),
+        const SizedBox(width: 10),
+        Flexible(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                l10n.coopRooms,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: NdTextStyles.ui(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
               ),
-              NdSegmentItem<_CoopSubTab>(
-                value: _CoopSubTab.create,
-                label: l10n.createRoom,
-                icon: NdIconData.plus,
-              ),
-              NdSegmentItem<_CoopSubTab>(
-                value: _CoopSubTab.join,
-                label: l10n.t('房间码加入', 'Join by Code'),
-                icon: NdIconData.link,
+              Text(
+                l10n.t(
+                  '低延迟 P2P 虚拟局域网联机与房间语音',
+                  'Low-latency P2P virtual LAN rooms & voice chat',
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: NdTextStyles.ui(
+                  fontSize: 11.5,
+                  color: p.textSecondary,
+                ),
               ),
             ],
           ),
-          const SizedBox(width: 10),
-          NdAsyncButton(
-            label: l10n.refresh,
-            icon: NdIconData.refresh,
-            variant: NdButtonVariant.secondary,
-            onPressed: () async {
-              try {
-                await widget.store.refreshRooms();
-              } catch (e) {
-                widget.toasts.err(_friendlyError(e, l10n));
-              }
-            },
-          ),
-        ],
+        ),
+      ],
+    );
+
+    final tabsBar = NdSegmentedBar<_CoopSubTab>(
+      selected: _tab,
+      onChanged: (next) => setState(() => _tab = next),
+      items: <NdSegmentItem<_CoopSubTab>>[
+        NdSegmentItem<_CoopSubTab>(
+          value: _CoopSubTab.rooms,
+          label: l10n.t('房间', 'Rooms'),
+          count: roomCount,
+        ),
+        NdSegmentItem<_CoopSubTab>(
+          value: _CoopSubTab.create,
+          label: l10n.createRoom,
+          icon: NdIconData.plus,
+        ),
+        NdSegmentItem<_CoopSubTab>(
+          value: _CoopSubTab.join,
+          label: l10n.t('房间码加入', 'Join by Code'),
+          icon: NdIconData.link,
+        ),
+      ],
+    );
+
+    final refreshBtn = NdAsyncButton(
+      label: l10n.refresh,
+      icon: NdIconData.refresh,
+      variant: NdButtonVariant.secondary,
+      onPressed: () async {
+        try {
+          await widget.store.refreshRooms();
+        } catch (e) {
+          widget.toasts.err(_friendlyError(e, l10n));
+        }
+      },
+    );
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+      color: p.windowBg,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 640) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: titleRow),
+                    const SizedBox(width: 8),
+                    refreshBtn,
+                  ],
+                ),
+                const SizedBox(height: 10),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: tabsBar,
+                ),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: titleRow),
+              tabsBar,
+              const SizedBox(width: 10),
+              refreshBtn,
+            ],
+          );
+        },
       ),
     );
   }

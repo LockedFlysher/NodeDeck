@@ -336,4 +336,37 @@ class NdL10n {
       t('输入局域网 IP 或粘贴配对链接 (nodedeck://lan-pair?...)', 'Direct Pair by LAN IP or Pairing Link');
   String get lanDirectIpOrLinkHint =>
       t('例如 192.168.1.100 或 nodedeck://lan-pair?ip=...', 'e.g. 192.168.1.100 or nodedeck://lan-pair?ip=...');
+
+  // Mobile Adaptive Navigation (3-Tab Bottom Bar)
+  String get mobileTabDevices => t('设备', 'Devices');
+  String get mobileTabCoop => t('协作', 'Co-op');
+  String get mobileTabSettings => t('设置', 'Settings');
+  String get mobileBack => t('返回', 'Back');
+
+  // Virtual Touch / Mouse & Custom WASD Game Key Layout Editor
+  String get touchGameKeyLayout => t('触控与游戏键位布局', 'Touch & Game Key Layout');
+  String get keyLayoutEditorTitle => t('虚拟按键布局编辑器', 'Virtual Key Layout Editor');
+  String get keyPresetWasd => t('WASD 游戏', 'WASD Game');
+  String get keyPresetMoba => t('MOBA', 'MOBA');
+  String get keyPresetOffice => t('办公', 'Office');
+  String get keyInputModeTouch => t('触控直点', 'Direct Touch');
+  String get keyInputModeTrackpad => t('触控板', 'Trackpad');
+  String get keyOpacity => t('透明度', 'Opacity');
+  String get keyAddButton => t('添加按键', 'Add Key');
+  String get keyResetPreset => t('重置预设', 'Reset Preset');
+  String get keyDoneSave => t('完成保存', 'Save & Done');
+  String get keyScale => t('缩放', 'Scale');
+  String get keyLabel => t('显示标签', 'Label');
+  String get keyBinding => t('按键映射', 'Key Binding');
+  String get keyShape => t('外形', 'Shape');
+  String get keyShapeCircle => t('圆形', 'Circle');
+  String get keyShapePill => t('胶囊', 'Pill');
+  String get keyShapeDpad => t('方向键', 'D-Pad');
+  String get keyShapeJoystick => t('摇杆', 'Joystick');
+  String get keyToggleHold => t('点击切换长按', 'Toggle Hold');
+  String get keyInspectorHint => t(
+        '拖动任意按键调整位置，轻点按键以自定义大小、形状、映射或删除',
+        'Drag any key to reposition; tap a key to customize scale, shape, binding, or delete',
+      );
+  String get keyLayoutSaved => t('虚拟键位布局已保存', 'Virtual key layout saved');
 }

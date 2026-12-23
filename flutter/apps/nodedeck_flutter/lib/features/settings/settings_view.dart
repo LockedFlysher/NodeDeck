@@ -64,26 +64,29 @@ class SettingsView extends StatelessWidget {
                       ),
                     ],
                   ),
-                  NdSegmentedBar<NdSettingsTab>(
-                    selected: activeTab,
-                    items: <NdSegmentItem<NdSettingsTab>>[
-                      NdSegmentItem<NdSettingsTab>(
-                        value: NdSettingsTab.host,
-                        label: l10n.settingsTabHost,
-                        icon: NdIconData.desktop,
-                      ),
-                      NdSegmentItem<NdSettingsTab>(
-                        value: NdSettingsTab.account,
-                        label: l10n.settingsTabAccount,
-                        icon: NdIconData.network,
-                      ),
-                      NdSegmentItem<NdSettingsTab>(
-                        value: NdSettingsTab.general,
-                        label: l10n.settingsTabGeneral,
-                        icon: NdIconData.gear,
-                      ),
-                    ],
-                    onChanged: store.selectSettingsTab,
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: NdSegmentedBar<NdSettingsTab>(
+                      selected: activeTab,
+                      items: <NdSegmentItem<NdSettingsTab>>[
+                        NdSegmentItem<NdSettingsTab>(
+                          value: NdSettingsTab.host,
+                          label: l10n.settingsTabHost,
+                          icon: NdIconData.desktop,
+                        ),
+                        NdSegmentItem<NdSettingsTab>(
+                          value: NdSettingsTab.account,
+                          label: l10n.settingsTabAccount,
+                          icon: NdIconData.network,
+                        ),
+                        NdSegmentItem<NdSettingsTab>(
+                          value: NdSettingsTab.general,
+                          label: l10n.settingsTabGeneral,
+                          icon: NdIconData.gear,
+                        ),
+                      ],
+                      onChanged: store.selectSettingsTab,
+                    ),
                   ),
                 ],
               ),

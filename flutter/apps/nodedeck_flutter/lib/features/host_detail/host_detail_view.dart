@@ -29,6 +29,7 @@ class HostDetailView extends StatelessWidget {
     required this.onAddForward,
     required this.onOpenEncoderSettings,
     required this.onAddMount,
+    this.compactMode = false,
   });
 
   final NdAppStore store;
@@ -41,6 +42,7 @@ class HostDetailView extends StatelessWidget {
   final VoidCallback onAddForward;
   final void Function(HostConfig host) onOpenEncoderSettings;
   final VoidCallback onAddMount;
+  final bool compactMode;
 
   @override
   Widget build(BuildContext context) {
@@ -120,7 +122,9 @@ class HostDetailView extends StatelessWidget {
             children: [
               // Hero Launchpad Header
               Container(
-                padding: EdgeInsets.fromLTRB(20, isMac ? 26 : 16, 20, 14),
+                padding: compactMode
+                    ? const EdgeInsets.fromLTRB(14, 12, 14, 12)
+                    : EdgeInsets.fromLTRB(20, isMac ? 26 : 16, 20, 14),
                 decoration: BoxDecoration(
                   color: p.windowBg,
                   border: Border(
@@ -145,10 +149,13 @@ class HostDetailView extends StatelessWidget {
                       const SizedBox(height: 14),
                       Align(
                         alignment: Alignment.centerLeft,
-                        child: NdSegmentedBar<NdHostTab>(
-                          items: tabs,
-                          selected: effectiveTab,
-                          onChanged: store.selectHostTab,
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: NdSegmentedBar<NdHostTab>(
+                            items: tabs,
+                            selected: effectiveTab,
+                            onChanged: store.selectHostTab,
+                          ),
                         ),
                       ),
                     ],
@@ -159,7 +166,9 @@ class HostDetailView extends StatelessWidget {
               // Active Tab Content
               Expanded(
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                  padding: compactMode
+                      ? const EdgeInsets.fromLTRB(14, 12, 14, 20)
+                      : const EdgeInsets.fromLTRB(20, 16, 20, 24),
                   child: Align(
                     alignment: Alignment.topCenter,
                     child: ConstrainedBox(

@@ -91,7 +91,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _boot() async {
+  Future<void> _boot({String? engineUrl, String? engineToken}) async {
     if (mounted) {
       setState(() {
         _booting = true;
@@ -107,7 +107,10 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
         transport = _DemoEngineTransport();
         _ownedTransport = transport;
       } else {
-        final info = await _launcher.connectOrStart();
+        final info = await _launcher.connectOrStart(
+          engineUrl: engineUrl,
+          engineToken: engineToken,
+        );
         _connectionInfo = info;
         transport = HttpEngineTransport(
           baseUrl: info.baseUrl,
@@ -147,7 +150,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
 
   void _handleQuit() {
     unawaited(_cleanupEngine().whenComplete(() {
-      if (widget.transport == null) {
+      if (widget.transport == null && !_launcher.isMobilePlatform) {
         exit(0);
       }
     }));
@@ -166,7 +169,10 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
         home: _EngineBootScreen(
           booting: _booting,
           error: _bootError,
+          isMobile: _launcher.isMobilePlatform,
           onRetry: () => unawaited(_boot()),
+          onConnectEndpoint: (url, token) =>
+              unawaited(_boot(engineUrl: url, engineToken: token)),
         ),
       );
     }
@@ -191,102 +197,176 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
   }
 }
 
-class _EngineBootScreen extends StatelessWidget {
+class _EngineBootScreen extends StatefulWidget {
   const _EngineBootScreen({
     required this.booting,
     required this.error,
+    required this.isMobile,
     required this.onRetry,
+    required this.onConnectEndpoint,
   });
 
   final bool booting;
   final String? error;
+  final bool isMobile;
   final VoidCallback onRetry;
+  final void Function(String url, String token) onConnectEndpoint;
+
+  @override
+  State<_EngineBootScreen> createState() => _EngineBootScreenState();
+}
+
+class _EngineBootScreenState extends State<_EngineBootScreen> {
+  final TextEditingController _urlCtrl = TextEditingController(
+    text: 'http://127.0.0.1:47980',
+  );
+  final TextEditingController _tokenCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _tokenCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     return Scaffold(
       backgroundColor: p.windowBg,
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: NdCard(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: p.accent.withValues(alpha: p.isDark ? 0.20 : 0.12),
-                    borderRadius: BorderRadius.circular(13),
-                    border: Border.all(
-                      color: p.accent.withValues(alpha: 0.36),
-                      width: 1,
-                    ),
-                  ),
-                  child: NdIcon(NdIconData.network, size: 24, color: p.accent),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  'NodeDeck',
-                  style: NdTextStyles.ui(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: p.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                if (booting) ...[
-                  Text(
-                    'Starting local nodedeck-engine…',
-                    style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
-                  ),
-                  const SizedBox(height: 18),
-                  SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.2,
-                      valueColor: AlwaysStoppedAnimation<Color>(p.accent),
-                    ),
-                  ),
-                ] else ...[
-                  Text(
-                    'Could not connect to nodedeck-engine',
-                    style: NdTextStyles.ui(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: p.critical,
-                    ),
-                  ),
-                  if (error != null && error!.isNotEmpty) ...[
-                    const SizedBox(height: 8),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: NdCard(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                     Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
+                      width: 52,
+                      height: 52,
+                      alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: p.windowBg,
-                        borderRadius: NdRadii.controlBorder,
-                        border: Border.all(color: p.divider, width: 1),
+                        color: p.accent.withValues(alpha: p.isDark ? 0.20 : 0.12),
+                        borderRadius: BorderRadius.circular(13),
+                        border: Border.all(
+                          color: p.accent.withValues(alpha: 0.36),
+                          width: 1,
+                        ),
                       ),
-                      child: SelectableText(
-                        error!,
-                        style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
+                      child: NdIcon(NdIconData.network, size: 24, color: p.accent),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      'NodeDeck',
+                      style: NdTextStyles.ui(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
                       ),
                     ),
+                    const SizedBox(height: 6),
+                    if (widget.booting) ...[
+                      Text(
+                        widget.isMobile
+                            ? 'Connecting to NodeDeck engine bridge…'
+                            : 'Starting local nodedeck-engine…',
+                        style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
+                      ),
+                      const SizedBox(height: 18),
+                      SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.2,
+                          valueColor: AlwaysStoppedAnimation<Color>(p.accent),
+                        ),
+                      ),
+                    ] else ...[
+                      Text(
+                        widget.isMobile
+                            ? 'Connect to NodeDeck Engine'
+                            : 'Could not connect to nodedeck-engine',
+                        style: NdTextStyles.ui(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: widget.isMobile ? p.textPrimary : p.critical,
+                        ),
+                      ),
+                      if (widget.error != null && widget.error!.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: p.windowBg,
+                            borderRadius: NdRadii.controlBorder,
+                            border: Border.all(color: p.divider, width: 1),
+                          ),
+                          child: SelectableText(
+                            widget.error!,
+                            style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
+                          ),
+                        ),
+                      ],
+                      if (widget.isMobile) ...[
+                        const SizedBox(height: 14),
+                        TextField(
+                          controller: _urlCtrl,
+                          style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                          decoration: const InputDecoration(
+                            labelText: 'Engine URL',
+                            hintText: 'http://192.168.1.10:47980',
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: _tokenCtrl,
+                          obscureText: true,
+                          style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                          decoration: const InputDecoration(
+                            labelText: 'UI Token (optional)',
+                            hintText: 'X-NodeDeck-UI-Token',
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            NdButton(
+                              icon: NdIconData.refresh,
+                              label: 'Retry',
+                              variant: NdButtonVariant.secondary,
+                              onPressed: widget.onRetry,
+                            ),
+                            const SizedBox(width: 8),
+                            NdButton(
+                              icon: NdIconData.link,
+                              label: 'Connect',
+                              variant: NdButtonVariant.primary,
+                              onPressed: () => widget.onConnectEndpoint(
+                                _urlCtrl.text.trim(),
+                                _tokenCtrl.text.trim(),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ] else ...[
+                        const SizedBox(height: 16),
+                        NdButton(
+                          icon: NdIconData.refresh,
+                          label: 'Retry Connection',
+                          variant: NdButtonVariant.primary,
+                          onPressed: widget.onRetry,
+                        ),
+                      ],
+                    ],
                   ],
-                  const SizedBox(height: 16),
-                  NdButton(
-                    icon: NdIconData.refresh,
-                    label: 'Retry Connection',
-                    variant: NdButtonVariant.primary,
-                    onPressed: onRetry,
-                  ),
-                ],
-              ],
+                ),
+              ),
             ),
           ),
         ),

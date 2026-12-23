@@ -396,59 +396,69 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Top row: Device name + Allow Remote Assistance switch (or Sign in to Host)
-          Row(
+          Wrap(
+            spacing: 12,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Container(
-                width: 34,
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: p.segmentedBg,
-                  borderRadius: NdRadii.cardBorder,
-                  border: Border.all(color: p.border),
-                ),
-                child: NdIcon(NdIconData.desktop, size: 17, color: p.textPrimary),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.segmentedBg,
+                      borderRadius: NdRadii.cardBorder,
+                      border: Border.all(color: p.border),
+                    ),
+                    child: NdIcon(NdIconData.desktop, size: 17, color: p.textPrimary),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          l10n.t('本机协助', 'This Device'),
-                          style: NdTextStyles.ui(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              l10n.t('本机协助', 'This Device'),
+                              style: NdTextStyles.ui(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            NdBadge(
+                              label: deviceName,
+                              tone: NdBadgeTone.neutral,
+                              compact: true,
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        NdBadge(
-                          label: deviceName,
-                          tone: NdBadgeTone.neutral,
-                          compact: true,
+                        const SizedBox(height: 2),
+                        Text(
+                          account.loggedIn
+                              ? l10n.t(
+                                  '开启后生成临时协助码，邀请他人远程协助本机',
+                                  'Enable to generate a temporary code for someone to assist this device',
+                                )
+                              : l10n.t(
+                                  '登录账号后即可作为被协助端发起临时远程协助',
+                                  'Sign in to host temporary remote assistance on this device',
+                                ),
+                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      account.loggedIn
-                          ? l10n.t(
-                              '开启后生成临时协助码，邀请他人远程协助本机',
-                              'Enable to generate a temporary code for someone to assist this device',
-                            )
-                          : l10n.t(
-                              '登录账号后即可作为被协助端发起临时远程协助',
-                              'Sign in to host temporary remote assistance on this device',
-                            ),
-                      style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 12),
               if (account.loggedIn)
                 Row(
                   mainAxisSize: MainAxisSize.min,
