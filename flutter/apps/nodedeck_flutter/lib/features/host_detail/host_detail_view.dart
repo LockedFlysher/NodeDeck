@@ -24,6 +24,7 @@ class HostDetailView extends StatelessWidget {
     required this.onAddHost,
     required this.onEditHost,
     required this.onOpenFileTransfer,
+    required this.onOpenPtyTerminal,
     required this.onPairPin,
     required this.onAddForward,
     required this.onOpenEncoderSettings,
@@ -35,6 +36,7 @@ class HostDetailView extends StatelessWidget {
   final VoidCallback onAddHost;
   final void Function(HostConfig host) onEditHost;
   final void Function(HostConfig host) onOpenFileTransfer;
+  final void Function(HostConfig host) onOpenPtyTerminal;
   final void Function(HostConfig host) onPairPin;
   final VoidCallback onAddForward;
   final void Function(HostConfig host) onOpenEncoderSettings;
@@ -137,6 +139,7 @@ class HostDetailView extends StatelessWidget {
                       l10n: l10n,
                       onEditHost: onEditHost,
                       onOpenFileTransfer: onOpenFileTransfer,
+                      onOpenPtyTerminal: onOpenPtyTerminal,
                     ),
                     if (tabs.length > 1) ...[
                       const SizedBox(height: 14),
@@ -209,6 +212,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     required this.l10n,
     required this.onEditHost,
     required this.onOpenFileTransfer,
+    required this.onOpenPtyTerminal,
   });
 
   final NdAppStore store;
@@ -219,6 +223,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
   final NdL10n l10n;
   final void Function(HostConfig host) onEditHost;
   final void Function(HostConfig host) onOpenFileTransfer;
+  final void Function(HostConfig host) onOpenPtyTerminal;
 
   Future<void> _startStream({
     bool secondaryDisplay = false,
@@ -298,9 +303,15 @@ class _HeroLaunchpadHeader extends StatelessWidget {
                       tone: NdBadgeTone.neutral,
                     ),
                   NdBadge(
-                    label: host.isCloud ? l10n.cloudBadge : l10n.sshBadge,
-                    tone: host.isCloud ? NdBadgeTone.cloud : NdBadgeTone.ssh,
-                    icon: host.isCloud ? NdIconData.cloud : NdIconData.terminal,
+                    label: host.isLan
+                        ? l10n.lanBadge
+                        : (host.isCloud ? l10n.cloudBadge : l10n.sshBadge),
+                    tone: host.isLan
+                        ? NdBadgeTone.accent
+                        : (host.isCloud ? NdBadgeTone.cloud : NdBadgeTone.ssh),
+                    icon: host.isLan
+                        ? NdIconData.wave
+                        : (host.isCloud ? NdIconData.cloud : NdIconData.terminal),
                   ),
                 ],
               ),
@@ -442,6 +453,13 @@ class _HeroLaunchpadHeader extends StatelessWidget {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (caps.isSelf) ...[
+          if (caps.supportsPty)
+            NdButton(
+              label: l10n.openTerminal,
+              icon: NdIconData.terminal,
+              variant: NdButtonVariant.secondary,
+              onPressed: () => onOpenPtyTerminal(host),
+            ),
           NdButton(
             label: l10n.t('本机被控设置', 'Local Host Settings'),
             icon: NdIconData.gear,
@@ -458,7 +476,14 @@ class _HeroLaunchpadHeader extends StatelessWidget {
             tone: NdBadgeTone.cloud,
           ),
         ] else ...[
-          if (caps.supportsSsh)
+          if (caps.supportsPty)
+            NdButton(
+              label: l10n.openTerminal,
+              icon: NdIconData.terminal,
+              variant: NdButtonVariant.secondary,
+              onPressed: () => onOpenPtyTerminal(host),
+            )
+          else if (caps.supportsSsh)
             NdAsyncButton(
               label: l10n.openTerminal,
               icon: NdIconData.terminal,

@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.nodedeck" "\0"
-            VALUE "FileDescription", "nodedeck_flutter" "\0"
+            VALUE "CompanyName", "NodeDeck" "\0"
+            VALUE "FileDescription", "NodeDeck" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "nodedeck_flutter" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.nodedeck. All rights reserved." "\0"
+            VALUE "InternalName", "NodeDeck" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 NodeDeck. All rights reserved." "\0"
             VALUE "OriginalFilename", "nodedeck_flutter.exe" "\0"
-            VALUE "ProductName", "nodedeck_flutter" "\0"
+            VALUE "ProductName", "NodeDeck" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

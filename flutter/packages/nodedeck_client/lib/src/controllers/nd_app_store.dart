@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -59,6 +60,8 @@ class NdAppStore extends ChangeNotifier {
   List<VsCodeWorkspace> _vscodeWorkspaces = const <VsCodeWorkspace>[];
   UpdateInfo? _updateInfo;
   VoiceState _voiceState = const VoiceState();
+  List<LanPeer> _lanPeers = const <LanPeer>[];
+  List<IncomingLanPairRequest> _pendingLanPairRequests = const <IncomingLanPairRequest>[];
 
   String? _selectedHostId;
   NdDestination _activeDestination = NdDestination.hosts;
@@ -92,6 +95,8 @@ class NdAppStore extends ChangeNotifier {
   List<VsCodeWorkspace> get vscodeWorkspaces => _vscodeWorkspaces;
   UpdateInfo? get updateInfo => _updateInfo ?? _engineState.update;
   VoiceState get voiceState => _voiceState;
+  List<LanPeer> get lanPeers => _lanPeers;
+  List<IncomingLanPairRequest> get pendingLanPairRequests => _pendingLanPairRequests;
 
   String? get selectedHostId => _selectedHostId;
   NdDestination get activeDestination => _activeDestination;
@@ -205,12 +210,17 @@ class NdAppStore extends ChangeNotifier {
   Future<void> initialize() async {
     _eventSub ??= transport.events().listen(_handleEngineEvent);
     await refreshState();
+    unawaited(refreshLanPeers(silent: true));
   }
 
   void _handleEngineEvent(EngineEvent event) {
     if (_disposed) return;
-    switch (event.type) {
+    final eventType = event.type == 'message' && event.data['type'] is String
+        ? (event.data['type'] as String)
+        : event.type;
+    switch (eventType) {
       case 'state':
+      case 'state_changed':
         if (event.data.containsKey('hosts') || event.data.containsKey('state')) {
           final raw = event.data['state'] is Map<String, dynamic>
               ? event.data['state'] as Map<String, dynamic>
@@ -219,6 +229,8 @@ class NdAppStore extends ChangeNotifier {
         } else {
           unawaited(refreshState(silent: true));
         }
+      case 'lan_pair_request':
+        _ingestLanPairRequestEvent(event.data);
       case 'transfers':
       case 'transfer':
         if (event.data['tasks'] is List) {
@@ -236,12 +248,39 @@ class NdAppStore extends ChangeNotifier {
         }
       case 'poll_tick':
         unawaited(refreshState(silent: true));
+        unawaited(refreshLanPeers(silent: true));
         if (_activeDestination == NdDestination.rooms || _activeDestination == NdDestination.assist) {
           unawaited(refreshRooms(silent: true));
         }
       default:
         break;
     }
+  }
+
+  void _ingestLanPairRequestEvent(Map<String, dynamic> payload) {
+    Map<String, dynamic>? reqMap;
+    final direct = payload['request'];
+    if (direct is Map) {
+      reqMap = direct.map((k, v) => MapEntry(k.toString(), v));
+    } else {
+      final nestedData = payload['data'];
+      if (nestedData is Map && nestedData['request'] is Map) {
+        reqMap = (nestedData['request'] as Map<dynamic, dynamic>)
+            .map((k, v) => MapEntry(k.toString(), v));
+      }
+    }
+    if (reqMap == null) {
+      unawaited(refreshLanPeers(silent: true));
+      return;
+    }
+    final req = IncomingLanPairRequest.fromJson(reqMap);
+    if (req.requestId.isEmpty) return;
+    final next = _pendingLanPairRequests
+        .where((existing) => existing.requestId != req.requestId)
+        .toList(growable: true)
+      ..add(req);
+    _pendingLanPairRequests = List<IncomingLanPairRequest>.unmodifiable(next);
+    _notify();
   }
 
   void selectDestination(NdDestination destination, {NdSettingsTab? settingsTab}) {
@@ -1281,6 +1320,203 @@ class NdAppStore extends ChangeNotifier {
       final res = await transport.call('POST', '/api/transfer/clear');
       _applyTasksFromResponse(res);
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-Account LAN Auto-Discovery & 6-Digit Mutual Confirmation Pairing
+  // ---------------------------------------------------------------------------
+
+  Future<LanPeersPayload> refreshLanPeers({bool silent = false}) async {
+    Future<LanPeersPayload> run() async {
+      final res = await transport.call('GET', '/api/lan/peers');
+      final payload = LanPeersPayload.fromJson(res);
+      _lanPeers = List<LanPeer>.unmodifiable(payload.peers);
+      _pendingLanPairRequests = List<IncomingLanPairRequest>.unmodifiable(payload.pendingIncoming);
+      _notify();
+      return payload;
+    }
+
+    if (silent) {
+      try {
+        return await run();
+      } catch (_) {
+        return LanPeersPayload(
+          peers: _lanPeers,
+          pendingIncoming: _pendingLanPairRequests,
+        );
+      }
+    }
+    return _runBusy('refreshLanPeers', run);
+  }
+
+  Future<LanPairChallenge> requestLanPair({
+    required String lanIp,
+    int peerFsPort = 48025,
+  }) {
+    return _runBusy('lanPairRequest:$lanIp', () async {
+      final res = await transport.call('POST', '/api/lan/pair/request', <String, dynamic>{
+        'lan_ip': lanIp.trim(),
+        'peer_fs_port': peerFsPort,
+      });
+      return LanPairChallenge.fromJson(res);
+    });
+  }
+
+  Future<LanPairPollResult> pollLanPair({
+    required String lanIp,
+    required String requestId,
+    int peerFsPort = 48025,
+  }) async {
+    final res = await transport.call('POST', '/api/lan/pair/poll', <String, dynamic>{
+      'lan_ip': lanIp.trim(),
+      'request_id': requestId.trim(),
+      'peer_fs_port': peerFsPort,
+    });
+    final result = LanPairPollResult.fromJson(res);
+    if (result.isApproved) {
+      if (res['state'] is Map) {
+        _applyStateFromResponse(res);
+      } else {
+        await refreshState(silent: true);
+      }
+      if (result.hostId.isNotEmpty &&
+          _engineState.hosts.any((h) => h.id == result.hostId)) {
+        _selectedHostId = result.hostId;
+        _activeDestination = NdDestination.hosts;
+        _notify();
+      }
+    }
+    return result;
+  }
+
+  Future<Map<String, dynamic>> respondLanPair({
+    required String requestId,
+    required bool approve,
+  }) {
+    return _runBusy('lanPairRespond:$requestId', () async {
+      final res = await transport.call('POST', '/api/lan/pair/respond', <String, dynamic>{
+        'request_id': requestId.trim(),
+        'approve': approve,
+      });
+      _pendingLanPairRequests = List<IncomingLanPairRequest>.unmodifiable(
+        _pendingLanPairRequests.where((r) => r.requestId != requestId),
+      );
+      _notify();
+      return res;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-SSH Persistent OS PTY Terminal
+  // ---------------------------------------------------------------------------
+
+  Future<List<PtySessionInfo>> listPtySessions(String hostId) async {
+    final res = await transport.call('POST', '/api/pty/list', <String, dynamic>{
+      'host_id': hostId,
+    });
+    final raw = res['sessions'];
+    if (raw is List) {
+      return raw
+          .whereType<Map<dynamic, dynamic>>()
+          .map((m) => PtySessionInfo.fromJson(m.map((k, v) => MapEntry(k.toString(), v))))
+          .toList(growable: false);
+    }
+    return const <PtySessionInfo>[];
+  }
+
+  Future<PtyOpenResult> openPtySession({
+    required String hostId,
+    String? sessionId,
+    int cols = 100,
+    int rows = 30,
+    String? cwd,
+  }) async {
+    final res = await transport.call('POST', '/api/pty/open', <String, dynamic>{
+      'host_id': hostId,
+      'session_id': sessionId,
+      'cols': cols,
+      'rows': rows,
+      'cwd': cwd,
+    });
+    return PtyOpenResult.fromJson(res);
+  }
+
+  Future<int> sendPtyInput({
+    required String hostId,
+    required String sessionId,
+    required String dataB64,
+  }) async {
+    final res = await transport.call('POST', '/api/pty/input', <String, dynamic>{
+      'host_id': hostId,
+      'session_id': sessionId,
+      'data_b64': dataB64,
+    });
+    final written = res['written'];
+    if (written is int) return written;
+    if (written is num) return written.toInt();
+    return 0;
+  }
+
+  Future<int> sendPtyBytes({
+    required String hostId,
+    required String sessionId,
+    required List<int> bytes,
+  }) {
+    return sendPtyInput(
+      hostId: hostId,
+      sessionId: sessionId,
+      dataB64: base64Encode(bytes),
+    );
+  }
+
+  Future<int> sendPtyText({
+    required String hostId,
+    required String sessionId,
+    required String text,
+  }) {
+    return sendPtyBytes(
+      hostId: hostId,
+      sessionId: sessionId,
+      bytes: utf8.encode(text),
+    );
+  }
+
+  Future<PtyPollResult> pollPtySession({
+    required String hostId,
+    required String sessionId,
+    required int cursor,
+  }) async {
+    final res = await transport.call('POST', '/api/pty/poll', <String, dynamic>{
+      'host_id': hostId,
+      'session_id': sessionId,
+      'cursor': cursor,
+    });
+    return PtyPollResult.fromJson(res);
+  }
+
+  Future<void> resizePtySession({
+    required String hostId,
+    required String sessionId,
+    required int cols,
+    required int rows,
+  }) async {
+    await transport.call('POST', '/api/pty/resize', <String, dynamic>{
+      'host_id': hostId,
+      'session_id': sessionId,
+      'cols': cols,
+      'rows': rows,
+    });
+  }
+
+  Future<bool> closePtySession({
+    required String hostId,
+    required String sessionId,
+  }) async {
+    final res = await transport.call('POST', '/api/pty/close', <String, dynamic>{
+      'host_id': hostId,
+      'session_id': sessionId,
+    });
+    return res['closed'] == true;
   }
 
   // ---------------------------------------------------------------------------

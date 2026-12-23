@@ -1,0 +1,48 @@
+name: Flutter Windows x64 Release
+
+on:
+  push:
+    branches: [feat/flutter-v4]
+    paths:
+      - "flutter/**"
+      - ".github/workflows/flutter-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-flutter-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Analyze and test Flutter packages
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop --no-analytics
+          foreach ($dir in @("flutter/packages/nodedeck_ui", "flutter/packages/nodedeck_client", "flutter/apps/nodedeck_flutter")) {
+            Push-Location $dir
+            flutter pub get
+            flutter analyze --no-fatal-infos
+            flutter test
+            Pop-Location
+          }
+
+      - name: Build Windows x64 Release
+        shell: pwsh
+        working-directory: flutter/apps/nodedeck_flutter
+        run: |
+          flutter build windows --release
+          Get-ChildItem build/windows/x64/runner/Release
+
+      - name: Upload Windows Flutter Release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodedeck-flutter-windows-x64
+          path: flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/**
+          retention-days: 7

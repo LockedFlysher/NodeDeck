@@ -1,6 +1,7 @@
 export 'encoder_profile_dialog.dart';
 export 'host_auth_dialog.dart';
 export 'host_editor_dialog.dart';
+export 'lan_pairing_dialog.dart';
 export 'mount_editor_dialog.dart';
 export 'pair_pin_dialog.dart';
 export 'port_forward_dialog.dart';

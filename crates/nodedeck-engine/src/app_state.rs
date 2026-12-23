@@ -460,6 +460,8 @@ pub struct AppState {
     pub host_access: Arc<crate::host_access::HostAccessStore>,
     pub remembered_auth: Arc<crate::host_access::RememberedHostAuthStore>,
     pub transfers: Arc<crate::peer_fs::TransferManager>,
+    pub lan_discovery: Arc<crate::lan_discovery::LanDiscoveryManager>,
+    pub pty: Arc<crate::pty_terminal::PtyManager>,
     pub updater: Arc<crate::updater::UpdateManager>,
     pub pending_deeplink: Mutex<Option<nodedeck_core::ParsedInviteLink>>,
     pub room_voice: crate::room_voice::RoomVoiceEngine,
@@ -538,6 +540,12 @@ impl AppState {
         let (events_tx, _) = tokio::sync::broadcast::channel(256);
         let transfers = Arc::new(crate::peer_fs::TransferManager::default());
         transfers.set_event_sender(events_tx.clone());
+        let lan_peer_token = crate::lan_discovery::load_or_create_lan_peer_token(&state_dir);
+        let lan_discovery = Arc::new(crate::lan_discovery::LanDiscoveryManager::new(
+            lan_peer_token,
+            events_tx.clone(),
+        ));
+        let pty = Arc::new(crate::pty_terminal::PtyManager::new());
 
         let state = Arc::new(Self {
             state_dir,
@@ -569,6 +577,8 @@ impl AppState {
             host_access,
             remembered_auth,
             transfers,
+            lan_discovery,
+            pty,
             updater: crate::updater::UpdateManager::new(),
             pending_deeplink: Mutex::new(None),
             room_voice: crate::room_voice::RoomVoiceEngine::default(),
@@ -606,16 +616,62 @@ impl AppState {
         String::new()
     }
 
+    pub fn local_device_id(&self) -> String {
+        if let Some(ref acct) = *self.account.lock().unwrap() {
+            if !acct.device.device_id.trim().is_empty() {
+                return acct.device.device_id.trim().to_string();
+            }
+        }
+        format!("lan-{}", self.identity.unique_id)
+    }
+
+    pub fn local_self_device_ids(&self) -> Vec<String> {
+        let mut ids = vec![
+            format!("lan-{}", self.identity.unique_id),
+            self.identity.unique_id.clone(),
+        ];
+        if let Some(ref acct) = *self.account.lock().unwrap() {
+            if !acct.device.device_id.trim().is_empty() {
+                ids.push(acct.device.device_id.trim().to_string());
+            }
+        }
+        ids
+    }
+
+    pub fn build_lan_beacon_payload(&self) -> crate::lan_discovery::LanBeaconPayload {
+        let sunshine_port = self
+            .cached_local_host
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|lh| lh.port))
+            .filter(|&p| p >= 1024)
+            .unwrap_or(47989);
+        crate::lan_discovery::LanBeaconPayload {
+            magic: crate::lan_discovery::LAN_BEACON_MAGIC.to_string(),
+            device_id: self.local_device_id(),
+            device_name: self.local_device_name(),
+            os: current_platform_name().to_string(),
+            peer_fs_port: crate::peer_fs::PEER_FILE_AGENT_PORT,
+            sunshine_port,
+            version: crate::lan_discovery::LAN_BEACON_VERSION.to_string(),
+        }
+    }
+
     pub fn start_peer_file_server(&self) {
         let tok = self.current_peer_auth_token();
+        let host_name = self.local_device_name();
         let mut g = self.peer_server.lock().unwrap();
         if let Some(ref handle) = *g {
             handle.set_auth_token(tok);
         } else {
+            let hn = host_name.clone();
             *g = Some(crate::peer_fs::PeerFileServerHandle::start(
                 tok,
                 Arc::clone(&self.host_access),
                 self.state_dir.clone(),
+                Arc::clone(&self.lan_discovery),
+                Arc::clone(&self.pty),
+                Arc::new(move || hn.clone()),
             ));
         }
     }
@@ -639,6 +695,12 @@ impl AppState {
                 if !h.hostname.trim().is_empty() {
                     out.push(h.hostname.trim().to_string());
                 }
+                if !h.lan_ip.trim().is_empty() {
+                    out.push(h.lan_ip.trim().to_string());
+                }
+                if !h.device_id.trim().is_empty() {
+                    out.push(h.device_id.trim().to_string());
+                }
             }
         }
         out
@@ -648,6 +710,229 @@ impl AppState {
         let keys = self.host_auth_keys(host_id, addr);
         let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
         self.remembered_auth.token_for_keys(&refs).unwrap_or_default()
+    }
+
+    /// Resolves the `X-NodeDeck-Mesh-Auth` / LAN `peer_token` to present to `host_id`:
+    /// prefers any LAN-paired per-host `peer_token` stored in `RememberedHostAuthStore`,
+    /// falling back to the signed-in cloud account's mesh auth token.
+    pub fn peer_auth_token_for_host(&self, host_id: &str, addr: &str) -> String {
+        let keys = self.host_auth_keys(host_id, addr);
+        let prefixed: Vec<String> = keys.iter().map(|k| format!("peer_token:{k}")).collect();
+        let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+        if let Some(lan_tok) = self.remembered_auth.token_for_keys(&refs) {
+            if !lan_tok.is_empty() {
+                return lan_tok;
+            }
+        }
+        self.current_peer_auth_token()
+    }
+
+    pub fn save_lan_host_tokens(
+        &self,
+        host_id: &str,
+        lan_ip: &str,
+        host_name: &str,
+        host_device_id: &str,
+        peer_token: &str,
+        client_token: &str,
+    ) {
+        let mut keys = self.host_auth_keys(host_id, lan_ip);
+        for extra in [host_name, host_device_id] {
+            let t = extra.trim();
+            if !t.is_empty() && !keys.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+                keys.push(t.to_string());
+            }
+        }
+        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+        if !client_token.trim().is_empty() {
+            self.remembered_auth.save_remembered(client_token, &refs);
+        }
+        if !peer_token.trim().is_empty() {
+            let prefixed: Vec<String> = keys.iter().map(|k| format!("peer_token:{k}")).collect();
+            let pref_refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+            self.remembered_auth.save_remembered(peer_token, &pref_refs);
+        }
+    }
+
+    pub fn upsert_lan_paired_host(
+        &self,
+        lan_ip: &str,
+        host_device_id: &str,
+        host_name: &str,
+        host_os: &str,
+        sunshine_port: u16,
+    ) -> HostRecord {
+        let clean_ip = lan_ip.trim().to_string();
+        let clean_dev = host_device_id.trim().to_string();
+        let alias = {
+            let t = host_name.trim();
+            if t.is_empty() {
+                clean_ip.clone()
+            } else {
+                t.to_string()
+            }
+        };
+        let http_port = if sunshine_port >= 1024 { sunshine_port } else { 47989 };
+        let https_port = http_port.saturating_sub(5).max(1);
+        let platform = host_os.trim().to_ascii_lowercase();
+
+        let existing = {
+            let hs = self.hosts.lock().unwrap();
+            hs.iter()
+                .find(|h| {
+                    (!clean_dev.is_empty() && h.device_id == clean_dev)
+                        || (h.source == "lan"
+                            && (!clean_ip.is_empty()
+                                && (h.lan_ip == clean_ip || h.hostname == clean_ip)))
+                })
+                .cloned()
+        };
+
+        let rec = if let Some(mut ex) = existing {
+            ex.alias = alias;
+            ex.hostname = clean_ip.clone();
+            ex.lan_ip = clean_ip.clone();
+            if !ex.lan_ips.iter().any(|x| x == &clean_ip) && !clean_ip.is_empty() {
+                ex.lan_ips.push(clean_ip.clone());
+            }
+            if !clean_dev.is_empty() {
+                ex.device_id = clean_dev;
+            }
+            if !platform.is_empty() {
+                ex.platform = platform;
+            }
+            ex.http_port = http_port;
+            ex.https_port = https_port;
+            ex.has_custom_port = http_port != 47989;
+            if ex.source.is_empty() {
+                ex.source = "lan".to_string();
+            }
+            ex
+        } else {
+            let id_seed = if !clean_dev.is_empty() {
+                clean_dev
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(36)
+                    .collect::<String>()
+            } else {
+                clean_ip.replace(['.', ':'], "-")
+            };
+            let id = if id_seed.starts_with("lan-") {
+                id_seed
+            } else {
+                format!("lan-{id_seed}")
+            };
+            HostRecord {
+                id,
+                alias,
+                hostname: clean_ip.clone(),
+                virtual_ip: String::new(),
+                lan_ip: clean_ip.clone(),
+                lan_ips: if clean_ip.is_empty() { Vec::new() } else { vec![clean_ip] },
+                mac_addresses: Vec::new(),
+                ssh_user: String::new(),
+                ssh_port: 22,
+                ssh_password: String::new(),
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                http_port,
+                https_port,
+                has_custom_port: http_port != 47989,
+                pinned: false,
+                source: "lan".to_string(),
+                device_id: clean_dev,
+                platform,
+                resolution: default_res(),
+                fps: default_fps(),
+                codec: default_codec(),
+                hwaccel: default_hwaccel(),
+                auto_bitrate: true,
+                custom_bitrate_kbps: default_bitrate(),
+                clipboard_sync: true,
+                privacy_screen: false,
+                virtual_display: false,
+                match_client_aspect: true,
+                extend_placement: default_extend_placement(),
+                recent_vscode_paths: Vec::new(),
+            }
+        };
+
+        self.upsert_host_record(rec, false)
+    }
+
+    pub async fn respond_lan_pair_request(&self, request_id: &str, approve: bool) -> Result<bool> {
+        if !approve {
+            self.lan_discovery
+                .complete_request_decision(request_id, crate::lan_discovery::LanPairStatus::Rejected)?;
+            self.emit_state_changed();
+            return Ok(false);
+        }
+
+        let details = self.lan_discovery.get_pending_request_details(request_id)?;
+        let client_token = self.host_access.issue_client_token(
+            &details.requester_device_id,
+            &details.requester_name,
+            &details.requester_cert_pem,
+            true,
+        );
+        let peer_token = self.lan_discovery.lan_peer_token().to_string();
+
+        let mut sunshine_paired = false;
+        if !details.requester_cert_pem.trim().is_empty()
+            && !details.requester_unique_id.trim().is_empty()
+        {
+            let state_dir = self.state_dir.clone();
+            let req_uid = details.requester_unique_id.clone();
+            let req_name = details.requester_name.clone();
+            let req_pem = details.requester_cert_pem.clone();
+            sunshine_paired = tokio::task::spawn_blocking(move || {
+                let state_file = crate::peer_fs::default_sunshine_state_path(&state_dir);
+                let cert = nodedeck_core::ControlPlaneClientCert {
+                    device_id: req_uid.clone(),
+                    device_name: req_name,
+                    unique_id: req_uid,
+                    cert_pem: req_pem,
+                };
+                match nodedeck_core::sunshine::sync_client_certs_to_state(&state_file, &[cert]) {
+                    Ok(changed) => {
+                        if changed {
+                            crate::peer_fs::reload_local_sunshine_if_idle(&state_dir);
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+            .await
+            .unwrap_or(false);
+        }
+
+        let lh_port = self
+            .cached_local_host
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|lh| lh.port))
+            .filter(|&p| p >= 1024)
+            .unwrap_or_else(|| {
+                let p = self.inspect_local_host().port;
+                if p >= 1024 { p } else { 47989 }
+            });
+
+        let bundle = crate::lan_discovery::ApprovedLanPairBundle {
+            peer_token,
+            client_token,
+            host_device_id: self.local_device_id(),
+            host_name: self.local_device_name(),
+            host_os: current_platform_name().to_string(),
+            sunshine_port: lh_port,
+        };
+        self.lan_discovery.complete_request_decision(
+            request_id,
+            crate::lan_discovery::LanPairStatus::Approved(bundle),
+        )?;
+        self.emit_state_changed();
+        Ok(sunshine_paired)
     }
 
     pub fn refresh_peer_file_server_auth(&self) {
@@ -670,6 +955,9 @@ impl AppState {
         }
         if !h.hostname.trim().is_empty() {
             return Some(h.hostname.clone());
+        }
+        if !h.lan_ip.trim().is_empty() {
+            return Some(h.lan_ip.clone());
         }
         None
     }
@@ -1357,6 +1645,7 @@ impl AppState {
         // -> end_collab -> revoke_self) while EasyTier & account tokens are STILL alive!
         let _ = tokio::time::timeout(Duration::from_millis(3500), self.stop_active_stream()).await;
         self.room_voice.stop();
+        self.pty.close_all();
         self.transfers.cancel_all();
         self.forwards_sup.stop_all();
         crate::display_privacy::restore_all_on_exit(&self.state_dir);
@@ -2417,9 +2706,10 @@ $out = @{{
             prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false)
         };
 
-        let peer_auth_tok = self.current_peer_auth_token();
+        let peer_auth_tok = self.peer_auth_token_for_host(&host.id, &active_addr);
         let client_tok = self.client_token_for_host(&host.id, &active_addr);
-        let peer_ping = if !active_addr.is_empty() && !peer_auth_tok.is_empty() {
+        let has_peer_creds = !peer_auth_tok.is_empty() || !client_tok.is_empty();
+        let peer_ping = if !active_addr.is_empty() && has_peer_creds {
             crate::peer_fs::peer_ping_status(&active_addr, &peer_auth_tok, &client_tok).await
         } else {
             crate::peer_fs::PeerPingStatus::default()
@@ -2440,10 +2730,10 @@ $out = @{{
         }
 
         // Fetch Zero-SSH telemetry via PeerFS `GET /peer/v1/metrics` whenever SSH metrics are unavailable
-        // (e.g. Windows / macOS hosts without sshd) so Overview performance bars populate everywhere!
+        // (e.g. Windows / macOS hosts without sshd, or zero-account LAN hosts) so Overview performance bars populate everywhere!
         let mut host_metrics = ssh_metrics;
-        if host_metrics.is_none() && file_agent_reachable && !active_addr.is_empty() && !peer_auth_tok.is_empty() {
-            if let Ok(pm) = crate::peer_fs::peer_get_metrics(&active_addr, &peer_auth_tok).await {
+        if host_metrics.is_none() && file_agent_reachable && !active_addr.is_empty() && has_peer_creds {
+            if let Ok(pm) = crate::peer_fs::peer_get_metrics_with_client(&active_addr, &peer_auth_tok, &client_tok).await {
                 host_metrics = Some(pm);
             }
         }
@@ -2666,9 +2956,9 @@ $out = @{{
         let stream_log_path = self.state_dir.join("stream-last.log");
 
         // Host Access Gate (Same-Account Auto-Trust when `auth_required == false`, Password Gate when `true`):
-        let gate_peer_tok = self.current_peer_auth_token();
+        let gate_peer_tok = self.peer_auth_token_for_host(&host.id, &addr);
         let mut gate_client_tok = self.client_token_for_host(&host.id, &addr);
-        if !gate_peer_tok.is_empty() && !addr.is_empty() {
+        if (!gate_peer_tok.is_empty() || !gate_client_tok.is_empty()) && !addr.is_empty() {
             let st = crate::peer_fs::peer_ping_status(&addr, &gate_peer_tok, &gate_client_tok).await;
             if st.reachable {
                 if !st.auth_required {
@@ -3227,17 +3517,18 @@ $out = @{{
             let mut tick: u64 = 0;
 
             // If user already had text on local clipboard when starting stream, push it once on start
-            let initial_peer_tok = state_arc.current_peer_auth_token();
+            let initial_peer_tok = state_arc.peer_auth_token_for_host(&host_clone.id, &addr_clone);
             let initial_client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
+            let has_initial_peer = !initial_peer_tok.is_empty() || !initial_client_tok.is_empty();
             let has_ssh = !ssh_target.user.is_empty();
             if host_clone.clipboard_sync
                 && !initial_local.is_empty()
                 && initial_local.len() <= crate::peer_fs::MAX_CLIPBOARD_BYTES
-                && (!initial_peer_tok.is_empty() || has_ssh)
+                && (has_initial_peer || has_ssh)
             {
                 let h = crate::peer_fs::clipboard_hash(&initial_local);
                 let mut pushed = false;
-                if !initial_peer_tok.is_empty() {
+                if has_initial_peer {
                     if let Ok(rh) = crate::peer_fs::peer_set_clipboard(&addr_clone, &initial_peer_tok, &initial_client_tok, &initial_local).await {
                         last_synced_hash = h.clone();
                         last_remote_hash = if rh.is_empty() { h.clone() } else { rh };
@@ -3292,9 +3583,9 @@ $out = @{{
                     .find(|h| h.id == host_clone.id)
                     .map(|h| h.clipboard_sync)
                     .unwrap_or(host_clone.clipboard_sync);
-                let peer_tok = state_arc.current_peer_auth_token();
+                let peer_tok = state_arc.peer_auth_token_for_host(&host_clone.id, &addr_clone);
                 let client_tok = state_arc.client_token_for_host(&host_clone.id, &addr_clone);
-                let try_peer = !peer_tok.is_empty() && std::time::Instant::now() >= peer_unavailable_until;
+                let try_peer = (!peer_tok.is_empty() || !client_tok.is_empty()) && std::time::Instant::now() >= peer_unavailable_until;
 
                 if sync_enabled && (try_peer || has_ssh) {
                     // 1. Local -> Remote push (instant sequence-number check on Windows, fast poll on Linux)
@@ -3657,7 +3948,11 @@ $out = @{{
         }
 
         // Resolve latest tokens (falling back to captured session tokens for logout/shutdown safety).
-        let live_ptok = self.current_peer_auth_token();
+        let live_ptok = if !td.host_id.is_empty() {
+            self.peer_auth_token_for_host(&td.host_id, &td.addr)
+        } else {
+            self.current_peer_auth_token()
+        };
         let ptok = if !live_ptok.is_empty() {
             live_ptok
         } else {
@@ -4327,6 +4622,7 @@ $out = @{{
             });
         }
         self.room_voice.stop();
+        self.pty.close_all();
         self.transfers.cancel_all();
         self.forwards_sup.stop_all();
         crate::display_privacy::restore_all_on_exit(&self.state_dir);

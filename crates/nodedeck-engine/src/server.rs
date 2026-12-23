@@ -262,7 +262,13 @@ async fn handle_conn(
         serde_json::from_slice(&body).unwrap_or_else(|_| Value::Object(Default::default()))
     };
 
-    let res = dispatch_api(method, path, query, req_json, &state).await;
+    let res = if path.starts_with("/api/lan/") {
+        Box::pin(dispatch_lan_api(method, path, req_json, &state)).await
+    } else if path.starts_with("/api/pty/") {
+        Box::pin(dispatch_pty_api(method, path, req_json, &state)).await
+    } else {
+        Box::pin(dispatch_api(method, path, query, req_json, &state)).await
+    };
     match res {
         Ok(val) => {
             let bytes = serde_json::to_vec(&val)?;
@@ -400,12 +406,12 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/probe") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
-            let snap = state.probe_host(host_id).await?;
+            let snap = Box::pin(state.probe_host(host_id)).await?;
             Ok(json!({ "ok": true, "probe": snap, "state": state.snapshot() }))
         }
 
         ("POST", "/api/probe_all") => {
-            state.probe_all_hosts().await;
+            Box::pin(state.probe_all_hosts()).await;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
@@ -466,7 +472,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
             let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
             let placement = body["placement"].as_str();
-            match state.start_stream(host_id, app_title, force_takeover, secondary_display, placement).await {
+            match Box::pin(state.start_stream(host_id, app_title, force_takeover, secondary_display, placement)).await {
                 Ok(msg) => {
                     let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
                     let keys = state.host_auth_keys(host_id, &peer_ip);
@@ -678,40 +684,38 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         }
 
         ("POST", "/api/account/login") => {
-            state
-                .account_auth(
-                    false,
-                    body["server_url"].as_str().unwrap_or(""),
-                    body["username"].as_str().unwrap_or(""),
-                    body["password"].as_str().unwrap_or(""),
-                    "",
-                    body["device_name"].as_str().unwrap_or(""),
-                )
-                .await?;
+            Box::pin(state.account_auth(
+                false,
+                body["server_url"].as_str().unwrap_or(""),
+                body["username"].as_str().unwrap_or(""),
+                body["password"].as_str().unwrap_or(""),
+                "",
+                body["device_name"].as_str().unwrap_or(""),
+            ))
+            .await?;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
         ("POST", "/api/account/register") => {
-            state
-                .account_auth(
-                    true,
-                    body["server_url"].as_str().unwrap_or(""),
-                    body["username"].as_str().unwrap_or(""),
-                    body["password"].as_str().unwrap_or(""),
-                    body["invite_code"].as_str().unwrap_or(""),
-                    body["device_name"].as_str().unwrap_or(""),
-                )
-                .await?;
+            Box::pin(state.account_auth(
+                true,
+                body["server_url"].as_str().unwrap_or(""),
+                body["username"].as_str().unwrap_or(""),
+                body["password"].as_str().unwrap_or(""),
+                body["invite_code"].as_str().unwrap_or(""),
+                body["device_name"].as_str().unwrap_or(""),
+            ))
+            .await?;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
         ("POST", "/api/account/logout") => {
-            state.logout().await;
+            Box::pin(state.logout()).await;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
         ("POST", "/api/account/sync") => {
-            state.sync_account_now().await?;
+            Box::pin(state.sync_account_now()).await?;
             Ok(json!({ "ok": true, "state": state.snapshot() }))
         }
 
@@ -1459,7 +1463,10 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 body["conflict_policy"].as_str().unwrap_or("overwrite"),
             );
             let peer_host = state.resolved_peer_address(&host_id);
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = peer_host
+                .as_deref()
+                .map(|ip| state.peer_auth_token_for_host(&host_id, ip))
+                .unwrap_or_else(|| state.current_peer_auth_token());
             let client_tok = peer_host
                 .as_deref()
                 .map(|ip| state.client_token_for_host(&host_id, ip))
@@ -1500,12 +1507,12 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         ("POST", "/api/sftp/list") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("~");
-            let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
-                if !peer_tok.is_empty() {
-                    let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+                let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
+                let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+                if !peer_tok.is_empty() || !client_tok.is_empty() {
                     let ping = crate::peer_fs::peer_ping_status(&peer_ip, &peer_tok, &client_tok).await;
-                    if ping.reachable && !ping.auth_required && client_tok.is_empty() {
+                    if ping.reachable && !ping.auth_required && client_tok.is_empty() && !peer_tok.is_empty() {
                         if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
                             client_tok = tok;
                         }
@@ -1559,10 +1566,10 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         ("POST", "/api/sftp/mkdir") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("");
-            let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
                 let client_tok = state.client_token_for_host(host_id, &peer_ip);
-                if !peer_tok.is_empty() {
+                if !peer_tok.is_empty() || !client_tok.is_empty() {
                     match crate::peer_fs::peer_mkdir(&peer_ip, &peer_tok, &client_tok, remote_path).await {
                         Ok(()) => return Ok(json!({ "ok": true })),
                         Err(e) => {
@@ -1585,10 +1592,10 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         ("POST", "/api/sftp/delete") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let remote_path = body["path"].as_str().unwrap_or("");
-            let peer_tok = state.current_peer_auth_token();
             if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
                 let client_tok = state.client_token_for_host(host_id, &peer_ip);
-                if !peer_tok.is_empty() {
+                if !peer_tok.is_empty() || !client_tok.is_empty() {
                     match crate::peer_fs::peer_delete(&peer_ip, &peer_tok, &client_tok, remote_path).await {
                         Ok(()) => return Ok(json!({ "ok": true })),
                         Err(e) => {
@@ -1698,7 +1705,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let peer_ip = state
                 .resolved_peer_address(host_id)
                 .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
             let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
             if !peer_tok.is_empty() && client_tok.is_empty() {
                 if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
@@ -1747,7 +1754,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let peer_ip = state
                 .resolved_peer_address(host_id)
                 .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
             let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
             if !peer_tok.is_empty() && client_tok.is_empty() {
                 if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
@@ -2023,6 +2030,288 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
     }
 }
 
+async fn dispatch_lan_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
+    match (method, path) {
+        ("GET", "/api/lan/peers") => Ok(json!({
+            "ok": true,
+            "peers": state.lan_discovery.list_peers(),
+            "pending_incoming": state.lan_discovery.list_pending_incoming(),
+        })),
+
+        ("POST", "/api/lan/pair/request") => {
+            let lan_ip = body["lan_ip"].as_str().unwrap_or("").trim().to_string();
+            if lan_ip.is_empty() {
+                anyhow::bail!("lan_ip 不能为空");
+            }
+            let peer_fs_port = body["peer_fs_port"]
+                .as_u64()
+                .filter(|&p| p >= 1024 && p <= 65535)
+                .map(|p| p as u16)
+                .unwrap_or(crate::peer_fs::PEER_FILE_AGENT_PORT);
+
+            let req_dev_id = state.local_device_id();
+            let req_name = state.local_device_name();
+            let req_os = nodedeck_core::platform::current_platform_name();
+            let resp = crate::peer_fs::peer_lan_pair_request(
+                &lan_ip,
+                peer_fs_port,
+                &req_dev_id,
+                &req_name,
+                req_os,
+                &state.identity.cert_pem,
+                &state.identity.unique_id,
+            )
+            .await?;
+            Ok(json!({
+                "ok": true,
+                "request_id": resp["request_id"].as_str().unwrap_or(""),
+                "code": resp["code"].as_str().unwrap_or(""),
+                "host_name": resp["host_name"].as_str().unwrap_or(""),
+                "host_os": resp["host_os"].as_str().unwrap_or(""),
+                "lan_ip": lan_ip,
+                "peer_fs_port": peer_fs_port,
+                "expires_in_sec": resp["expires_in_sec"].as_u64().unwrap_or(crate::lan_discovery::LAN_PAIR_REQUEST_TTL_SECS),
+            }))
+        }
+
+        ("POST", "/api/lan/pair/poll") => {
+            let lan_ip = body["lan_ip"].as_str().unwrap_or("").trim().to_string();
+            let request_id = body["request_id"].as_str().unwrap_or("").trim().to_string();
+            if lan_ip.is_empty() || request_id.is_empty() {
+                anyhow::bail!("lan_ip 和 request_id 不能为空");
+            }
+            let peer_fs_port = body["peer_fs_port"]
+                .as_u64()
+                .filter(|&p| p >= 1024 && p <= 65535)
+                .map(|p| p as u16)
+                .unwrap_or(crate::peer_fs::PEER_FILE_AGENT_PORT);
+
+            let resp = crate::peer_fs::peer_lan_pair_status(&lan_ip, peer_fs_port, &request_id).await?;
+            let status = resp["status"].as_str().unwrap_or("expired");
+            if status == "approved" {
+                let peer_token = resp["peer_token"].as_str().unwrap_or("");
+                let client_token = resp["client_token"].as_str().unwrap_or("");
+                let host_device_id = resp["host_device_id"].as_str().unwrap_or("");
+                let host_name = resp["host_name"].as_str().unwrap_or(&lan_ip);
+                let host_os = resp["host_os"].as_str().unwrap_or("");
+                let sunshine_port = resp["sunshine_port"].as_u64().unwrap_or(47989) as u16;
+
+                let saved = state.upsert_lan_paired_host(
+                    &lan_ip,
+                    host_device_id,
+                    host_name,
+                    host_os,
+                    sunshine_port,
+                );
+                state.save_lan_host_tokens(
+                    &saved.id,
+                    &lan_ip,
+                    host_name,
+                    host_device_id,
+                    peer_token,
+                    client_token,
+                );
+                state.emit_state_changed();
+                Ok(json!({
+                    "ok": true,
+                    "status": "approved",
+                    "host": saved,
+                    "host_id": saved.id,
+                    "host_device_id": host_device_id,
+                    "host_name": host_name,
+                    "host_os": host_os,
+                    "sunshine_port": sunshine_port,
+                    "state": state.snapshot(),
+                }))
+            } else {
+                Ok(resp)
+            }
+        }
+
+        ("POST", "/api/lan/pair/respond") => {
+            let request_id = body["request_id"].as_str().unwrap_or("").trim().to_string();
+            let approve = body["approve"].as_bool().unwrap_or(false);
+            if request_id.is_empty() {
+                anyhow::bail!("request_id 不能为空");
+            }
+            let sunshine_paired = state.respond_lan_pair_request(&request_id, approve).await?;
+            Ok(json!({
+                "ok": true,
+                "request_id": request_id,
+                "approved": approve,
+                "sunshine_paired": sunshine_paired,
+            }))
+        }
+
+        _ => Err(anyhow::anyhow!("Unknown LAN API endpoint: {method} {path}")),
+    }
+}
+
+async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
+    match (method, path) {
+        ("POST", "/api/pty/list") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            if is_self_pty_target(state, host_id) {
+                return Ok(json!({
+                    "ok": true,
+                    "sessions": state.pty.list_sessions(),
+                }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_list(&peer_ip, &peer_tok, &client_tok).await
+        }
+
+        ("POST", "/api/pty/open") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let session_id = body["session_id"].as_str().map(|s| s.to_string());
+            let cols = body["cols"].as_u64().map(|n| n as u16);
+            let rows = body["rows"].as_u64().map(|n| n as u16);
+            let cwd = body["cwd"].as_str().map(|s| s.to_string());
+            if is_self_pty_target(state, host_id) {
+                let pty = Arc::clone(&state.pty);
+                let res = tokio::task::spawn_blocking(move || {
+                    pty.open_or_attach(session_id.as_deref(), cols, rows, cwd.as_deref())
+                })
+                .await??;
+                return Ok(json!({
+                    "ok": true,
+                    "session_id": res.session_id,
+                    "title": res.title,
+                    "cols": res.cols,
+                    "rows": res.rows,
+                    "alive": res.alive,
+                    "base_offset": res.base_offset,
+                    "cursor": res.cursor,
+                    "data_b64": res.data_b64,
+                }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_open(
+                &peer_ip,
+                &peer_tok,
+                &client_tok,
+                session_id.as_deref(),
+                cols,
+                rows,
+                cwd.as_deref(),
+            )
+            .await
+        }
+
+        ("POST", "/api/pty/input") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let session_id = body["session_id"].as_str().unwrap_or("").trim().to_string();
+            let data_b64 = body["data_b64"].as_str().unwrap_or("").to_string();
+            if session_id.is_empty() {
+                anyhow::bail!("session_id 不能为空");
+            }
+            if is_self_pty_target(state, host_id) {
+                let pty = Arc::clone(&state.pty);
+                let written = tokio::task::spawn_blocking(move || pty.write_input_b64(&session_id, &data_b64)).await??;
+                return Ok(json!({ "ok": true, "written": written }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_input(&peer_ip, &peer_tok, &client_tok, &session_id, &data_b64).await
+        }
+
+        ("POST", "/api/pty/poll") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let session_id = body["session_id"].as_str().unwrap_or("").trim();
+            let cursor = body["cursor"].as_u64().unwrap_or(0);
+            if session_id.is_empty() {
+                anyhow::bail!("session_id 不能为空");
+            }
+            if is_self_pty_target(state, host_id) {
+                let res = state
+                    .pty
+                    .poll(session_id, cursor, crate::pty_terminal::DEFAULT_POLL_TIMEOUT_MS)
+                    .await?;
+                return Ok(json!({
+                    "ok": true,
+                    "session_id": res.session_id,
+                    "cursor": res.cursor,
+                    "data_b64": res.data_b64,
+                    "alive": res.alive,
+                    "exit_code": res.exit_code,
+                }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_poll(&peer_ip, &peer_tok, &client_tok, session_id, cursor).await
+        }
+
+        ("POST", "/api/pty/resize") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let session_id = body["session_id"].as_str().unwrap_or("").trim();
+            let cols = body["cols"].as_u64().unwrap_or(80) as u16;
+            let rows = body["rows"].as_u64().unwrap_or(24) as u16;
+            if session_id.is_empty() {
+                anyhow::bail!("session_id 不能为空");
+            }
+            if is_self_pty_target(state, host_id) {
+                let (c, r) = state.pty.resize(session_id, cols, rows)?;
+                return Ok(json!({ "ok": true, "session_id": session_id, "cols": c, "rows": r }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_resize(&peer_ip, &peer_tok, &client_tok, session_id, cols, rows).await
+        }
+
+        ("POST", "/api/pty/close") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let session_id = body["session_id"].as_str().unwrap_or("").trim().to_string();
+            if session_id.is_empty() {
+                anyhow::bail!("session_id 不能为空");
+            }
+            if is_self_pty_target(state, host_id) {
+                let pty = Arc::clone(&state.pty);
+                let closed = tokio::task::spawn_blocking(move || pty.close(&session_id)).await?;
+                return Ok(json!({ "ok": true, "closed": closed }));
+            }
+            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
+            crate::peer_fs::peer_pty_close(&peer_ip, &peer_tok, &client_tok, &session_id).await
+        }
+
+        _ => Err(anyhow::anyhow!("Unknown PTY API endpoint: {method} {path}")),
+    }
+}
+
+fn is_self_pty_target(state: &AppState, host_id: &str) -> bool {
+    let hid = host_id.trim();
+    if hid.is_empty() || hid.eq_ignore_ascii_case("self") || hid.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    if hid == state.local_device_id() {
+        return true;
+    }
+    state
+        .hosts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|h| h.id == hid)
+        .map(|h| state.is_self_host(h))
+        .unwrap_or(false)
+}
+
+async fn resolve_pty_remote_target(state: &AppState, host_id: &str) -> Result<(String, String, String)> {
+    let peer_ip = state
+        .resolved_peer_address(host_id)
+        .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+    let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
+    let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+    if !peer_tok.is_empty() && client_tok.is_empty() {
+        if let Some((tok, _)) = state
+            .ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok)
+            .await
+        {
+            client_tok = tok;
+        }
+    }
+    if peer_tok.is_empty() && client_tok.is_empty() {
+        anyhow::bail!("尚未与该主机配对或登录账号，无法打开零配置终端");
+    }
+    Ok((peer_ip, peer_tok, client_tok))
+}
+
 async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
     let reason = match status {
         200 => "OK",
@@ -2242,6 +2531,54 @@ mod local_api_security_tests {
         )
         .await;
         assert!(r_del.starts_with("HTTP/1.1 200 OK") && !r_del.contains("mnt-smoke-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn lan_and_pty_local_api_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nd-lan-pty-api-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+        let (port, token) = start_http_api_with_options(Arc::clone(&state), 0, None)
+            .await
+            .expect("start_http_api_with_options");
+
+        // 1. GET /api/lan/peers returns peers & pending_incoming arrays
+        let r_lan = raw_http_request(
+            port,
+            &format!("GET /api/lan/peers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_lan.starts_with("HTTP/1.1 200 OK") && r_lan.contains("\"peers\"") && r_lan.contains("\"pending_incoming\""));
+
+        // 2. POST /api/pty/{open,list,resize,close} for "self"
+        let pty_open_body = json!({ "host_id": "self", "cols": 90, "rows": 28 }).to_string();
+        let r_pty_open = raw_http_request(
+            port,
+            &format!("POST /api/pty/open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", pty_open_body.len(), pty_open_body),
+        )
+        .await;
+        assert!(r_pty_open.starts_with("HTTP/1.1 200 OK"), "pty/open failed: {r_pty_open}");
+        let body_idx = r_pty_open.find("\r\n\r\n").unwrap() + 4;
+        let open_json: Value = serde_json::from_str(&r_pty_open[body_idx..]).unwrap();
+        let sid = open_json["session_id"].as_str().unwrap().to_string();
+        assert!(!sid.is_empty());
+
+        let pty_list_body = json!({ "host_id": "self" }).to_string();
+        let r_pty_list = raw_http_request(
+            port,
+            &format!("POST /api/pty/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", pty_list_body.len(), pty_list_body),
+        )
+        .await;
+        assert!(r_pty_list.starts_with("HTTP/1.1 200 OK") && r_pty_list.contains(&sid));
+
+        let pty_close_body = json!({ "host_id": "self", "session_id": sid }).to_string();
+        let r_pty_close = raw_http_request(
+            port,
+            &format!("POST /api/pty/close HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", pty_close_body.len(), pty_close_body),
+        )
+        .await;
+        assert!(r_pty_close.starts_with("HTTP/1.1 200 OK") && r_pty_close.contains("\"closed\":true"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

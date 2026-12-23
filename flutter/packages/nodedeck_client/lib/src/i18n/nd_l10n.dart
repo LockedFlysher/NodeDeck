@@ -49,6 +49,7 @@ class NdL10n {
         'Host is currently in an active remote session',
       );
   String get cloudBadge => t('云端', 'Cloud');
+  String get lanBadge => t('局域网', 'LAN');
   String get sshBadge => 'SSH';
   String get desktopReady => t('桌面就绪', 'Desktop');
   String get offline => t('离线', 'Offline');
@@ -235,4 +236,63 @@ class NdL10n {
   String get takeoverSession => t('接管会话', 'Take Over');
   String get termsTitle => t('用户协议与隐私声明', 'Terms of Service & Privacy');
   String get termsAccept => t('同意并继续', 'Accept & Continue');
+
+  // Zero-Account LAN Discovery & 6-Digit Pairing
+  String get lanPairing => t('局域网配对', 'LAN Pairing');
+  String get lanPairingSubtitle => t(
+        '无需登录账号，自动发现同一局域网内的 NodeDeck 设备并通过 6 位数字双向确认建立可信连接。',
+        'Discover nearby NodeDeck devices on your LAN without an account and pair securely with a 6-digit mutual code.',
+      );
+  String lanDiscoveredCount(int count) =>
+      isZh ? '已发现 $count 台局域网设备' : '$count LAN device${count == 1 ? '' : 's'} discovered';
+  String get lanNoPeersTitle => t('暂未发现局域网设备', 'No LAN Devices Found Yet');
+  String get lanNoPeersSub => t(
+        '请确保目标设备已启动 NodeDeck 且位于同一局域网；如子网隔离了广播，可直接输入局域网 IP 配对。',
+        'Make sure NodeDeck is running on the target device on the same LAN, or enter its LAN IP directly below.',
+      );
+  String get lanDirectIpLabel => t('手动输入局域网 IP 直连配对', 'Direct Pair by LAN IP');
+  String get lanDirectIpHint => t('例如 192.168.1.100 或 10.211.55.3', 'e.g. 192.168.1.100 or 10.211.55.3');
+  String get lanPairAction => t('配对', 'Pair');
+  String get lanPairByIpAction => t('发起配对', 'Pair IP');
+  String get lanConfirmCodeHint => t(
+        '请核对目标设备屏幕上显示的 6 位确认码是否一致，并在目标设备上点击「确认配对」。',
+        'Verify that the 6-digit code matches on the target device, then approve pairing there.',
+      );
+  String get lanWaitingApproval => t('等待对方确认配对…', 'Waiting for host confirmation…');
+  String lanExpiresIn(int seconds) => isZh ? '剩余 $seconds 秒' : 'Expires in ${seconds}s';
+  String get lanPairApproved => t('配对成功，设备已添加到列表', 'Paired successfully and added to devices');
+  String get lanPairRejected => t('对方已拒绝此次配对请求', 'Pairing request was declined by host');
+  String get lanPairExpired => t('确认码已过期，请重新发起配对', 'Pairing code expired. Please try again.');
+  String get lanIncomingTitle => t('收到局域网配对请求', 'Incoming LAN Pairing Request');
+  String get lanIncomingBody => t(
+        '请核对以下 6 位确认码与发起设备屏幕上显示的数字完全一致后再点击确认。',
+        'Confirm that the 6-digit code below matches the requesting device before approving.',
+      );
+  String get lanApprovePair => t('确认配对', 'Approve Pairing');
+  String get lanRejectPair => t('拒绝', 'Decline');
+  String get lanBackToList => t('返回列表', 'Back');
+  String get lanRetryPair => t('重新发起', 'Retry');
+
+  // Zero-SSH Persistent OS PTY Terminal
+  String get ptyZeroSshBadge => 'Zero-SSH PTY';
+  String get ptyLocalBadge => t('本机 PTY', 'Local PTY');
+  String get ptyNewSession => t('新建会话', 'New Session');
+  String get ptySystemSsh => t('系统 SSH 终端', 'System SSH');
+  String get ptyCopyAll => t('复制全部', 'Copy All');
+  String get ptyClearScreen => t('清屏', 'Clear');
+  String get ptyBack => t('返回', 'Back');
+  String get ptyConnecting => t('正在连接持久终端…', 'Connecting to persistent PTY…');
+  String get ptySessionAlive => t('运行中', 'Live');
+  String ptySessionExited(int? code) =>
+      code == null ? t('已退出', 'Exited') : (isZh ? '已退出 ($code)' : 'Exited ($code)');
+  String get ptyKeepAliveHint => t(
+        '返回仅关闭窗口，远程终端会话保持后台运行',
+        'Returning detaches view; remote shell stays alive in background',
+      );
+  String get ptyInputHint => t(
+        '输入命令并按 Enter 发送（支持粘贴与中文输入），或直接点击终端画布按键…',
+        'Type a command and press Enter (supports paste/IME), or click terminal canvas for raw keys…',
+      );
+  String get ptySend => t('发送', 'Send');
+  String get ptyCloseSession => t('关闭会话', 'Close Session');
 }

@@ -131,6 +131,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 pub type CertAuthorizerFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 pub type CertRevokerFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type HostNameProviderFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
 pub struct PeerServerHooks {
@@ -138,6 +139,9 @@ pub struct PeerServerHooks {
     pub state_dir: PathBuf,
     pub cert_authorizer: Option<CertAuthorizerFn>,
     pub cert_revoker: Option<CertRevokerFn>,
+    pub lan_discovery: Option<Arc<crate::lan_discovery::LanDiscoveryManager>>,
+    pub pty: Arc<crate::pty_terminal::PtyManager>,
+    pub host_name_provider: Option<HostNameProviderFn>,
 }
 
 pub fn default_sunshine_state_path(state_dir: &Path) -> PathBuf {
@@ -184,7 +188,14 @@ pub struct PeerFileServerHandle {
 }
 
 impl PeerFileServerHandle {
-    pub fn start(initial_token: String, host_access: Arc<HostAccessStore>, state_dir: PathBuf) -> Self {
+    pub fn start(
+        initial_token: String,
+        host_access: Arc<HostAccessStore>,
+        state_dir: PathBuf,
+        lan_discovery: Arc<crate::lan_discovery::LanDiscoveryManager>,
+        pty: Arc<crate::pty_terminal::PtyManager>,
+        host_name_provider: HostNameProviderFn,
+    ) -> Self {
         nodedeck_core::warm_local_metrics_cache();
         let auth_dir = state_dir.clone();
         let rev_dir = state_dir.clone();
@@ -215,6 +226,9 @@ impl PeerFileServerHandle {
                     reload_local_sunshine_if_idle(&rev_dir);
                 }
             })),
+            lan_discovery: Some(lan_discovery),
+            pty,
+            host_name_provider: Some(host_name_provider),
         };
         let auth_token = Arc::new(Mutex::new(initial_token));
         let tok_ref = Arc::clone(&auth_token);
@@ -282,24 +296,14 @@ async fn handle_peer_conn(
     auth_token: Arc<Mutex<String>>,
     hooks: PeerServerHooks,
 ) -> Result<()> {
-    if !is_allowed_mesh_or_loopback_ip(peer_addr.ip()) {
+    let is_mesh_or_loopback = is_allowed_mesh_or_loopback_ip(peer_addr.ip());
+    let is_lan_or_loopback = crate::lan_discovery::is_private_lan_or_loopback_ip(peer_addr.ip());
+    if !is_mesh_or_loopback && !is_lan_or_loopback {
         write_peer_json(
             &mut stream,
             403,
             "Forbidden",
-            json!({"ok": false, "error": "Encrypted private mesh (10.99.x.x) or loopback required"}),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let expected = auth_token.lock().map(|g| g.clone()).unwrap_or_default();
-    if expected.is_empty() {
-        write_peer_json(
-            &mut stream,
-            401,
-            "Unauthorized",
-            json!({"ok": false, "error": "Account not signed in"}),
+            json!({"ok": false, "error": "Private LAN, encrypted private mesh (10.99.x.x), or loopback required"}),
         )
         .await?;
         return Ok(());
@@ -335,8 +339,135 @@ async fn handle_peer_conn(
         }
     }
 
+    let content_len: u64 = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let initial_body = &buf[header_end..];
+    let (path, query) = parse_query_map(raw_target);
+    let peer_ip_str = peer_addr.ip().to_string();
+
+    // Public (unauthenticated, rate-limited) LAN 6-Digit Mutual Confirmation Pairing routes:
+    if method == "POST" && path == "/peer/v1/lan-pair/request" {
+        let Some(ref lan) = hooks.lan_discovery else {
+            write_peer_json(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                json!({"ok": false, "error": "LAN pairing unavailable"}),
+            )
+            .await?;
+            return Ok(());
+        };
+        let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(128 * 1024)).await?;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let requester_device_id = v["requester_device_id"].as_str().unwrap_or("");
+        let requester_name = v["requester_name"].as_str().unwrap_or("");
+        let requester_os = v["requester_os"].as_str().unwrap_or("");
+        let requester_cert_pem = v["requester_cert_pem"].as_str().unwrap_or("");
+        let requester_unique_id = v["requester_unique_id"].as_str().unwrap_or("");
+        let host_os = nodedeck_core::platform::current_platform_name();
+        let host_name = hooks
+            .host_name_provider
+            .as_ref()
+            .map(|f| f())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| hostname::get().ok().and_then(|h| h.into_string().ok()))
+            .unwrap_or_else(|| host_os.to_string());
+        match lan.create_incoming_request(
+            &peer_ip_str,
+            requester_device_id,
+            requester_name,
+            requester_os,
+            requester_cert_pem,
+            requester_unique_id,
+            &host_name,
+            host_os,
+        ) {
+            Ok(resp) => {
+                write_peer_json(&mut stream, 200, "OK", serde_json::to_value(resp)?).await?;
+            }
+            Err(crate::lan_discovery::LanPairError::RateLimited) => {
+                write_peer_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    json!({"ok": false, "code": "RATE_LIMITED", "error": "配对请求过于频繁，请 1 分钟后再试"}),
+                )
+                .await?;
+            }
+            Err(crate::lan_discovery::LanPairError::InvalidRequest(msg)) => {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "error": msg}),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/peer/v1/lan-pair/status" {
+        let Some(ref lan) = hooks.lan_discovery else {
+            write_peer_json(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                json!({"ok": false, "error": "LAN pairing unavailable"}),
+            )
+            .await?;
+            return Ok(());
+        };
+        let request_id = query.get("request_id").map(|s| s.as_str()).unwrap_or("");
+        match lan.poll_status(&peer_ip_str, request_id) {
+            Ok(val) => {
+                write_peer_json(&mut stream, 200, "OK", val).await?;
+            }
+            Err(crate::lan_discovery::LanPairError::RateLimited) => {
+                write_peer_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    json!({"ok": false, "code": "RATE_LIMITED", "error": "轮询过于频繁，请稍后再试"}),
+                )
+                .await?;
+            }
+            Err(crate::lan_discovery::LanPairError::InvalidRequest(msg)) => {
+                write_peer_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    json!({"ok": false, "error": msg}),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    let expected_mesh = auth_token.lock().map(|g| g.clone()).unwrap_or_default();
+    let expected_lan = hooks
+        .lan_discovery
+        .as_ref()
+        .map(|l| l.lan_peer_token().to_string())
+        .unwrap_or_default();
     let provided = headers.get("x-nodedeck-mesh-auth").map(|s| s.as_str()).unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+    let client_token = headers
+        .get("x-nodedeck-client-token")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+
+    let mesh_auth_matched = !expected_mesh.is_empty()
+        && !provided.is_empty()
+        && constant_time_eq(provided.as_bytes(), expected_mesh.as_bytes());
+    let lan_peer_tok_matched = !expected_lan.is_empty()
+        && !provided.is_empty()
+        && constant_time_eq(provided.as_bytes(), expected_lan.as_bytes());
+    let client_tok_authorized = hooks.host_access.is_authorized(client_token);
+
+    if !provided.is_empty() && !mesh_auth_matched && !lan_peer_tok_matched {
         write_peer_json(
             &mut stream,
             401,
@@ -347,20 +478,30 @@ async fn handle_peer_conn(
         return Ok(());
     }
 
-    let content_len: u64 = headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let initial_body = &buf[header_end..];
-    let (path, query) = parse_query_map(raw_target);
-    let client_token = headers
-        .get("x-nodedeck-client-token")
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    let peer_ip_str = peer_addr.ip().to_string();
+    let via_cloud_mesh = is_mesh_or_loopback && mesh_auth_matched;
+    let via_trusted_lan_client =
+        client_tok_authorized && (provided.is_empty() || lan_peer_tok_matched || mesh_auth_matched);
+
+    if !via_cloud_mesh && !via_trusted_lan_client {
+        let err_msg = if expected_mesh.is_empty() {
+            "Account not signed in and client token not authorized"
+        } else if !is_mesh_or_loopback {
+            "Trusted LAN pairing token required over LAN"
+        } else {
+            "Invalid mesh auth token"
+        };
+        write_peer_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            json!({"ok": false, "error": err_msg}),
+        )
+        .await?;
+        return Ok(());
+    }
 
     let require_pwd = hooks.host_access.require_same_account_password();
-    let same_account_auto_trust = !require_pwd;
+    let same_account_auto_trust = via_cloud_mesh && !require_pwd;
 
     // Public (mesh-authenticated) routes that do not require an already-authorized client token:
     if method == "GET" && path == "/peer/v1/metrics" {
@@ -477,8 +618,9 @@ async fn handle_peer_conn(
         }
     }
 
-    // ALL other /peer/v1/* endpoints require an authorized client_token when secondary password is enabled!
-    if require_pwd && !hooks.host_access.is_authorized(client_token) {
+    // ALL other /peer/v1/* endpoints require an authorized client_token when secondary password is enabled
+    // (or when connecting via trusted LAN pairing instead of cloud same-account mesh)!
+    if !same_account_auto_trust && !client_tok_authorized {
         write_peer_json(
             &mut stream,
             403,
@@ -955,6 +1097,135 @@ async fn handle_peer_conn(
             let _ = stream.flush().await;
         }
 
+        ("GET", "/peer/v1/pty/list") => {
+            let sessions = hooks.pty.list_sessions();
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({"ok": true, "sessions": sessions}),
+            )
+            .await?;
+        }
+
+        ("POST", "/peer/v1/pty/open") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(64 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let sid = v["session_id"].as_str().map(|s| s.to_string());
+            let cols = v["cols"].as_u64().map(|n| n as u16);
+            let rows = v["rows"].as_u64().map(|n| n as u16);
+            let cwd = v["cwd"].as_str().map(|s| s.to_string());
+            let pty = Arc::clone(&hooks.pty);
+            match tokio::task::spawn_blocking(move || {
+                pty.open_or_attach(sid.as_deref(), cols, rows, cwd.as_deref())
+            })
+            .await?
+            {
+                Ok(res) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "session_id": res.session_id,
+                            "title": res.title,
+                            "cols": res.cols,
+                            "rows": res.rows,
+                            "alive": res.alive,
+                            "base_offset": res.base_offset,
+                            "cursor": res.cursor,
+                            "data_b64": res.data_b64,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/pty/input") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(512 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("").to_string();
+            let data_b64 = v["data_b64"].as_str().unwrap_or("").to_string();
+            let pty = Arc::clone(&hooks.pty);
+            match tokio::task::spawn_blocking(move || pty.write_input_b64(&sid, &data_b64)).await? {
+                Ok(written) => {
+                    write_peer_json(&mut stream, 200, "OK", json!({"ok": true, "written": written})).await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("GET", "/peer/v1/pty/poll") => {
+            let sid = query.get("session_id").cloned().unwrap_or_default();
+            let cursor: u64 = query
+                .get("cursor")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let timeout_ms: u64 = query
+                .get("timeout_ms")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(crate::pty_terminal::DEFAULT_POLL_TIMEOUT_MS);
+            match hooks.pty.poll(&sid, cursor, timeout_ms).await {
+                Ok(res) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "session_id": res.session_id,
+                            "cursor": res.cursor,
+                            "data_b64": res.data_b64,
+                            "alive": res.alive,
+                            "exit_code": res.exit_code,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/pty/resize") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(16 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("");
+            let cols = v["cols"].as_u64().unwrap_or(80) as u16;
+            let rows = v["rows"].as_u64().unwrap_or(24) as u16;
+            match hooks.pty.resize(sid, cols, rows) {
+                Ok((c, r)) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({"ok": true, "session_id": sid, "cols": c, "rows": r}),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/pty/close") => {
+            let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(16 * 1024)).await?;
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("").to_string();
+            let pty = Arc::clone(&hooks.pty);
+            let closed = tokio::task::spawn_blocking(move || pty.close(&sid)).await?;
+            write_peer_json(&mut stream, 200, "OK", json!({"ok": true, "closed": closed})).await?;
+        }
+
         _ => {
             write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Unknown endpoint"})).await?;
         }
@@ -1028,17 +1299,18 @@ pub struct PeerAuthorizeResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn peer_json_request_raw(
+async fn peer_json_request_raw_impl(
     host: &str,
     port: u16,
     auth_token: &str,
     client_token: &str,
+    allow_unauth: bool,
     method: &str,
     path: &str,
     body: Option<Value>,
     timeout_ms: u64,
 ) -> Result<(u16, Value)> {
-    if host.trim().is_empty() || auth_token.is_empty() {
+    if host.trim().is_empty() || (!allow_unauth && auth_token.is_empty() && client_token.is_empty()) {
         bail!("Peer File Agent unavailable (missing host or auth token)");
     }
     let mut stream = connect_peer(host, port, timeout_ms).await?;
@@ -1047,8 +1319,11 @@ async fn peer_json_request_raw(
         None => Vec::new(),
     };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n"
     );
+    if !auth_token.is_empty() {
+        req.push_str(&format!("X-NodeDeck-Mesh-Auth: {auth_token}\r\n"));
+    }
     if !client_token.is_empty() {
         req.push_str(&format!("X-NodeDeck-Client-Token: {client_token}\r\n"));
     }
@@ -1097,6 +1372,31 @@ async fn peer_json_request_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn peer_json_request_raw(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: u64,
+) -> Result<(u16, Value)> {
+    peer_json_request_raw_impl(
+        host,
+        port,
+        auth_token,
+        client_token,
+        false,
+        method,
+        path,
+        body,
+        timeout_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn peer_json_request(
     host: &str,
     port: u16,
@@ -1130,7 +1430,7 @@ pub async fn peer_ping_status_on_port(
     auth_token: &str,
     client_token: &str,
 ) -> PeerPingStatus {
-    if host.trim().is_empty() || auth_token.is_empty() {
+    if host.trim().is_empty() || (auth_token.is_empty() && client_token.is_empty()) {
         return PeerPingStatus::default();
     }
     match peer_json_request(host, port, auth_token, client_token, "GET", "/peer/v1/ping", None, 1000).await {
@@ -1143,12 +1443,13 @@ pub async fn peer_ping_status_on_port(
     }
 }
 
-pub async fn peer_get_metrics_on_port(
+pub async fn peer_get_metrics_with_client_on_port(
     host: &str,
     port: u16,
     auth_token: &str,
+    client_token: &str,
 ) -> Result<crate::ssh_ops::FullHostMetrics> {
-    let v = peer_json_request(host, port, auth_token, "", "GET", "/peer/v1/metrics", None, 2500).await?;
+    let v = peer_json_request(host, port, auth_token, client_token, "GET", "/peer/v1/metrics", None, 2500).await?;
     let os_raw = v["os"].as_str().unwrap_or("");
     let os_ver = v["os_version"].as_str().unwrap_or("");
     let os_name = if !os_ver.trim().is_empty() {
@@ -1223,8 +1524,24 @@ pub async fn peer_get_metrics_on_port(
     })
 }
 
+pub async fn peer_get_metrics_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+) -> Result<crate::ssh_ops::FullHostMetrics> {
+    peer_get_metrics_with_client_on_port(host, port, auth_token, "").await
+}
+
 pub async fn peer_get_metrics(host: &str, auth_token: &str) -> Result<crate::ssh_ops::FullHostMetrics> {
     peer_get_metrics_on_port(host, PEER_FILE_AGENT_PORT, auth_token).await
+}
+
+pub async fn peer_get_metrics_with_client(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<crate::ssh_ops::FullHostMetrics> {
+    peer_get_metrics_with_client_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
 }
 
 pub async fn peer_ping_status(host: &str, auth_token: &str, client_token: &str) -> PeerPingStatus {
@@ -1519,6 +1836,295 @@ pub async fn peer_delete(host: &str, auth_token: &str, client_token: &str, path:
     Ok(())
 }
 
+// ---- LAN 6-Digit Pairing & Zero-SSH Persistent PTY Client Helpers ----
+
+#[allow(clippy::too_many_arguments)]
+pub async fn peer_lan_pair_request(
+    host: &str,
+    port: u16,
+    requester_device_id: &str,
+    requester_name: &str,
+    requester_os: &str,
+    requester_cert_pem: &str,
+    requester_unique_id: &str,
+) -> Result<Value> {
+    let (status, val) = peer_json_request_raw_impl(
+        host,
+        port,
+        "",
+        "",
+        true,
+        "POST",
+        "/peer/v1/lan-pair/request",
+        Some(json!({
+            "requester_device_id": requester_device_id,
+            "requester_name": requester_name,
+            "requester_os": requester_os,
+            "requester_cert_pem": requester_cert_pem,
+            "requester_unique_id": requester_unique_id,
+        })),
+        5000,
+    )
+    .await?;
+    if !(200..300).contains(&status) || val["ok"].as_bool() == Some(false) {
+        let err = val["error"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("LAN pairing request failed");
+        bail!("{err} (HTTP {status})");
+    }
+    Ok(val)
+}
+
+pub async fn peer_lan_pair_status(host: &str, port: u16, request_id: &str) -> Result<Value> {
+    let path = format!(
+        "/peer/v1/lan-pair/status?request_id={}",
+        percent_encode_query(request_id)
+    );
+    let (status, val) = peer_json_request_raw_impl(
+        host,
+        port,
+        "",
+        "",
+        true,
+        "GET",
+        &path,
+        None,
+        5000,
+    )
+    .await?;
+    if !(200..300).contains(&status) || val["ok"].as_bool() == Some(false) {
+        let err = val["error"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("LAN pairing status poll failed");
+        bail!("{err} (HTTP {status})");
+    }
+    Ok(val)
+}
+
+pub async fn peer_pty_list_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_json_request(host, port, auth_token, client_token, "GET", "/peer/v1/pty/list", None, 4000).await
+}
+
+pub async fn peer_pty_list(host: &str, auth_token: &str, client_token: &str) -> Result<Value> {
+    peer_pty_list_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn peer_pty_open_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    session_id: Option<&str>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    cwd: Option<&str>,
+) -> Result<Value> {
+    let mut body = serde_json::Map::new();
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        body.insert("session_id".into(), json!(sid));
+    }
+    if let Some(c) = cols {
+        body.insert("cols".into(), json!(c));
+    }
+    if let Some(r) = rows {
+        body.insert("rows".into(), json!(r));
+    }
+    if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
+        body.insert("cwd".into(), json!(dir));
+    }
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/pty/open",
+        Some(Value::Object(body)),
+        5000,
+    )
+    .await
+}
+
+pub async fn peer_pty_open(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    session_id: Option<&str>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    cwd: Option<&str>,
+) -> Result<Value> {
+    peer_pty_open_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        session_id,
+        cols,
+        rows,
+        cwd,
+    )
+    .await
+}
+
+pub async fn peer_pty_input_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    data_b64: &str,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/pty/input",
+        Some(json!({ "session_id": session_id, "data_b64": data_b64 })),
+        4000,
+    )
+    .await
+}
+
+pub async fn peer_pty_input(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    data_b64: &str,
+) -> Result<Value> {
+    peer_pty_input_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        session_id,
+        data_b64,
+    )
+    .await
+}
+
+pub async fn peer_pty_poll_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    cursor: u64,
+) -> Result<Value> {
+    let path = format!(
+        "/peer/v1/pty/poll?session_id={}&cursor={cursor}",
+        percent_encode_query(session_id)
+    );
+    peer_json_request(host, port, auth_token, client_token, "GET", &path, None, 5000).await
+}
+
+pub async fn peer_pty_poll(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    cursor: u64,
+) -> Result<Value> {
+    peer_pty_poll_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        session_id,
+        cursor,
+    )
+    .await
+}
+
+pub async fn peer_pty_resize_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/pty/resize",
+        Some(json!({ "session_id": session_id, "cols": cols, "rows": rows })),
+        4000,
+    )
+    .await
+}
+
+pub async fn peer_pty_resize(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<Value> {
+    peer_pty_resize_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        session_id,
+        cols,
+        rows,
+    )
+    .await
+}
+
+pub async fn peer_pty_close_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+) -> Result<Value> {
+    peer_json_request(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/pty/close",
+        Some(json!({ "session_id": session_id })),
+        4000,
+    )
+    .await
+}
+
+pub async fn peer_pty_close(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+    session_id: &str,
+) -> Result<Value> {
+    peer_pty_close_on_port(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        session_id,
+    )
+    .await
+}
+
 // =============================================================================
 // 3. Background Transfer Queue Manager (Progress + Speed + Cancel + Conflicts)
 // =============================================================================
@@ -1669,7 +2275,7 @@ impl TransferManager {
         } else {
             base_name(&remote_path)
         };
-        let transport = if peer_host.is_some() && !peer_auth_token.is_empty() && !peer_client_token.is_empty() {
+        let transport = if peer_host.is_some() && (!peer_auth_token.is_empty() || !peer_client_token.is_empty()) {
             "peer_agent"
         } else {
             "ssh"
@@ -1829,18 +2435,34 @@ async fn run_transfer_task(
 ) -> Result<(String, u64, bool)> {
     // Prefer Zero-SSH Peer File Agent when reachable and authorized
     if let Some(phost) = peer_host {
-        if !peer_auth_token.is_empty() && peer_ping(phost, peer_auth_token, peer_client_token).await {
+        if (!peer_auth_token.is_empty() || !peer_client_token.is_empty())
+            && peer_ping(phost, peer_auth_token, peer_client_token).await
+        {
             mgr.update_progress(task_id, 0, 0, 0.0, Some("peer_agent"));
-            if direction == "upload" {
-                return peer_upload_item(
+            let peer_res = if direction == "upload" {
+                peer_upload_item(
                     mgr, task_id, phost, peer_auth_token, peer_client_token, local_path, target_dir, conflict, cancel_flag,
                 )
-                .await;
+                .await
             } else {
-                return peer_download_item(
+                peer_download_item(
                     mgr, task_id, phost, peer_auth_token, peer_client_token, remote_path, target_dir, conflict, cancel_flag,
                 )
-                .await;
+                .await
+            };
+            match peer_res {
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    // Headless Linux mesh daemon answers /peer/v1/ping (for metrics/privacy/vdisplay)
+                    // without exposing file-transfer endpoints; fall back cleanly to SSH/SFTP when available.
+                    let msg = e.to_string();
+                    let peer_fs_unsupported = msg.contains("Endpoint not available")
+                        || msg.contains("headless mesh daemon")
+                        || msg.contains("HTTP 404");
+                    if !(peer_fs_unsupported && ssh_target.is_some()) {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -1905,13 +2527,18 @@ async fn peer_upload_single(
         percent_encode_query(remote_name),
         conflict.as_str()
     );
+    let auth_hdr = if auth_token.is_empty() {
+        String::new()
+    } else {
+        format!("X-NodeDeck-Mesh-Auth: {auth_token}\r\n")
+    };
     let client_hdr = if client_token.is_empty() {
         String::new()
     } else {
         format!("X-NodeDeck-Client-Token: {client_token}\r\n")
     };
     let hdr = format!(
-        "POST {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\n{client_hdr}Content-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
+        "POST {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\n{auth_hdr}{client_hdr}Content-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(hdr.as_bytes()).await?;
 
@@ -2074,13 +2701,18 @@ async fn peer_download_single(
 
     let mut stream = connect_peer(host, PEER_FILE_AGENT_PORT, 4000).await?;
     let target = format!("/peer/v1/download?path={}", percent_encode_query(remote_path));
+    let auth_hdr = if auth_token.is_empty() {
+        String::new()
+    } else {
+        format!("X-NodeDeck-Mesh-Auth: {auth_token}\r\n")
+    };
     let client_hdr = if client_token.is_empty() {
         String::new()
     } else {
         format!("X-NodeDeck-Client-Token: {client_token}\r\n")
     };
     let hdr = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\nX-NodeDeck-Mesh-Auth: {auth_token}\r\n{client_hdr}Connection: close\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: {host}:{PEER_FILE_AGENT_PORT}\r\n{auth_hdr}{client_hdr}Connection: close\r\n\r\n"
     );
     stream.write_all(hdr.as_bytes()).await?;
     stream.flush().await?;
@@ -2504,6 +3136,9 @@ mod tests {
             state_dir: tmp.clone(),
             cert_authorizer: Some(Arc::new(|_, _, _| true)),
             cert_revoker: Some(Arc::new(|_| {})),
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -2599,6 +3234,9 @@ mod tests {
             cert_revoker: Some(Arc::new(move |pem| {
                 rc.lock().unwrap().push(pem.to_string());
             })),
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -2637,6 +3275,9 @@ mod tests {
             cert_revoker: Some(Arc::new(move |pem| {
                 rc2.lock().unwrap().push(pem.to_string());
             })),
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            host_name_provider: None,
         };
         let tok_srv2 = Arc::new(Mutex::new(tok.clone()));
         let srv2 = tokio::spawn(async move {
@@ -2678,6 +3319,9 @@ mod tests {
             state_dir: tmp.clone(),
             cert_authorizer: Some(Arc::new(|_, _, _| true)),
             cert_revoker: Some(Arc::new(|_| {})),
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -2705,6 +3349,136 @@ mod tests {
         host_access.set_require_same_account_password(true);
         let metrics = peer_get_metrics_on_port("127.0.0.1", port, &tok).await.unwrap();
         assert!(metrics.cpu_cores >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lan_six_digit_pairing_loopback_zero_account_authenticates_pty_list() {
+        let tmp = std::env::temp_dir().join(format!("nd-lan-pair-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let host_access = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        let (events_tx, mut events_rx) = tokio::sync::broadcast::channel(32);
+        let lan_peer_token = crate::lan_discovery::load_or_create_lan_peer_token(&tmp);
+        let lan_discovery = Arc::new(crate::lan_discovery::LanDiscoveryManager::new(
+            lan_peer_token.clone(),
+            events_tx,
+        ));
+        let pty = Arc::new(crate::pty_terminal::PtyManager::new());
+
+        // ZERO cloud account -> mesh auth_token is completely empty!
+        let tok_srv = Arc::new(Mutex::new(String::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hooks = PeerServerHooks {
+            host_access: Arc::clone(&host_access),
+            state_dir: tmp.clone(),
+            cert_authorizer: Some(Arc::new(|_, _, _| true)),
+            cert_revoker: Some(Arc::new(|_| {})),
+            lan_discovery: Some(Arc::clone(&lan_discovery)),
+            pty: Arc::clone(&pty),
+            host_name_provider: Some(Arc::new(|| "Studio-Mac".to_string())),
+        };
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&tok_srv);
+                let hk = hooks.clone();
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(stream, peer_addr, t, hk).await;
+                });
+            }
+        });
+
+        // 0. Unauthenticated PTY list MUST fail when zero cloud account & unpaired
+        assert!(peer_pty_list_on_port("127.0.0.1", port, "", "").await.is_err());
+
+        // 1. Requester sends unauthenticated LAN pairing request
+        let req_resp = peer_lan_pair_request(
+            "127.0.0.1",
+            port,
+            "client-dev-01",
+            "Laptop-Client",
+            "linux",
+            "FAKE_CERT_PEM",
+            "uid1234567890ab",
+        )
+        .await
+        .expect("peer_lan_pair_request");
+        assert_eq!(req_resp["ok"].as_bool(), Some(true));
+        let request_id = req_resp["request_id"].as_str().expect("request_id").to_string();
+        let code = req_resp["code"].as_str().expect("code").to_string();
+        assert_eq!(request_id.len(), 16);
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(req_resp["host_name"].as_str(), Some("Studio-Mac"));
+
+        // Verify SSE event was emitted with matching 6-digit code
+        let sse_evt = events_rx.try_recv().expect("SSE lan_pair_request event");
+        assert_eq!(sse_evt["type"].as_str(), Some("lan_pair_request"));
+        assert_eq!(sse_evt["request"]["request_id"].as_str(), Some(request_id.as_str()));
+        assert_eq!(sse_evt["request"]["code"].as_str(), Some(code.as_str()));
+
+        // 2. Poll before approval returns "pending"
+        let pending = peer_lan_pair_status("127.0.0.1", port, &request_id)
+            .await
+            .expect("poll pending");
+        assert_eq!(pending["status"].as_str(), Some("pending"));
+
+        // 3. Host approves request (issues persistent client_token + returns local lan_peer_token)
+        let details = lan_discovery
+            .get_pending_request_details(&request_id)
+            .expect("pending details");
+        let issued_client_token = host_access.issue_client_token(
+            &details.requester_device_id,
+            &details.requester_name,
+            &details.requester_cert_pem,
+            true,
+        );
+        lan_discovery
+            .complete_request_decision(
+                &request_id,
+                crate::lan_discovery::LanPairStatus::Approved(
+                    crate::lan_discovery::ApprovedLanPairBundle {
+                        peer_token: lan_peer_token.clone(),
+                        client_token: issued_client_token.clone(),
+                        host_device_id: "lan-host-01".into(),
+                        host_name: "Studio-Mac".into(),
+                        host_os: nodedeck_core::platform::current_platform_name().into(),
+                        sunshine_port: 47989,
+                    },
+                ),
+            )
+            .expect("complete approval");
+
+        // 4. Poll returns "approved" + credentials ONCE, then consumed!
+        let approved = peer_lan_pair_status("127.0.0.1", port, &request_id)
+            .await
+            .expect("poll approved");
+        assert_eq!(approved["status"].as_str(), Some("approved"));
+        let got_client_token = approved["client_token"].as_str().unwrap().to_string();
+        let got_peer_token = approved["peer_token"].as_str().unwrap().to_string();
+        assert_eq!(got_client_token, issued_client_token);
+        assert_eq!(got_peer_token, lan_peer_token);
+
+        let second_poll = peer_lan_pair_status("127.0.0.1", port, &request_id)
+            .await
+            .expect("poll consumed");
+        assert_eq!(second_poll["status"].as_str(), Some("expired"));
+
+        // 5. Authenticate GET /peer/v1/pty/list with ZERO cloud account using ONLY LAN client_token
+        let list_client_only = peer_pty_list_on_port("127.0.0.1", port, "", &got_client_token)
+            .await
+            .expect("pty/list with client_token only");
+        assert_eq!(list_client_only["ok"].as_bool(), Some(true));
+        assert!(list_client_only["sessions"].is_array());
+
+        // 6. Also authenticates with both LAN peer_token + client_token!
+        let list_both = peer_pty_list_on_port("127.0.0.1", port, &got_peer_token, &got_client_token)
+            .await
+            .expect("pty/list with peer_token + client_token");
+        assert_eq!(list_both["ok"].as_bool(), Some(true));
 
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();

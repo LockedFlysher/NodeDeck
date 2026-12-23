@@ -13,6 +13,7 @@ import '../features/modals/modals.dart';
 import '../features/remote_assist/remote_assist_view.dart';
 import '../features/settings/settings_view.dart';
 import '../features/sidebar/sidebar_view.dart';
+import '../features/terminal/pty_terminal_view.dart';
 
 /// Main desktop workspace shell uniting [SidebarView], destination panes,
 /// non-blocking [FileTransferOverlay], reactive modal orchestration,
@@ -35,12 +36,14 @@ class DesktopShell extends StatefulWidget {
 
 class _DesktopShellState extends State<DesktopShell> {
   HostConfig? _fileTransferHost;
+  HostConfig? _ptyTerminalHost;
   bool _compactSidebarOpen = false;
 
   bool _showingAuthDialog = false;
   bool _showingRememberDialog = false;
   bool _showingConflictDialog = false;
   bool _showingAgreementDialog = false;
+  String? _showingLanPairRequestId;
 
   @override
   void initState() {
@@ -49,6 +52,7 @@ class _DesktopShellState extends State<DesktopShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _checkReactiveDialogs();
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   @override
@@ -78,6 +82,7 @@ class _DesktopShellState extends State<DesktopShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _checkReactiveDialogs();
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   void _checkReactiveDialogs() {
@@ -137,6 +142,22 @@ class _DesktopShellState extends State<DesktopShell> {
       ).whenComplete(() {
         _showingConflictDialog = false;
       });
+      return;
+    }
+
+    final pendingLan = store.pendingLanPairRequests;
+    if (pendingLan.isNotEmpty && _showingLanPairRequestId == null) {
+      final req = pendingLan.first;
+      _showingLanPairRequestId = req.requestId;
+      showIncomingLanPairDialog(
+        context,
+        store: store,
+        toasts: widget.toasts,
+        request: req,
+      ).whenComplete(() {
+        _showingLanPairRequestId = null;
+        if (mounted) _checkReactiveDialogs();
+      });
     }
   }
 
@@ -164,6 +185,7 @@ class _DesktopShellState extends State<DesktopShell> {
   void _openFileTransfer(HostConfig host) {
     setState(() {
       _fileTransferHost = host;
+      _ptyTerminalHost = null;
       _compactSidebarOpen = false;
     });
   }
@@ -171,6 +193,29 @@ class _DesktopShellState extends State<DesktopShell> {
   void _closeFileTransfer() {
     if (_fileTransferHost == null) return;
     setState(() => _fileTransferHost = null);
+  }
+
+  void _openPtyTerminal(HostConfig host) {
+    setState(() {
+      _ptyTerminalHost = host;
+      _fileTransferHost = null;
+      _compactSidebarOpen = false;
+    });
+  }
+
+  void _closePtyTerminal() {
+    if (_ptyTerminalHost == null) return;
+    setState(() => _ptyTerminalHost = null);
+  }
+
+  void _openLanPairing() {
+    unawaited(
+      showLanPairingDialog(
+        context,
+        store: widget.store,
+        toasts: widget.toasts,
+      ),
+    );
   }
 
   void _openPairPin(HostConfig host) {
@@ -259,12 +304,14 @@ class _DesktopShellState extends State<DesktopShell> {
     final store = widget.store;
 
     return CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): _openAddHost,
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true): _openAddHost,
-        const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () => unawaited(_probeAllShortcut()),
-        const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => unawaited(_probeAllShortcut()),
-      },
+      bindings: _ptyTerminalHost != null
+          ? const <ShortcutActivator, VoidCallback>{}
+          : <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.keyN, meta: true): _openAddHost,
+              const SingleActivator(LogicalKeyboardKey.keyN, control: true): _openAddHost,
+              const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () => unawaited(_probeAllShortcut()),
+              const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => unawaited(_probeAllShortcut()),
+            },
       child: Focus(
         autofocus: true,
         child: Scaffold(
@@ -280,6 +327,8 @@ class _DesktopShellState extends State<DesktopShell> {
                   onAddHost: _openAddHost,
                   onEditHost: _openEditHost,
                   onOpenFileTransfer: _openFileTransfer,
+                  onOpenPtyTerminal: _openPtyTerminal,
+                  onOpenLanPairing: _openLanPairing,
                   onPairPin: _openPairPin,
                   onOpenEncoderSettings: _openEncoderSettings,
                 );
@@ -291,6 +340,7 @@ class _DesktopShellState extends State<DesktopShell> {
                       onAddHost: _openAddHost,
                       onEditHost: _openEditHost,
                       onOpenFileTransfer: _openFileTransfer,
+                      onOpenPtyTerminal: _openPtyTerminal,
                       onPairPin: _openPairPin,
                       onAddForward: () {
                         final h = store.selectedHost;
@@ -347,6 +397,35 @@ class _DesktopShellState extends State<DesktopShell> {
                                 toasts: widget.toasts,
                                 host: _fileTransferHost!,
                                 onClose: _closeFileTransfer,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (_ptyTerminalHost != null)
+                      Positioned.fill(
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF0F1419),
+                              borderRadius: NdRadii.modalBorder,
+                              border: Border.all(color: const Color(0xFF28303B), width: 1),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: p.isDark ? 0.55 : 0.22),
+                                  blurRadius: 24,
+                                  offset: const Offset(0, 8),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: NdRadii.modalBorder,
+                              child: PtyTerminalView(
+                                store: store,
+                                toasts: widget.toasts,
+                                host: _ptyTerminalHost!,
+                                onClose: _closePtyTerminal,
                               ),
                             ),
                           ),

@@ -18,6 +18,8 @@ class SidebarView extends StatelessWidget {
     required this.onAddHost,
     required this.onEditHost,
     required this.onOpenFileTransfer,
+    required this.onOpenPtyTerminal,
+    required this.onOpenLanPairing,
     required this.onPairPin,
     required this.onOpenEncoderSettings,
   });
@@ -27,6 +29,8 @@ class SidebarView extends StatelessWidget {
   final VoidCallback onAddHost;
   final void Function(HostConfig host) onEditHost;
   final void Function(HostConfig host) onOpenFileTransfer;
+  final void Function(HostConfig host) onOpenPtyTerminal;
+  final VoidCallback onOpenLanPairing;
   final void Function(HostConfig host) onPairPin;
   final void Function(HostConfig host) onOpenEncoderSettings;
 
@@ -55,7 +59,10 @@ class SidebarView extends StatelessWidget {
                   onlineCount: store.onlineHostCount,
                   totalCount: state.hosts.length,
                   loggedIn: state.account.loggedIn,
+                  hasLanPeers: store.lanPeers.isNotEmpty,
+                  hasIncomingLanPair: store.pendingLanPairRequests.isNotEmpty,
                   l10n: l10n,
+                  onOpenLanPairing: onOpenLanPairing,
                   onOpenAccount: () => store.selectDestination(
                     NdDestination.settings,
                     settingsTab: NdSettingsTab.account,
@@ -359,7 +366,7 @@ class SidebarView extends StatelessWidget {
       items.add(entry('stream', NdIconData.playDisplay, l10n.remoteDesktop));
       items.add(entry('side', NdIconData.display2, l10n.secondaryDisplay));
     }
-    if (caps.supportsSsh) {
+    if (caps.supportsPty || caps.supportsSsh) {
       items.add(entry('terminal', NdIconData.terminal, l10n.openTerminal));
     }
     if (caps.supportsFileTransfer) {
@@ -445,10 +452,14 @@ class SidebarView extends StatelessWidget {
       case 'side':
         await _launchStream(host, secondaryDisplay: true);
       case 'terminal':
-        try {
-          await store.openTerminal(host.id);
-        } catch (e) {
-          toasts.err(e.toString());
+        if (caps.supportsPty) {
+          onOpenPtyTerminal(host);
+        } else {
+          try {
+            await store.openTerminal(host.id);
+          } catch (e) {
+            toasts.err(e.toString());
+          }
         }
       case 'files':
         onOpenFileTransfer(host);
@@ -616,7 +627,10 @@ class _BrandHeader extends StatelessWidget {
     required this.onlineCount,
     required this.totalCount,
     required this.loggedIn,
+    required this.hasLanPeers,
+    required this.hasIncomingLanPair,
     required this.l10n,
+    required this.onOpenLanPairing,
     required this.onOpenAccount,
     required this.onAddHost,
   });
@@ -624,13 +638,18 @@ class _BrandHeader extends StatelessWidget {
   final int onlineCount;
   final int totalCount;
   final bool loggedIn;
+  final bool hasLanPeers;
+  final bool hasIncomingLanPair;
   final NdL10n l10n;
+  final VoidCallback onOpenLanPairing;
   final VoidCallback onOpenAccount;
   final VoidCallback onAddHost;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
+    final showLanDot = hasLanPeers || hasIncomingLanPair;
+
     return Row(
       children: [
         Container(
@@ -689,6 +708,35 @@ class _BrandHeader extends StatelessWidget {
             ],
           ),
         ),
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            NdButton(
+              icon: NdIconData.wave,
+              variant: NdButtonVariant.iconOnly,
+              size: NdButtonSize.regular,
+              tooltip: l10n.lanPairing,
+              onPressed: onOpenLanPairing,
+            ),
+            if (showLanDot)
+              Positioned(
+                top: 3,
+                right: 3,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 6.5,
+                    height: 6.5,
+                    decoration: BoxDecoration(
+                      color: hasIncomingLanPair ? p.warning : p.online,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: p.sidebarBg, width: 1),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(width: 2),
         NdButton(
           icon: loggedIn ? NdIconData.userCheck : NdIconData.user,
           variant: NdButtonVariant.iconOnly,
@@ -954,7 +1002,7 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
     final isOnline = caps.isSelf || (probe?.online ?? false);
     final stripeColor = !isOnline
         ? const Color(0xFF94A3B8)
-        : (host.isCloud ? p.cloud : p.ssh);
+        : (host.isLan ? p.accent : (host.isCloud ? p.cloud : p.ssh));
 
     final bg = widget.isSelected
         ? p.accent.withValues(alpha: p.isDark ? 0.17 : 0.12)
@@ -1097,12 +1145,16 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
                                   Row(
                                     children: [
                                       NdBadge(
-                                        label: host.isCloud
-                                            ? l10n.cloudBadge
-                                            : l10n.sshBadge,
-                                        tone: host.isCloud
-                                            ? NdBadgeTone.cloud
-                                            : NdBadgeTone.ssh,
+                                        label: host.isLan
+                                            ? l10n.lanBadge
+                                            : (host.isCloud
+                                                ? l10n.cloudBadge
+                                                : l10n.sshBadge),
+                                        tone: host.isLan
+                                            ? NdBadgeTone.accent
+                                            : (host.isCloud
+                                                ? NdBadgeTone.cloud
+                                                : NdBadgeTone.ssh),
                                         compact: true,
                                       ),
                                       if (isOnline &&

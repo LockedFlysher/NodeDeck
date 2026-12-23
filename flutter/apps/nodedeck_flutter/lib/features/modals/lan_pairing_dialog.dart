@@ -1,0 +1,921 @@
+import 'dart:async';
+
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_ui/nodedeck_ui.dart';
+
+/// Opens the Zero-Account LAN Auto-Discovery & 6-Digit Mutual Confirmation
+/// Pairing dialog.
+Future<bool?> showLanPairingDialog(
+  BuildContext context, {
+  required NdAppStore store,
+  required NdToastController toasts,
+}) {
+  return showDialog<bool>(
+    context: context,
+    builder: (ctx) => LanPairingDialog(
+      store: store,
+      toasts: toasts,
+    ),
+  );
+}
+
+/// Opens the global Incoming LAN Pairing Confirmation dialog when a nearby
+/// device initiates a 6-digit pairing request.
+Future<bool?> showIncomingLanPairDialog(
+  BuildContext context, {
+  required NdAppStore store,
+  required NdToastController toasts,
+  required IncomingLanPairRequest request,
+}) {
+  return showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => IncomingLanPairDialog(
+      store: store,
+      toasts: toasts,
+      request: request,
+    ),
+  );
+}
+
+/// Zero-Account LAN Auto-Discovery & 6-Digit Pairing modal.
+class LanPairingDialog extends StatefulWidget {
+  const LanPairingDialog({
+    super.key,
+    required this.store,
+    required this.toasts,
+    this.pollInterval = const Duration(milliseconds: 1200),
+    this.peerRefreshInterval = const Duration(seconds: 4),
+  });
+
+  final NdAppStore store;
+  final NdToastController toasts;
+  final Duration pollInterval;
+  final Duration peerRefreshInterval;
+
+  @override
+  State<LanPairingDialog> createState() => _LanPairingDialogState();
+}
+
+class _LanPairingDialogState extends State<LanPairingDialog> {
+  final TextEditingController _manualIpCtrl = TextEditingController();
+
+  Timer? _peerRefreshTimer;
+  Timer? _pollTimer;
+  Timer? _countdownTimer;
+
+  LanPairChallenge? _challenge;
+  String _pairStatus = 'idle'; // 'idle' | 'pending' | 'approved' | 'rejected' | 'expired' | 'error'
+  int _remainingSec = 0;
+  String? _error;
+  bool _pollInFlight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(widget.store.refreshLanPeers(silent: true));
+    _peerRefreshTimer = Timer.periodic(widget.peerRefreshInterval, (_) {
+      if (!mounted || _challenge != null) return;
+      unawaited(widget.store.refreshLanPeers(silent: true));
+    });
+  }
+
+  @override
+  void dispose() {
+    _peerRefreshTimer?.cancel();
+    _stopChallengeTimers();
+    _manualIpCtrl.dispose();
+    super.dispose();
+  }
+
+  void _stopChallengeTimers() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _pollInFlight = false;
+  }
+
+  Future<void> _startPairing(String lanIp, {int peerFsPort = 48025}) async {
+    final l10n = widget.store.l10n;
+    final trimmedIp = lanIp.trim();
+    if (trimmedIp.isEmpty) {
+      setState(() {
+        _error = l10n.t('请输入目标设备的局域网 IP 地址', 'Please enter a target LAN IP address');
+      });
+      return;
+    }
+
+    _stopChallengeTimers();
+    setState(() {
+      _error = null;
+    });
+
+    try {
+      final challenge = await widget.store.requestLanPair(
+        lanIp: trimmedIp,
+        peerFsPort: peerFsPort,
+      );
+      if (!mounted) return;
+      setState(() {
+        _challenge = challenge;
+        _pairStatus = 'pending';
+        _remainingSec = challenge.expiresInSec > 0 ? challenge.expiresInSec : 90;
+        _error = null;
+      });
+      _startChallengeTimers();
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is EngineApiException ? e.message : e.toString();
+      setState(() => _error = msg);
+    }
+  }
+
+  void _startChallengeTimers() {
+    _stopChallengeTimers();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_remainingSec <= 1) {
+        _stopChallengeTimers();
+        if (_pairStatus == 'pending') {
+          setState(() {
+            _remainingSec = 0;
+            _pairStatus = 'expired';
+          });
+        }
+      } else {
+        setState(() => _remainingSec -= 1);
+      }
+    });
+
+    _pollTimer = Timer.periodic(widget.pollInterval, (_) {
+      unawaited(_pollOnce());
+    });
+  }
+
+  Future<void> _pollOnce() async {
+    if (!mounted || _pollInFlight || _challenge == null || _pairStatus != 'pending') {
+      return;
+    }
+    final ch = _challenge!;
+    _pollInFlight = true;
+    try {
+      final res = await widget.store.pollLanPair(
+        lanIp: ch.lanIp,
+        requestId: ch.requestId,
+        peerFsPort: ch.peerFsPort,
+      );
+      if (!mounted || _challenge?.requestId != ch.requestId) return;
+
+      if (res.isApproved) {
+        _stopChallengeTimers();
+        setState(() => _pairStatus = 'approved');
+        widget.toasts.ok(widget.store.l10n.lanPairApproved);
+        Navigator.of(context).pop(true);
+      } else if (res.isRejected) {
+        _stopChallengeTimers();
+        setState(() => _pairStatus = 'rejected');
+      } else if (res.isExpired) {
+        _stopChallengeTimers();
+        setState(() {
+          _remainingSec = 0;
+          _pairStatus = 'expired';
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is EngineApiException ? e.message : e.toString();
+      setState(() => _error = msg);
+    } finally {
+      _pollInFlight = false;
+    }
+  }
+
+  void _resetToDiscovery() {
+    _stopChallengeTimers();
+    setState(() {
+      _challenge = null;
+      _pairStatus = 'idle';
+      _remainingSec = 0;
+      _error = null;
+    });
+    unawaited(widget.store.refreshLanPeers(silent: true));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = widget.store.l10n;
+
+    return ListenableBuilder(
+      listenable: widget.store,
+      builder: (context, _) {
+        final challenge = _challenge;
+        return NdDialog(
+          icon: challenge != null ? NdIconData.shield : NdIconData.wave,
+          title: l10n.lanPairing,
+          subtitle: challenge != null
+              ? '${challenge.displayName} · ${challenge.lanIp}'
+              : l10n.lanPairingSubtitle,
+          maxWidth: 520,
+          maxHeight: 620,
+          body: challenge != null
+              ? _buildChallengeBody(context, challenge, l10n)
+              : _buildDiscoveryBody(context, l10n),
+          actions: challenge != null
+              ? _buildChallengeActions(context, challenge, l10n)
+              : <Widget>[
+                  NdButton(
+                    label: l10n.close,
+                    variant: NdButtonVariant.secondary,
+                    onPressed: () => Navigator.of(context).pop(false),
+                  ),
+                ],
+        );
+      },
+    );
+  }
+
+  Widget _buildDiscoveryBody(BuildContext context, NdL10n l10n) {
+    final p = context.nd;
+    final peers = widget.store.lanPeers;
+    final refreshing = widget.store.isBusy('refreshLanPeers');
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Discovered peers header + refresh button
+        Row(
+          children: [
+            NdIcon(NdIconData.network, size: 14, color: p.accent),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                l10n.lanDiscoveredCount(peers.length),
+                style: NdTextStyles.ui(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
+              ),
+            ),
+            NdButton(
+              label: l10n.refresh,
+              icon: NdIconData.refresh,
+              variant: NdButtonVariant.secondary,
+              size: NdButtonSize.small,
+              loading: refreshing,
+              onPressed: () => unawaited(widget.store.refreshLanPeers()),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+
+        // Peer list or empty discovery hint
+        if (peers.isEmpty)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+            decoration: BoxDecoration(
+              color: p.segmentedBg,
+              borderRadius: NdRadii.cardBorder,
+              border: Border.all(color: p.border, width: 1),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                NdIcon(NdIconData.wave, size: 22, color: p.textTertiary),
+                const SizedBox(height: 8),
+                Text(
+                  l10n.lanNoPeersTitle,
+                  style: NdTextStyles.ui(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  l10n.lanNoPeersSub,
+                  textAlign: TextAlign.center,
+                  style: NdTextStyles.ui(
+                    fontSize: 12,
+                    color: p.textSecondary,
+                    height: 1.45,
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < peers.length; i++) ...[
+                if (i > 0) const SizedBox(height: 7),
+                _LanPeerRow(
+                  peer: peers[i],
+                  l10n: l10n,
+                  onPair: () => _startPairing(
+                    peers[i].lanIp,
+                    peerFsPort: peers[i].peerFsPort,
+                  ),
+                ),
+              ],
+            ],
+          ),
+
+        const SizedBox(height: 16),
+        Divider(height: 1, thickness: 1, color: p.divider),
+        const SizedBox(height: 14),
+
+        // Direct LAN IP manual pairing row
+        Text(
+          l10n.lanDirectIpLabel,
+          style: NdTextStyles.ui(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: p.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 7),
+        Row(
+          children: [
+            Expanded(
+              child: SizedBox(
+                height: 32,
+                child: TextField(
+                  controller: _manualIpCtrl,
+                  style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                  decoration: InputDecoration(
+                    hintText: l10n.lanDirectIpHint,
+                    hintStyle: NdTextStyles.ui(fontSize: 12, color: p.textTertiary),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  ),
+                  onSubmitted: (value) => unawaited(_startPairing(value)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            NdAsyncButton(
+              label: l10n.lanPairByIpAction,
+              icon: NdIconData.key,
+              variant: NdButtonVariant.primary,
+              onPressed: () => _startPairing(_manualIpCtrl.text),
+            ),
+          ],
+        ),
+
+        if (_error != null && _error!.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: p.critical.withValues(alpha: p.isDark ? 0.16 : 0.09),
+              borderRadius: NdRadii.controlBorder,
+              border: Border.all(
+                color: p.critical.withValues(alpha: p.isDark ? 0.40 : 0.30),
+                width: 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                NdIcon(NdIconData.warning, size: 14, color: p.critical),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _error!,
+                    style: NdTextStyles.ui(fontSize: 12, color: p.critical),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildChallengeBody(
+    BuildContext context,
+    LanPairChallenge challenge,
+    NdL10n l10n,
+  ) {
+    final p = context.nd;
+    final isPending = _pairStatus == 'pending';
+    final isRejected = _pairStatus == 'rejected';
+    final isExpired = _pairStatus == 'expired';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Target host summary card
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: p.segmentedBg,
+            borderRadius: NdRadii.controlBorder,
+            border: Border.all(color: p.border, width: 1),
+          ),
+          child: Row(
+            children: [
+              HostAvatar(
+                alias: challenge.displayName,
+                platform: challenge.hostOs,
+                size: 36,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            challenge.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: NdTextStyles.ui(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (challenge.osLabel.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          NdBadge(
+                            label: challenge.osLabel,
+                            tone: NdBadgeTone.neutral,
+                            compact: true,
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${challenge.lanIp}:${challenge.peerFsPort}',
+                      style: NdTextStyles.mono(fontSize: 11.5, color: p.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              if (isPending)
+                NdBadge(
+                  label: l10n.lanExpiresIn(_remainingSec),
+                  tone: _remainingSec <= 15 ? NdBadgeTone.warning : NdBadgeTone.accent,
+                  mono: true,
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        Text(
+          l10n.lanConfirmCodeHint,
+          textAlign: TextAlign.center,
+          style: NdTextStyles.ui(
+            fontSize: 12.5,
+            color: p.textSecondary,
+            height: 1.45,
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // Prominent 6-digit mutual confirmation code
+        _SixDigitCodeBox(
+          formattedCode: challenge.formattedCode,
+          dimmed: isRejected || isExpired,
+        ),
+        const SizedBox(height: 14),
+
+        if (isPending)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.8,
+                  valueColor: AlwaysStoppedAnimation<Color>(p.accent),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                l10n.lanWaitingApproval,
+                style: NdTextStyles.ui(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: p.textSecondary,
+                ),
+              ),
+            ],
+          )
+        else if (isRejected || isExpired)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: (isRejected ? p.critical : p.warning)
+                  .withValues(alpha: p.isDark ? 0.16 : 0.10),
+              borderRadius: NdRadii.controlBorder,
+              border: Border.all(
+                color: (isRejected ? p.critical : p.warning)
+                    .withValues(alpha: p.isDark ? 0.40 : 0.30),
+                width: 1,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                NdIcon(
+                  NdIconData.warning,
+                  size: 14,
+                  color: isRejected ? p.critical : p.warning,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    isRejected ? l10n.lanPairRejected : l10n.lanPairExpired,
+                    style: NdTextStyles.ui(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: isRejected ? p.critical : p.warning,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        if (_error != null && _error!.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Text(
+            _error!,
+            textAlign: TextAlign.center,
+            style: NdTextStyles.ui(fontSize: 12, color: p.critical),
+          ),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _buildChallengeActions(
+    BuildContext context,
+    LanPairChallenge challenge,
+    NdL10n l10n,
+  ) {
+    final isFailed = _pairStatus == 'rejected' || _pairStatus == 'expired';
+    return <Widget>[
+      NdButton(
+        label: l10n.lanBackToList,
+        variant: NdButtonVariant.secondary,
+        onPressed: _resetToDiscovery,
+      ),
+      if (isFailed)
+        NdAsyncButton(
+          label: l10n.lanRetryPair,
+          icon: NdIconData.refresh,
+          variant: NdButtonVariant.primary,
+          onPressed: () => _startPairing(
+            challenge.lanIp,
+            peerFsPort: challenge.peerFsPort,
+          ),
+        )
+      else
+        NdButton(
+          label: l10n.cancel,
+          variant: NdButtonVariant.ghost,
+          onPressed: () => Navigator.of(context).pop(false),
+        ),
+    ];
+  }
+}
+
+class _LanPeerRow extends StatelessWidget {
+  const _LanPeerRow({
+    required this.peer,
+    required this.l10n,
+    required this.onPair,
+  });
+
+  final LanPeer peer;
+  final NdL10n l10n;
+  final Future<void> Function() onPair;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: p.cardBg,
+        borderRadius: NdRadii.controlBorder,
+        border: Border.all(color: p.border, width: 1),
+      ),
+      child: Row(
+        children: [
+          HostAvatar(
+            alias: peer.displayName,
+            platform: peer.os,
+            size: 34,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        peer.displayName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NdTextStyles.ui(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (peer.osLabel.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      NdBadge(
+                        label: peer.osLabel,
+                        tone: NdBadgeTone.neutral,
+                        compact: true,
+                      ),
+                    ],
+                    if (peer.version.isNotEmpty) ...[
+                      const SizedBox(width: 4),
+                      NdBadge(
+                        label: 'v${peer.version}',
+                        tone: NdBadgeTone.accent,
+                        compact: true,
+                        mono: true,
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${peer.lanIp}:${peer.peerFsPort}',
+                  style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          NdAsyncButton(
+            label: l10n.lanPairAction,
+            icon: NdIconData.key,
+            variant: NdButtonVariant.primary,
+            size: NdButtonSize.small,
+            onPressed: onPair,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Global Incoming LAN Pairing Confirmation dialog showing requester identity
+/// and the prominent 6-digit confirmation code with Approve / Decline actions.
+class IncomingLanPairDialog extends StatefulWidget {
+  const IncomingLanPairDialog({
+    super.key,
+    required this.store,
+    required this.toasts,
+    required this.request,
+  });
+
+  final NdAppStore store;
+  final NdToastController toasts;
+  final IncomingLanPairRequest request;
+
+  @override
+  State<IncomingLanPairDialog> createState() => _IncomingLanPairDialogState();
+}
+
+class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
+  Timer? _countdownTimer;
+  late int _remainingSec;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _remainingSec = widget.request.expiresInSec > 0 ? widget.request.expiresInSec : 90;
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_remainingSec <= 1) {
+        _countdownTimer?.cancel();
+        setState(() => _remainingSec = 0);
+      } else {
+        setState(() => _remainingSec -= 1);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _respond(bool approve) async {
+    final l10n = widget.store.l10n;
+    setState(() => _error = null);
+    try {
+      await widget.store.respondLanPair(
+        requestId: widget.request.requestId,
+        approve: approve,
+      );
+      if (approve) {
+        widget.toasts.ok(
+          l10n.t(
+            '已同意与「${widget.request.displayName}」配对',
+            'Approved pairing with "${widget.request.displayName}"',
+          ),
+        );
+      } else {
+        widget.toasts.info(
+          l10n.t(
+            '已拒绝来自「${widget.request.displayName}」的配对请求',
+            'Declined pairing request from "${widget.request.displayName}"',
+          ),
+        );
+      }
+      if (mounted) Navigator.of(context).pop(approve);
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is EngineApiException ? e.message : e.toString();
+      setState(() => _error = msg);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final l10n = widget.store.l10n;
+    final req = widget.request;
+
+    return NdDialog(
+      icon: NdIconData.shield,
+      title: l10n.lanIncomingTitle,
+      subtitle: '${req.displayName} · ${req.requesterIp}',
+      maxWidth: 440,
+      showCloseButton: false,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: p.segmentedBg,
+              borderRadius: NdRadii.controlBorder,
+              border: Border.all(color: p.border, width: 1),
+            ),
+            child: Row(
+              children: [
+                HostAvatar(
+                  alias: req.displayName,
+                  platform: req.requesterOs,
+                  size: 36,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              req.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: NdTextStyles.ui(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                          ),
+                          if (req.osLabel.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            NdBadge(
+                              label: req.osLabel,
+                              tone: NdBadgeTone.neutral,
+                              compact: true,
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        req.requesterIp,
+                        style: NdTextStyles.mono(fontSize: 11.5, color: p.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                NdBadge(
+                  label: l10n.lanExpiresIn(_remainingSec),
+                  tone: _remainingSec <= 15 ? NdBadgeTone.warning : NdBadgeTone.accent,
+                  mono: true,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            l10n.lanIncomingBody,
+            textAlign: TextAlign.center,
+            style: NdTextStyles.ui(
+              fontSize: 12.5,
+              color: p.textSecondary,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 14),
+          _SixDigitCodeBox(
+            formattedCode: req.formattedCode,
+            dimmed: _remainingSec == 0,
+          ),
+          if (_error != null && _error!.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              _error!,
+              textAlign: TextAlign.center,
+              style: NdTextStyles.ui(fontSize: 12, color: p.critical),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        NdAsyncButton(
+          label: l10n.lanRejectPair,
+          icon: NdIconData.close,
+          variant: NdButtonVariant.danger,
+          onPressed: () => _respond(false),
+        ),
+        NdAsyncButton(
+          label: l10n.lanApprovePair,
+          icon: NdIconData.check,
+          variant: NdButtonVariant.primary,
+          enabled: _remainingSec > 0,
+          onPressed: () => _respond(true),
+        ),
+      ],
+    );
+  }
+}
+
+class _SixDigitCodeBox extends StatelessWidget {
+  const _SixDigitCodeBox({
+    required this.formattedCode,
+    this.dimmed = false,
+  });
+
+  final String formattedCode;
+  final bool dimmed;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return Opacity(
+      opacity: dimmed ? 0.45 : 1.0,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: p.accent.withValues(alpha: p.isDark ? 0.14 : 0.08),
+          borderRadius: NdRadii.cardBorder,
+          border: Border.all(
+            color: p.accent.withValues(alpha: p.isDark ? 0.42 : 0.30),
+            width: 1.2,
+          ),
+        ),
+        child: SelectableText(
+          formattedCode,
+          textAlign: TextAlign.center,
+          style: NdTextStyles.mono(
+            fontSize: 30,
+            fontWeight: FontWeight.w700,
+            color: p.isDark ? const Color(0xFF5EEAD4) : p.accent,
+            letterSpacing: 3.0,
+          ),
+        ),
+      ),
+    );
+  }
+}

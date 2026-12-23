@@ -7,8 +7,10 @@
 pub mod app_state;
 pub mod crypto;
 pub mod display_privacy;
+pub mod lan_discovery;
 pub mod mounts;
 pub mod peer_fs;
+pub mod pty_terminal;
 pub mod server;
 pub mod ssh_ops;
 pub mod sunshine;
@@ -67,6 +69,12 @@ impl Default for EngineOptions {
 /// 5s mesh + local-host status + display-privacy safety watchdog + stale session reaper,
 /// 15s automatic host probe, and 10s control plane sync).
 pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime::Handle) {
+    // Non-fatal UDP LAN discovery beacon (48026) — runs even with zero cloud account!
+    let lan_state = Arc::clone(state);
+    rt_handle.spawn(async move {
+        lan_discovery::spawn_lan_beacon_loop(lan_state);
+    });
+
     let bg = Arc::clone(state);
     rt_handle.spawn(async move {
         let bg_init = Arc::clone(&bg);

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -19,6 +20,14 @@ int _asInt(Object? v, [int fallback = 0]) {
   if (v is num) return v.toInt();
   if (v is String) return int.tryParse(v.trim()) ?? fallback;
   return fallback;
+}
+
+int? _asNullableInt(Object? v) {
+  if (v == null) return null;
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  if (v is String) return int.tryParse(v.trim());
+  return null;
 }
 
 double _asDouble(Object? v, [double fallback = 0.0]) {
@@ -173,7 +182,7 @@ class HostConfig {
   final int httpsPort;
   final bool hasCustomPort;
   final bool pinned;
-  final String source; // 'account' | 'ssh_config' | 'manual'
+  final String source; // 'account' | 'lan' | 'ssh_config' | 'manual'
   final String deviceId;
   final String platform;
   final String resolution; // '720p' | '1080p' | '1440p' | '4k' | 'native'
@@ -189,7 +198,8 @@ class HostConfig {
   final String extendPlacement; // 'right' | 'left' | 'top' | 'bottom'
   final List<String> recentVscodePaths;
 
-  bool get isCloud => source == 'account' || deviceId.isNotEmpty;
+  bool get isLan => source == 'lan';
+  bool get isCloud => source == 'account' || (!isLan && deviceId.isNotEmpty);
 
   String get primaryAddress {
     if (virtualIp.isNotEmpty) return virtualIp;
@@ -607,6 +617,7 @@ class HostCapabilities {
     required this.fileAgentReachable,
     required this.supportsRemoteDesktop,
     required this.supportsSsh,
+    required this.supportsPty,
     required this.supportsFileTransfer,
   });
 
@@ -618,6 +629,7 @@ class HostCapabilities {
   final bool fileAgentReachable;
   final bool supportsRemoteDesktop;
   final bool supportsSsh;
+  final bool supportsPty;
   final bool supportsFileTransfer;
 
   static HostCapabilities resolve({
@@ -664,7 +676,14 @@ class HostCapabilities {
     final fileAgentReachable = probe?.fileAgentReachable ?? false;
     final supportsRemoteDesktop = !isSelf && !isMobile;
     final supportsSsh = !isSelf && !isMobile && (platform != 'windows' || sshReachable);
-    final supportsFileTransfer = !isSelf && !isMobile && (supportsSsh || fileAgentReachable);
+    final supportsPty = !isMobile &&
+        (isSelf ||
+            host.isCloud ||
+            host.isLan ||
+            fileAgentReachable ||
+            (probe?.meshReachable ?? false));
+    final supportsFileTransfer =
+        !isSelf && !isMobile && (supportsSsh || fileAgentReachable || host.isLan);
 
     final platformLabel = switch (platform) {
       'windows' => 'Windows',
@@ -684,6 +703,7 @@ class HostCapabilities {
       fileAgentReachable: fileAgentReachable,
       supportsRemoteDesktop: supportsRemoteDesktop,
       supportsSsh: supportsSsh,
+      supportsPty: supportsPty,
       supportsFileTransfer: supportsFileTransfer,
     );
   }
@@ -2095,8 +2115,328 @@ class EngineEvent {
     this.receivedAt,
   });
 
-  final String type; // e.g. 'state', 'transfer', 'rooms', 'deeplink', 'notice', 'poll_tick'
+  final String type; // e.g. 'state', 'state_changed', 'transfer', 'rooms', 'lan_pair_request', 'poll_tick'
   final Map<String, dynamic> data;
   final String? id;
   final DateTime? receivedAt;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Account LAN Auto-Discovery & 6-Digit Mutual Confirmation Pairing
+// ---------------------------------------------------------------------------
+
+String _formatSixDigitCode(String raw) {
+  final digits = raw.replaceAll(RegExp(r'\s+'), '');
+  if (digits.length == 6) {
+    return '${digits[0]} ${digits[1]} ${digits[2]}   ${digits[3]} ${digits[4]} ${digits[5]}';
+  }
+  return digits.split('').join(' ');
+}
+
+String _formatOsLabel(String raw) {
+  final low = raw.trim().toLowerCase();
+  if (low.contains('mac') || low.contains('darwin')) return 'macOS';
+  if (low.contains('win')) return 'Windows';
+  if (low.contains('linux')) return 'Linux';
+  return raw.trim();
+}
+
+@immutable
+class LanPeer {
+  const LanPeer({
+    this.deviceId = '',
+    this.deviceName = '',
+    this.os = '',
+    this.lanIp = '',
+    this.peerFsPort = 48025,
+    this.sunshinePort = 47989,
+    this.version = '',
+    this.lastSeenEpoch = 0,
+  });
+
+  final String deviceId;
+  final String deviceName;
+  final String os;
+  final String lanIp;
+  final int peerFsPort;
+  final int sunshinePort;
+  final String version;
+  final int lastSeenEpoch;
+
+  String get displayName => deviceName.isNotEmpty ? deviceName : lanIp;
+  String get osLabel => _formatOsLabel(os);
+
+  factory LanPeer.fromJson(Map<String, dynamic> json) {
+    return LanPeer(
+      deviceId: _asString(json['device_id']),
+      deviceName: _asString(json['device_name']),
+      os: _asString(json['os']),
+      lanIp: _asString(json['lan_ip']),
+      peerFsPort: _asInt(json['peer_fs_port'], 48025),
+      sunshinePort: _asInt(json['sunshine_port'], 47989),
+      version: _asString(json['version']),
+      lastSeenEpoch: _asInt(json['last_seen_epoch']),
+    );
+  }
+}
+
+@immutable
+class IncomingLanPairRequest {
+  const IncomingLanPairRequest({
+    required this.requestId,
+    required this.code,
+    this.requesterDeviceId = '',
+    this.requesterName = '',
+    this.requesterOs = '',
+    this.requesterIp = '',
+    this.createdAtEpoch = 0,
+    this.expiresInSec = 90,
+  });
+
+  final String requestId;
+  final String code;
+  final String requesterDeviceId;
+  final String requesterName;
+  final String requesterOs;
+  final String requesterIp;
+  final int createdAtEpoch;
+  final int expiresInSec;
+
+  String get displayName => requesterName.isNotEmpty ? requesterName : requesterIp;
+  String get osLabel => _formatOsLabel(requesterOs);
+  String get formattedCode => _formatSixDigitCode(code);
+
+  factory IncomingLanPairRequest.fromJson(Map<String, dynamic> json) {
+    return IncomingLanPairRequest(
+      requestId: _asString(json['request_id']),
+      code: _asString(json['code']),
+      requesterDeviceId: _asString(json['requester_device_id']),
+      requesterName: _asString(json['requester_name']),
+      requesterOs: _asString(json['requester_os']),
+      requesterIp: _asString(json['requester_ip']),
+      createdAtEpoch: _asInt(json['created_at_epoch']),
+      expiresInSec: _asInt(json['expires_in_sec'], 90),
+    );
+  }
+}
+
+@immutable
+class LanPeersPayload {
+  const LanPeersPayload({
+    this.peers = const <LanPeer>[],
+    this.pendingIncoming = const <IncomingLanPairRequest>[],
+  });
+
+  final List<LanPeer> peers;
+  final List<IncomingLanPairRequest> pendingIncoming;
+
+  factory LanPeersPayload.fromJson(Map<String, dynamic> json) {
+    return LanPeersPayload(
+      peers: _asModelList(json['peers'], LanPeer.fromJson),
+      pendingIncoming: _asModelList(json['pending_incoming'], IncomingLanPairRequest.fromJson),
+    );
+  }
+}
+
+@immutable
+class LanPairChallenge {
+  const LanPairChallenge({
+    required this.requestId,
+    required this.code,
+    this.hostName = '',
+    this.hostOs = '',
+    required this.lanIp,
+    this.peerFsPort = 48025,
+    this.expiresInSec = 90,
+  });
+
+  final String requestId;
+  final String code;
+  final String hostName;
+  final String hostOs;
+  final String lanIp;
+  final int peerFsPort;
+  final int expiresInSec;
+
+  String get displayName => hostName.isNotEmpty ? hostName : lanIp;
+  String get osLabel => _formatOsLabel(hostOs);
+  String get formattedCode => _formatSixDigitCode(code);
+
+  factory LanPairChallenge.fromJson(Map<String, dynamic> json) {
+    return LanPairChallenge(
+      requestId: _asString(json['request_id']),
+      code: _asString(json['code']),
+      hostName: _asString(json['host_name']),
+      hostOs: _asString(json['host_os']),
+      lanIp: _asString(json['lan_ip']),
+      peerFsPort: _asInt(json['peer_fs_port'], 48025),
+      expiresInSec: _asInt(json['expires_in_sec'], 90),
+    );
+  }
+}
+
+@immutable
+class LanPairPollResult {
+  const LanPairPollResult({
+    required this.status,
+    this.hostId = '',
+    this.hostName = '',
+    this.hostOs = '',
+    this.host,
+    this.error = '',
+  });
+
+  final String status; // 'pending' | 'approved' | 'rejected' | 'expired'
+  final String hostId;
+  final String hostName;
+  final String hostOs;
+  final HostConfig? host;
+  final String error;
+
+  bool get isPending => status == 'pending';
+  bool get isApproved => status == 'approved';
+  bool get isRejected => status == 'rejected';
+  bool get isExpired => status == 'expired';
+
+  factory LanPairPollResult.fromJson(Map<String, dynamic> json) {
+    final hostRaw = json['host'];
+    return LanPairPollResult(
+      status: _asString(json['status'], 'expired'),
+      hostId: _asString(json['host_id']),
+      hostName: _asString(json['host_name']),
+      hostOs: _asString(json['host_os']),
+      host: hostRaw is Map ? HostConfig.fromJson(_asMap(hostRaw)) : null,
+      error: _asString(json['error']),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-SSH Persistent OS PTY Terminal Models
+// ---------------------------------------------------------------------------
+
+List<int> _decodeBase64Tolerant(String b64) {
+  if (b64.isEmpty) return const <int>[];
+  try {
+    return base64Decode(b64);
+  } catch (_) {
+    return const <int>[];
+  }
+}
+
+@immutable
+class PtySessionInfo {
+  const PtySessionInfo({
+    required this.sessionId,
+    this.title = '',
+    this.cols = 80,
+    this.rows = 24,
+    this.alive = true,
+    this.exitCode,
+    this.cursor = 0,
+    this.createdAt = 0,
+  });
+
+  final String sessionId;
+  final String title;
+  final int cols;
+  final int rows;
+  final bool alive;
+  final int? exitCode;
+  final int cursor;
+  final int createdAt;
+
+  String get displayTitle => title.isNotEmpty ? title : sessionId;
+
+  factory PtySessionInfo.fromJson(Map<String, dynamic> json) {
+    return PtySessionInfo(
+      sessionId: _asString(json['session_id']),
+      title: _asString(json['title']),
+      cols: _asInt(json['cols'], 80),
+      rows: _asInt(json['rows'], 24),
+      alive: _asBool(json['alive'], true),
+      exitCode: _asNullableInt(json['exit_code']),
+      cursor: _asInt(json['cursor']),
+      createdAt: _asInt(json['created_at']),
+    );
+  }
+}
+
+@immutable
+class PtyOpenResult {
+  const PtyOpenResult({
+    required this.sessionId,
+    this.title = '',
+    this.cols = 80,
+    this.rows = 24,
+    this.alive = true,
+    this.baseOffset = 0,
+    this.cursor = 0,
+    this.dataB64 = '',
+  });
+
+  final String sessionId;
+  final String title;
+  final int cols;
+  final int rows;
+  final bool alive;
+  final int baseOffset;
+  final int cursor;
+  final String dataB64;
+
+  List<int> decodeBytes() => _decodeBase64Tolerant(dataB64);
+
+  String decodeUtf8() {
+    final bytes = decodeBytes();
+    if (bytes.isEmpty) return '';
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
+  factory PtyOpenResult.fromJson(Map<String, dynamic> json) {
+    return PtyOpenResult(
+      sessionId: _asString(json['session_id']),
+      title: _asString(json['title']),
+      cols: _asInt(json['cols'], 80),
+      rows: _asInt(json['rows'], 24),
+      alive: _asBool(json['alive'], true),
+      baseOffset: _asInt(json['base_offset']),
+      cursor: _asInt(json['cursor']),
+      dataB64: _asString(json['data_b64']),
+    );
+  }
+}
+
+@immutable
+class PtyPollResult {
+  const PtyPollResult({
+    required this.sessionId,
+    this.cursor = 0,
+    this.dataB64 = '',
+    this.alive = true,
+    this.exitCode,
+  });
+
+  final String sessionId;
+  final int cursor;
+  final String dataB64;
+  final bool alive;
+  final int? exitCode;
+
+  List<int> decodeBytes() => _decodeBase64Tolerant(dataB64);
+
+  String decodeUtf8() {
+    final bytes = decodeBytes();
+    if (bytes.isEmpty) return '';
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
+  factory PtyPollResult.fromJson(Map<String, dynamic> json) {
+    return PtyPollResult(
+      sessionId: _asString(json['session_id']),
+      cursor: _asInt(json['cursor']),
+      dataB64: _asString(json['data_b64']),
+      alive: _asBool(json['alive'], true),
+      exitCode: _asNullableInt(json['exit_code']),
+    );
+  }
 }

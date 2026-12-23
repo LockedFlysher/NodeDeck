@@ -535,6 +535,207 @@ void main() {
       expect(mounts.single.mounted, isTrue);
       expect(store.mountsForHost('h-online-b').length, 1);
     });
+
+    test('handles LAN discovery, SSE lan_pair_request, 6-digit pair poll approval, and respond', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+      transport.whenCall('GET', '/api/lan/peers', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'peers': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'device_id': 'lan-dev-1',
+              'device_name': 'Studio-Win',
+              'os': 'windows',
+              'lan_ip': '192.168.1.42',
+              'peer_fs_port': 48025,
+              'sunshine_port': 47989,
+              'version': '4.0.0',
+              'last_seen_epoch': 1700000000,
+            },
+          ],
+          'pending_incoming': const <Map<String, dynamic>>[],
+        };
+      });
+      transport.whenCall('POST', '/api/lan/pair/request', (body) async {
+        expect(body?['lan_ip'], '192.168.1.42');
+        return <String, dynamic>{
+          'ok': true,
+          'request_id': 'abcdef0123456789',
+          'code': '482910',
+          'host_name': 'Studio-Win',
+          'host_os': 'windows',
+          'lan_ip': '192.168.1.42',
+          'peer_fs_port': 48025,
+          'expires_in_sec': 90,
+        };
+      });
+      transport.whenCall('POST', '/api/lan/pair/poll', (_) async {
+        final next = sampleEngineStateJson();
+        (next['hosts'] as List<dynamic>).add(<String, dynamic>{
+          'id': 'h-lan-win',
+          'alias': 'Studio-Win',
+          'hostname': '192.168.1.42',
+          'lan_ip': '192.168.1.42',
+          'source': 'lan',
+          'device_id': 'lan-dev-1',
+          'platform': 'windows',
+        });
+        return <String, dynamic>{
+          'ok': true,
+          'status': 'approved',
+          'host_id': 'h-lan-win',
+          'host_name': 'Studio-Win',
+          'host_os': 'windows',
+          'host': <String, dynamic>{
+            'id': 'h-lan-win',
+            'alias': 'Studio-Win',
+            'hostname': '192.168.1.42',
+            'lan_ip': '192.168.1.42',
+            'source': 'lan',
+            'device_id': 'lan-dev-1',
+            'platform': 'windows',
+          },
+          'state': next,
+        };
+      });
+      transport.whenCall('POST', '/api/lan/pair/respond', (body) async {
+        expect(body?['request_id'], 'req-sse-99');
+        expect(body?['approve'], isTrue);
+        return <String, dynamic>{
+          'ok': true,
+          'request_id': 'req-sse-99',
+          'approved': true,
+          'sunshine_paired': true,
+        };
+      });
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      await store.initialize();
+      await store.refreshLanPeers();
+      expect(store.lanPeers.single.displayName, 'Studio-Win');
+      expect(store.lanPeers.single.osLabel, 'Windows');
+
+      // Real-time SSE lan_pair_request adds to pendingLanPairRequests immediately
+      transport.eventController.add(
+        const EngineEvent(
+          type: 'lan_pair_request',
+          data: <String, dynamic>{
+            'type': 'lan_pair_request',
+            'request': <String, dynamic>{
+              'request_id': 'req-sse-99',
+              'code': '135790',
+              'requester_device_id': 'req-dev-9',
+              'requester_name': 'Lab-Linux',
+              'requester_os': 'linux',
+              'requester_ip': '10.211.55.3',
+              'expires_in_sec': 90,
+            },
+          },
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.pendingLanPairRequests.length, 1);
+      expect(store.pendingLanPairRequests.single.formattedCode, '1 3 5   7 9 0');
+
+      await store.respondLanPair(requestId: 'req-sse-99', approve: true);
+      expect(store.pendingLanPairRequests, isEmpty);
+
+      final challenge = await store.requestLanPair(lanIp: '192.168.1.42');
+      expect(challenge.formattedCode, '4 8 2   9 1 0');
+
+      final poll = await store.pollLanPair(
+        lanIp: '192.168.1.42',
+        requestId: challenge.requestId,
+      );
+      expect(poll.isApproved, isTrue);
+      expect(store.selectedHostId, 'h-lan-win');
+      expect(store.selectedHost?.isLan, isTrue);
+      expect(store.capabilitiesFor(store.selectedHost!).supportsPty, isTrue);
+    });
+
+    test('handles Zero-SSH PTY list, open, input, poll, resize, and close', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+      transport.whenCall('POST', '/api/pty/list', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'sessions': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'session_id': 'pty-1',
+              'title': 'zsh',
+              'cols': 100,
+              'rows': 30,
+              'alive': true,
+              'exit_code': null,
+              'cursor': 12,
+              'created_at': 1700000000,
+            },
+          ],
+        };
+      });
+      transport.whenCall('POST', '/api/pty/open', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'session_id': 'pty-1',
+          'title': 'zsh',
+          'cols': 100,
+          'rows': 30,
+          'alive': true,
+          'base_offset': 0,
+          'cursor': 12,
+          'data_b64': base64Encode(utf8.encode('hello world\n')),
+        };
+      });
+      transport.whenCall('POST', '/api/pty/input', (body) async {
+        expect(utf8.decode(base64Decode(body!['data_b64'] as String)), 'ls\r');
+        return <String, dynamic>{'ok': true, 'written': 3};
+      });
+      transport.whenCall('POST', '/api/pty/poll', (_) async {
+        return <String, dynamic>{
+          'ok': true,
+          'session_id': 'pty-1',
+          'cursor': 20,
+          'data_b64': base64Encode(utf8.encode('Cargo.toml\n')),
+          'alive': true,
+          'exit_code': null,
+        };
+      });
+      transport.whenCall('POST', '/api/pty/resize', (_) async {
+        return <String, dynamic>{'ok': true, 'session_id': 'pty-1', 'cols': 120, 'rows': 36};
+      });
+      transport.whenCall('POST', '/api/pty/close', (_) async {
+        return <String, dynamic>{'ok': true, 'closed': true};
+      });
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+      await store.initialize();
+
+      final sessions = await store.listPtySessions('self');
+      expect(sessions.single.sessionId, 'pty-1');
+
+      final opened = await store.openPtySession(hostId: 'self', cols: 100, rows: 30);
+      expect(opened.decodeUtf8(), 'hello world\n');
+
+      final written = await store.sendPtyText(hostId: 'self', sessionId: 'pty-1', text: 'ls\r');
+      expect(written, 3);
+
+      final polled = await store.pollPtySession(hostId: 'self', sessionId: 'pty-1', cursor: opened.cursor);
+      expect(polled.decodeUtf8(), 'Cargo.toml\n');
+
+      await store.resizePtySession(hostId: 'self', sessionId: 'pty-1', cols: 120, rows: 36);
+      final closed = await store.closePtySession(hostId: 'self', sessionId: 'pty-1');
+      expect(closed, isTrue);
+    });
   });
 
   group('HttpEngineTransport loopback HTTP & SSE', () {
