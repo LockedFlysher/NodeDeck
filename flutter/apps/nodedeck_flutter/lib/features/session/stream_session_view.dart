@@ -64,10 +64,11 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   bool _pillHovered = false;
   bool _popupMenuOpen = false;
 
-  // Docked cleanly at mid-right by default so the remote top menu bar ("上额头"),
-  // macOS traffic lights, and top-right window buttons are NEVER obstructed.
+  // Docked cleanly at mid-right with breathing room so the floating orb is
+  // unmistakably visible on any wallpaper while staying clear of the top
+  // forehead ("上额头"), top-right toast stack, and bottom dock/taskbar.
   _HudDockEdge _dockEdge = _HudDockEdge.right;
-  double _edgeFraction = 0.36;
+  double _edgeFraction = 0.42;
   Offset? _dragOffset;
 
   bool _showGameKeys = false;
@@ -690,59 +691,48 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       final isRight = !isDragging && _dockEdge == _HudDockEdge.right;
       final isLeft = !isDragging && _dockEdge == _HudDockEdge.left;
       final isBottom = !isDragging && _dockEdge == _HudDockEdge.bottom;
-      final isTop = !isDragging && _dockEdge == _HudDockEdge.top;
 
-      final pill = _buildCollapsedEdgeHandle(
-        p,
-        l10n,
-        tel,
-        micActive,
-        stage,
-        isRight: isRight,
-        isLeft: isLeft,
-        isBottom: isBottom,
-        isTop: isTop,
-      );
+      final orb = _buildFloatingOrb(p, l10n, tel, micActive, stage);
 
       if (isDragging) {
         return Positioned(
-          left: (anchor.dx - 24).clamp(0.0, (stage.width - 48).clamp(0.0, double.infinity)),
-          top: (anchor.dy - 24).clamp(32.0, (stage.height - 48).clamp(32.0, double.infinity)),
-          child: pill,
+          left: (anchor.dx - 22).clamp(10.0, (stage.width - 54).clamp(10.0, double.infinity)),
+          top: (anchor.dy - 22).clamp(38.0, (stage.height - 54).clamp(38.0, double.infinity)),
+          child: orb,
         );
       }
       if (isRight) {
         return Positioned(
-          right: 0,
-          top: (anchor.dy - 30).clamp(48.0, (stage.height - 76).clamp(48.0, double.infinity)),
-          child: pill,
+          right: 14,
+          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64).clamp(48.0, double.infinity)),
+          child: orb,
         );
       }
       if (isLeft) {
         return Positioned(
-          left: 0,
-          top: (anchor.dy - 30).clamp(48.0, (stage.height - 76).clamp(48.0, double.infinity)),
-          child: pill,
+          left: 14,
+          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64).clamp(48.0, double.infinity)),
+          child: orb,
         );
       }
       if (isBottom) {
         return Positioned(
-          bottom: 0,
-          left: 12,
-          right: 12,
+          bottom: 14,
+          left: 14,
+          right: 14,
           child: Align(
-            alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.75, 0.75), 1.0),
-            child: pill,
+            alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.82, 0.82), 1.0),
+            child: orb,
           ),
         );
       }
       return Positioned(
-        top: 0,
+        top: 42,
         left: 78, // Always clear of macOS traffic lights
         right: 78,
         child: Align(
           alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.75, 0.75), -1.0),
-          child: pill,
+          child: orb,
         ),
       );
     }
@@ -803,39 +793,24 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     }
   }
 
-  Widget _buildCollapsedEdgeHandle(
+  Widget _buildFloatingOrb(
     NdPalette p,
     NdL10n l10n,
     StreamTelemetry tel,
     bool micActive,
-    Size stage, {
-    required bool isRight,
-    required bool isLeft,
-    required bool isBottom,
-    required bool isTop,
-  }) {
-    final isVerticalEdge = isRight || isLeft;
-    final BorderRadius radius;
-    if (isRight) {
-      radius = const BorderRadius.horizontal(left: Radius.circular(12));
-    } else if (isLeft) {
-      radius = const BorderRadius.horizontal(right: Radius.circular(12));
-    } else if (isBottom) {
-      radius = const BorderRadius.vertical(top: Radius.circular(10));
-    } else if (isTop) {
-      radius = const BorderRadius.vertical(bottom: Radius.circular(10));
-    } else {
-      radius = BorderRadius.circular(12);
-    }
-
+    Size stage,
+  ) {
     final tooltipText = tel.fps > 0
         ? '${widget.host.alias} · ${tel.fps.round()} FPS · ${l10n.streamExpandToolbar}'
         : '${widget.host.alias} · ${l10n.streamExpandToolbar}';
+    final isActive = _pillHovered || _dragOffset != null;
 
     return Tooltip(
       message: tooltipText,
       child: MouseRegion(
-        cursor: SystemMouseCursors.click,
+        cursor: _dragOffset != null
+            ? SystemMouseCursors.grabbing
+            : SystemMouseCursors.click,
         onEnter: (_) => setState(() => _pillHovered = true),
         onExit: (_) => setState(() => _pillHovered = false),
         child: GestureDetector(
@@ -844,69 +819,67 @@ class _StreamSessionViewState extends State<StreamSessionView> {
           onPanStart: (d) => _onHudDragStart(d, stage),
           onPanUpdate: (d) => _onHudDragUpdate(d, stage),
           onPanEnd: (_) => _onHudDragEnd(stage),
-          child: AnimatedOpacity(
-            duration: const Duration(milliseconds: 160),
-            opacity: (_pillHovered || _dragOffset != null) ? 1.0 : 0.62,
-            child: _FrostedSurface(
-              palette: p,
-              borderRadius: radius,
-              padding: isVerticalEdge
-                  ? const EdgeInsets.symmetric(horizontal: 7, vertical: 10)
-                  : const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              child: isVerticalEdge
-                  ? Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        NdStatusDot(
-                          status: widget.controller.connected
-                              ? NdStatusKind.online
-                              : NdStatusKind.warning,
-                          size: 6.5,
-                          glow: widget.controller.connected,
-                        ),
-                        const SizedBox(height: 7),
-                        NdIcon(
-                          NdIconData.sliders,
-                          size: 13,
-                          color: _pillHovered ? p.accent : p.textSecondary,
-                        ),
-                        if (micActive) ...[
-                          const SizedBox(height: 6),
-                          NdIcon(NdIconData.mic, size: 11.5, color: p.accent),
-                        ],
-                      ],
-                    )
-                  : Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        NdStatusDot(
-                          status: widget.controller.connected
-                              ? NdStatusKind.online
-                              : NdStatusKind.warning,
-                          size: 6.5,
-                          glow: widget.controller.connected,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          widget.host.alias,
-                          style: NdTextStyles.ui(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
-                          ),
-                        ),
-                        if (micActive) ...[
-                          const SizedBox(width: 6),
-                          NdIcon(NdIconData.mic, size: 11.5, color: p.accent),
-                        ],
-                        const SizedBox(width: 6),
-                        NdIcon(
-                          NdIconData.sliders,
-                          size: 12,
-                          color: _pillHovered ? p.accent : p.textSecondary,
-                        ),
-                      ],
+          child: AnimatedScale(
+            duration: const Duration(milliseconds: 140),
+            scale: isActive ? 1.06 : 1.0,
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: p.modalBg.withValues(alpha: p.isDark ? 0.94 : 0.96),
+                border: Border.all(
+                  color: isActive
+                      ? p.accent
+                      : p.accent.withValues(alpha: 0.78),
+                  width: isActive ? 2.0 : 1.6,
+                ),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.42),
+                    blurRadius: 16,
+                    offset: const Offset(0, 4),
+                  ),
+                  BoxShadow(
+                    color: p.accent.withValues(alpha: isActive ? 0.35 : 0.18),
+                    blurRadius: 12,
+                  ),
+                ],
+              ),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  // Inner NodeDeck jade-teal brand core
+                  Container(
+                    width: 30,
+                    height: 30,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: p.accent,
                     ),
+                    child: NdIcon(
+                      micActive ? NdIconData.mic : NdIconData.sliders,
+                      size: 15,
+                      color: Colors.white,
+                    ),
+                  ),
+                  // Crisp connection status indicator dot at top-right rim
+                  Positioned(
+                    top: 3,
+                    right: 3,
+                    child: Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: widget.controller.connected ? p.online : p.warning,
+                        border: Border.all(color: p.modalBg, width: 1.6),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

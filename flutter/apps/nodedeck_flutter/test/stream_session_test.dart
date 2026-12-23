@@ -695,7 +695,9 @@ void main() {
       final pillFinder = find.byKey(const ValueKey<String>('stream_toolbar_collapsed_pill'));
       expect(pillFinder, findsOneWidget);
       final pillRect = tester.getRect(pillFinder);
-      expect(pillRect.right, closeTo(1440.0, 2.0));
+      expect(pillRect.right, closeTo(1426.0, 2.0));
+      expect(pillRect.width, closeTo(44.0, 1.0));
+      expect(pillRect.height, closeTo(44.0, 1.0));
       expect(pillRect.top, greaterThan(120.0));
 
       // Expanding and pinning prevents auto-hide
