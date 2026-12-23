@@ -1,7 +1,11 @@
 #ifndef RUNNER_STREAM_TEXTURE_PLUGIN_H_
 #define RUNNER_STREAM_TEXTURE_PLUGIN_H_
 
+#include <flutter/encodable_value.h>
+#include <flutter/event_channel.h>
+#include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_windows.h>
+#include <flutter/texture_registrar.h>
 
 #include <atomic>
 #include <cstdint>
@@ -10,21 +14,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-namespace flutter {
-template <typename T>
-class EventSink;
-template <typename T>
-class EventChannel;
-template <typename T>
-class MethodChannel;
-template <typename T>
-class MethodCall;
-template <typename T>
-class MethodResult;
-class EncodableValue;
-class TextureVariant;
-}  // namespace flutter
 
 // Native Windows FlutterTexture bridge implementing the NodeDeck loopback
 // binary texture pipe (`NDFR` framing + `AUTH <token>\n` handshake).

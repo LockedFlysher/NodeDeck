@@ -1,16 +1,18 @@
-#include "stream_texture_plugin.h"
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 
-#include <flutter/encodable_value.h>
-#include <flutter/event_channel.h>
+#include "stream_texture_plugin.h"
+
 #include <flutter/event_stream_handler_functions.h>
-#include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
-#include <flutter/texture_registrar.h>
 
 #include <algorithm>
 #include <cmath>
