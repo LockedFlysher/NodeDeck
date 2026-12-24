@@ -1963,7 +1963,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(serde_json::to_value(st)?)
         }
 
-        ("POST", "/api/local-host/privacy") => {
+        ("POST", "/api/local-host/privacy" | "/api/local-host/privacy-screen") => {
             let enabled = body["enabled"].as_bool().unwrap_or(false);
             let state_dir = state.state_dir.clone();
             let st = tokio::task::spawn_blocking(move || {
@@ -1993,7 +1993,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(serde_json::to_value(st)?)
         }
 
-        ("POST", "/api/hosts/privacy") => {
+        ("POST", "/api/hosts/privacy" | "/api/hosts/privacy-screen") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let enabled = body["enabled"].as_bool().unwrap_or(false);
             let is_self = state
@@ -2142,7 +2142,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         // ---- Sunshine 4-Digit PIN Pairing ----
 
-        ("POST", "/api/hosts/pair-pin") => {
+        ("POST", "/api/hosts/pair-pin" | "/api/stream/pair") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
             let pin = body["pin"].as_str().unwrap_or("").trim();
             if pin.is_empty() {
@@ -2198,7 +2198,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         // ---- Open ~/.ssh/config in OS Editor ----
 
-        ("POST", "/api/ops/open_ssh_config") => {
+        ("POST", "/api/ops/open_ssh_config" | "/api/ops/ssh_config") => {
             let path = tokio::task::spawn_blocking(ssh_ops::open_ssh_config_in_editor).await??;
             Ok(json!({ "ok": true, "path": path }))
         }

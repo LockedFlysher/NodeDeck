@@ -845,7 +845,7 @@ class NdAppStore extends ChangeNotifier {
 
   Future<Map<String, dynamic>> pairWithPin(String hostId, String pin) {
     return _runBusy('pair:$hostId', () async {
-      final res = await transport.call('POST', '/api/stream/pair', <String, dynamic>{
+      final res = await transport.call('POST', '/api/hosts/pair-pin', <String, dynamic>{
         'host_id': hostId,
         'pin': pin,
       });
@@ -856,7 +856,7 @@ class NdAppStore extends ChangeNotifier {
 
   Future<DisplayPrivacyStatus> toggleRemotePrivacy(String hostId, bool enabled) {
     return _runBusy('remotePrivacy:$hostId', () async {
-      final res = await transport.call('POST', '/api/hosts/privacy-screen', <String, dynamic>{
+      final res = await transport.call('POST', '/api/hosts/privacy', <String, dynamic>{
         'host_id': hostId,
         'enabled': enabled,
       });
@@ -907,7 +907,7 @@ class NdAppStore extends ChangeNotifier {
 
   Future<DisplayPrivacyStatus> toggleLocalPrivacy(bool enabled) {
     return _runBusy('localPrivacy', () async {
-      final res = await transport.call('POST', '/api/local-host/privacy-screen', <String, dynamic>{
+      final res = await transport.call('POST', '/api/local-host/privacy', <String, dynamic>{
         'enabled': enabled,
       });
       _displayPrivacy = DisplayPrivacyStatus.fromJson(res);
@@ -983,7 +983,7 @@ class NdAppStore extends ChangeNotifier {
   }
 
   Future<void> openSshConfig() async {
-    await transport.call('POST', '/api/ops/ssh_config');
+    await transport.call('POST', '/api/ops/open_ssh_config');
   }
 
   Future<void> upsertForward(PortForwardRule rule) {

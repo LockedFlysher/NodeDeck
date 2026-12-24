@@ -217,7 +217,7 @@ class _MockStreamTransport implements EngineTransport {
           'virtual_display_mode': body?['mode'] ?? 'primary',
           'message': 'Display switched to ${body?['mode']}',
         };
-      case '/api/hosts/privacy-screen':
+      case '/api/hosts/privacy':
         _privacyActive = body?['enabled'] == true;
         return <String, dynamic>{
           'ok': true,
@@ -349,12 +349,12 @@ void main() {
       await tester.pump();
       expect(find.byKey(const ValueKey<String>('stream_toolbar_expanded')), findsOneWidget);
 
-      // 4. Remote Privacy toggle invokes POST /api/hosts/privacy-screen
+      // 4. Remote Privacy toggle invokes POST /api/hosts/privacy
       await tester.tap(find.byKey(const ValueKey<String>('stream_privacy_toggle')));
       await tester.pumpAndSettle();
       expect(
         transport.calls.any(
-          (c) => c.path == '/api/hosts/privacy-screen' && c.body?['enabled'] == true,
+          (c) => c.path == '/api/hosts/privacy' && c.body?['enabled'] == true,
         ),
         isTrue,
       );

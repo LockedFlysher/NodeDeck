@@ -1163,7 +1163,9 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
                                         Flexible(
                                           flex: 0,
                                           child: NdBadge(
-                                            label: routeBadge,
+                                            label: routeBadge.startsWith('P2P')
+                                                ? 'P2P'
+                                                : routeBadge,
                                             tone: (probe?.isP2p ?? false)
                                                 ? NdBadgeTone.online
                                                 : NdBadgeTone.neutral,
