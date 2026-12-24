@@ -585,6 +585,13 @@ void main() {
         );
         expect(lightBgBox.color, const Color(0xFFFAFBFD));
 
+        // Verify explicit WidgetSpan cursor box is visibly rendered AND actually blinks ON -> OFF -> ON
+        final cursorFinder = find.byKey(const ValueKey<String>('pty_blinking_cursor'));
+        expect(cursorFinder, findsOneWidget);
+        Color? cursorColor() =>
+            (tester.widget<Container>(cursorFinder).decoration as BoxDecoration?)?.color;
+        expect(cursorColor(), isNot(Colors.transparent));
+
         // Verify direct keyboard input works immediately without clicking the IME TextField
         await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
         await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
@@ -592,10 +599,16 @@ void main() {
         await tester.pump(const Duration(milliseconds: 60));
 
         expect(transport.sentPtyInputs, containsAllInOrder(<String>['l', 's', '\r']));
+        // Typing keeps cursor solid ON immediately
+        expect(cursorColor(), isNot(Colors.transparent));
 
-        // Advance past 530ms blink interval to exercise blinking timer without errors
+        // After 530ms blink period, cursor MUST toggle OFF (transparent)
         await tester.pump(const Duration(milliseconds: 560));
+        expect(cursorColor(), Colors.transparent);
+
+        // After another 530ms, cursor MUST toggle back ON (solid teal)
         await tester.pump(const Duration(milliseconds: 560));
+        expect(cursorColor(), isNot(Colors.transparent));
 
         // Close cleanly so periodic timer cancels without leak
         await tester.tap(find.text('Back'));

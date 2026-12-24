@@ -742,21 +742,23 @@ class PtyTerminalBuffer {
       return empty;
     }
 
-    final spans = <TextSpan>[];
+    final spans = <InlineSpan>[];
     _AnsiStyle? runStyle;
-    _CursorDrawMode runCursor = _CursorDrawMode.none;
     final run = StringBuffer();
 
     void flushRun() {
       final style = runStyle;
       if (run.isEmpty || style == null) return;
+      final text = renderCursorHere
+          ? run.toString().replaceAll(' ', '\u00A0')
+          : run.toString();
       spans.add(
         TextSpan(
-          text: run.toString(),
+          text: text,
           style: style.toTextStyle(
             fontSize,
             theme: resolvedTheme,
-            cursorMode: runCursor,
+            cursorMode: _CursorDrawMode.none,
           ),
         ),
       );
@@ -765,18 +767,66 @@ class PtyTerminalBuffer {
 
     for (var col = 0; col < renderLen; col++) {
       final cell = col < cells.length ? cells[col] : _TermCell();
-      final cellCursorMode =
-          (renderCursorHere && col == _cursorCol) ? activeCursorMode : _CursorDrawMode.none;
-      if (runStyle == null || cell.style != runStyle || cellCursorMode != runCursor) {
+      if (renderCursorHere && col == _cursorCol) {
+        flushRun();
+        runStyle = null;
+        final charW = fontSize * 0.62;
+        final charH = fontSize * 1.32;
+        final Color boxColor = switch (activeCursorMode) {
+          _CursorDrawMode.solid => resolvedTheme.cursorBg,
+          _CursorDrawMode.unfocused =>
+            resolvedTheme.cursorBg.withValues(alpha: resolvedTheme.isDark ? 0.18 : 0.14),
+          _CursorDrawMode.none => Colors.transparent,
+        };
+        final Border? boxBorder = activeCursorMode == _CursorDrawMode.unfocused
+            ? Border.all(color: resolvedTheme.cursorBg, width: 1.5)
+            : null;
+        spans.add(
+          WidgetSpan(
+            alignment: PlaceholderAlignment.middle,
+            child: Container(
+              key: const ValueKey<String>('pty_blinking_cursor'),
+              width: charW,
+              height: charH,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: boxColor,
+                borderRadius: BorderRadius.circular(1.5),
+                border: boxBorder,
+              ),
+              child: cell.char == ' '
+                  ? null
+                  : Text(
+                      cell.char,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: cell.style
+                          .toTextStyle(
+                            fontSize,
+                            theme: resolvedTheme,
+                            cursorMode: activeCursorMode,
+                          )
+                          .copyWith(
+                            backgroundColor: Colors.transparent,
+                            height: 1.0,
+                          ),
+                    ),
+            ),
+          ),
+        );
+        continue;
+      }
+      if (runStyle == null || cell.style != runStyle) {
         flushRun();
         runStyle = cell.style;
-        runCursor = cellCursorMode;
       }
       run.write(cell.char);
     }
     flushRun();
 
-    final built = spans.length == 1 ? spans.first : TextSpan(children: spans);
+    final built = spans.length == 1 && spans.first is TextSpan
+        ? spans.first as TextSpan
+        : TextSpan(children: spans);
     if (!renderCursorHere) {
       _storeSpanCache(index, built);
     }
@@ -1821,7 +1871,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
       _inputFocus.unfocus();
     }
     if (!_canvasFocus.hasFocus) {
-      _canvasFocus.requestFocus();
+      FocusScope.of(context).requestFocus(_canvasFocus);
     }
     _resetCursorBlink();
   }
