@@ -1,42 +1,67 @@
-name: Linux Self-Contained DEB CI
+name: Linux Self-Contained DEB CI (v4.0)
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "linux/**"
-      - "Sources/CMoonlightCommon/**"
-      - ".github/workflows/linux-deb.yml"
+    branches: [main, feat/flutter-v4]
+    tags:
+      - "v4.*"
   pull_request:
     paths:
       - "linux/**"
+      - "flutter/**"
+      - "crates/nodedeck-core/**"
+      - "crates/nodedeck-engine/**"
+      - "crates/nodedeck-mesh-daemon/**"
       - "Sources/CMoonlightCommon/**"
+      - ".github/workflows/linux-deb.yml"
   workflow_dispatch:
 
 jobs:
   build-client-deb:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build prerequisites
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Install Flutter GTK3 & native streamer build prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake pkg-config nasm patchelf curl xz-utils \
+            build-essential clang cmake ninja-build pkg-config nasm patchelf curl xz-utils \
+            libgtk-3-dev liblzma-dev \
             libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev \
             libwayland-dev libxkbcommon-dev libpulse-dev \
             libopus-dev libssl-dev libva-dev libdrm-dev zlib1g-dev
 
-      - name: Build self-contained static-FFmpeg + static-SDL2 .deb (glibc 2.35 baseline)
+      - name: Build v4.0 self-contained Linux .deb (Flutter UI + Rust Engine + Static FFmpeg/SDL2)
         run: |
-          BUNDLE_HOST=0 STATIC_FFMPEG=1 STATIC_SDL2=1 bash linux/build-deb.sh
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VERSION="${VERSION:-4.0.0}"
+          fi
+          echo "Building NodeDeck Linux .deb version=${VERSION}"
+          VERSION="$VERSION" BUNDLE_HOST=0 STATIC_FFMPEG=1 STATIC_SDL2=1 bash linux/build-deb.sh
 
       - name: Upload built .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: nodedeck-linux-amd64-deb
           path: artifacts/nodedeck_*_amd64.deb
+          retention-days: 14
 
   verify-cross-distro-install:
     needs: build-client-deb
@@ -45,7 +70,6 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - ubuntu:22.04
           - ubuntu:24.04
           - ubuntu:25.04
           - debian:trixie
@@ -62,16 +86,29 @@ jobs:
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y /dist/nodedeck_*_amd64.deb
-            echo "=== ldd /opt/nodedeck/nodedeck-stream ==="
-            ldd /opt/nodedeck/nodedeck-stream
-            if ldd /opt/nodedeck/nodedeck-stream | grep -q "not found"; then
-              echo "ERROR: missing shared library!" >&2
-              exit 1
-            fi
+
+            for bin in /opt/nodedeck/nodedeck-stream /opt/nodedeck/nodedeck_flutter /opt/nodedeck/nodedeck-engine /opt/nodedeck/nodedeck-ctl /opt/nodedeck/nodedeck-mesh-daemon; do
+              echo "=== ldd $bin ==="
+              ldd "$bin"
+              if ldd "$bin" | grep -q "not found"; then
+                echo "ERROR: missing shared library in $bin!" >&2
+                exit 1
+              fi
+            done
+
             if readelf -d /opt/nodedeck/nodedeck-stream | grep -qE "libavcodec|libavutil|libswscale|libSDL2|libopus"; then
-              echo "ERROR: unexpected dynamic multimedia dependency!" >&2
+              echo "ERROR: unexpected dynamic multimedia dependency in nodedeck-stream!" >&2
               exit 1
             fi
-            python3 -m py_compile /opt/nodedeck/nodedeck_linux_shell.py
-            echo "OK: clean install & runtime audit passed on ${{ matrix.image }}"
+
+            /opt/nodedeck/nodedeck-engine --help >/dev/null
+            /opt/nodedeck/nodedeck-ctl --help >/dev/null
+            /opt/nodedeck/nodedeck-mesh-daemon --help >/dev/null
+
+            test -x /opt/nodedeck/nodedeck-ui
+            test -x /usr/local/bin/nodedeck
+            test -f /usr/lib/systemd/user/nodedeck-mesh.service
+            grep -q "MimeType=x-scheme-handler/nodedeck;" /usr/share/applications/nodedeck.desktop
+            grep -q "Icon=nodedeck" /usr/share/applications/nodedeck.desktop
+            echo "OK: clean v4.0 install & runtime audit passed on ${{ matrix.image }}"
           '

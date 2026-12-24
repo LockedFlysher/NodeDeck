@@ -1,0 +1,556 @@
+name: NodeDeck v4.0 5-Platform Release
+
+on:
+  push:
+    tags:
+      - "v4.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (defaults to pubspec.yaml version)"
+        required: false
+        default: ""
+      draft:
+        description: "Create GitHub Release as draft"
+        type: boolean
+        required: false
+        default: true
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64 .zip)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VER="${VER:-4.0.0}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable, arm64)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: arm64
+          cache: true
+
+      - name: Install macOS native dependencies (OpenSSL 3 + Opus)
+        run: |
+          brew install openssl@3 opus
+
+      - name: Build NodeDeck v4.0 macOS app bundle
+        run: |
+          flutter config --enable-macos-desktop --no-analytics
+          bash scripts/build-flutter-desktop.sh macos
+
+      - name: Package NodeDeck-macos-arm64-v${{ steps.ver.outputs.version }}.zip
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p release-artifacts .build/release-macos
+          rm -rf .build/release-macos/NodeDeck.app
+          ditto dist/NodeDeck-Flutter.app .build/release-macos/NodeDeck.app
+          if ! codesign --verify --deep --strict .build/release-macos/NodeDeck.app 2>/dev/null; then
+            codesign --force --deep --sign - .build/release-macos/NodeDeck.app
+          fi
+          ditto -c -k --sequesterRsrc --keepParent \
+            .build/release-macos/NodeDeck.app \
+            "release-artifacts/NodeDeck-macos-arm64-v${VERSION}.zip"
+          ls -lh "release-artifacts/NodeDeck-macos-arm64-v${VERSION}.zip"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-artifacts/NodeDeck-macos-arm64-v*.zip
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (x64 .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          } elseif ($env:INPUT_VERSION) {
+            $ver = $env:INPUT_VERSION -replace '^v', ''
+          } else {
+            $line = Select-String -Path "flutter/apps/nodedeck_flutter/pubspec.yaml" -Pattern '^version:\s*([^\s+]+)' | Select-Object -First 1
+            $ver = if ($line) { $line.Matches[0].Groups[1].Value } else { "4.0.0" }
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved version: $ver"
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable, x64)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Build Flutter Windows x64 Release (with bundled MSVC CRT DLLs)
+        shell: pwsh
+        working-directory: flutter/apps/nodedeck_flutter
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          flutter config --enable-windows-desktop --no-analytics
+          flutter pub get
+          flutter build windows --release --build-name=$env:VERSION
+          $outDir = "build/windows/x64/runner/Release"
+          $sys32 = "$env:SystemRoot\System32"
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $src = Join-Path $sys32 $dll
+            if (Test-Path $src) {
+              Copy-Item -Force $src (Join-Path $outDir $dll)
+            }
+          }
+
+      - name: Build Rust nodedeck-engine, nodedeck-ctl & nodedeck-mesh-daemon (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $winDepsInc = ".build/win-deps/x86_64/include"
+          $winDepsLib = ".build/win-deps/x86_64/lib"
+          New-Item -ItemType Directory -Force -Path $winDepsInc, $winDepsLib, "dist-engine" | Out-Null
+
+          $windresCandidates = @(
+            "C:\msys64\mingw64\bin\windres.exe",
+            "C:\msys64\ucrt64\bin\windres.exe",
+            "C:\Strawberry\c\bin\windres.exe"
+          )
+          $windres = $windresCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $windres) {
+            $cmd = Get-Command windres, x86_64-w64-mingw32-windres -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $windres = $cmd.Source }
+          }
+          if (-not $windres) {
+            throw "Could not locate windres.exe for nodedeck-mesh-daemon build"
+          }
+          $env:WINDRES = $windres
+
+          $msvcOpenSslRoots = @(
+            $env:OPENSSL_DIR,
+            "C:\Program Files\OpenSSL-Win64",
+            "C:\vcpkg\installed\x64-windows-static"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          $msvcLib = $null
+          $msvcInc = $null
+          foreach ($root in $msvcOpenSslRoots) {
+            $inc = Join-Path $root "include"
+            if (-not (Test-Path (Join-Path $inc "openssl\evp.h"))) { continue }
+            $libCandidates = @(
+              (Join-Path $root "lib\VC\x64\MD\libcrypto_static.lib"),
+              (Join-Path $root "lib\VC\x64\MT\libcrypto_static.lib"),
+              (Join-Path $root "lib\VC\static\libcrypto64MD.lib"),
+              (Join-Path $root "lib\libcrypto_static.lib"),
+              (Join-Path $root "lib\libcrypto.lib")
+            )
+            $found = $libCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($found) {
+              $msvcLib = $found
+              $msvcInc = $inc
+              break
+            }
+          }
+
+          if ($msvcLib -and $msvcInc) {
+            Write-Host "Using MSVC OpenSSL: $msvcLib"
+            Copy-Item -Recurse -Force (Join-Path $msvcInc "openssl") $winDepsInc
+            Copy-Item -Force $msvcLib (Join-Path $winDepsLib "crypto.lib")
+            cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon
+            $targetRelease = "target/release"
+          } else {
+            Write-Host "Falling back to MSYS2 MinGW (x86_64-pc-windows-gnu)"
+            & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-openssl
+            Copy-Item -Recurse -Force "C:\msys64\mingw64\include\openssl" $winDepsInc
+            Copy-Item -Force "C:\msys64\mingw64\lib\libcrypto.a" (Join-Path $winDepsLib "libcrypto.a")
+            $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+            $env:WINDRES = "C:\msys64\mingw64\bin\windres.exe"
+            $env:CC_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\gcc.exe"
+            $env:AR_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\ar.exe"
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "C:\msys64\mingw64\bin\gcc.exe"
+            rustup target add x86_64-pc-windows-gnu
+            cargo build --release --target x86_64-pc-windows-gnu -p nodedeck-engine -p nodedeck-mesh-daemon
+            $targetRelease = "target/x86_64-pc-windows-gnu/release"
+          }
+
+          foreach ($exe in @("nodedeck-engine.exe", "nodedeck-ctl.exe", "nodedeck-mesh-daemon.exe")) {
+            Copy-Item -Force (Join-Path $targetRelease $exe) (Join-Path "dist-engine" $exe)
+          }
+
+      - name: Package NodeDeck-windows-x64-v${{ steps.ver.outputs.version }}.zip
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "release-stage/NodeDeck-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage, "release-artifacts" | Out-Null
+          Copy-Item -Recurse -Force "flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/*" $stage
+          Copy-Item -Force "dist-engine/*.exe" $stage
+          Get-ChildItem $stage
+          $zipPath = "release-artifacts/NodeDeck-windows-x64-v$($env:VERSION).zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-artifacts/NodeDeck-windows-x64-v*.zip
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux (x64 .deb)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VER="${VER:-4.0.0}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable, x64)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Install Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang cmake ninja-build pkg-config nasm patchelf curl xz-utils \
+            libgtk-3-dev liblzma-dev \
+            libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev \
+            libwayland-dev libxkbcommon-dev libpulse-dev \
+            libopus-dev libssl-dev libva-dev libdrm-dev zlib1g-dev
+
+      - name: Build nodedeck_${{ steps.ver.outputs.version }}_amd64.deb
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          VERSION="$VERSION" BUNDLE_HOST=0 STATIC_FFMPEG=1 STATIC_SDL2=1 bash linux/build-deb.sh
+          mkdir -p release-artifacts
+          cp -f "artifacts/nodedeck_${VERSION}_amd64.deb" "release-artifacts/nodedeck_${VERSION}_amd64.deb"
+          ls -lh "release-artifacts/nodedeck_${VERSION}_amd64.deb"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-artifacts/nodedeck_*_amd64.deb
+          retention-days: 14
+
+  build-ios:
+    name: Build iOS (arm64 unsigned .ipa)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VER="${VER:-4.0.0}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Setup Rust (stable + aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable, arm64)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: arm64
+          cache: true
+
+      - name: Build embedded Rust mobile FFI for iOS (aarch64-apple-ios)
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          mkdir -p .build
+          ln -sfn "$(rustc --print sysroot)" "$PWD/.build/rust-toolchain-ios-1.100.1"
+          BUILD_IOS=1 BUILD_ANDROID=0 ./scripts/build-mobile-ffi.sh ios
+          test -s flutter/apps/nodedeck_flutter/ios/Frameworks/libnodedeck_mobile_ffi.a
+
+      - name: Build unsigned iOS IPA (LiveContainer / SideStore / PlayCover)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p release-artifacts
+          OUT_IPA="$PWD/release-artifacts/NodeDeck-ios-arm64-v${VERSION}.ipa"
+          cd flutter/apps/nodedeck_flutter
+          flutter pub get
+          flutter build ios --release --no-codesign --build-name="$VERSION"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -a build/ios/iphoneos/Runner.app build/ipa/Payload/Runner.app
+          (cd build/ipa && zip -r -y "$OUT_IPA" Payload)
+          unzip -l "$OUT_IPA" | grep -q "Payload/Runner.app/Runner"
+          ls -lh "$OUT_IPA"
+
+      - name: Upload iOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: release-artifacts/NodeDeck-ios-arm64-v*.ipa
+          retention-days: 14
+
+  build-android:
+    name: Build Android (arm64 .apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VER="${VER:-4.0.0}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust (stable + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (stable, x64)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Build embedded Rust mobile FFI for Android (aarch64-linux-android)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_VER="27.3.13750724"
+          if [[ ! -d "$SDK_ROOT/ndk/$NDK_VER" ]]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "ndk;$NDK_VER"
+          fi
+          export ANDROID_NDK_HOME="$SDK_ROOT/ndk/$NDK_VER"
+          if [[ ! -e "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64" ]]; then
+            ln -sfn linux-x86_64 "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64"
+          fi
+          mkdir -p .build
+          ln -sfn "$(rustc --print sysroot)" "$PWD/.build/rust-toolchain-ios-1.100.1"
+          BUILD_IOS=0 BUILD_ANDROID=1 ./scripts/build-mobile-ffi.sh android
+          test -s flutter/apps/nodedeck_flutter/android/app/src/main/jniLibs/arm64-v8a/libnodedeck_mobile_ffi.so
+
+      - name: Build Android arm64 Release APK
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p release-artifacts
+          OUT_APK="$PWD/release-artifacts/NodeDeck-android-arm64-v${VERSION}.apk"
+          cd flutter/apps/nodedeck_flutter
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64 --build-name="$VERSION"
+          cp -f build/app/outputs/flutter-apk/app-release.apk "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-artifacts/NodeDeck-android-arm64-v*.apk
+          retention-days: 14
+
+  publish-release:
+    name: Publish Unified 5-Platform GitHub Release
+    needs: [build-macos, build-windows, build-linux, build-ios, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version & tag
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VER="${INPUT_VERSION#v}"
+            TAG="v${VER}"
+          else
+            VER="$(awk '/^version:/ {print $2; exit}' flutter/apps/nodedeck_flutter/pubspec.yaml | cut -d+ -f1)"
+            VER="${VER:-4.0.0}"
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing NodeDeck ${TAG} (version ${VER})"
+
+      - name: Download all 5 platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify all 5 platform binaries & generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          expected=(
+            "NodeDeck-macos-arm64-v${VERSION}.zip"
+            "NodeDeck-windows-x64-v${VERSION}.zip"
+            "nodedeck_${VERSION}_amd64.deb"
+            "NodeDeck-ios-arm64-v${VERSION}.ipa"
+            "NodeDeck-android-arm64-v${VERSION}.apk"
+          )
+          for f in "${expected[@]}"; do
+            if [[ ! -s "dist/$f" ]]; then
+              echo "ERROR: Missing or empty release asset: dist/$f" >&2
+              ls -la dist/ >&2
+              exit 1
+            fi
+          done
+          (cd dist && LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload merged 5-platform bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodedeck-v4-release-bundle
+          path: dist/**
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          # NodeDeck ${TAG} (Unified 5-Platform Release)
+
+          ## Downloads
+          - **macOS (Apple Silicon arm64)**: \`NodeDeck-macos-arm64-v${VERSION}.zip\`
+          - **Windows (x64 self-contained)**: \`NodeDeck-windows-x64-v${VERSION}.zip\`
+          - **Linux (Debian/Ubuntu amd64)**: \`nodedeck_${VERSION}_amd64.deb\`
+          - **iOS (arm64 unsigned IPA for LiveContainer / SideStore / PlayCover)**: \`NodeDeck-ios-arm64-v${VERSION}.ipa\`
+          - **Android (arm64-v8a APK)**: \`NodeDeck-android-arm64-v${VERSION}.apk\`
+
+          ## SHA-256 Checksums
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            ARGS=(--title "NodeDeck ${TAG}" --notes-file release-notes.md)
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              if [[ "$INPUT_DRAFT" == "true" ]]; then
+                ARGS+=(--draft)
+              fi
+              if [[ "$INPUT_PRERELEASE" == "true" ]]; then
+                ARGS+=(--prerelease)
+              fi
+            elif [[ "$TAG" == *-* ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${ARGS[@]}"
+          fi

@@ -82,6 +82,8 @@ class NdAppStore extends ChangeNotifier {
   StreamConflictInfo? _pendingStreamConflict;
   String? _pendingAuthHostId;
   String? _pendingRememberAuthHostId;
+  String? _pendingJoinInvite;
+  String? _pendingCollabCode;
   bool _termsAcceptedLocal = false;
   int _lastSeenNoticeId = 0;
 
@@ -125,6 +127,8 @@ class NdAppStore extends ChangeNotifier {
   StreamConflictInfo? get pendingStreamConflict => _pendingStreamConflict;
   String? get pendingAuthHostId => _pendingAuthHostId;
   String? get pendingRememberAuthHostId => _pendingRememberAuthHostId;
+  String? get pendingJoinInvite => _pendingJoinInvite;
+  String? get pendingCollabCode => _pendingCollabCode;
   bool get termsAccepted =>
       _termsAcceptedLocal || _engineState.settings.acceptedTermsVersion.isNotEmpty;
 
@@ -383,6 +387,34 @@ class NdAppStore extends ChangeNotifier {
   void clearPendingRememberAuth() {
     if (_pendingRememberAuthHostId == null) return;
     _pendingRememberAuthHostId = null;
+    _notify();
+  }
+
+  void setPendingJoinInvite(String? invite) {
+    final cleaned = invite?.trim();
+    final next = (cleaned != null && cleaned.isNotEmpty) ? cleaned : null;
+    if (_pendingJoinInvite == next) return;
+    _pendingJoinInvite = next;
+    _notify();
+  }
+
+  void clearPendingJoinInvite() {
+    if (_pendingJoinInvite == null) return;
+    _pendingJoinInvite = null;
+    _notify();
+  }
+
+  void setPendingCollabCode(String? code) {
+    final cleaned = code?.trim();
+    final next = (cleaned != null && cleaned.isNotEmpty) ? cleaned : null;
+    if (_pendingCollabCode == next) return;
+    _pendingCollabCode = next;
+    _notify();
+  }
+
+  void clearPendingCollabCode() {
+    if (_pendingCollabCode == null) return;
+    _pendingCollabCode = null;
     _notify();
   }
 
@@ -1811,6 +1843,81 @@ class NdAppStore extends ChangeNotifier {
 
   Future<void> acceptTerms({String version = currentTermsVersion}) {
     return updateSettings(acceptedTermsVersion: version);
+  }
+
+  /// Polls `GET /api/deeplink/pending` for any queued `nodedeck://` deep-links
+  /// forwarded to the local engine (e.g., Windows/Linux single-instance handoff).
+  Future<List<String>> pollPendingDeepLinks() async {
+    try {
+      final res = await transport.call('GET', '/api/deeplink/pending');
+      final links = <String>[];
+      final seen = <String>{};
+
+      void addLink(String raw) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty && seen.add(trimmed)) {
+          links.add(trimmed);
+        }
+      }
+
+      for (final listKey in const <String>['links', 'pending', 'urls']) {
+        final rawList = res[listKey];
+        if (rawList is List) {
+          for (final item in rawList) {
+            if (item is String) {
+              addLink(item);
+            } else if (item is Map) {
+              final url = (item['url'] ?? item['uri'] ?? item['raw'] ?? '').toString();
+              if (url.trim().isNotEmpty) {
+                addLink(url);
+              }
+            }
+          }
+        }
+      }
+
+      final directUrl = res['url'];
+      if (directUrl is String && directUrl.trim().isNotEmpty) {
+        addLink(directUrl);
+      }
+
+      final inviteRaw = res['invite'];
+      if (inviteRaw is Map) {
+        final inv = inviteRaw.map((k, v) => MapEntry(k.toString(), v));
+        final rawUrl = (inv['url'] ?? inv['uri'] ?? inv['raw'] ?? '').toString().trim();
+        if (rawUrl.toLowerCase().startsWith('nodedeck://')) {
+          addLink(rawUrl);
+        } else {
+          final kind = (inv['kind'] ?? '').toString().trim().toLowerCase();
+          final code = (inv['code'] ?? '').toString().trim();
+          final serverUrl = (inv['server_url'] ?? inv['server'] ?? '').toString().trim();
+          if (kind == 'lan-pair' || kind == 'lan_pair') {
+            final ip = (inv['ip'] ?? inv['lan_ip'] ?? '').toString().trim();
+            if (ip.isNotEmpty) {
+              final rawPort = inv['port'] ?? inv['peer_fs_port'];
+              final port = rawPort is int
+                  ? rawPort
+                  : (rawPort is num
+                      ? rawPort.toInt()
+                      : int.tryParse((rawPort ?? '').toString()) ?? 48025);
+              final name = (inv['name'] ?? '').toString().trim();
+              addLink(buildLanPairDeepLink(ip: ip, port: port, name: name));
+            }
+          } else if (code.isNotEmpty) {
+            final host = (kind == 'collab' || kind == 'assist') ? 'collab' : 'room';
+            final params = <String, String>{
+              'code': code,
+              if (serverUrl.isNotEmpty) 'server': serverUrl,
+            };
+            addLink(Uri(scheme: 'nodedeck', host: host, queryParameters: params).toString());
+          }
+        }
+      }
+
+      return List<String>.unmodifiable(links);
+    } catch (_) {
+      return const <String>[];
+    }
   }
 
   Future<void> quitApp() async {

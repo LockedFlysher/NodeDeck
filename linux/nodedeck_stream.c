@@ -4,8 +4,17 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <imm.h>
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 #include <SDL2/SDL.h>
@@ -19,6 +28,7 @@
 #include <opus/opus_multistream.h>
 
 #include <ctype.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -26,9 +36,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 #include "Limelight.h"
 #include "nodedeck_hud_font.h"
@@ -83,12 +90,43 @@ static uint32_t g_stat_frames = 0;
 static uint32_t g_stat_submitted = 0;
 static uint64_t g_total_decoded_frames = 0;
 static uint64_t g_stat_bytes = 0;
+static double g_stat_decode_ms_sum = 0.0;
+static uint32_t g_stat_decode_ms_cnt = 0;
 static int g_video_w = 1920, g_video_h = 1080;
 
 static OpusMSDecoder *g_opus = NULL;
 static SDL_AudioDeviceID g_audio_dev = 0;
 static int g_audio_channels = 2;
 static int g_audio_samples_per_frame = 240;
+static volatile bool g_audio_muted = false;
+
+/* Headless loopback NDFR texture pipe state (Windows & Linux) */
+#ifdef _WIN32
+typedef SOCKET nd_sock_t;
+#define ND_INVALID_SOCK INVALID_SOCKET
+#else
+typedef int nd_sock_t;
+#define ND_INVALID_SOCK (-1)
+#endif
+
+static bool g_texture_pipe_mode = false;
+static uint16_t g_texture_port = 0;
+static char g_texture_token[256] = "";
+static nd_sock_t g_tp_sock = ND_INVALID_SOCK;
+static SDL_mutex *g_tp_send_mutex = NULL;
+static SDL_cond *g_tp_send_cond = NULL;
+static SDL_mutex *g_input_mutex = NULL;
+static volatile bool g_input_allowed = false;
+static volatile bool g_tp_closed = false;
+static AVFrame *g_tp_pending_frame = NULL;
+static bool g_tp_has_frame = false;
+static char g_tp_pending_telemetry[512] = "";
+static bool g_tp_has_telemetry = false;
+static uint64_t g_tp_dropped_frames = 0;
+static SDL_Thread *g_tp_send_thr = NULL;
+static SDL_Thread *g_tp_recv_thr = NULL;
+
+static void texpipe_enqueue_frame(const AVFrame *src);
 
 /* Input state */
 #define MAX_PRESSED_KEYS 64
@@ -1303,7 +1341,7 @@ static int drain_decoded_frames(uint64_t pkt_bytes, int *out_frames, bool *out_h
         g_stat_frames++;
         g_total_decoded_frames++;
         if (g_total_decoded_frames == 1) {
-            fprintf(stderr, "[nodedeck-stream] FIRST_FRAME_DECODED %dx%d backend=%s\n",
+            fprintf(stderr, "[nodedeck-stream] FIRST_FRAME_DECODED width=%d height=%d backend=%s\n",
                     src->width, src->height, g_decoder_backend);
             fflush(stderr);
         }
@@ -1313,47 +1351,52 @@ static int drain_decoded_frames(uint64_t pkt_bytes, int *out_frames, bool *out_h
         g_video_w = src->width;
         g_video_h = src->height;
 
-        /* Zero-sws fast path for NV12 and YUV420P */
-        if (src->format == AV_PIX_FMT_NV12 || src->format == AV_PIX_FMT_YUV420P) {
-            av_frame_unref(g_present_frame);
-            if (av_frame_ref(g_present_frame, src) == 0) {
-                g_has_new_frame = true;
-            }
+        if (g_texture_pipe_mode) {
+            SDL_UnlockMutex(g_frame_mutex);
+            texpipe_enqueue_frame(src);
         } else {
-            /* Rare fallback (e.g., 10-bit or YUVJ420P) -> convert to YUV420P */
-            if (g_present_frame->format != AV_PIX_FMT_YUV420P ||
-                g_present_frame->width != src->width ||
-                g_present_frame->height != src->height ||
-                !av_frame_is_writable(g_present_frame)) {
+            /* Zero-sws fast path for NV12 and YUV420P */
+            if (src->format == AV_PIX_FMT_NV12 || src->format == AV_PIX_FMT_YUV420P) {
                 av_frame_unref(g_present_frame);
-                g_present_frame->format = AV_PIX_FMT_YUV420P;
-                g_present_frame->width = src->width;
-                g_present_frame->height = src->height;
-                av_frame_get_buffer(g_present_frame, 32);
+                if (av_frame_ref(g_present_frame, src) == 0) {
+                    g_has_new_frame = true;
+                }
+            } else {
+                /* Rare fallback (e.g., 10-bit or YUVJ420P) -> convert to YUV420P */
+                if (g_present_frame->format != AV_PIX_FMT_YUV420P ||
+                    g_present_frame->width != src->width ||
+                    g_present_frame->height != src->height ||
+                    !av_frame_is_writable(g_present_frame)) {
+                    av_frame_unref(g_present_frame);
+                    g_present_frame->format = AV_PIX_FMT_YUV420P;
+                    g_present_frame->width = src->width;
+                    g_present_frame->height = src->height;
+                    av_frame_get_buffer(g_present_frame, 32);
+                }
+                if (!g_sws || g_sws_src_fmt != (enum AVPixelFormat)src->format ||
+                    g_sws_src_w != src->width || g_sws_src_h != src->height) {
+                    if (g_sws) sws_freeContext(g_sws);
+                    g_sws_src_fmt = (enum AVPixelFormat)src->format;
+                    g_sws_src_w = src->width;
+                    g_sws_src_h = src->height;
+                    g_sws = sws_getContext(
+                        src->width, src->height, (enum AVPixelFormat)src->format,
+                        src->width, src->height, AV_PIX_FMT_YUV420P,
+                        SWS_FAST_BILINEAR, NULL, NULL, NULL
+                    );
+                }
+                if (g_sws) {
+                    sws_scale(
+                        g_sws,
+                        (const uint8_t *const *)src->data, src->linesize,
+                        0, src->height,
+                        g_present_frame->data, g_present_frame->linesize
+                    );
+                    g_has_new_frame = true;
+                }
             }
-            if (!g_sws || g_sws_src_fmt != (enum AVPixelFormat)src->format ||
-                g_sws_src_w != src->width || g_sws_src_h != src->height) {
-                if (g_sws) sws_freeContext(g_sws);
-                g_sws_src_fmt = (enum AVPixelFormat)src->format;
-                g_sws_src_w = src->width;
-                g_sws_src_h = src->height;
-                g_sws = sws_getContext(
-                    src->width, src->height, (enum AVPixelFormat)src->format,
-                    src->width, src->height, AV_PIX_FMT_YUV420P,
-                    SWS_FAST_BILINEAR, NULL, NULL, NULL
-                );
-            }
-            if (g_sws) {
-                sws_scale(
-                    g_sws,
-                    (const uint8_t *const *)src->data, src->linesize,
-                    0, src->height,
-                    g_present_frame->data, g_present_frame->linesize
-                );
-                g_has_new_frame = true;
-            }
+            SDL_UnlockMutex(g_frame_mutex);
         }
-        SDL_UnlockMutex(g_frame_mutex);
 
         if (src == g_avframe) {
             av_frame_unref(g_avframe);
@@ -1413,6 +1456,7 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
     g_avpkt->data = g_decode_buf;
     g_avpkt->size = (int)offset;
 
+    uint64_t t_dec_start = SDL_GetPerformanceCounter();
     int total_out = 0;
     bool did_fallback = false;
     int src = avcodec_send_packet(g_codec_ctx, g_avpkt);
@@ -1455,6 +1499,17 @@ static int video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
         avcodec_flush_buffers(g_codec_ctx);
         g_has_submitted_idr = false;
         return DR_NEED_IDR;
+    }
+
+    if (total_out > 0) {
+        uint64_t freq = SDL_GetPerformanceFrequency();
+        if (freq > 0) {
+            double dec_ms = ((double)(SDL_GetPerformanceCounter() - t_dec_start) * 1000.0) / (double)freq;
+            SDL_LockMutex(g_frame_mutex);
+            g_stat_decode_ms_sum += dec_ms;
+            g_stat_decode_ms_cnt += (uint32_t)total_out;
+            SDL_UnlockMutex(g_frame_mutex);
+        }
     }
 
     if (total_out == 0) {
@@ -1527,7 +1582,7 @@ static void audio_decode_and_play(char *sampleData, int sampleLength) {
     if (!g_opus || g_audio_dev == 0 || !sampleData || sampleLength <= 0) return;
     int16_t pcm[4096];
     int frames = opus_multistream_decode(g_opus, (const unsigned char *)sampleData, sampleLength, pcm, g_audio_samples_per_frame, 0);
-    if (frames > 0) {
+    if (frames > 0 && !g_audio_muted) {
         if (SDL_GetQueuedAudioSize(g_audio_dev) < (Uint32)(frames * g_audio_channels * 2 * 6)) {
             SDL_QueueAudio(g_audio_dev, pcm, (Uint32)(frames * g_audio_channels * sizeof(int16_t)));
         }
@@ -1958,6 +2013,973 @@ static bool upload_frame_to_texture(const AVFrame *frame) {
     }
 }
 
+/* ---- Headless Loopback Texture Pipe (NDFR Protocol — Windows & Linux) ---- */
+
+#define NDFR_HEADER_SIZE 9u
+#define NDFR_VIDEO_META_SIZE 12u
+#define NDFR_KIND_VIDEO 1u
+#define NDFR_KIND_TELEMETRY 2u
+#define NDFR_KIND_INPUT 3u
+#define NDFR_MAX_INCOMING_BYTES (1024u * 1024u)
+
+static void nd_put_u32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t nd_get_u32_le(const uint8_t *src) {
+    return (uint32_t)src[0]
+         | ((uint32_t)src[1] << 8)
+         | ((uint32_t)src[2] << 16)
+         | ((uint32_t)src[3] << 24);
+}
+
+static void nd_sock_close(nd_sock_t s) {
+    if (s == ND_INVALID_SOCK) return;
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+}
+
+static void nd_sock_shutdown(nd_sock_t s) {
+    if (s == ND_INVALID_SOCK) return;
+#ifdef _WIN32
+    shutdown(s, SD_BOTH);
+#else
+    shutdown(s, SHUT_RDWR);
+#endif
+}
+
+static bool nd_sock_send_all(nd_sock_t s, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t rem = len - off;
+        if (rem > (1u << 20)) rem = (1u << 20);
+#ifdef _WIN32
+        int n = send(s, (const char *)(buf + off), (int)rem, 0);
+        if (n <= 0) return false;
+        off += (size_t)n;
+#else
+#ifdef MSG_NOSIGNAL
+        int sflags = MSG_NOSIGNAL;
+#else
+        int sflags = 0;
+#endif
+        ssize_t n = send(s, buf + off, rem, sflags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+#endif
+    }
+    return true;
+}
+
+static bool nd_sock_recv_exact(nd_sock_t s, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t rem = len - off;
+        if (rem > (1u << 20)) rem = (1u << 20);
+#ifdef _WIN32
+        int n = recv(s, (char *)(buf + off), (int)rem, 0);
+        if (n <= 0) return false;
+        off += (size_t)n;
+#else
+        ssize_t n = recv(s, buf + off, rem, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+#endif
+    }
+    return true;
+}
+
+static bool nd_sock_recv_line(nd_sock_t s, char *out, size_t max_len) {
+    if (!out || max_len < 2) return false;
+    size_t pos = 0;
+    char ch = 0;
+    while (pos + 1 < max_len) {
+#ifdef _WIN32
+        int n = recv(s, &ch, 1, 0);
+        if (n <= 0) return false;
+#else
+        ssize_t n = recv(s, &ch, 1, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+#endif
+        if (ch == '\n') {
+            if (pos > 0 && out[pos - 1] == '\r') pos--;
+            out[pos] = '\0';
+            return true;
+        }
+        out[pos++] = ch;
+    }
+    out[pos] = '\0';
+    return false;
+}
+
+/* ---- Minimal Self-Contained JSON Parser for kind=3 Input Events ---- */
+
+static const char *json_skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *json_skip_string(const char *p) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return NULL;
+            p++;
+        } else if (*p == '"') {
+            return p + 1;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static const char *json_skip_value(const char *p) {
+    p = json_skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') {
+        return json_skip_string(p);
+    }
+    if (*p == '{' || *p == '[') {
+        char open_ch = *p;
+        char close_ch = (open_ch == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '"') {
+                p = json_skip_string(p);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == open_ch) depth++;
+            else if (*p == close_ch) depth--;
+            p++;
+        }
+        return depth == 0 ? p : NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *json_find_key(const char *json, const char *key) {
+    const char *p = json_skip_ws(json);
+    if (!p || *p != '{') return NULL;
+    p++;
+    size_t klen = strlen(key);
+    for (;;) {
+        p = json_skip_ws(p);
+        if (!p || !*p || *p == '}') return NULL;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return NULL;
+        const char *kstart = p + 1;
+        const char *kend = json_skip_string(p);
+        if (!kend) return NULL;
+        size_t raw_len = (size_t)((kend - 1) - kstart);
+        bool match = (raw_len == klen && memcmp(kstart, key, klen) == 0);
+        p = json_skip_ws(kend);
+        if (!p || *p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+        if (!p || !*p) return NULL;
+        if (match) return p;
+        p = json_skip_value(p);
+        if (!p) return NULL;
+    }
+}
+
+static int json_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool json_parse_hex4(const char *p, uint32_t *out) {
+    uint32_t val = 0;
+    for (int i = 0; i < 4; i++) {
+        int d = json_hex_nibble(p[i]);
+        if (d < 0) return false;
+        val = (val << 4) | (uint32_t)d;
+    }
+    *out = val;
+    return true;
+}
+
+static void json_append_utf8(char *out, size_t out_cap, size_t *pos, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        if (*pos + 1 < out_cap) out[(*pos)++] = (char)cp;
+    } else if (cp <= 0x7FFu) {
+        if (*pos + 2 < out_cap) {
+            out[(*pos)++] = (char)(0xC0u | (cp >> 6));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0xFFFFu) {
+        if (*pos + 3 < out_cap) {
+            out[(*pos)++] = (char)(0xE0u | (cp >> 12));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0x10FFFFu) {
+        if (*pos + 4 < out_cap) {
+            out[(*pos)++] = (char)(0xF0u | (cp >> 18));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+}
+
+static bool json_parse_string(const char *p, char *out, size_t out_cap, size_t *out_len) {
+    p = json_skip_ws(p);
+    if (!p || *p != '"' || !out || out_cap == 0) return false;
+    p++;
+    size_t pos = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return false;
+            switch (*p) {
+                case '"':  if (pos + 1 < out_cap) out[pos++] = '"';  p++; break;
+                case '\\': if (pos + 1 < out_cap) out[pos++] = '\\'; p++; break;
+                case '/':  if (pos + 1 < out_cap) out[pos++] = '/';  p++; break;
+                case 'b':  if (pos + 1 < out_cap) out[pos++] = '\b'; p++; break;
+                case 'f':  if (pos + 1 < out_cap) out[pos++] = '\f'; p++; break;
+                case 'n':  if (pos + 1 < out_cap) out[pos++] = '\n'; p++; break;
+                case 'r':  if (pos + 1 < out_cap) out[pos++] = '\r'; p++; break;
+                case 't':  if (pos + 1 < out_cap) out[pos++] = '\t'; p++; break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!p[1] || !p[2] || !p[3] || !p[4] || !json_parse_hex4(p + 1, &cp)) {
+                        return false;
+                    }
+                    p += 5;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                        p[0] == '\\' && p[1] == 'u' && p[2] && p[3] && p[4] && p[5]) {
+                        uint32_t low = 0;
+                        if (json_parse_hex4(p + 2, &low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+                            p += 6;
+                        }
+                    }
+                    json_append_utf8(out, out_cap, &pos, cp);
+                    break;
+                }
+                default:
+                    if (pos + 1 < out_cap) out[pos++] = *p;
+                    p++;
+                    break;
+            }
+        } else {
+            if (pos + 1 < out_cap) out[pos++] = *p;
+            p++;
+        }
+    }
+    if (*p != '"') return false;
+    out[pos] = '\0';
+    if (out_len) *out_len = pos;
+    return true;
+}
+
+static bool json_parse_double(const char *p, double *out) {
+    p = json_skip_ws(p);
+    if (!p || !*p) return false;
+    if (*p != '-' && *p != '+' && (*p < '0' || *p > '9')) return false;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || !isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+static bool json_parse_int64(const char *p, int64_t *out) {
+    double v = 0.0;
+    if (!json_parse_double(p, &v)) return false;
+    *out = (int64_t)llround(v);
+    return true;
+}
+
+static bool json_parse_bool(const char *p, bool *out) {
+    p = json_skip_ws(p);
+    if (!p || !*p) return false;
+    if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
+    int64_t iv = 0;
+    if (json_parse_int64(p, &iv)) { *out = (iv != 0); return true; }
+    return false;
+}
+
+static bool is_extended_vk(uint16_t vk) {
+    switch (vk) {
+        case 0x21: case 0x22: case 0x23: case 0x24:
+        case 0x25: case 0x26: case 0x27: case 0x28:
+        case 0x2C: case 0x2D: case 0x2E:
+        case 0x5B: case 0x5C: case 0x5D:
+        case 0x6F: case 0xA1: case 0xA3: case 0xA5:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static short clamp_i16_from_double(double v) {
+    if (!isfinite(v)) return 0;
+    long long r = llround(v);
+    if (r < -32768) return -32768;
+    if (r > 32767) return 32767;
+    return (short)r;
+}
+
+static void release_all_remote_modifiers(void) {
+    static const struct { uint16_t vk; bool extended; } kMods[] = {
+        { 0xA0, false }, { 0xA1, true },
+        { 0xA2, false }, { 0xA3, true },
+        { 0xA4, false }, { 0xA5, true },
+        { 0x5B, true  }, { 0x5C, true },
+    };
+    if (g_input_mutex) SDL_LockMutex(g_input_mutex);
+    if (g_input_allowed) {
+        for (size_t i = 0; i < sizeof(kMods) / sizeof(kMods[0]); i++) {
+            short encoded = (short)(0x8000 | (kMods[i].vk & 0xFF));
+            char mods = kMods[i].extended ? (char)MODIFIER_EXTENDED : 0;
+            LiSendKeyboardEvent2(encoded, KEY_ACTION_UP, mods, 0);
+        }
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MIDDLE);
+    }
+    if (g_input_mutex) SDL_UnlockMutex(g_input_mutex);
+}
+
+static void texpipe_send_ctrl_alt_del(void) {
+    if (!g_input_mutex) return;
+    SDL_LockMutex(g_input_mutex);
+    if (g_input_allowed) {
+        send_moonlight_key(0x11, true, MODIFIER_CTRL, false);
+        send_moonlight_key(0x12, true, MODIFIER_CTRL | MODIFIER_ALT, false);
+        send_moonlight_key(0x2E, true, MODIFIER_CTRL | MODIFIER_ALT, true);
+    }
+    SDL_UnlockMutex(g_input_mutex);
+    SDL_Delay(25);
+    SDL_LockMutex(g_input_mutex);
+    if (g_input_allowed) {
+        send_moonlight_key(0x2E, false, MODIFIER_CTRL | MODIFIER_ALT, true);
+        send_moonlight_key(0x12, false, MODIFIER_CTRL, false);
+        send_moonlight_key(0x11, false, 0, false);
+    }
+    SDL_UnlockMutex(g_input_mutex);
+}
+
+static void texpipe_handle_input_json(const char *json, size_t json_len) {
+    char op[64] = {0};
+    if (!json_parse_string(json_find_key(json, "op"), op, sizeof(op), NULL)) {
+        return;
+    }
+
+    if (strcmp(op, "mouse_abs") == 0) {
+        double x = 0.0, y = 0.0;
+        if (!json_parse_double(json_find_key(json, "x"), &x) ||
+            !json_parse_double(json_find_key(json, "y"), &y)) {
+            return;
+        }
+        SDL_LockMutex(g_frame_mutex);
+        int fb_w = g_video_w > 0 ? g_video_w : 1920;
+        int fb_h = g_video_h > 0 ? g_video_h : 1080;
+        SDL_UnlockMutex(g_frame_mutex);
+
+        int64_t raw_w = 0, raw_h = 0;
+        int ref_w = (json_parse_int64(json_find_key(json, "w"), &raw_w) && raw_w > 0) ? (int)raw_w : fb_w;
+        int ref_h = (json_parse_int64(json_find_key(json, "h"), &raw_h) && raw_h > 0) ? (int)raw_h : fb_h;
+        if (ref_w < 1) ref_w = 1;
+        if (ref_w > 32767) ref_w = 32767;
+        if (ref_h < 1) ref_h = 1;
+        if (ref_h > 32767) ref_h = 32767;
+
+        long long px, py;
+        if (x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) {
+            px = llround(x * (double)(ref_w - 1));
+            py = llround(y * (double)(ref_h - 1));
+        } else {
+            px = llround(x);
+            py = llround(y);
+        }
+        if (px < 0) px = 0;
+        if (px >= ref_w) px = ref_w - 1;
+        if (py < 0) py = 0;
+        if (py >= ref_h) py = ref_h - 1;
+
+        SDL_LockMutex(g_input_mutex);
+        if (g_input_allowed) {
+            LiSendMousePositionEvent((short)px, (short)py, (short)ref_w, (short)ref_h);
+        }
+        SDL_UnlockMutex(g_input_mutex);
+    } else if (strcmp(op, "mouse_rel") == 0) {
+        double dx_d = 0.0, dy_d = 0.0;
+        json_parse_double(json_find_key(json, "dx"), &dx_d);
+        json_parse_double(json_find_key(json, "dy"), &dy_d);
+        short dx = clamp_i16_from_double(dx_d);
+        short dy = clamp_i16_from_double(dy_d);
+        if (dx != 0 || dy != 0) {
+            SDL_LockMutex(g_input_mutex);
+            if (g_input_allowed) {
+                LiSendMouseMoveEvent(dx, dy);
+            }
+            SDL_UnlockMutex(g_input_mutex);
+        }
+    } else if (strcmp(op, "mouse_btn") == 0) {
+        int64_t button = 0;
+        bool down = false;
+        if (!json_parse_int64(json_find_key(json, "button"), &button) ||
+            !json_parse_bool(json_find_key(json, "down"), &down)) {
+            return;
+        }
+        int ml_btn = 0;
+        switch (button) {
+            case 1: ml_btn = BUTTON_LEFT; break;
+            case 2: ml_btn = BUTTON_MIDDLE; break;
+            case 3: ml_btn = BUTTON_RIGHT; break;
+            case 4: ml_btn = BUTTON_X1; break;
+            case 5: ml_btn = BUTTON_X2; break;
+            default: return;
+        }
+        char action = (char)(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE);
+        SDL_LockMutex(g_input_mutex);
+        if (g_input_allowed) {
+            LiSendMouseButtonEvent(action, ml_btn);
+        }
+        SDL_UnlockMutex(g_input_mutex);
+    } else if (strcmp(op, "scroll") == 0) {
+        double dx_d = 0.0, dy_d = 0.0;
+        json_parse_double(json_find_key(json, "dx"), &dx_d);
+        json_parse_double(json_find_key(json, "dy"), &dy_d);
+        short dx = clamp_i16_from_double(dx_d);
+        short dy = clamp_i16_from_double(dy_d);
+        SDL_LockMutex(g_input_mutex);
+        if (g_input_allowed) {
+            if (dy != 0) LiSendHighResScrollEvent(dy);
+            if (dx != 0) LiSendHighResHScrollEvent(dx);
+        }
+        SDL_UnlockMutex(g_input_mutex);
+    } else if (strcmp(op, "key") == 0) {
+        int64_t vk_int = 0;
+        bool down = false;
+        if (!json_parse_int64(json_find_key(json, "vk"), &vk_int) ||
+            !json_parse_bool(json_find_key(json, "down"), &down)) {
+            return;
+        }
+        int64_t mods_int = 0;
+        json_parse_int64(json_find_key(json, "mods"), &mods_int);
+        uint16_t raw_vk = (uint16_t)(vk_int & 0xFF);
+        char mod_byte = (char)(mods_int & 0xFF);
+        if (is_extended_vk(raw_vk)) {
+            mod_byte |= (char)MODIFIER_EXTENDED;
+        }
+        short encoded_key = (short)(0x8000 | raw_vk);
+        char action = (char)(down ? KEY_ACTION_DOWN : KEY_ACTION_UP);
+        SDL_LockMutex(g_input_mutex);
+        if (g_input_allowed) {
+            LiSendKeyboardEvent(encoded_key, action, mod_byte);
+        }
+        SDL_UnlockMutex(g_input_mutex);
+    } else if (strcmp(op, "text") == 0) {
+        const char *tval = json_find_key(json, "text");
+        if (!tval) return;
+        size_t cap = json_len + 1;
+        char *text_buf = (char *)malloc(cap);
+        if (!text_buf) return;
+        size_t text_len = 0;
+        if (json_parse_string(tval, text_buf, cap, &text_len) && text_len > 0) {
+            SDL_LockMutex(g_input_mutex);
+            if (g_input_allowed) {
+                LiSendUtf8TextEvent(text_buf, (unsigned int)text_len);
+            }
+            SDL_UnlockMutex(g_input_mutex);
+        }
+        free(text_buf);
+    } else if (strcmp(op, "stop") == 0) {
+        fprintf(stderr, "[nodedeck-stream] Received stop command over texture pipe\n");
+        fflush(stderr);
+        g_running = false;
+        if (g_connecting) {
+            LiInterruptConnection();
+        }
+    } else if (strcmp(op, "mute") == 0) {
+        bool muted = false;
+        if (json_parse_bool(json_find_key(json, "muted"), &muted)) {
+            g_audio_muted = muted;
+            if (g_audio_dev != 0) {
+                if (muted) {
+                    SDL_ClearQueuedAudio(g_audio_dev);
+                }
+                SDL_PauseAudioDevice(g_audio_dev, muted ? 1 : 0);
+            }
+        }
+    } else if (strcmp(op, "ctrl_alt_del") == 0) {
+        texpipe_send_ctrl_alt_del();
+    } else if (strcmp(op, "release_all") == 0) {
+        release_all_remote_modifiers();
+    }
+}
+
+static void texpipe_enqueue_frame(const AVFrame *src) {
+    if (!g_tp_send_mutex || !src || src->width <= 0 || src->height <= 0) return;
+    SDL_LockMutex(g_tp_send_mutex);
+    if (!g_tp_closed && g_tp_pending_frame) {
+        if (g_tp_has_frame) {
+            g_tp_dropped_frames++;
+        }
+        av_frame_unref(g_tp_pending_frame);
+        if (av_frame_ref(g_tp_pending_frame, src) == 0) {
+            g_tp_has_frame = true;
+            SDL_CondSignal(g_tp_send_cond);
+        }
+    }
+    SDL_UnlockMutex(g_tp_send_mutex);
+}
+
+static void texpipe_enqueue_telemetry(const char *json) {
+    if (!g_tp_send_mutex || !json || !json[0]) return;
+    SDL_LockMutex(g_tp_send_mutex);
+    if (!g_tp_closed) {
+        snprintf(g_tp_pending_telemetry, sizeof(g_tp_pending_telemetry), "%s", json);
+        g_tp_has_telemetry = true;
+        SDL_CondSignal(g_tp_send_cond);
+    }
+    SDL_UnlockMutex(g_tp_send_mutex);
+}
+
+static int texpipe_send_thread(void *userdata) {
+    (void)userdata;
+    AVFrame *frame = av_frame_alloc();
+    struct SwsContext *sws = NULL;
+    uint8_t *bgra = NULL;
+    size_t bgra_cap = 0;
+    enum AVPixelFormat last_fmt = AV_PIX_FMT_NONE;
+    int last_w = 0, last_h = 0, last_range = -1, last_cs = -1;
+
+    if (!frame) {
+        return -1;
+    }
+
+    while (g_running && !g_tp_closed) {
+        char tele_buf[512];
+        bool has_tele = false;
+        bool has_frame = false;
+
+        SDL_LockMutex(g_tp_send_mutex);
+        while (g_running && !g_tp_closed && !g_tp_has_telemetry && !g_tp_has_frame) {
+            SDL_CondWaitTimeout(g_tp_send_cond, g_tp_send_mutex, 50);
+        }
+        if (!g_running || g_tp_closed) {
+            SDL_UnlockMutex(g_tp_send_mutex);
+            break;
+        }
+        if (g_tp_has_telemetry) {
+            snprintf(tele_buf, sizeof(tele_buf), "%s", g_tp_pending_telemetry);
+            g_tp_has_telemetry = false;
+            has_tele = true;
+        }
+        if (g_tp_has_frame && g_tp_pending_frame) {
+            av_frame_unref(frame);
+            av_frame_move_ref(frame, g_tp_pending_frame);
+            g_tp_has_frame = false;
+            has_frame = true;
+        }
+        SDL_UnlockMutex(g_tp_send_mutex);
+
+        if (has_tele) {
+            uint32_t tlen = (uint32_t)strlen(tele_buf);
+            uint8_t hdr[NDFR_HEADER_SIZE];
+            hdr[0] = 'N'; hdr[1] = 'D'; hdr[2] = 'F'; hdr[3] = 'R';
+            hdr[4] = NDFR_KIND_TELEMETRY;
+            nd_put_u32_le(hdr + 5, tlen);
+            if (!nd_sock_send_all(g_tp_sock, hdr, NDFR_HEADER_SIZE) ||
+                (tlen > 0 && !nd_sock_send_all(g_tp_sock, (const uint8_t *)tele_buf, tlen))) {
+                fprintf(stderr, "[nodedeck-stream] Texture pipe write failed (telemetry)\n");
+                fflush(stderr);
+                g_tp_closed = true;
+                g_running = false;
+                break;
+            }
+        }
+
+        if (has_frame) {
+            int w = frame->width;
+            int h = frame->height;
+            if (w > 0 && w <= 16384 && h > 0 && h <= 16384) {
+                uint32_t stride = (uint32_t)w * 4u;
+                size_t pixel_bytes = (size_t)stride * (size_t)h;
+                if (pixel_bytes > bgra_cap) {
+                    uint8_t *nb = (uint8_t *)realloc(bgra, pixel_bytes);
+                    if (nb) {
+                        bgra = nb;
+                        bgra_cap = pixel_bytes;
+                    }
+                }
+                if (bgra && bgra_cap >= pixel_bytes) {
+                    enum AVPixelFormat src_fmt = (enum AVPixelFormat)frame->format;
+                    sws = sws_getCachedContext(
+                        sws,
+                        w, h, src_fmt,
+                        w, h, AV_PIX_FMT_BGRA,
+                        SWS_FAST_BILINEAR, NULL, NULL, NULL
+                    );
+                    if (sws) {
+                        int src_range = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+                        int cs_code = (frame->colorspace == AVCOL_SPC_BT470BG ||
+                                       frame->colorspace == AVCOL_SPC_SMPTE170M)
+                            ? SWS_CS_ITU601 : SWS_CS_ITU709;
+                        if (last_fmt != src_fmt || last_w != w || last_h != h ||
+                            last_range != src_range || last_cs != cs_code) {
+                            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(src_fmt);
+                            if (desc && !(desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+                                const int *coeffs = sws_getCoefficients(cs_code);
+                                if (coeffs) {
+                                    sws_setColorspaceDetails(sws, coeffs, src_range, coeffs, 1, 0, 1 << 16, 1 << 16);
+                                }
+                            }
+                            last_fmt = src_fmt;
+                            last_w = w;
+                            last_h = h;
+                            last_range = src_range;
+                            last_cs = cs_code;
+                        }
+
+                        uint8_t *dst_planes[4] = { bgra, NULL, NULL, NULL };
+                        int dst_linesizes[4] = { (int)stride, 0, 0, 0 };
+                        sws_scale(
+                            sws,
+                            (const uint8_t *const *)frame->data, frame->linesize,
+                            0, h,
+                            dst_planes, dst_linesizes
+                        );
+
+                        uint8_t prefix[NDFR_HEADER_SIZE + NDFR_VIDEO_META_SIZE];
+                        prefix[0] = 'N'; prefix[1] = 'D'; prefix[2] = 'F'; prefix[3] = 'R';
+                        prefix[4] = NDFR_KIND_VIDEO;
+                        nd_put_u32_le(prefix + 5, NDFR_VIDEO_META_SIZE + (uint32_t)pixel_bytes);
+                        nd_put_u32_le(prefix + 9, (uint32_t)w);
+                        nd_put_u32_le(prefix + 13, (uint32_t)h);
+                        nd_put_u32_le(prefix + 17, stride);
+
+                        if (!nd_sock_send_all(g_tp_sock, prefix, sizeof(prefix)) ||
+                            !nd_sock_send_all(g_tp_sock, bgra, pixel_bytes)) {
+                            fprintf(stderr, "[nodedeck-stream] Texture pipe write failed (video frame)\n");
+                            fflush(stderr);
+                            g_tp_closed = true;
+                            g_running = false;
+                            av_frame_unref(frame);
+                            break;
+                        }
+                    }
+                }
+            }
+            av_frame_unref(frame);
+        }
+    }
+
+    if (sws) sws_freeContext(sws);
+    free(bgra);
+    av_frame_free(&frame);
+    return 0;
+}
+
+static int texpipe_recv_thread(void *userdata) {
+    (void)userdata;
+    uint8_t hdr[NDFR_HEADER_SIZE];
+    uint8_t *payload = NULL;
+    size_t payload_cap = 0;
+
+    while (g_running && !g_tp_closed) {
+        if (!nd_sock_recv_exact(g_tp_sock, hdr, NDFR_HEADER_SIZE)) {
+            if (g_running && !g_tp_closed) {
+                fprintf(stderr, "[nodedeck-stream] Texture pipe closed by peer (EOF)\n");
+                fflush(stderr);
+            }
+            break;
+        }
+        if (hdr[0] != 'N' || hdr[1] != 'D' || hdr[2] != 'F' || hdr[3] != 'R') {
+            fprintf(stderr, "[nodedeck-stream] Texture pipe invalid NDFR framing header\n");
+            fflush(stderr);
+            break;
+        }
+        uint8_t kind = hdr[4];
+        uint32_t plen = nd_get_u32_le(hdr + 5);
+        if (plen > NDFR_MAX_INCOMING_BYTES) {
+            fprintf(stderr, "[nodedeck-stream] Texture pipe payload too large (%u bytes)\n", (unsigned)plen);
+            fflush(stderr);
+            break;
+        }
+        if ((size_t)plen + 1 > payload_cap) {
+            uint8_t *nb = (uint8_t *)realloc(payload, (size_t)plen + 1);
+            if (!nb) break;
+            payload = nb;
+            payload_cap = (size_t)plen + 1;
+        }
+        if (plen > 0 && !nd_sock_recv_exact(g_tp_sock, payload, plen)) {
+            if (g_running && !g_tp_closed) {
+                fprintf(stderr, "[nodedeck-stream] Texture pipe EOF while reading payload\n");
+                fflush(stderr);
+            }
+            break;
+        }
+        payload[plen] = '\0';
+
+        if (kind == NDFR_KIND_INPUT && plen > 0) {
+            texpipe_handle_input_json((const char *)payload, plen);
+        }
+    }
+
+    free(payload);
+    g_tp_closed = true;
+    if (g_running) {
+        g_running = false;
+        if (g_connecting) {
+            LiInterruptConnection();
+        }
+    }
+    if (g_tp_send_mutex && g_tp_send_cond) {
+        SDL_LockMutex(g_tp_send_mutex);
+        SDL_CondBroadcast(g_tp_send_cond);
+        SDL_UnlockMutex(g_tp_send_mutex);
+    }
+    return 0;
+}
+
+static bool texpipe_connect_and_auth(uint16_t port, const char *token) {
+    nd_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == ND_INVALID_SOCK) {
+        fprintf(stderr, "[nodedeck-stream] Texture pipe socket() failed\n");
+        fflush(stderr);
+        return false;
+    }
+
+    int nodelay = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
+
+    int sndbuf = 4 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
+
+#ifdef _WIN32
+    DWORD timeout_ms = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+
+    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "[nodedeck-stream] Failed to connect to texture pipe 127.0.0.1:%u\n", (unsigned)port);
+        fflush(stderr);
+        nd_sock_close(s);
+        return false;
+    }
+
+    char auth_line[320];
+    int alen = snprintf(auth_line, sizeof(auth_line), "AUTH %s\n", token);
+    if (alen <= 0 || (size_t)alen >= sizeof(auth_line) ||
+        !nd_sock_send_all(s, (const uint8_t *)auth_line, (size_t)alen)) {
+        fprintf(stderr, "[nodedeck-stream] Failed to send AUTH handshake to texture pipe\n");
+        fflush(stderr);
+        nd_sock_close(s);
+        return false;
+    }
+
+    char resp[256];
+    if (!nd_sock_recv_line(s, resp, sizeof(resp)) || strcmp(resp, "OK") != 0) {
+        fprintf(stderr, "[nodedeck-stream] Texture pipe AUTH rejected (got '%s', expected 'OK')\n", resp);
+        fflush(stderr);
+        nd_sock_close(s);
+        return false;
+    }
+
+    /* Clear receive timeout for long-lived blocking input reader; keep 5s send timeout. */
+#ifdef _WIN32
+    DWORD zero_ms = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&zero_ms, sizeof(zero_ms));
+#else
+    struct timeval zero_tv;
+    zero_tv.tv_sec = 0;
+    zero_tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+#endif
+
+    g_tp_sock = s;
+    g_tp_closed = false;
+    g_tp_has_frame = false;
+    g_tp_has_telemetry = false;
+    g_tp_dropped_frames = 0;
+    g_tp_send_mutex = SDL_CreateMutex();
+    g_tp_send_cond = SDL_CreateCond();
+    g_input_mutex = SDL_CreateMutex();
+    g_tp_pending_frame = av_frame_alloc();
+    if (!g_tp_send_mutex || !g_tp_send_cond || !g_input_mutex || !g_tp_pending_frame) {
+        nd_sock_close(s);
+        g_tp_sock = ND_INVALID_SOCK;
+        return false;
+    }
+
+    fprintf(stderr, "[nodedeck-stream] Connected to headless NDFR texture pipe on 127.0.0.1:%u\n", (unsigned)port);
+    fflush(stderr);
+    return true;
+}
+
+static bool texpipe_start_threads(void) {
+    g_tp_send_thr = SDL_CreateThread(texpipe_send_thread, "nd-tp-send", NULL);
+    g_tp_recv_thr = SDL_CreateThread(texpipe_recv_thread, "nd-tp-recv", NULL);
+    return (g_tp_send_thr != NULL && g_tp_recv_thr != NULL);
+}
+
+static void texpipe_signal_stop(void) {
+    if (g_tp_send_mutex) {
+        SDL_LockMutex(g_tp_send_mutex);
+        g_tp_closed = true;
+        g_tp_has_frame = false;
+        g_tp_has_telemetry = false;
+        if (g_tp_pending_frame) {
+            av_frame_unref(g_tp_pending_frame);
+        }
+        if (g_tp_send_cond) {
+            SDL_CondBroadcast(g_tp_send_cond);
+        }
+        SDL_UnlockMutex(g_tp_send_mutex);
+    } else {
+        g_tp_closed = true;
+    }
+    if (g_tp_sock != ND_INVALID_SOCK) {
+        nd_sock_shutdown(g_tp_sock);
+    }
+}
+
+static void texpipe_join_and_cleanup(void) {
+    if (g_tp_send_thr) {
+        SDL_WaitThread(g_tp_send_thr, NULL);
+        g_tp_send_thr = NULL;
+    }
+    if (g_tp_recv_thr) {
+        SDL_WaitThread(g_tp_recv_thr, NULL);
+        g_tp_recv_thr = NULL;
+    }
+    if (g_tp_sock != ND_INVALID_SOCK) {
+        nd_sock_close(g_tp_sock);
+        g_tp_sock = ND_INVALID_SOCK;
+    }
+    if (g_tp_pending_frame) {
+        av_frame_free(&g_tp_pending_frame);
+    }
+    if (g_tp_send_cond) {
+        SDL_DestroyCond(g_tp_send_cond);
+        g_tp_send_cond = NULL;
+    }
+    if (g_tp_send_mutex) {
+        SDL_DestroyMutex(g_tp_send_mutex);
+        g_tp_send_mutex = NULL;
+    }
+    if (g_input_mutex) {
+        SDL_DestroyMutex(g_input_mutex);
+        g_input_mutex = NULL;
+    }
+}
+
+static void run_stream_stall_watchdog(
+    uint32_t frames,
+    uint32_t submitted,
+    int *zero_frame_secs,
+    int *active_stall_secs,
+    int *decoder_stall_secs
+) {
+    if (g_total_decoded_frames == 0) {
+        (*zero_frame_secs)++;
+        if (submitted > 0 && *zero_frame_secs >= 3 && g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+            fprintf(stderr, "[nodedeck-stream] Initial HW decode stall (submitted=%u, frames=0), forcing SW fallback\n",
+                    (unsigned)submitted);
+            fflush(stderr);
+            g_pending_hw_fallback = true;
+            LiRequestIdrFrame();
+        } else if (*zero_frame_secs == 3 || *zero_frame_secs == 6 || *zero_frame_secs == 9) {
+            fprintf(stderr, "[nodedeck-stream] No initial frame after %ds, requesting IDR keyframe\n", *zero_frame_secs);
+            fflush(stderr);
+            LiRequestIdrFrame();
+        }
+        if (*zero_frame_secs >= 12) {
+            fprintf(stderr, "[nodedeck-stream] ERROR: No video frames received for %ds (UDP 47998 blocked or host session terminated)\n", *zero_frame_secs);
+            fflush(stderr);
+            g_remote_terminated = true;
+            g_terminated_code = -100;
+            g_running = false;
+        }
+    } else {
+        *zero_frame_secs = 0;
+        if (frames == 0) {
+            (*active_stall_secs)++;
+            if (submitted > 0) {
+                (*decoder_stall_secs)++;
+                if (*decoder_stall_secs == 2) {
+                    fprintf(stderr, "[nodedeck-stream] Decoder stall (submitted=%u, frames=0), flushing & requesting IDR\n",
+                            (unsigned)submitted);
+                    fflush(stderr);
+                    g_pending_decoder_flush = true;
+                    LiRequestIdrFrame();
+                } else if (*decoder_stall_secs >= 4) {
+                    if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
+                        fprintf(stderr, "[nodedeck-stream] Persistent HW decoder stall (%ds), switching to SW\n",
+                                *decoder_stall_secs);
+                        fflush(stderr);
+                        g_pending_hw_fallback = true;
+                    } else {
+                        g_pending_decoder_flush = true;
+                    }
+                    LiRequestIdrFrame();
+                    *decoder_stall_secs = 0;
+                }
+            } else {
+                *decoder_stall_secs = 0;
+                if (*active_stall_secs == 2 || *active_stall_secs == 4 || *active_stall_secs == 7 ||
+                    (*active_stall_secs > 7 && (*active_stall_secs - 7) % 3 == 0)) {
+                    fprintf(stderr, "[nodedeck-stream] Video stall detected (%ds, submitted=0), requesting IDR keyframe\n",
+                            *active_stall_secs);
+                    fflush(stderr);
+                    LiRequestIdrFrame();
+                }
+            }
+        } else {
+            *active_stall_secs = 0;
+            *decoder_stall_secs = 0;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *host = NULL;
     const char *appver = "7.1.431.0";
@@ -1976,7 +2998,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("NodeDeck Native Hardware Streamer (SDL2 + FFmpeg + Moonlight)\n");
-            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH --fullscreen --fill-screen --secondary-display]\n");
+            printf("Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--width W --height H --fps F --bitrate KBPS --codec auto|hevc|h264|av1 --hwaccel auto|d3d11va|dxva2|vaapi|cuda|none --remote-os linux|macos|windows --route LABEL --route-file PATH --exit-file PATH --texture-port PORT --texture-token TOKEN --fullscreen --fill-screen --secondary-display]\n");
+            fflush(stdout);
             return 0;
         }
         if (strcmp(argv[i], "--fullscreen") == 0) { start_fullscreen = true; continue; }
@@ -2002,12 +3025,21 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--route") == 0) { route_label = argv[++i]; }
         else if (strcmp(argv[i], "--route-file") == 0) { snprintf(g_route_file, sizeof(g_route_file), "%s", argv[++i]); }
         else if (strcmp(argv[i], "--exit-file") == 0) { snprintf(g_exit_file, sizeof(g_exit_file), "%s", argv[++i]); }
+        else if (strcmp(argv[i], "--texture-port") == 0) {
+            int tp = atoi(argv[++i]);
+            if (tp > 0 && tp <= 65535) g_texture_port = (uint16_t)tp;
+        }
+        else if (strcmp(argv[i], "--texture-token") == 0) {
+            snprintf(g_texture_token, sizeof(g_texture_token), "%s", argv[++i]);
+        }
     }
 
     if (!host || !rtsp || !rikey_hex) {
-        fprintf(stderr, "Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--hwaccel auto|d3d11va|vaapi|cuda|none]\n");
+        fprintf(stderr, "Usage: nodedeck-stream --host IP --rtsp URL --rikey HEX --rikeyid ID [--hwaccel auto|d3d11va|vaapi|cuda|none] [--texture-port PORT --texture-token TOKEN]\n");
         return 1;
     }
+
+    g_texture_pipe_mode = (g_texture_port > 0 && g_texture_token[0] != '\0');
 
     if (ascii_strcasestr(remote_os, "mac") || ascii_strcasestr(remote_os, "darwin")) {
         g_remote_is_macos = true;
@@ -2017,17 +3049,23 @@ int main(int argc, char **argv) {
     g_swap_ctrl_cmd = g_remote_is_macos;
     g_caps_to_ime = g_remote_is_macos;
 
-    /* Prevent local Windows/Linux IME from swallowing physical WM_KEYDOWN/KeyPress events */
-    SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
-    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
-    SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "1");
 #ifdef _WIN32
     WSADATA wsa_data;
     WSAStartup(MAKEWORD(2, 2), &wsa_data);
-    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
-    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
-    SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
+#else
+    signal(SIGPIPE, SIG_IGN);
 #endif
+    if (!g_texture_pipe_mode) {
+        /* Prevent local Windows/Linux IME from swallowing physical WM_KEYDOWN/KeyPress events */
+        SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
+        SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
+        SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "1");
+#ifdef _WIN32
+        SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
+        SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
+#endif
+    }
 
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
@@ -2035,9 +3073,27 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     SDL_SetMainReady();
 #endif
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
-        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 2;
+    if (g_texture_pipe_mode) {
+        /* Headless mode: NEVER initialize SDL_INIT_VIDEO or create an SDL window/renderer */
+        if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+            fprintf(stderr, "[nodedeck-stream] SDL audio init failed (%s), continuing with timer-only headless mode\n", SDL_GetError());
+            fflush(stderr);
+            if (SDL_Init(SDL_INIT_TIMER) != 0) {
+                fprintf(stderr, "SDL_Init(SDL_INIT_TIMER) failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+                WSACleanup();
+#endif
+                return 2;
+            }
+        }
+    } else {
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
+            fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 2;
+        }
     }
 
     g_frame_mutex = SDL_CreateMutex();
@@ -2052,41 +3108,57 @@ int main(int argc, char **argv) {
     } else if (strncmp(host, "10.99.", 6) == 0 || strncmp(host, "10.100.", 7) == 0) {
         set_live_route(strncmp(host, "10.100.", 7) == 0 ? "Room Mesh" : "Mesh", ROUTE_DIRECT);
     }
+
     char title[256];
-    if (secondary_display_mode) {
-        snprintf(title, sizeof(title), g_lang_zh ? "NodeDeck 无线副屏 — %s" : "NodeDeck Side Display — %s",
-                 (alias_arg && alias_arg[0]) ? alias_arg : host);
-    } else {
-        snprintf(title, sizeof(title), "NodeDeck Remote Desktop — %s", host);
-    }
-    Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
-    if (start_fullscreen) {
-        win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    }
-    g_window = SDL_CreateWindow(
-        title,
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        1280, 720,
-        win_flags
-    );
-    if (start_fullscreen) {
-        g_fullscreen = true;
-    }
-    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
-    if (!g_renderer) {
-        g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
-    }
-    SDL_RaiseWindow(g_window);
-    disable_local_ime(g_window, true);
-    if (g_swap_ctrl_cmd) {
+    title[0] = '\0';
+    if (g_texture_pipe_mode) {
+        if (!texpipe_connect_and_auth(g_texture_port, g_texture_token) || !texpipe_start_threads()) {
+            texpipe_signal_stop();
+            texpipe_join_and_cleanup();
+            if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
+            if (g_route_mutex) SDL_DestroyMutex(g_route_mutex);
+            SDL_Quit();
 #ifdef _WIN32
-        show_hud_toast(g_lang_zh
-            ? "Ctrl ↔ ⌘ 已开启 · Ctrl+C/V 直接复制粘贴"
-            : "Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
-#else
-        show_hud_toast("Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
+            WSACleanup();
 #endif
-        g_hud_toast_until = SDL_GetTicks() + 3500;
+            return 4;
+        }
+    } else {
+        if (secondary_display_mode) {
+            snprintf(title, sizeof(title), g_lang_zh ? "NodeDeck 无线副屏 — %s" : "NodeDeck Side Display — %s",
+                     (alias_arg && alias_arg[0]) ? alias_arg : host);
+        } else {
+            snprintf(title, sizeof(title), "NodeDeck Remote Desktop — %s", host);
+        }
+        Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+        if (start_fullscreen) {
+            win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+        }
+        g_window = SDL_CreateWindow(
+            title,
+            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            1280, 720,
+            win_flags
+        );
+        if (start_fullscreen) {
+            g_fullscreen = true;
+        }
+        g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
+        if (!g_renderer) {
+            g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+        }
+        SDL_RaiseWindow(g_window);
+        disable_local_ime(g_window, true);
+        if (g_swap_ctrl_cmd) {
+#ifdef _WIN32
+            show_hud_toast(g_lang_zh
+                ? "Ctrl ↔ ⌘ 已开启 · Ctrl+C/V 直接复制粘贴"
+                : "Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
+#else
+            show_hud_toast("Ctrl <-> Cmd ON · Use Ctrl+C/V to Copy/Paste");
+#endif
+            g_hud_toast_until = SDL_GetTicks() + 3500;
+        }
     }
 
     SERVER_INFORMATION serverInfo;
@@ -2162,6 +3234,10 @@ int main(int argc, char **argv) {
     if (rc != 0) {
         fprintf(stderr, "LiStartConnection failed: %d\n", rc);
         fflush(stderr);
+        if (g_texture_pipe_mode) {
+            texpipe_signal_stop();
+            texpipe_join_and_cleanup();
+        }
         if (g_renderer) SDL_DestroyRenderer(g_renderer);
         if (g_window) SDL_DestroyWindow(g_window);
         if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
@@ -2173,7 +3249,13 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    SDL_Thread *route_thr = g_running
+    if (g_texture_pipe_mode && g_input_mutex) {
+        SDL_LockMutex(g_input_mutex);
+        g_input_allowed = true;
+        SDL_UnlockMutex(g_input_mutex);
+    }
+
+    SDL_Thread *route_thr = (g_running && (!g_texture_pipe_mode || g_route_file[0] != '\0'))
         ? SDL_CreateThread(route_poll_thread, "nd-route-poll", NULL)
         : NULL;
 
@@ -2183,7 +3265,91 @@ int main(int argc, char **argv) {
     int decoder_stall_secs = 0;
     bool force_reupload = false;
 
-    while (g_running) {
+    if (g_texture_pipe_mode) {
+        int half_tick_count = 0;
+        uint32_t accum_frames_1s = 0;
+        uint32_t accum_submitted_1s = 0;
+        uint64_t accum_bytes_1s = 0;
+        Uint32 last_1s_tick = last_stats_tick;
+
+        while (g_running) {
+            SDL_Delay(20);
+            if (!g_running) break;
+
+            Uint32 now = SDL_GetTicks();
+            if (now - last_stats_tick >= 500) {
+                double sec = (double)(now - last_stats_tick) / 1000.0;
+                if (sec < 0.001) sec = 0.5;
+                SDL_LockMutex(g_frame_mutex);
+                uint32_t frames = g_stat_frames;
+                uint32_t submitted = g_stat_submitted;
+                uint64_t bytes = g_stat_bytes;
+                double dec_ms_sum = g_stat_decode_ms_sum;
+                uint32_t dec_ms_cnt = g_stat_decode_ms_cnt;
+                int svw = g_video_w, svh = g_video_h;
+                g_stat_frames = 0;
+                g_stat_submitted = 0;
+                g_stat_bytes = 0;
+                g_stat_decode_ms_sum = 0.0;
+                g_stat_decode_ms_cnt = 0;
+                SDL_UnlockMutex(g_frame_mutex);
+
+                uint64_t dropped = 0;
+                if (g_tp_send_mutex) {
+                    SDL_LockMutex(g_tp_send_mutex);
+                    dropped = g_tp_dropped_frames;
+                    SDL_UnlockMutex(g_tp_send_mutex);
+                }
+
+                uint32_t rtt = 0, rtt_var = 0;
+                LiGetEstimatedRttInfo(&rtt, &rtt_var);
+                double fps_val = (double)frames / sec;
+                double mbps_val = ((double)bytes * 8.0) / (sec * 1000000.0);
+                double avg_dec_ms = (dec_ms_cnt > 0) ? (dec_ms_sum / (double)dec_ms_cnt) : 0.0;
+                const char *codec_str = (g_codec_id == AV_CODEC_ID_AV1)
+                    ? "AV1"
+                    : (g_codec_id == AV_CODEC_ID_HEVC ? "HEVC" : "H.264");
+
+                char tele_json[512];
+                snprintf(
+                    tele_json, sizeof(tele_json),
+                    "{\"bitrate_mbps\":%.2f,\"codec\":\"%s\",\"decode_ms\":%.2f,\"dropped\":%llu,\"fps\":%.1f,\"height\":%d,\"rtt_ms\":%.1f,\"width\":%d}",
+                    mbps_val, codec_str, avg_dec_ms, (unsigned long long)dropped,
+                    fps_val, svh, (double)rtt, svw
+                );
+                texpipe_enqueue_telemetry(tele_json);
+
+                accum_frames_1s += frames;
+                accum_submitted_1s += submitted;
+                accum_bytes_1s += bytes;
+                last_stats_tick = now;
+                half_tick_count++;
+
+                if (half_tick_count >= 2) {
+                    double sec_1s = (double)(now - last_1s_tick) / 1000.0;
+                    if (sec_1s < 0.001) sec_1s = 1.0;
+                    g_measured_fps = (int)((double)accum_frames_1s / sec_1s + 0.5);
+                    g_measured_mbps = ((double)accum_bytes_1s * 8.0) / (sec_1s * 1000000.0);
+                    g_measured_rtt = rtt;
+                    fprintf(stderr, "[nodedeck-stream] STATS fps=%d mbps=%.1f rtt=%u backend=%s frames=%llu submitted=%u\n",
+                            g_measured_fps, g_measured_mbps, rtt, g_decoder_backend,
+                            (unsigned long long)accum_frames_1s, (unsigned)accum_submitted_1s);
+                    fflush(stderr);
+
+                    run_stream_stall_watchdog(
+                        accum_frames_1s, accum_submitted_1s,
+                        &zero_frame_secs, &active_stall_secs, &decoder_stall_secs
+                    );
+
+                    accum_frames_1s = 0;
+                    accum_submitted_1s = 0;
+                    accum_bytes_1s = 0;
+                    half_tick_count = 0;
+                    last_1s_tick = now;
+                }
+            }
+        }
+    } else while (g_running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -2412,6 +3578,8 @@ int main(int argc, char **argv) {
             g_stat_frames = 0;
             g_stat_submitted = 0;
             g_stat_bytes = 0;
+            g_stat_decode_ms_sum = 0.0;
+            g_stat_decode_ms_cnt = 0;
             SDL_UnlockMutex(g_frame_mutex);
 
             uint32_t rtt = 0, rtt_var = 0;
@@ -2425,67 +3593,10 @@ int main(int argc, char **argv) {
                     (unsigned long long)frames, (unsigned)submitted);
             fflush(stderr);
 
-            if (g_total_decoded_frames == 0) {
-                zero_frame_secs++;
-                if (submitted > 0 && zero_frame_secs >= 3 && g_hw_pix_fmt != AV_PIX_FMT_NONE) {
-                    fprintf(stderr, "[nodedeck-stream] Initial HW decode stall (submitted=%u, frames=0), forcing SW fallback\n",
-                            (unsigned)submitted);
-                    fflush(stderr);
-                    g_pending_hw_fallback = true;
-                    LiRequestIdrFrame();
-                } else if (zero_frame_secs == 3 || zero_frame_secs == 6 || zero_frame_secs == 9) {
-                    fprintf(stderr, "[nodedeck-stream] No initial frame after %ds, requesting IDR keyframe\n", zero_frame_secs);
-                    fflush(stderr);
-                    LiRequestIdrFrame();
-                }
-                if (zero_frame_secs >= 12) {
-                    fprintf(stderr, "[nodedeck-stream] ERROR: No video frames received for %ds (UDP 47998 blocked or host session terminated)\n", zero_frame_secs);
-                    fflush(stderr);
-                    g_remote_terminated = true;
-                    g_terminated_code = -100;
-                    g_running = false;
-                }
-            } else {
-                zero_frame_secs = 0;
-                if (frames == 0) {
-                    active_stall_secs++;
-                    if (submitted > 0) {
-                        /* Packets ARE arriving, yet decoder produced 0 frames — active decoder wedge! */
-                        decoder_stall_secs++;
-                        if (decoder_stall_secs == 2) {
-                            fprintf(stderr, "[nodedeck-stream] Decoder stall (submitted=%u, frames=0), flushing & requesting IDR\n",
-                                    (unsigned)submitted);
-                            fflush(stderr);
-                            g_pending_decoder_flush = true;
-                            LiRequestIdrFrame();
-                        } else if (decoder_stall_secs >= 4) {
-                            if (g_hw_pix_fmt != AV_PIX_FMT_NONE) {
-                                fprintf(stderr, "[nodedeck-stream] Persistent HW decoder stall (%ds), switching to SW\n",
-                                        decoder_stall_secs);
-                                fflush(stderr);
-                                g_pending_hw_fallback = true;
-                            } else {
-                                g_pending_decoder_flush = true;
-                            }
-                            LiRequestIdrFrame();
-                            decoder_stall_secs = 0;
-                        }
-                    } else {
-                        /* No decode units delivered (packet loss waiting for IDR or static screen) */
-                        decoder_stall_secs = 0;
-                        if (active_stall_secs == 2 || active_stall_secs == 4 || active_stall_secs == 7 ||
-                            (active_stall_secs > 7 && (active_stall_secs - 7) % 3 == 0)) {
-                            fprintf(stderr, "[nodedeck-stream] Video stall detected (%ds, submitted=0), requesting IDR keyframe\n",
-                                    active_stall_secs);
-                            fflush(stderr);
-                            LiRequestIdrFrame();
-                        }
-                    }
-                } else {
-                    active_stall_secs = 0;
-                    decoder_stall_secs = 0;
-                }
-            }
+            run_stream_stall_watchdog(
+                frames, submitted,
+                &zero_frame_secs, &active_stall_secs, &decoder_stall_secs
+            );
 
             if (g_show_stats_title) {
                 char rtmp[64];
@@ -2512,18 +3623,33 @@ int main(int argc, char **argv) {
             fclose(ef);
         }
     }
-    SDL_SetRelativeMouseMode(SDL_FALSE);
-    raise_all_keys();
-    LiStopConnection();
-    if (route_thr) {
-        SDL_WaitThread(route_thr, NULL);
-    }
+    if (g_texture_pipe_mode) {
+        release_all_remote_modifiers();
+        if (g_input_mutex) {
+            SDL_LockMutex(g_input_mutex);
+            g_input_allowed = false;
+            SDL_UnlockMutex(g_input_mutex);
+        }
+        texpipe_signal_stop();
+        LiStopConnection();
+        if (route_thr) {
+            SDL_WaitThread(route_thr, NULL);
+        }
+        texpipe_join_and_cleanup();
+    } else {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        raise_all_keys();
+        LiStopConnection();
+        if (route_thr) {
+            SDL_WaitThread(route_thr, NULL);
+        }
 #ifdef _WIN32
-    nd_win_hud_shutdown();
+        nd_win_hud_shutdown();
 #endif
-    if (g_texture) SDL_DestroyTexture(g_texture);
-    if (g_renderer) SDL_DestroyRenderer(g_renderer);
-    if (g_window) SDL_DestroyWindow(g_window);
+        if (g_texture) SDL_DestroyTexture(g_texture);
+        if (g_renderer) SDL_DestroyRenderer(g_renderer);
+        if (g_window) SDL_DestroyWindow(g_window);
+    }
     if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
     if (g_route_mutex) SDL_DestroyMutex(g_route_mutex);
     SDL_Quit();

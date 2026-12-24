@@ -2,9 +2,19 @@ name: Flutter Windows x64 Release
 
 on:
   push:
-    branches: [feat/flutter-v4]
+    branches: [feat/flutter-v4, main]
     paths:
       - "flutter/**"
+      - "crates/nodedeck-core/**"
+      - "crates/nodedeck-engine/**"
+      - "crates/nodedeck-mesh-daemon/**"
+      - ".github/workflows/flutter-windows.yml"
+  pull_request:
+    paths:
+      - "flutter/**"
+      - "crates/nodedeck-core/**"
+      - "crates/nodedeck-engine/**"
+      - "crates/nodedeck-mesh-daemon/**"
       - ".github/workflows/flutter-windows.yml"
   workflow_dispatch:
 
@@ -48,9 +58,156 @@ jobs:
           }
           Get-ChildItem $outDir
 
-      - name: Upload Windows Flutter Release bundle
+      - name: Upload Windows Flutter UI bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodedeck-flutter-windows-x64-ui
+          path: flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/**
+          retention-days: 7
+
+  build-engine-windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    outputs:
+      engine_built: ${{ steps.build_rust.outputs.engine_built }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build nodedeck-engine, nodedeck-ctl & nodedeck-mesh-daemon (Windows x64)
+        id: build_rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $winDepsInc = ".build/win-deps/x86_64/include"
+          $winDepsLib = ".build/win-deps/x86_64/lib"
+          New-Item -ItemType Directory -Force -Path $winDepsInc, $winDepsLib, "dist-engine" | Out-Null
+
+          # Locate windres for nodedeck-mesh-daemon Windows resource (.rc) compilation
+          $windresCandidates = @(
+            "C:\msys64\mingw64\bin\windres.exe",
+            "C:\msys64\ucrt64\bin\windres.exe",
+            "C:\Strawberry\c\bin\windres.exe"
+          )
+          $windres = $windresCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $windres) {
+            $cmd = Get-Command windres, x86_64-w64-mingw32-windres -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $windres = $cmd.Source }
+          }
+          if (-not $windres) {
+            throw "Could not locate windres.exe for nodedeck-mesh-daemon build"
+          }
+          $env:WINDRES = $windres
+          Write-Host "Using WINDRES=$windres"
+
+          # Prefer preinstalled MSVC static OpenSSL; fall back to MSYS2 MinGW (x86_64-pc-windows-gnu)
+          $msvcOpenSslRoots = @(
+            $env:OPENSSL_DIR,
+            "C:\Program Files\OpenSSL-Win64",
+            "C:\vcpkg\installed\x64-windows-static"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          $msvcLib = $null
+          $msvcInc = $null
+          foreach ($root in $msvcOpenSslRoots) {
+            $inc = Join-Path $root "include"
+            if (-not (Test-Path (Join-Path $inc "openssl\evp.h"))) { continue }
+            $libCandidates = @(
+              (Join-Path $root "lib\VC\x64\MD\libcrypto_static.lib"),
+              (Join-Path $root "lib\VC\x64\MT\libcrypto_static.lib"),
+              (Join-Path $root "lib\VC\static\libcrypto64MD.lib"),
+              (Join-Path $root "lib\libcrypto_static.lib"),
+              (Join-Path $root "lib\libcrypto.lib")
+            )
+            $found = $libCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($found) {
+              $msvcLib = $found
+              $msvcInc = $inc
+              break
+            }
+          }
+
+          if ($msvcLib -and $msvcInc) {
+            Write-Host "Using MSVC OpenSSL: $msvcLib"
+            Copy-Item -Recurse -Force (Join-Path $msvcInc "openssl") $winDepsInc
+            Copy-Item -Force $msvcLib (Join-Path $winDepsLib "crypto.lib")
+            cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon
+            $targetRelease = "target/release"
+          } else {
+            Write-Host "MSVC static OpenSSL not found; falling back to MSYS2 MinGW (x86_64-pc-windows-gnu)"
+            & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-openssl
+            Copy-Item -Recurse -Force "C:\msys64\mingw64\include\openssl" $winDepsInc
+            Copy-Item -Force "C:\msys64\mingw64\lib\libcrypto.a" (Join-Path $winDepsLib "libcrypto.a")
+            $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+            $env:WINDRES = "C:\msys64\mingw64\bin\windres.exe"
+            $env:CC_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\gcc.exe"
+            $env:AR_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\ar.exe"
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "C:\msys64\mingw64\bin\gcc.exe"
+            rustup target add x86_64-pc-windows-gnu
+            cargo build --release --target x86_64-pc-windows-gnu -p nodedeck-engine -p nodedeck-mesh-daemon
+            $targetRelease = "target/x86_64-pc-windows-gnu/release"
+          }
+
+          foreach ($exe in @("nodedeck-engine.exe", "nodedeck-ctl.exe", "nodedeck-mesh-daemon.exe")) {
+            $src = Join-Path $targetRelease $exe
+            if (-not (Test-Path $src)) {
+              throw "Expected Rust binary missing: $src"
+            }
+            Copy-Item -Force $src (Join-Path "dist-engine" $exe)
+          }
+          Get-ChildItem "dist-engine"
+          "engine_built=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload Windows Rust engine binaries
+        if: steps.build_rust.outputs.engine_built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodedeck-engine-windows-x64
+          path: dist-engine/*.exe
+          retention-days: 7
+
+  package-windows-bundle:
+    needs: [build-flutter-windows, build-engine-windows]
+    if: always() && needs.build-flutter-windows.result == 'success'
+    runs-on: windows-latest
+    steps:
+      - name: Download Flutter UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: nodedeck-flutter-windows-x64-ui
+          path: bundle
+
+      - name: Download Rust engine binaries (when available)
+        if: needs.build-engine-windows.outputs.engine_built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: nodedeck-engine-windows-x64
+          path: bundle
+
+      - name: Audit self-contained Windows x64 v4.0 bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($req in @("bundle/nodedeck_flutter.exe", "bundle/flutter_windows.dll", "bundle/data/icudtl.dat")) {
+            if (-not (Test-Path $req)) {
+              throw "Missing required Flutter bundle file: $req"
+            }
+          }
+          if (Test-Path "bundle/nodedeck-engine.exe") {
+            Write-Host "Complete v4.0 bundle: Flutter UI + MSVC CRT + nodedeck-engine.exe + nodedeck-ctl.exe + nodedeck-mesh-daemon.exe"
+          } else {
+            Write-Warning "Rust engine binaries were not bundled in this run; uploading Flutter UI + MSVC CRT bundle."
+          }
+          Get-ChildItem "bundle"
+
+      - name: Upload unified Windows v4.0 bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: nodedeck-flutter-windows-x64
-          path: flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/**
+          path: bundle/**
           retention-days: 7

@@ -1,25 +1,50 @@
+import CoreMedia
 import Flutter
 import Security
 import UIKit
+import VideoToolbox
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let engineQueue = DispatchQueue(label: "com.nodedeck.app.engine", qos: .userInitiated)
   private var engineChannel: FlutterMethodChannel?
+  private var deepLinkChannel: FlutterMethodChannel?
+  private var mobileMeshChannel: FlutterMethodChannel?
+  private var pendingDeepLink: String?
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    if let url = launchOptions?[.url] as? URL, url.scheme?.lowercased() == "nodedeck" {
+      pendingDeepLink = url.absoluteString
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if url.scheme?.lowercased() == "nodedeck" {
+      deliverDeepLink(url.absoluteString)
+      return true
+    }
+    return super.application(app, open: url, options: options)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let streamRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "StreamTexturePlugin") {
+      StreamTexturePlugin.register(with: streamRegistrar)
+    }
+
+    let messenger = engineBridge.applicationRegistrar.messenger()
 
     let channel = FlutterMethodChannel(
       name: "com.nodedeck.app/engine",
-      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+      binaryMessenger: messenger
     )
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
@@ -57,6 +82,87 @@ import UIKit
       }
     }
     self.engineChannel = channel
+
+    let dlChannel = FlutterMethodChannel(
+      name: "com.nodedeck.app/deeplink",
+      binaryMessenger: messenger
+    )
+    dlChannel.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "getInitialDeepLink":
+        let initial = self?.pendingDeepLink
+        self?.pendingDeepLink = nil
+        result(initial)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.deepLinkChannel = dlChannel
+
+    if let queued = pendingDeepLink {
+      deliverDeepLink(queued)
+    }
+
+    let meshChannel = FlutterMethodChannel(
+      name: "com.nodedeck.app/mobile_mesh",
+      binaryMessenger: messenger
+    )
+    meshChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterError(code: "UNAVAILABLE", message: "AppDelegate released", details: nil))
+        return
+      }
+      switch call.method {
+      case "getCapabilities":
+        result(self.buildMobileCapabilities())
+      case "getStatus":
+        result([
+          "platform": "ios",
+          "networkExtensionConfigured": false,
+          "tunnelActive": false,
+          "easytierEmbedded": true,
+        ])
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.mobileMeshChannel = meshChannel
+  }
+
+  private func deliverDeepLink(_ rawURL: String) {
+    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    pendingDeepLink = trimmed
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let channel = self.deepLinkChannel else { return }
+      channel.invokeMethod("onDeepLink", arguments: trimmed) { [weak self] response in
+        if response as? Bool == true {
+          self?.pendingDeepLink = nil
+        }
+      }
+    }
+  }
+
+  private func buildMobileCapabilities() -> [String: Any] {
+    var hwCodecs: [String] = []
+    if VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) {
+      hwCodecs.append("h264")
+    }
+    if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) {
+      hwCodecs.append("hevc")
+    }
+    return [
+      "platform": "ios",
+      "networkExtensionSupported": true,
+      "vpnTunnelSupported": true,
+      "easytierEmbedded": true,
+      "videoToolboxAvailable": !hwCodecs.isEmpty,
+      "hardwareDecodeCodecs": hwCodecs,
+      "nativeTextureSupported": true,
+      "deepLinkSupported": true,
+      "osVersion": UIDevice.current.systemVersion,
+      "deviceModel": UIDevice.current.model,
+    ]
   }
 
   private func startEmbeddedEngine() -> Result<[String: Any], NSError> {

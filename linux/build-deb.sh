@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build an All-in-One self-contained Debian/Ubuntu .deb package for NodeDeck Linux
-# (Client + Built-in nodedeck-host + Built-in EasyTier Mesh).
+# Build an All-in-One self-contained Debian/Ubuntu .deb package for NodeDeck v4.0 Linux
+# (Flutter Desktop UI + Unified Rust nodedeck-engine/nodedeck-ctl + Native nodedeck-stream
+#  + Built-in nodedeck-mesh-daemon + Optional Built-in nodedeck-host).
 #
 # Cross-distro & zero-extra-deps portability design:
 # - Statically links minimal FFmpeg 7.1.1 (H.264/HEVC/AV1 + VAAPI + CUDA/NVDEC via dlopen)
@@ -10,15 +11,19 @@
 # - Bundles libminiupnpc, libopus, libnuma, libevdev, libva, libva-drm into private lib dirs
 #   with absolute+relative RUNPATH (/opt/nodedeck[/host]/lib:$ORIGIN[/..]/lib) so binaries
 #   resolve cleanly even under AT_SECURE=1 (cap_sys_admin+p).
+# - Preserves /opt/nodedeck/nodedeck-mesh-daemon systemd service, /opt/nodedeck/host/bin/nodedeck-host,
+#   /etc/nodedeck, and user state (~/.config/nodedeck) completely intact across upgrades.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-${NODEDECK_VERSION:-3.5.2}}"
+VERSION="${VERSION:-${NODEDECK_VERSION:-4.0.0}}"
 BUNDLE_HOST="${BUNDLE_HOST:-1}"
 STATIC_FFMPEG="${STATIC_FFMPEG:-1}"
 STATIC_SDL2="${STATIC_SDL2:-1}"
 FFMPEG_PREFIX="${FFMPEG_PREFIX:-$ROOT/.build/ffmpeg-static}"
 SDL2_PREFIX="${SDL2_PREFIX:-$ROOT/.build/sdl2-static}"
+FLUTTER_APP_DIR="${FLUTTER_APP_DIR:-$ROOT/flutter/apps/nodedeck_flutter}"
+FLUTTER_BUNDLE_DIR="${FLUTTER_BUNDLE_DIR:-}"
 if [[ -z "${HOST_SRC_DIR:-}" ]]; then
   if [[ -x "$ROOT/.build/host-linux/bin/nodedeck-host" ]]; then
     HOST_SRC_DIR="$ROOT/.build/host-linux"
@@ -27,6 +32,11 @@ if [[ -z "${HOST_SRC_DIR:-}" ]]; then
   fi
 fi
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+case "$ARCH" in
+  amd64|x86_64) FLUTTER_ARCH="x64" ;;
+  arm64|aarch64) FLUTTER_ARCH="arm64" ;;
+  *) FLUTTER_ARCH="x64" ;;
+esac
 STAGE="$ROOT/.build/deb-stage"
 OUT_DIR="$ROOT/artifacts"
 DEB_PATH="$OUT_DIR/nodedeck_${VERSION}_${ARCH}.deb"
@@ -85,6 +95,7 @@ else
   read -r -a OPUS_LIBS <<< "$(pkg-config --libs opus)"
 fi
 
+echo "=== [1/5] Compiling native hardware-accelerated streamer (nodedeck-stream) ==="
 "${CC:-gcc}" -O2 -std=gnu11 \
   -DHAS_FCNTL=1 -DHAS_IOCTL=1 -DHAS_POLL=1 \
   -DHAS_GETNAMEINFO=1 -DHAS_GETADDRINFO=1 -DHAS_GETHOSTBYNAME_R=1 -DHAS_GETHOSTBYADDR_R=1 \
@@ -128,43 +139,107 @@ bundle_so() {
 bundle_so "libva.so.2" "$STAGE/opt/nodedeck/lib"
 bundle_so "libva-drm.so.2" "$STAGE/opt/nodedeck/lib"
 
-install -m 0755 "$ROOT/linux/nodedeck_linux_shell.py" "$STAGE/opt/nodedeck/nodedeck_linux_shell.py"
+# Keep legacy shell script available if present (used only as fallback when Flutter is absent)
+if [[ -f "$ROOT/linux/nodedeck_linux_shell.py" ]]; then
+  install -m 0755 "$ROOT/linux/nodedeck_linux_shell.py" "$STAGE/opt/nodedeck/nodedeck_linux_shell.py"
+fi
 
-# Build & bundle unified Rust desktop engine (1:1 macOS/Windows UI + async telemetry/SFTP/forwards)
+# Build & bundle NodeDeck v4.0 unified Rust workspace binaries:
+# nodedeck-engine, nodedeck-ctl, and nodedeck-mesh-daemon
 export PATH="$HOME/.cargo/bin:$PATH"
-if [[ -f "$ROOT/crates/nodedeck-win/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-  echo "=== Building unified Rust desktop engine (nodedeck-desktop) ==="
-  (cd "$ROOT/crates/nodedeck-win" && cargo build --release)
-  install -m 0755 "$ROOT/crates/nodedeck-win/target/release/NodeDeck" "$STAGE/opt/nodedeck/nodedeck-desktop"
-  strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-desktop" 2>/dev/null || true
-else
-  echo "ERROR: cargo or crates/nodedeck-win/Cargo.toml missing; cannot build nodedeck-desktop" >&2
+if [[ ! -f "$ROOT/Cargo.toml" ]] || ! command -v cargo >/dev/null 2>&1; then
+  echo "ERROR: cargo or workspace Cargo.toml missing; cannot build nodedeck-engine & nodedeck-mesh-daemon" >&2
   exit 1
 fi
 
-# Build & bundle pure-Rust static nodedeck-mesh-daemon (zero Python/OpenSSL ABI deps) if Cargo is present
+echo "=== [2/5] Building unified Rust v4.0 engine (nodedeck-engine, nodedeck-ctl, nodedeck-mesh-daemon) ==="
+(cd "$ROOT" && cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon)
+
+for bin_name in nodedeck-engine nodedeck-ctl; do
+  if [[ ! -x "$ROOT/target/release/$bin_name" ]]; then
+    echo "ERROR: expected $ROOT/target/release/$bin_name after cargo build" >&2
+    exit 1
+  fi
+  install -m 0755 "$ROOT/target/release/$bin_name" "$STAGE/opt/nodedeck/$bin_name"
+  strip --strip-unneeded "$STAGE/opt/nodedeck/$bin_name" 2>/dev/null || true
+done
+
+cat > "$STAGE/usr/local/bin/nodedeck-ctl" <<'EOF'
+#!/usr/bin/env bash
+exec /opt/nodedeck/nodedeck-ctl "$@"
+EOF
+chmod 0755 "$STAGE/usr/local/bin/nodedeck-ctl"
+
+# Prefer static musl nodedeck-mesh-daemon when target is installed; otherwise use workspace release build
 RUST_MESH_BIN=""
-if [[ -f "$ROOT/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-  echo "=== Building pure-Rust nodedeck-mesh-daemon ==="
-  if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl"; then
-    if (cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl -p nodedeck-mesh-daemon); then
-      RUST_MESH_BIN="$ROOT/target/x86_64-unknown-linux-musl/release/nodedeck-mesh-daemon"
-    fi
+if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl" && [[ "$ARCH" == "amd64" ]]; then
+  if (cd "$ROOT" && cargo build --release --target x86_64-unknown-linux-musl -p nodedeck-mesh-daemon); then
+    RUST_MESH_BIN="$ROOT/target/x86_64-unknown-linux-musl/release/nodedeck-mesh-daemon"
   fi
-  if [[ -z "$RUST_MESH_BIN" ]]; then
-    (cd "$ROOT" && cargo build --release -p nodedeck-mesh-daemon)
-    RUST_MESH_BIN="$ROOT/target/release/nodedeck-mesh-daemon"
-  fi
-  install -m 0755 "$RUST_MESH_BIN" "$STAGE/opt/nodedeck/nodedeck-mesh-daemon"
-  strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" 2>/dev/null || true
-  cp "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" "$OUT_DIR/nodedeck-mesh-daemon-linux-${ARCH}"
 fi
+if [[ -z "$RUST_MESH_BIN" ]]; then
+  RUST_MESH_BIN="$ROOT/target/release/nodedeck-mesh-daemon"
+fi
+install -m 0755 "$RUST_MESH_BIN" "$STAGE/opt/nodedeck/nodedeck-mesh-daemon"
+strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" 2>/dev/null || true
+cp "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" "$OUT_DIR/nodedeck-mesh-daemon-linux-${ARCH}"
 
 if [[ ! -x "$STAGE/opt/nodedeck/nodedeck-mesh-daemon" ]]; then
   echo "ERROR: nodedeck-mesh-daemon binary missing; cannot package mesh service" >&2
   exit 1
 fi
 MESH_EXEC="/opt/nodedeck/nodedeck-mesh-daemon"
+
+# Build or stage Flutter Linux desktop UI bundle as primary v4.0 launcher (/opt/nodedeck/nodedeck-ui)
+USING_FLUTTER=0
+if [[ -n "$FLUTTER_BUNDLE_DIR" && -x "$FLUTTER_BUNDLE_DIR/nodedeck_flutter" ]]; then
+  echo "=== [3/5] Staging pre-built Flutter Linux release bundle from $FLUTTER_BUNDLE_DIR ==="
+  USING_FLUTTER=1
+elif command -v flutter >/dev/null 2>&1 && [[ -f "$FLUTTER_APP_DIR/pubspec.yaml" ]]; then
+  echo "=== [3/5] Building Flutter Linux release bundle ($FLUTTER_ARCH) ==="
+  flutter config --enable-linux-desktop --no-analytics
+  (cd "$FLUTTER_APP_DIR" && flutter pub get && flutter build linux --release --build-name="$VERSION")
+  FLUTTER_BUNDLE_DIR="$FLUTTER_APP_DIR/build/linux/${FLUTTER_ARCH}/release/bundle"
+  if [[ ! -x "$FLUTTER_BUNDLE_DIR/nodedeck_flutter" ]]; then
+    echo "ERROR: Flutter build succeeded but $FLUTTER_BUNDLE_DIR/nodedeck_flutter not found" >&2
+    exit 1
+  fi
+  USING_FLUTTER=1
+elif [[ -x "$FLUTTER_APP_DIR/build/linux/${FLUTTER_ARCH}/release/bundle/nodedeck_flutter" ]]; then
+  FLUTTER_BUNDLE_DIR="$FLUTTER_APP_DIR/build/linux/${FLUTTER_ARCH}/release/bundle"
+  echo "=== [3/5] Staging existing Flutter Linux release bundle from $FLUTTER_BUNDLE_DIR ==="
+  USING_FLUTTER=1
+fi
+
+if [[ "$USING_FLUTTER" == "1" ]]; then
+  install -m 0755 "$FLUTTER_BUNDLE_DIR/nodedeck_flutter" "$STAGE/opt/nodedeck/nodedeck_flutter"
+  if [[ -d "$FLUTTER_BUNDLE_DIR/lib" ]]; then
+    cp -a "$FLUTTER_BUNDLE_DIR/lib/." "$STAGE/opt/nodedeck/lib/"
+  fi
+  if [[ -d "$FLUTTER_BUNDLE_DIR/data" ]]; then
+    mkdir -p "$STAGE/opt/nodedeck/data"
+    cp -a "$FLUTTER_BUNDLE_DIR/data/." "$STAGE/opt/nodedeck/data/"
+  fi
+
+  cat > "$STAGE/opt/nodedeck/nodedeck-ui" <<'EOF'
+#!/usr/bin/env bash
+export NODEDECK_ENGINE_BIN="${NODEDECK_ENGINE_BIN:-/opt/nodedeck/nodedeck-engine}"
+exec /opt/nodedeck/nodedeck_flutter "$@"
+EOF
+  chmod 0755 "$STAGE/opt/nodedeck/nodedeck-ui"
+else
+  echo "=== [3/5] Flutter SDK/bundle not found; falling back to legacy WebKit2 desktop shell ==="
+  if [[ -f "$ROOT/crates/nodedeck-win/Cargo.toml" ]]; then
+    (cd "$ROOT/crates/nodedeck-win" && cargo build --release)
+    install -m 0755 "$ROOT/crates/nodedeck-win/target/release/NodeDeck" "$STAGE/opt/nodedeck/nodedeck-desktop"
+    strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-desktop" 2>/dev/null || true
+  fi
+  cat > "$STAGE/opt/nodedeck/nodedeck-ui" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /opt/nodedeck/nodedeck_linux_shell.py "$@"
+EOF
+  chmod 0755 "$STAGE/opt/nodedeck/nodedeck-ui"
+fi
 
 cat > "$STAGE/usr/lib/systemd/user/nodedeck-mesh.service" <<EOF
 [Unit]
@@ -191,6 +266,7 @@ cat > "$STAGE/usr/local/bin/nodedeck-mesh" <<EOF
 exec ${MESH_EXEC} "\$@"
 EOF
 chmod 0755 "$STAGE/usr/local/bin/nodedeck-mesh"
+
 if [[ -f "$ROOT/linux/nodedeck.png" ]]; then
   install -m 0644 "$ROOT/linux/nodedeck.png" "$STAGE/opt/nodedeck/nodedeck.png"
   install -m 0644 "$ROOT/linux/nodedeck.png" "$STAGE/usr/share/icons/hicolor/256x256/apps/nodedeck.png"
@@ -219,9 +295,11 @@ ensure_patchelf() {
 }
 
 HOST_DEPENDS=""
+BUNDLED_HOST=0
 if [[ "$BUNDLE_HOST" == "1" ]]; then
   if [[ -x "$HOST_SRC_DIR/bin/nodedeck-host" ]]; then
-    echo "=== Bundling built-in nodedeck-host from $HOST_SRC_DIR ==="
+    echo "=== [4/5] Bundling built-in nodedeck-host from $HOST_SRC_DIR ==="
+    BUNDLED_HOST=1
     mkdir -p "$STAGE/opt/nodedeck/host/lib"
     cp -a "$HOST_SRC_DIR/." "$STAGE/opt/nodedeck/host/"
     chmod 0755 "$STAGE/opt/nodedeck/host/bin/nodedeck-host"
@@ -287,12 +365,12 @@ RestartSec=5s
 WantedBy=graphical-session.target
 EOF
   else
-    echo "WARNING: BUNDLE_HOST=1 set, but $HOST_SRC_DIR/bin/nodedeck-host not found; building client-only .deb."
+    echo "WARNING: BUNDLE_HOST=1 set, but $HOST_SRC_DIR/bin/nodedeck-host not found; building client-only .deb (existing host preserved on upgrade)."
   fi
 fi
 
 # Self-containment audit
-echo "=== Auditing dynamic library dependencies ==="
+echo "=== [5/5] Auditing dynamic library dependencies & v4.0 package layout ==="
 if [[ "$STATIC_FFMPEG" == "1" ]]; then
   if readelf -d "$STAGE/opt/nodedeck/nodedeck-stream" | grep -qE 'libavcodec\.so|libavutil\.so|libswscale\.so'; then
     echo "ERROR: nodedeck-stream still dynamically links system FFmpeg!" >&2
@@ -317,24 +395,43 @@ if [[ -x "$STAGE/opt/nodedeck/host/bin/nodedeck-host" ]]; then
     exit 1
   fi
 fi
+if [[ "$USING_FLUTTER" == "1" ]]; then
+  for req in \
+    "$STAGE/opt/nodedeck/nodedeck_flutter" \
+    "$STAGE/opt/nodedeck/nodedeck-ui" \
+    "$STAGE/opt/nodedeck/lib/libflutter_linux_gtk.so" \
+    "$STAGE/opt/nodedeck/lib/libapp.so" \
+    "$STAGE/opt/nodedeck/data/icudtl.dat"; do
+    if [[ ! -e "$req" ]]; then
+      echo "ERROR: Flutter bundle missing required file: $req" >&2
+      exit 1
+    fi
+  done
+fi
 
 cat > "$STAGE/usr/local/bin/nodedeck" <<'EOF'
 #!/usr/bin/env bash
-exec python3 /opt/nodedeck/nodedeck_linux_shell.py "$@"
+exec /opt/nodedeck/nodedeck-ui "$@"
 EOF
 chmod 0755 "$STAGE/usr/local/bin/nodedeck"
 
-cat > "$STAGE/usr/share/applications/nodedeck.desktop" <<'EOF'
+if [[ "$USING_FLUTTER" == "1" ]]; then
+  DESKTOP_WM_CLASS="nodedeck_flutter"
+else
+  DESKTOP_WM_CLASS="nodedeck"
+fi
+
+cat > "$STAGE/usr/share/applications/nodedeck.desktop" <<EOF
 [Desktop Entry]
 Name=NodeDeck
 Comment=All-in-One SSH Workstation Manager, Built-in Remote Desktop Client & Host
-Exec=/usr/local/bin/nodedeck %u
+Exec=/opt/nodedeck/nodedeck-ui %u
 Icon=nodedeck
 Terminal=false
 Type=Application
 Categories=Network;System;Utility;
 MimeType=x-scheme-handler/nodedeck;
-StartupWMClass=nodedeck
+StartupWMClass=${DESKTOP_WM_CLASS}
 EOF
 
 EXTRA_CLIENT_DEPENDS=""
@@ -345,6 +442,12 @@ if [[ "$STATIC_FFMPEG" != "1" ]]; then
   EXTRA_CLIENT_DEPENDS="${EXTRA_CLIENT_DEPENDS}, libavcodec61 | libavcodec60 | libavcodec-extra60 | libavcodec59, libavutil59 | libavutil58 | libavutil57, libswscale8 | libswscale7 | libswscale6"
 fi
 
+if [[ "$USING_FLUTTER" == "1" ]]; then
+  UI_DEPENDS="libgtk-3-0t64 | libgtk-3-0, libepoxy0, libfontconfig1, libgl1, libegl1, liblzma5"
+else
+  UI_DEPENDS="python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0"
+fi
+
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: nodedeck
 Version: ${VERSION}
@@ -352,16 +455,49 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: NodeDeck Contributors
-Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, libssl3t64 | libssl3, libdrm2, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
-Description: NodeDeck All-in-One SSH Manager, Remote Desktop Client & Built-in Host
- Zero-cloud SSH workstation manager with live CPU/GPU telemetry, port forwarding,
+Depends: ${UI_DEPENDS}, libssl3t64 | libssl3, libdrm2, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
+Description: NodeDeck v4.0 All-in-One SSH Manager, Remote Desktop Client & Built-in Host
+ Zero-cloud SSH workstation manager with Flutter desktop UI, unified Rust engine
+ (nodedeck-engine + nodedeck-ctl), live CPU/GPU telemetry, port forwarding,
  self-contained hardware-accelerated Moonlight streaming client (static FFmpeg + SDL2 + Opus),
- and built-in Sunshine host (nodedeck-host) with bundled runtime dependencies.
+ built-in pure-Rust EasyTier mesh daemon, and optional Sunshine host (nodedeck-host).
 EOF
+
+# Preserve existing /opt/nodedeck/host (and host systemd unit) across client-only .deb upgrades.
+# NEVER touches /etc/nodedeck or any user state under ~/.config/nodedeck.
+cat > "$STAGE/DEBIAN/preinst" <<EOF
+#!/usr/bin/env bash
+set -e
+BUNDLED_HOST="${BUNDLED_HOST}"
+BACKUP_DIR="/var/lib/nodedeck-upgrade-host-backup"
+if [ "\$1" = "upgrade" ] && [ "\$BUNDLED_HOST" = "0" ] && [ -x /opt/nodedeck/host/bin/nodedeck-host ]; then
+  rm -rf "\$BACKUP_DIR"
+  mkdir -p "\$BACKUP_DIR"
+  cp -a /opt/nodedeck/host "\$BACKUP_DIR/host"
+  [ -f /opt/nodedeck/init-host-conf.sh ] && cp -a /opt/nodedeck/init-host-conf.sh "\$BACKUP_DIR/init-host-conf.sh"
+  [ -f /usr/lib/systemd/user/nodedeck-host.service ] && cp -a /usr/lib/systemd/user/nodedeck-host.service "\$BACKUP_DIR/nodedeck-host.service"
+fi
+EOF
+chmod 0755 "$STAGE/DEBIAN/preinst"
 
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -e
+
+# Restore previously installed /opt/nodedeck/host if this upgrade package did not bundle host binaries
+BACKUP_DIR="/var/lib/nodedeck-upgrade-host-backup"
+if [ -d "$BACKUP_DIR/host" ] && [ ! -x /opt/nodedeck/host/bin/nodedeck-host ]; then
+  mkdir -p /opt/nodedeck /usr/lib/systemd/user
+  cp -a "$BACKUP_DIR/host" /opt/nodedeck/host
+  if [ -f "$BACKUP_DIR/init-host-conf.sh" ] && [ ! -f /opt/nodedeck/init-host-conf.sh ]; then
+    cp -a "$BACKUP_DIR/init-host-conf.sh" /opt/nodedeck/init-host-conf.sh
+  fi
+  if [ -f "$BACKUP_DIR/nodedeck-host.service" ] && [ ! -f /usr/lib/systemd/user/nodedeck-host.service ]; then
+    cp -a "$BACKUP_DIR/nodedeck-host.service" /usr/lib/systemd/user/nodedeck-host.service
+  fi
+fi
+rm -rf "$BACKUP_DIR"
+
 if command -v setcap >/dev/null 2>&1; then
   if [ -x /opt/nodedeck/host/bin/nodedeck-host ]; then
     setcap cap_sys_admin+p /opt/nodedeck/host/bin/nodedeck-host 2>/dev/null || true
@@ -375,6 +511,7 @@ update-desktop-database /usr/share/applications 2>/dev/null || true
 
 # Auto-reload & restart active system or user-space services on GUI/dpkg upgrade
 # so users NEVER need to run terminal commands after installing a .deb update.
+# Preserves /etc/nodedeck and all user state under ~/.config/nodedeck untouched.
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload 2>/dev/null || true
   SYS_MESH_ACTIVE=0
@@ -409,15 +546,47 @@ EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
 
 dpkg-deb -Zxz --build "$STAGE" "$DEB_PATH"
-echo "Built self-contained All-in-One package: $DEB_PATH"
+echo "Built self-contained NodeDeck v4.0 package: $DEB_PATH"
 ls -lh "$DEB_PATH"
 dpkg-deb -I "$DEB_PATH" | grep -E 'Package:|Version:|Architecture:|Depends:'
 
-# Mandatory pre-release self-test gate (Stage 1 always runs; pass RUN_LIVE_E2E=1 for Stage 2 real-peer control E2E)
-if [[ "${SKIP_E2E_TEST:-0}" != "1" && -x "$ROOT/linux/scripts/test-linux-deb.sh" ]]; then
-  if [[ "${RUN_LIVE_E2E:-0}" == "1" ]]; then
-    bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH" --live
-  else
-    bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH"
+# Pre-release self-test gate
+if [[ "${SKIP_E2E_TEST:-0}" != "1" ]]; then
+  if [[ "$USING_FLUTTER" == "1" ]]; then
+    echo "=== Running v4.0 .deb package smoke audit ==="
+    AUDIT_TMP="$(mktemp -d /tmp/nodedeck-deb-v4-audit.XXXXXX)"
+    trap 'rm -rf "$AUDIT_TMP"' EXIT
+    dpkg-deb -x "$DEB_PATH" "$AUDIT_TMP"
+    for rel in \
+      opt/nodedeck/nodedeck-engine \
+      opt/nodedeck/nodedeck-ctl \
+      opt/nodedeck/nodedeck-mesh-daemon \
+      opt/nodedeck/nodedeck-stream \
+      opt/nodedeck/nodedeck-ui \
+      opt/nodedeck/nodedeck_flutter \
+      usr/local/bin/nodedeck \
+      usr/local/bin/nodedeck-ctl \
+      usr/local/bin/nodedeck-mesh \
+      usr/lib/systemd/user/nodedeck-mesh.service \
+      usr/share/applications/nodedeck.desktop; do
+      [[ -e "$AUDIT_TMP/$rel" ]] || {
+        echo "FAIL: Missing required v4.0 file in .deb: /$rel" >&2
+        exit 1
+      }
+    done
+    grep -q "MimeType=x-scheme-handler/nodedeck;" "$AUDIT_TMP/usr/share/applications/nodedeck.desktop" || {
+      echo "FAIL: nodedeck.desktop missing x-scheme-handler/nodedeck MIME handler" >&2
+      exit 1
+    }
+    "$AUDIT_TMP/opt/nodedeck/nodedeck-engine" --help >/dev/null
+    "$AUDIT_TMP/opt/nodedeck/nodedeck-ctl" --help >/dev/null
+    "$AUDIT_TMP/opt/nodedeck/nodedeck-mesh-daemon" --help >/dev/null
+    echo "PASS: v4.0 .deb structure, MIME handler, and Rust binary smoke checks passed."
+  elif [[ -x "$ROOT/linux/scripts/test-linux-deb.sh" ]]; then
+    if [[ "${RUN_LIVE_E2E:-0}" == "1" ]]; then
+      bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH" --live
+    else
+      bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH"
+    fi
   fi
 fi

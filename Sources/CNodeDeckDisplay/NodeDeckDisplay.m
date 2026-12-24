@@ -833,14 +833,37 @@ void nd_privacy_unregister_escape_hotkey(void) {
     }
 }
 
-// MARK: - Physical Display Privacy Curtain (NSWindow)
+// MARK: - Physical Display Privacy Curtain (NSWindow + NSWindowSharingNone)
 
-static void nd_run_on_main_sync(dispatch_block_t block) {
+@interface NDPrivacyCurtainWindow : NSWindow
+@end
+
+@implementation NDPrivacyCurtainWindow
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    // Allow borderless curtain to cover 100% of the screen including menu bar and Dock.
+    return frameRect;
+}
+
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
+static bool nd_run_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
         block();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), block);
+        return true;
     }
+    if (NSApp != nil && [NSApp isRunning]) {
+        dispatch_sync(dispatch_get_main_queue(), block);
+        return true;
+    }
+    return false;
 }
 
 void nd_privacy_curtain_hide(void) {
@@ -848,16 +871,16 @@ void nd_privacy_curtain_hide(void) {
         return;
     }
     dispatch_block_t cleanup = ^{
-        if (!gCurtainWindows) return;
-        for (NSWindow *win in gCurtainWindows) {
-            [win orderOut:nil];
-            [win close];
+        @autoreleasepool {
+            if (!gCurtainWindows) return;
+            for (NSWindow *win in gCurtainWindows) {
+                [win orderOut:nil];
+                [win close];
+            }
+            [gCurtainWindows removeAllObjects];
         }
-        [gCurtainWindows removeAllObjects];
     };
-    if ([NSThread isMainThread]) {
-        cleanup();
-    } else {
+    if (!nd_run_on_main_sync(cleanup)) {
         dispatch_async(dispatch_get_main_queue(), cleanup);
     }
 }
@@ -867,57 +890,66 @@ bool nd_privacy_curtain_is_active(void) {
 }
 
 void nd_privacy_curtain_show(uint32_t exclude_display_id) {
-    nd_run_on_main_sync(^{
-        if (!gCurtainWindows) {
-            gCurtainWindows = [NSMutableArray array];
-        }
-        // Clear any previous curtain windows first
-        for (NSWindow *win in gCurtainWindows) {
-            [win orderOut:nil];
-            [win close];
-        }
-        [gCurtainWindows removeAllObjects];
-
-        for (NSScreen *screen in [NSScreen screens]) {
-            NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
-            uint32_t sid = num ? [num unsignedIntValue] : 0;
-            if (exclude_display_id != 0 && sid == exclude_display_id) {
-                continue;
+    bool ran = nd_run_on_main_sync(^{
+        @autoreleasepool {
+            if (!gCurtainWindows) {
+                gCurtainWindows = [NSMutableArray array];
             }
+            // Clear any previous curtain windows first
+            for (NSWindow *win in gCurtainWindows) {
+                [win orderOut:nil];
+                [win close];
+            }
+            [gCurtainWindows removeAllObjects];
 
-            NSRect frame = screen.frame;
-            NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
-                                                        styleMask:NSWindowStyleMaskBorderless
-                                                          backing:NSBackingStoreBuffered
-                                                            defer:NO
-                                                           screen:screen];
-            [win setFrame:frame display:YES];
-            [win setTitle:@"NodeDeckPrivacyCurtain"];
-            [win setBackgroundColor:[NSColor blackColor]];
-            [win setOpaque:YES];
-            [win setHasShadow:NO];
-            [win setLevel:NSScreenSaverWindowLevel];
-            [win setIgnoresMouseEvents:YES];
-            [win setSharingType:NSWindowSharingNone];
-            [win setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                        NSWindowCollectionBehaviorStationary |
-                                        NSWindowCollectionBehaviorIgnoresCycle)];
+            for (NSScreen *screen in [NSScreen screens]) {
+                NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+                uint32_t sid = num ? [num unsignedIntValue] : 0;
+                if (exclude_display_id != 0 && sid == exclude_display_id) {
+                    continue;
+                }
 
-            NSTextField *label = [NSTextField labelWithString:@"NodeDeck 隐私屏保护中 · 物理显示器已隔离"];
-            label.textColor = [NSColor colorWithWhite:0.28 alpha:1.0];
-            label.font = [NSFont systemFontOfSize:16 weight:NSFontWeightMedium];
-            label.alignment = NSTextAlignmentCenter;
-            label.translatesAutoresizingMaskIntoConstraints = NO;
-            [win.contentView addSubview:label];
-            [NSLayoutConstraint activateConstraints:@[
-                [label.centerXAnchor constraintEqualToAnchor:win.contentView.centerXAnchor],
-                [label.centerYAnchor constraintEqualToAnchor:win.contentView.centerYAnchor]
-            ]];
+                NSRect frame = screen.frame;
+                NSRect localRect = NSMakeRect(0, 0, frame.size.width, frame.size.height);
+                NDPrivacyCurtainWindow *win = [[NDPrivacyCurtainWindow alloc]
+                    initWithContentRect:localRect
+                              styleMask:NSWindowStyleMaskBorderless
+                                backing:NSBackingStoreBuffered
+                                  defer:NO
+                                 screen:screen];
+                [win setReleasedWhenClosed:NO];
+                [win setCanHide:NO];
+                [win setTitle:@"NodeDeckPrivacyCurtain"];
+                [win setBackgroundColor:[NSColor blackColor]];
+                [win setOpaque:YES];
+                [win setHasShadow:NO];
+                [win setLevel:CGShieldingWindowLevel()];
+                [win setIgnoresMouseEvents:YES];
+                [win setSharingType:NSWindowSharingNone];
+                [win setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                            NSWindowCollectionBehaviorStationary |
+                                            NSWindowCollectionBehaviorIgnoresCycle)];
+                [win setFrame:frame display:YES];
 
-            [win orderFrontRegardless];
-            [gCurtainWindows addObject:win];
+                NSTextField *label = [NSTextField labelWithString:@"NodeDeck 隐私屏保护中 · 按 Ctrl+Option+Shift+P 可本地退出"];
+                label.textColor = [NSColor colorWithWhite:0.24 alpha:1.0];
+                label.font = [NSFont systemFontOfSize:16 weight:NSFontWeightMedium];
+                label.alignment = NSTextAlignmentCenter;
+                label.translatesAutoresizingMaskIntoConstraints = NO;
+                [win.contentView addSubview:label];
+                [NSLayoutConstraint activateConstraints:@[
+                    [label.centerXAnchor constraintEqualToAnchor:win.contentView.centerXAnchor],
+                    [label.centerYAnchor constraintEqualToAnchor:win.contentView.centerYAnchor]
+                ]];
+
+                [win orderFrontRegardless];
+                [gCurtainWindows addObject:win];
+            }
+            atomic_store(&gCurtainActive, gCurtainWindows.count > 0);
         }
-        atomic_store(&gCurtainActive, gCurtainWindows.count > 0);
     });
+    if (!ran) {
+        atomic_store(&gCurtainActive, false);
+    }
 }

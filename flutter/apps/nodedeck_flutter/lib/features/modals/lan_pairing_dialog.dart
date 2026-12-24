@@ -14,12 +14,14 @@ Future<bool?> showLanPairingDialog(
   BuildContext context, {
   required NdAppStore store,
   required NdToastController toasts,
+  String? initialDeepLink,
 }) {
   return showDialog<bool>(
     context: context,
     builder: (ctx) => LanPairingDialog(
       store: store,
       toasts: toasts,
+      initialDeepLink: initialDeepLink,
     ),
   );
 }
@@ -49,12 +51,14 @@ class LanPairingDialog extends StatefulWidget {
     super.key,
     required this.store,
     required this.toasts,
+    this.initialDeepLink,
     this.pollInterval = const Duration(milliseconds: 1200),
     this.peerRefreshInterval = const Duration(seconds: 4),
   });
 
   final NdAppStore store;
   final NdToastController toasts;
+  final String? initialDeepLink;
   final Duration pollInterval;
   final Duration peerRefreshInterval;
 
@@ -71,6 +75,7 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
 
   String _activeTab = 'peers'; // 'peers' | 'qr'
   String _detectedLocalIp = '';
+  LanPairDeepLink? _parsedDeepLink;
   LanPairChallenge? _challenge;
   String _pairStatus = 'idle'; // 'idle' | 'pending' | 'approved' | 'rejected' | 'expired' | 'error'
   int _remainingSec = 0;
@@ -80,12 +85,28 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialDeepLink?.trim() ?? '';
+    if (initial.isNotEmpty) {
+      _manualIpCtrl.text = initial;
+      _parsedDeepLink = parseLanPairDeepLink(initial);
+    }
+    _manualIpCtrl.addListener(_onManualInputChanged);
     unawaited(widget.store.refreshLanPeers(silent: true));
     unawaited(_detectLocalLanIp());
     _peerRefreshTimer = Timer.periodic(widget.peerRefreshInterval, (_) {
       if (!mounted || _challenge != null) return;
       unawaited(widget.store.refreshLanPeers(silent: true));
     });
+  }
+
+  void _onManualInputChanged() {
+    final parsed = parseLanPairDeepLink(_manualIpCtrl.text);
+    final changed = parsed?.ip != _parsedDeepLink?.ip ||
+        parsed?.port != _parsedDeepLink?.port ||
+        parsed?.name != _parsedDeepLink?.name;
+    if (changed && mounted) {
+      setState(() => _parsedDeepLink = parsed);
+    }
   }
 
   Future<void> _detectLocalLanIp() async {
@@ -171,6 +192,7 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
   void dispose() {
     _peerRefreshTimer?.cancel();
     _stopChallengeTimers();
+    _manualIpCtrl.removeListener(_onManualInputChanged);
     _manualIpCtrl.dispose();
     super.dispose();
   }
@@ -451,6 +473,46 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
         const SizedBox(height: 14),
 
         // Direct LAN IP or nodedeck://lan-pair?... deep-link input row
+        if (_parsedDeepLink != null) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: p.accent.withValues(alpha: p.isDark ? 0.14 : 0.08),
+              borderRadius: NdRadii.controlBorder,
+              border: Border.all(
+                color: p.accent.withValues(alpha: p.isDark ? 0.40 : 0.30),
+                width: 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                NdIcon(NdIconData.link, size: 14, color: p.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _parsedDeepLink!.name.isNotEmpty
+                        ? '${_parsedDeepLink!.name} · ${_parsedDeepLink!.ip}:${_parsedDeepLink!.port}'
+                        : '${_parsedDeepLink!.ip}:${_parsedDeepLink!.port}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: NdTextStyles.mono(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                NdBadge(
+                  label: l10n.t('已解析链接', 'Parsed Link'),
+                  tone: NdBadgeTone.accent,
+                  compact: true,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         Text(
           l10n.lanDirectIpOrLinkLabel,
           style: NdTextStyles.ui(

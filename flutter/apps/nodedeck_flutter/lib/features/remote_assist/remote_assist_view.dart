@@ -46,6 +46,8 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
     _guestNameCtrl = TextEditingController();
     _passwordCtrl = TextEditingController();
 
+    _consumePendingCollabCode(fromInitState: true);
+    widget.store.addListener(_onStoreChanged);
     unawaited(widget.store.refreshRooms(silent: true));
     _pollTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (mounted) {
@@ -55,7 +57,48 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
   }
 
   @override
+  void didUpdateWidget(covariant RemoteAssistView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+      _consumePendingCollabCode();
+    }
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    _consumePendingCollabCode();
+  }
+
+  void _consumePendingCollabCode({bool fromInitState = false}) {
+    final pending = widget.store.pendingCollabCode?.trim() ?? '';
+    if (pending.isEmpty) return;
+
+    _partnerInputCtrl.text = pending;
+    _partnerInputCtrl.selection = TextSelection.collapsed(offset: pending.length);
+    if (_inspected != null || _inspectedRawInput.isNotEmpty) {
+      if (fromInitState) {
+        _inspected = null;
+        _inspectedRawInput = '';
+      } else if (mounted) {
+        setState(() {
+          _inspected = null;
+          _inspectedRawInput = '';
+        });
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (widget.store.pendingCollabCode?.trim() == pending) {
+        widget.store.clearPendingCollabCode();
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
     _pollTimer?.cancel();
     _partnerInputCtrl.dispose();
     _guestNameCtrl.dispose();

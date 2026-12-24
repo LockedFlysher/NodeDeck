@@ -2211,7 +2211,46 @@ mod macos_impl {
         (1920, 1080)
     }
 
-    /// 4-layer macOS Privacy Screen (gamma_lut + DisplayServices backlight + IOAVService DDC/CI + NSWindow curtain for isolated virtual display).
+    /// Decides whether macOS Privacy Screen should activate the `NSWindowSharingNone` pure-black
+    /// curtain at `CGShieldingWindowLevel()` and which `exclude_display_id` to skip (0 = cover all).
+    ///
+    /// - Isolated virtual display (`active_vid != 0 && active_vmode == "isolated"`): always show
+    ///   curtain on physical monitors, excluding `active_vid`.
+    /// - External / non-Apple physical monitor without built-in `DisplayServices` backlight control
+    ///   (e.g. `P275MV 1920x1080`, `dimmed_count < physical_count`): always show `NSWindowSharingNone`
+    ///   curtain so the physical panel is guaranteed pure black locally even when DDC/CI or gamma LUT
+    ///   is ignored by HDR/DP pipelines, while Sunshine / ScreenCaptureKit captures right through it.
+    /// - Any fallback case where no hardware blanking layer succeeded on a physical display.
+    pub fn decide_curtain_policy(
+        active_vid: u32,
+        active_vmode: &str,
+        physical_count: usize,
+        dimmed_count: i32,
+        ddc_dimmed: i32,
+        lut_blanked: i32,
+    ) -> (bool, u32) {
+        let is_isolated = active_vid != 0 && active_vmode == "isolated";
+        let has_uncontrolled_physical = physical_count > (dimmed_count.max(0) as usize);
+        let no_hardware_blank =
+            physical_count > 0 && dimmed_count <= 0 && ddc_dimmed <= 0 && lut_blanked <= 0;
+        let should_show = is_isolated || has_uncontrolled_physical || no_hardware_blank;
+        let exclude_id = if active_vid != 0
+            && (active_vmode == "isolated" || active_vmode == "extend")
+        {
+            active_vid
+        } else {
+            0
+        };
+        (should_show, exclude_id)
+    }
+
+    /// 4-layer macOS Privacy Screen:
+    /// 1. DisplayServices built-in hardware backlight = 0.0 (MacBook / Apple displays)
+    /// 2. IOAVService DDC/CI VCP 0x10 = 0 (external monitors supporting DDC/CI)
+    /// 3. Hardware scan-out gamma LUT blackout (`CGSetDisplayTransferByFormula`)
+    /// 4. Pure-black click-through `NSWindow` at `CGShieldingWindowLevel()` with
+    ///    `NSWindowSharingNone` (omitted from ScreenCaptureKit / Sunshine capture, guaranteeing
+    ///    reliable local blackout on external monitors like `P275MV` without built-in backlight).
     pub fn set_privacy(enabled: bool) -> (bool, String) {
         if !enabled {
             unsafe { nd_privacy_unregister_escape_hotkey() };
@@ -2240,10 +2279,7 @@ mod macos_impl {
             .filter(|&id| active_vid == 0 || id != active_vid)
             .collect();
 
-        // Layer 1: Hardware scan-out gamma LUT blackout on ALL online physical displays
-        let lut_blanked = unsafe { nd_display_set_blackout_lut(active_vid) };
-
-        // Layer 2: DisplayServices hardware backlight = 0.0 on built-in / Apple displays
+        // Layer 1: DisplayServices hardware backlight = 0.0 on built-in / Apple displays
         let mut dimmed_count = 0i32;
         let mut newly_saved: Vec<(u32, f32)> = Vec::new();
         for &did in &physical_ids {
@@ -2256,31 +2292,48 @@ mod macos_impl {
             }
         }
 
-        // Layer 3: External monitor DDC/CI VCP 0x10 backlight = 0
+        // Layer 2: External monitor DDC/CI VCP 0x10 backlight = 0
         let ddc_dimmed = unsafe { nd_ddc_dim_all_external() };
 
-        // Layer 4: NSWindow black curtain only when Isolated (non-mirrored) virtual display is active
+        // Layer 3: Hardware scan-out gamma LUT blackout on ALL online physical displays
+        let lut_blanked = unsafe { nd_display_set_blackout_lut(active_vid) };
+
+        // Layer 4: ScreenCaptureKit-invisible NSWindow black curtain (`NSWindowSharingNone` at
+        // `CGShieldingWindowLevel()`). Covers isolated virtual-display setups AND external
+        // physical monitors lacking built-in backlight control (e.g. P275MV 1920x1080).
+        let (should_show_curtain, curtain_exclude_id) = decide_curtain_policy(
+            active_vid,
+            &active_vmode,
+            physical_ids.len(),
+            dimmed_count,
+            ddc_dimmed,
+            lut_blanked,
+        );
         let mut used_curtain = false;
-        if active_vid != 0 && active_vmode == "isolated" {
+        if should_show_curtain {
             unsafe {
-                nd_privacy_curtain_show(active_vid);
+                nd_privacy_curtain_show(curtain_exclude_id);
                 used_curtain = nd_privacy_curtain_is_active();
             }
         }
 
         if lut_blanked > 0 || dimmed_count > 0 || ddc_dimmed > 0 || used_curtain {
             let mut parts: Vec<&str> = Vec::new();
-            if lut_blanked > 0 {
-                parts.push("gamma_lut");
-            }
             if dimmed_count > 0 {
                 parts.push("backlight");
             }
             if ddc_dimmed > 0 {
                 parts.push("ddc_backlight");
             }
+            if lut_blanked > 0 {
+                parts.push("gamma_lut");
+            }
             if used_curtain {
-                parts.push("virtual_curtain");
+                if active_vid != 0 && active_vmode == "isolated" {
+                    parts.push("virtual_curtain");
+                } else {
+                    parts.push("sharing_none_curtain");
+                }
             }
             let method = parts.join("+");
             {
@@ -2294,8 +2347,10 @@ mod macos_impl {
                 g.watchdog_idle_ticks = 0;
             }
             unsafe { nd_privacy_register_escape_hotkey(on_escape_hotkey) };
-            let msg = if used_curtain {
+            let msg = if used_curtain && active_vid != 0 && active_vmode == "isolated" {
                 "隐私屏已开启（隔离虚拟屏 + 物理显示器已彻底黑屏，按 Ctrl+Option+Shift+P 可本地退出）"
+            } else if used_curtain {
+                "隐私屏已开启（物理外接显示器已通过免采集隐私幕布纯黑保护，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
             } else if ddc_dimmed > 0 || dimmed_count > 0 {
                 "隐私屏已开启（物理显示器已纯黑 + 背光归零，远程画面不受影响；按 Ctrl+Option+Shift+P 可本地退出）"
             } else {
@@ -2666,10 +2721,16 @@ fn set_virtual_display_inner(
                 g.virtual_display_mode = mode.to_string();
                 g.virtual_display_placement = placement.to_string();
             }
+            let privacy_active = state().lock().map(|g| g.privacy_active).unwrap_or(false);
             if (mode == "extend" || mode == "match_client")
                 && unsafe { macos_impl::nd_privacy_curtain_is_active() }
             {
-                unsafe { macos_impl::nd_privacy_curtain_hide() };
+                if privacy_active {
+                    let exclude = if mode == "extend" { existing_id } else { 0 };
+                    unsafe { macos_impl::nd_privacy_curtain_show(exclude) };
+                } else {
+                    unsafe { macos_impl::nd_privacy_curtain_hide() };
+                }
             }
             macos_impl::reassert_lut_if_active();
             let msg = if rc == 0 {
@@ -2690,7 +2751,10 @@ fn set_virtual_display_inner(
             return current_status(state_dir, rc == 0, &msg);
         }
 
+        let privacy_active_before_create =
+            state().lock().map(|g| g.privacy_active).unwrap_or(false);
         if (mode == "extend" || mode == "match_client")
+            && !privacy_active_before_create
             && unsafe { macos_impl::nd_privacy_curtain_is_active() }
         {
             unsafe { macos_impl::nd_privacy_curtain_hide() };
@@ -2713,6 +2777,14 @@ fn set_virtual_display_inner(
             let _ = unsafe { macos_impl::nd_vdisplay_position(did, macos_impl::placement_code(placement)) };
         }
         macos_impl::reassert_lut_if_active();
+        if privacy_active_before_create && unsafe { macos_impl::nd_privacy_curtain_is_active() } {
+            let exclude = if mode == "isolated" || mode == "extend" {
+                did
+            } else {
+                0
+            };
+            unsafe { macos_impl::nd_privacy_curtain_show(exclude) };
+        }
 
         let did_str = did.to_string();
         if let Err(e) = update_host_conf_output_name(state_dir, Some(&did_str)) {
@@ -3285,5 +3357,61 @@ pub fn restore_all_on_exit(state_dir: &Path) {
         if was_vd || has_live_mac_vd || has_virtual_display_marker(state_dir) {
             let _ = set_virtual_display_inner(state_dir, VirtualDisplayRequest::disabled(), true);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::macos_impl;
+
+    #[test]
+    fn external_monitor_without_backlight_activates_sharing_none_curtain_fallback() {
+        // External monitor (e.g. P275MV 1920x1080): supports_backlight == false -> dimmed_count == 0
+        // Even if gamma LUT returns 1 (or 0 on HDR/DP), NSWindowSharingNone curtain MUST activate
+        // covering all physical displays (exclude_id == 0) so ScreenCaptureKit captures right through it.
+        assert_eq!(
+            macos_impl::decide_curtain_policy(0, "none", 1, 0, 0, 1),
+            (true, 0)
+        );
+        assert_eq!(
+            macos_impl::decide_curtain_policy(0, "none", 1, 0, 0, 0),
+            (true, 0)
+        );
+        assert_eq!(
+            macos_impl::decide_curtain_policy(0, "none", 1, 0, 1, 1),
+            (true, 0)
+        );
+
+        // Built-in MacBook display (dimmed_count == physical_count == 1) with no virtual display:
+        // hardware backlight + LUT already black out the screen completely.
+        assert_eq!(
+            macos_impl::decide_curtain_policy(0, "none", 1, 1, 0, 1),
+            (false, 0)
+        );
+
+        // MacBook built-in + external monitor (physical_count == 2, dimmed_count == 1):
+        // external monitor still lacks built-in backlight -> activate curtain!
+        assert_eq!(
+            macos_impl::decide_curtain_policy(0, "none", 2, 1, 0, 2),
+            (true, 0)
+        );
+
+        // Isolated virtual display mode: always activate curtain excluding the virtual display ID.
+        assert_eq!(
+            macos_impl::decide_curtain_policy(42, "isolated", 1, 1, 0, 1),
+            (true, 42)
+        );
+
+        // Extended virtual display mode with an external physical monitor: exclude virtual display ID.
+        assert_eq!(
+            macos_impl::decide_curtain_policy(42, "extend", 1, 0, 0, 1),
+            (true, 42)
+        );
+
+        // Headless Mac with only virtual display (physical_count == 0, match_client): no curtain.
+        assert_eq!(
+            macos_impl::decide_curtain_policy(42, "match_client", 0, 0, 0, 0),
+            (false, 0)
+        );
     }
 }

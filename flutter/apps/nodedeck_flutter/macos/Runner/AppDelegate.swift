@@ -4,12 +4,15 @@ import FlutterMacOS
 @main
 class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var statusItem: NSStatusItem?
+  private var deepLinkChannel: FlutterMethodChannel?
+  private var pendingDeepLink: String?
   private var isQuitting = false
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
     super.applicationDidFinishLaunching(notification)
     setupStatusItem()
     configureMainWindow()
+    setupDeepLinkChannel()
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -46,7 +49,13 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     for url in urls {
       if url.scheme?.lowercased() == "nodedeck" {
         handledNodeDeck = true
-        forwardDeepLink(url.absoluteString, attempt: 0)
+        let rawURL = url.absoluteString
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self else { return }
+          if !self.deliverDeepLinkToFlutter(rawURL) {
+            self.forwardDeepLink(rawURL, attempt: 0)
+          }
+        }
       } else {
         unhandled.append(url)
       }
@@ -143,6 +152,47 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   }
 
   // MARK: - Deep-Link Forwarding
+
+  private func setupDeepLinkChannel() {
+    if deepLinkChannel != nil {
+      return
+    }
+    let controller =
+      (mainFlutterWindow?.contentViewController as? FlutterViewController)
+      ?? NSApp.windows.compactMap { $0.contentViewController as? FlutterViewController }.first
+    guard let flutterController = controller else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "com.nodedeck.app/deeplink",
+      binaryMessenger: flutterController.engine.binaryMessenger
+    )
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "getInitialDeepLink" {
+        let initial = self?.pendingDeepLink
+        self?.pendingDeepLink = nil
+        result(initial)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    deepLinkChannel = channel
+  }
+
+  @discardableResult
+  private func deliverDeepLinkToFlutter(_ rawURL: String) -> Bool {
+    setupDeepLinkChannel()
+    pendingDeepLink = rawURL
+    guard let channel = deepLinkChannel else {
+      return false
+    }
+    channel.invokeMethod("onDeepLink", arguments: rawURL) { [weak self] response in
+      if response as? Bool == true {
+        self?.pendingDeepLink = nil
+      }
+    }
+    return true
+  }
 
   private func resolveStateDir() -> URL {
     if let envDir = ProcessInfo.processInfo.environment["NODEDECK_STATE_DIR"]?

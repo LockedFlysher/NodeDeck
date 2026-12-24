@@ -7,6 +7,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/win_crypto.c");
     println!("cargo:rerun-if-changed=src/macos_runloop.m");
+    println!("cargo:rerun-if-changed=src/macos_mic.m");
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.c");
     println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.h");
     println!("cargo:rerun-if-changed=../../Sources/CNodeDeckDisplay/NodeDeckDisplay.m");
@@ -53,11 +54,12 @@ fn main() {
             println!("cargo:rustc-link-lib=crypto");
         }
 
-        // 2. Compile native macOS Display Privacy / CGVirtualDisplay / AppKit runloop ObjC helpers
+        // 2. Compile native macOS Display Privacy / CGVirtualDisplay / AppKit runloop / AudioToolbox Mic ObjC helpers
         let mut mac_build = cc::Build::new();
         mac_build
             .file(root.join("Sources/CNodeDeckDisplay/NodeDeckDisplay.m"))
             .file("src/macos_runloop.m")
+            .file("src/macos_mic.m")
             .include(root.join("Sources/CNodeDeckDisplay/include"))
             .flag("-fobjc-arc")
             .opt_level(2);
@@ -65,7 +67,10 @@ fn main() {
 
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=AudioToolbox");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
         println!("cargo:rustc-link-lib=framework=Carbon");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=IOKit");

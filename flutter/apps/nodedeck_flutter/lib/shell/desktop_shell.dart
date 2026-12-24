@@ -40,6 +40,8 @@ class DesktopShell extends StatefulWidget {
 }
 
 class _DesktopShellState extends State<DesktopShell> {
+  static const MethodChannel _deepLinkChannel = MethodChannel('com.nodedeck.app/deeplink');
+
   HostConfig? _fileTransferHost;
   HostConfig? _ptyTerminalHost;
   HostConfig? _activeStreamHost;
@@ -52,15 +54,38 @@ class _DesktopShellState extends State<DesktopShell> {
   bool _showingRememberDialog = false;
   bool _showingConflictDialog = false;
   bool _showingAgreementDialog = false;
+  bool _showingLanPairDialog = false;
   String? _showingLanPairRequestId;
+
+  AppLifecycleListener? _lifecycleListener;
+  Timer? _deepLinkPollTimer;
+  bool _pollingDeepLinks = false;
+  String? _lastDeepLinkUri;
+  DateTime? _lastDeepLinkAt;
 
   @override
   void initState() {
     super.initState();
     widget.store.addListener(_onStoreChanged);
     widget.store.jankMonitor.start();
+    _deepLinkChannel.setMethodCallHandler(_handleDeepLinkMethodCall);
+    _lifecycleListener = AppLifecycleListener(
+      onResume: () {
+        if (mounted) {
+          unawaited(_pollPendingDeepLinks());
+        }
+      },
+    );
+    _deepLinkPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted) {
+        unawaited(_pollPendingDeepLinks());
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _checkReactiveDialogs();
+      if (!mounted) return;
+      _checkReactiveDialogs();
+      unawaited(_fetchInitialNativeDeepLink());
+      unawaited(_pollPendingDeepLinks());
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
@@ -77,10 +102,134 @@ class _DesktopShellState extends State<DesktopShell> {
 
   @override
   void dispose() {
+    _deepLinkChannel.setMethodCallHandler(null);
+    _deepLinkPollTimer?.cancel();
+    _deepLinkPollTimer = null;
+    _lifecycleListener?.dispose();
+    _lifecycleListener = null;
     widget.store.removeListener(_onStoreChanged);
     _activeStreamController?.dispose();
     _activeStreamController = null;
     super.dispose();
+  }
+
+  Future<dynamic> _handleDeepLinkMethodCall(MethodCall call) async {
+    if (call.method == 'onDeepLink') {
+      final raw = _extractDeepLinkArgument(call.arguments);
+      if (raw != null && raw.isNotEmpty) {
+        _handleIncomingDeepLink(raw);
+      }
+      return true;
+    }
+    return null;
+  }
+
+  String? _extractDeepLinkArgument(dynamic arguments) {
+    if (arguments is String) {
+      final trimmed = arguments.trim();
+      return trimmed.isNotEmpty ? trimmed : null;
+    }
+    if (arguments is Map) {
+      final candidate = (arguments['url'] ?? arguments['uri'] ?? '').toString().trim();
+      return candidate.isNotEmpty ? candidate : null;
+    }
+    return null;
+  }
+
+  Future<void> _fetchInitialNativeDeepLink() async {
+    try {
+      final raw = await _deepLinkChannel.invokeMethod<dynamic>('getInitialDeepLink');
+      if (!mounted) return;
+      final link = _extractDeepLinkArgument(raw);
+      if (link != null && link.isNotEmpty) {
+        _handleIncomingDeepLink(link);
+      }
+    } on MissingPluginException {
+      // Native platform channel is optional on platforms/tests without native runner wiring.
+    } on PlatformException {
+      // Ignore transient platform channel errors on startup.
+    } catch (_) {
+      // Best-effort initial deep-link fetch.
+    }
+  }
+
+  Future<void> _pollPendingDeepLinks() async {
+    if (!mounted || _pollingDeepLinks) return;
+    _pollingDeepLinks = true;
+    try {
+      final links = await widget.store.pollPendingDeepLinks();
+      if (!mounted) return;
+      for (final link in links) {
+        _handleIncomingDeepLink(link);
+      }
+    } finally {
+      _pollingDeepLinks = false;
+    }
+  }
+
+  void _handleIncomingDeepLink(String rawUri) {
+    if (!mounted) return;
+    final trimmed = rawUri.trim();
+    if (trimmed.isEmpty) return;
+
+    final now = DateTime.now();
+    if (_lastDeepLinkUri == trimmed &&
+        _lastDeepLinkAt != null &&
+        now.difference(_lastDeepLinkAt!) < const Duration(milliseconds: 1500)) {
+      return;
+    }
+
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme.toLowerCase() != 'nodedeck') {
+      return;
+    }
+
+    final host = uri.host.toLowerCase();
+    final segments = uri.pathSegments
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final action = host.isNotEmpty
+        ? host
+        : (segments.isNotEmpty ? segments.first.toLowerCase() : '');
+    final tailSegments = host.isNotEmpty
+        ? segments
+        : (segments.length > 1 ? segments.sublist(1) : const <String>[]);
+
+    if (action == 'lan-pair' || parseLanPairDeepLink(trimmed) != null) {
+      _lastDeepLinkUri = trimmed;
+      _lastDeepLinkAt = now;
+      _openLanPairing(initialDeepLink: trimmed);
+      return;
+    }
+
+    if (action == 'join' || action == 'room') {
+      final queryCode = (uri.queryParameters['code'] ?? uri.queryParameters['room_code'] ?? '').trim();
+      final pathCode = tailSegments.isNotEmpty ? tailSegments.first : '';
+      final code = queryCode.isNotEmpty ? queryCode : pathCode;
+      if (code.isEmpty) return;
+      final server = (uri.queryParameters['server'] ?? uri.queryParameters['server_url'] ?? '').trim();
+      final inviteValue = server.isNotEmpty ? trimmed : code.toUpperCase();
+      _lastDeepLinkUri = trimmed;
+      _lastDeepLinkAt = now;
+      widget.store.setPendingJoinInvite(inviteValue);
+      widget.store.selectDestination(NdDestination.rooms);
+      return;
+    }
+
+    if (action == 'collab' || action == 'assist') {
+      final queryCode =
+          (uri.queryParameters['code'] ?? uri.queryParameters['invite_code'] ?? '').trim();
+      final pathCode = tailSegments.isNotEmpty ? tailSegments.first : '';
+      final code = queryCode.isNotEmpty ? queryCode : pathCode;
+      if (code.isEmpty) return;
+      final server = (uri.queryParameters['server'] ?? uri.queryParameters['server_url'] ?? '').trim();
+      final collabValue = server.isNotEmpty ? trimmed : code.toUpperCase();
+      _lastDeepLinkUri = trimmed;
+      _lastDeepLinkAt = now;
+      widget.store.setPendingCollabCode(collabValue);
+      widget.store.selectDestination(NdDestination.assist);
+    }
   }
 
   void _onStoreChanged() {
@@ -91,6 +240,9 @@ class _DesktopShellState extends State<DesktopShell> {
       if (msg.isNotEmpty) {
         widget.toasts.info(msg);
       }
+    }
+    if (widget.store.engineState.hasPendingDeeplink) {
+      unawaited(_pollPendingDeepLinks());
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _checkReactiveDialogs();
@@ -380,13 +532,18 @@ class _DesktopShellState extends State<DesktopShell> {
     prev?.dispose();
   }
 
-  void _openLanPairing() {
+  void _openLanPairing({String? initialDeepLink}) {
+    if (_showingLanPairDialog) return;
+    _showingLanPairDialog = true;
     unawaited(
       showLanPairingDialog(
         context,
         store: widget.store,
         toasts: widget.toasts,
-      ),
+        initialDeepLink: initialDeepLink,
+      ).whenComplete(() {
+        _showingLanPairDialog = false;
+      }),
     );
   }
 

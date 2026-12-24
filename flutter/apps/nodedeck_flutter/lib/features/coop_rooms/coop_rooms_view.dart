@@ -205,6 +205,8 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
     _joinPasswordCtrl = TextEditingController();
 
     _syncProfileDraftFromStore();
+    _consumePendingJoinInvite(fromInitState: true);
+    widget.store.addListener(_onStoreChanged);
     unawaited(widget.store.refreshRooms(silent: true));
 
     _pollTimer = Timer.periodic(const Duration(seconds: 4), (_) {
@@ -221,7 +223,44 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
   }
 
   @override
+  void didUpdateWidget(covariant CoopRoomsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+      _consumePendingJoinInvite();
+    }
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    _consumePendingJoinInvite();
+  }
+
+  void _consumePendingJoinInvite({bool fromInitState = false}) {
+    final pending = widget.store.pendingJoinInvite?.trim() ?? '';
+    if (pending.isEmpty) return;
+
+    _joinCodeCtrl.text = pending;
+    _joinCodeCtrl.selection = TextSelection.collapsed(offset: pending.length);
+    if (_tab != _CoopSubTab.join) {
+      if (fromInitState) {
+        _tab = _CoopSubTab.join;
+      } else if (mounted) {
+        setState(() => _tab = _CoopSubTab.join);
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (widget.store.pendingJoinInvite?.trim() == pending) {
+        widget.store.clearPendingJoinInvite();
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
     _pollTimer?.cancel();
     _voiceTimer?.cancel();
     _profileNameCtrl.dispose();
@@ -527,9 +566,17 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
     if (uriMatch != null) {
       final uri = Uri.tryParse(uriMatch.group(0)!);
       if (uri != null) {
-        final c = (uri.queryParameters['code'] ?? uri.queryParameters['room_code'] ?? '').trim();
         final s = (uri.queryParameters['server'] ?? uri.queryParameters['server_url'] ?? '').trim();
+        final c = (uri.queryParameters['code'] ?? uri.queryParameters['room_code'] ?? '').trim();
         if (c.isNotEmpty) return (c.toUpperCase(), s);
+        final segments = uri.pathSegments.where((seg) => seg.trim().isNotEmpty).toList(growable: false);
+        if (segments.isNotEmpty) {
+          final host = uri.host.toLowerCase();
+          final pathCode = (host == 'join' || host == 'room')
+              ? segments.first.trim()
+              : (segments.length > 1 ? segments[1].trim() : segments.first.trim());
+          if (pathCode.isNotEmpty) return (pathCode.toUpperCase(), s);
+        }
       }
     }
 

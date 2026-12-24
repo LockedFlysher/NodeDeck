@@ -3589,6 +3589,11 @@ $out = @{{
                         "--texture-token",
                         ttok,
                     ]);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
                 }
                 let log_file_out = fs::File::create(&stream_log_path).ok();
                 let log_file_err = log_file_out.as_ref().and_then(|f| f.try_clone().ok());
@@ -5544,13 +5549,16 @@ fn normalize_stream_codec(pref: &str, server_codec_mode_support: i32) -> String 
 }
 
 fn stream_binary_supports_texture_port(bin: &Path) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let mut cmd = std::process::Command::new(bin);
         cmd.arg("--help")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dir) = bin.parent() {
+            cmd.current_dir(dir);
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -5563,7 +5571,7 @@ fn stream_binary_supports_texture_port(bin: &Path) -> bool {
         }
         false
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = bin;
         false
@@ -6909,5 +6917,38 @@ Host lab-box
         let mac_cloud = hosts.iter().find(|h| h.id == "mac-primary").unwrap();
         assert_eq!(mac_cloud.ssh_user, "macuser");
         assert_eq!(mac_cloud.identity_file, "~/.ssh/id_mac");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_binary_supports_texture_port_detects_help_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nodedeck_texport_probe_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let supported_bin = dir.join("stream-supported.sh");
+        fs::write(
+            &supported_bin,
+            "#!/bin/sh\necho 'Usage: nodedeck-stream [--texture-port PORT --texture-token TOKEN]'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&supported_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let legacy_bin = dir.join("stream-legacy.sh");
+        fs::write(
+            &legacy_bin,
+            "#!/bin/sh\necho 'Usage: nodedeck-stream --host IP'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(stream_binary_supports_texture_port(&supported_bin));
+        assert!(!stream_binary_supports_texture_port(&legacy_bin));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,9 +2,12 @@ import 'dart:async';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_flutter/features/coop_rooms/coop_rooms_view.dart';
 import 'package:nodedeck_flutter/features/modals/lan_pairing_dialog.dart';
+import 'package:nodedeck_flutter/features/remote_assist/remote_assist_view.dart';
 import 'package:nodedeck_flutter/main.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -14,6 +17,8 @@ class _UxMockTransport implements EngineTransport {
 
   final List<(String method, String path, Map<String, dynamic>? body)> calls =
       <(String, String, Map<String, dynamic>?)>[];
+
+  final List<String> pendingDeepLinksQueue = <String>[];
 
   bool autoLockOnDisconnect = false;
 
@@ -173,6 +178,19 @@ class _UxMockTransport implements EngineTransport {
           'password': 'nd-secret',
           'require_same_account_password': false,
           'authorized_count': 1,
+        };
+      case '/api/deeplink/pending':
+        if (pendingDeepLinksQueue.isEmpty) {
+          return const <String, dynamic>{'ok': true, 'invite': null, 'links': <String>[]};
+        }
+        final batch = List<String>.from(pendingDeepLinksQueue);
+        pendingDeepLinksQueue.clear();
+        return <String, dynamic>{'ok': true, 'links': batch};
+      case '/api/rooms':
+        return const <String, dynamic>{
+          'ok': true,
+          'rooms': <Map<String, dynamic>>[],
+          'room_peers': <Map<String, dynamic>>[],
         };
       default:
         return <String, dynamic>{'ok': true, 'state': _buildState()};
@@ -354,6 +372,103 @@ void main() {
       expect(
         find.textContaining('/tmp/nodedeck-diagnostics.json'),
         findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'DesktopShell auto-routes nodedeck://lan-pair, nodedeck://join, and nodedeck://collab deep-links',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1680, 960);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Future<void> emitNativeDeepLink(String uri) async {
+        final completer = Completer<void>();
+        final encoded = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onDeepLink', uri),
+        );
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+          'com.nodedeck.app/deeplink',
+          encoded,
+          (ByteData? _) {
+            if (!completer.isCompleted) completer.complete();
+          },
+        );
+        await completer.future;
+      }
+
+      final transport = _UxMockTransport();
+      addTearDown(transport.dispose);
+
+      await tester.pumpWidget(NodeDeckApp(transport: transport));
+      await tester.pumpAndSettle();
+
+      // 1. nodedeck://lan-pair?... via native MethodChannel opens LanPairingDialog pre-filled & parsed.
+      const lanUri = 'nodedeck://lan-pair?ip=10.211.55.9&port=48025&name=LabBox';
+      await emitNativeDeepLink(lanUri);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LanPairingDialog), findsOneWidget);
+      expect(find.text('Parsed Link'), findsOneWidget);
+      expect(find.text('LabBox · 10.211.55.9:48025'), findsOneWidget);
+      final lanField = tester.widget<TextField>(
+        find.descendant(
+          of: find.byType(LanPairingDialog),
+          matching: find.byType(TextField),
+        ),
+      );
+      expect(lanField.controller?.text, lanUri);
+
+      await tester.tap(find.text('Pair IP'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final pairCall = transport.calls.lastWhere((c) => c.$2 == '/api/lan/pair/request');
+      expect(pairCall.$3?['lan_ip'], '10.211.55.9');
+      expect(pairCall.$3?['peer_fs_port'], 48025);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LanPairingDialog), findsNothing);
+
+      // 2. nodedeck://join/TESTCODE via native MethodChannel switches to CoopRoomsView Join tab and fills code.
+      await emitNativeDeepLink('nodedeck://join/TESTCODE');
+      await tester.pumpAndSettle();
+
+      expect(find.byType(CoopRoomsView), findsOneWidget);
+      final roomFields = tester.widgetList<TextField>(
+        find.descendant(
+          of: find.byType(CoopRoomsView),
+          matching: find.byType(TextField),
+        ),
+      );
+      expect(
+        roomFields.any((tf) => tf.controller?.text == 'TESTCODE'),
+        isTrue,
+      );
+
+      // 3. nodedeck://collab/C-TEST1234 via GET /api/deeplink/pending polling switches to RemoteAssistView and fills code.
+      transport.pendingDeepLinksQueue.add('nodedeck://collab/C-TEST1234');
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteAssistView), findsOneWidget);
+      final assistFields = tester.widgetList<TextField>(
+        find.descendant(
+          of: find.byType(RemoteAssistView),
+          matching: find.byType(TextField),
+        ),
+      );
+      expect(
+        assistFields.any((tf) => tf.controller?.text == 'C-TEST1234'),
+        isTrue,
+      );
+      expect(
+        transport.calls.any((c) => c.$1 == 'GET' && c.$2 == '/api/deeplink/pending'),
+        isTrue,
       );
       expect(tester.takeException(), isNull);
     },

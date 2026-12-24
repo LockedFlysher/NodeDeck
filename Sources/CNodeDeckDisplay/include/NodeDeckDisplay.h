@@ -79,8 +79,11 @@ typedef void (*NDPrivacyEscapeCallback)(void);
 void nd_privacy_register_escape_hotkey(NDPrivacyEscapeCallback callback);
 void nd_privacy_unregister_escape_hotkey(void);
 
-/// Shows a click-through topmost black privacy curtain on all physical displays
-/// EXCEPT exclude_display_id (pass 0 to cover all displays).
+/// Shows a click-through, non-activating pure-black privacy curtain at CGShieldingWindowLevel()
+/// with NSWindowSharingNone on all displays EXCEPT exclude_display_id (pass 0 to cover all displays).
+/// Because NSWindowSharingNone omits the window from ScreenCaptureKit / Sunshine capture, physical
+/// monitors (including external monitors without built-in backlight control) turn pure black locally
+/// while remote viewers continue seeing the normal full-brightness desktop.
 void nd_privacy_curtain_show(uint32_t exclude_display_id);
 
 /// Hides and destroys all privacy curtain windows.

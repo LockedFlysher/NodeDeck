@@ -3,11 +3,14 @@
 //! Provides both sides of authenticated PCM16LE microphone passthrough over PeerFS (`:48025`):
 //! - **Host Receiver Side**: `/peer/v1/mic/{state,push,status}` — maintains a bounded 200ms
 //!   jitter ring buffer (`VecDeque<i16>`), tracks RMS audio level (`0.0..=1.0`), packet/byte
-//!   counters, and feeds an optional OS virtual-mic sink when installed (cleanly falling back
-//!   to `"buffer"` when no virtual mic driver is present).
-//! - **Client Sender Side**: `/api/stream/mic/{start,stop,status,push-test}` — negotiates
-//!   receiver state on the remote host, runs a lightweight cancellable capture/pump loop, and
-//!   guarantees clean teardown on stream stop or engine shutdown.
+//!   counters, and feeds an OS virtual-mic sink when available (Linux PulseAudio/PipeWire null
+//!   sink + persistent `pacat`, or optional macOS BlackHole / Windows VB-Cable output), cleanly
+//!   falling back to `"buffer"` when no virtual audio driver is present.
+//! - **Client Sender Side**: `/api/stream/mic/{start,stop,status,push-test}` — captures REAL
+//!   cross-platform hardware microphone PCM16LE frames (macOS `AudioToolbox` `AudioQueueNewInput`,
+//!   Windows dynamic `winmm.dll` `waveIn*`, Linux `parec` / `pw-record`), computes real RMS level
+//!   (`0.0..=1.0`), streams 30ms frames over PeerFS `/peer/v1/mic/push`, and guarantees clean
+//!   hardware teardown on stream stop or engine shutdown.
 
 use anyhow::{bail, Result};
 use base64::Engine;
@@ -20,6 +23,7 @@ use std::time::Duration;
 
 pub const DEFAULT_MIC_SAMPLE_RATE: u32 = 48_000;
 pub const DEFAULT_MIC_CHANNELS: u16 = 1;
+pub const DEFAULT_CAPTURE_FRAME_MS: usize = 30;
 pub const JITTER_BUFFER_MS: usize = 200;
 pub const MAX_PCM_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum allowed base64 payload length corresponding to `MAX_PCM_FRAME_BYTES`.
@@ -39,6 +43,15 @@ pub fn clamp_channels(channels: u16) -> u16 {
     } else {
         channels.clamp(1, 2)
     }
+}
+
+/// Computes the exact PCM16LE byte length for one capture frame (clamped to 20ms..=40ms).
+pub fn capture_frame_bytes(sample_rate: u32, channels: u16, frame_ms: usize) -> usize {
+    let sr = clamp_sample_rate(sample_rate) as usize;
+    let ch = clamp_channels(channels) as usize;
+    let ms = frame_ms.clamp(20, 40);
+    let samples = (sr * ch * ms / 1000).max(ch * 160);
+    samples * 2
 }
 
 /// Computes the exact 200ms jitter ring-buffer capacity in `i16` samples.
@@ -149,19 +162,748 @@ pub struct RemoteMicTarget {
 }
 
 // =============================================================================
+// Platform FFI & Real Hardware Microphone Capture (macOS / Windows / Linux)
+// =============================================================================
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+mod macos_mic_ffi {
+    use std::ffi::{c_char, c_void};
+
+    extern "C" {
+        pub fn nd_macos_mic_permission_status() -> i32;
+        pub fn nd_macos_mic_start(
+            sample_rate: u32,
+            channels: u16,
+            out_error: *mut i32,
+        ) -> *mut c_void;
+        pub fn nd_macos_mic_read(
+            handle: *mut c_void,
+            out_buf: *mut u8,
+            max_bytes: usize,
+            timeout_ms: u32,
+        ) -> i32;
+        pub fn nd_macos_mic_stop(handle: *mut c_void);
+
+        pub fn nd_macos_virtual_out_open(
+            sample_rate: u32,
+            channels: u16,
+            preferred_name: *const c_char,
+            out_name_buf: *mut c_char,
+            out_name_len: usize,
+        ) -> *mut c_void;
+        pub fn nd_macos_virtual_out_write(
+            handle: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool;
+        pub fn nd_macos_virtual_out_close(handle: *mut c_void);
+    }
+
+    pub fn error_message(code: i32) -> String {
+        match code {
+            -1 => "未授予 macOS 麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 NodeDeck 访问麦克风。/ macOS microphone permission denied. Enable NodeDeck in System Settings -> Privacy & Security -> Microphone.".to_string(),
+            -2 => "macOS 麦克风访问受系统策略限制。/ macOS microphone access is restricted by system policy.".to_string(),
+            -3 => "无法打开 macOS 音频输入设备（请确认已连接可用麦克风）。/ Failed to open macOS audio input device (AudioQueueNewInput).".to_string(),
+            -4 => "无法启动 macOS 麦克风采集（AudioQueueStart 失败）。/ Failed to start macOS microphone capture (AudioQueueStart).".to_string(),
+            _ => format!("macOS 麦克风初始化失败（错误码 {code}）。/ Failed to initialize macOS microphone capture (error {code})."),
+        }
+    }
+}
+
+/// Returns the current macOS microphone TCC permission status:
+/// `1` = authorized, `0` = not determined, `-1` = denied, `-2` = restricted.
+#[cfg(target_os = "macos")]
+pub fn macos_mic_permission_status() -> i32 {
+    unsafe { macos_mic_ffi::nd_macos_mic_permission_status() }
+}
+
+#[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
+mod winmm_ffi {
+    use anyhow::{bail, Result};
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryA};
+
+    pub const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    pub const WAVE_FORMAT_PCM: u16 = 1;
+    pub const CALLBACK_NULL: u32 = 0;
+    pub const WHDR_DONE: u32 = 0x0000_0001;
+    pub const WHDR_PREPARED: u32 = 0x0000_0002;
+    pub const MMSYSERR_NOERROR: u32 = 0;
+
+    pub type HWAVEIN = *mut c_void;
+    pub type HWAVEOUT = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct WaveFormatEx {
+        pub w_format_tag: u16,
+        pub n_channels: u16,
+        pub n_samples_per_sec: u32,
+        pub n_avg_bytes_per_sec: u32,
+        pub n_block_align: u16,
+        pub w_bits_per_sample: u16,
+        pub cb_size: u16,
+    }
+
+    #[repr(C)]
+    pub struct WaveHdr {
+        pub lp_data: *mut u8,
+        pub dw_buffer_length: u32,
+        pub dw_bytes_recorded: u32,
+        pub dw_user: usize,
+        pub dw_flags: u32,
+        pub dw_loops: u32,
+        pub lp_next: *mut WaveHdr,
+        pub reserved: usize,
+    }
+
+    #[repr(C)]
+    pub struct WaveOutCapsW {
+        pub w_mid: u16,
+        pub w_pid: u16,
+        pub v_driver_version: u32,
+        pub sz_pname: [u16; 32],
+        pub dw_formats: u32,
+        pub w_channels: u16,
+        pub w_reserved1: u16,
+        pub dw_support: u32,
+    }
+
+    pub type WaveInOpenFn = unsafe extern "system" fn(
+        *mut HWAVEIN,
+        u32,
+        *const WaveFormatEx,
+        usize,
+        usize,
+        u32,
+    ) -> u32;
+    pub type WaveInHeaderFn = unsafe extern "system" fn(HWAVEIN, *mut WaveHdr, u32) -> u32;
+    pub type WaveInSimpleFn = unsafe extern "system" fn(HWAVEIN) -> u32;
+
+    pub type WaveOutGetNumDevsFn = unsafe extern "system" fn() -> u32;
+    pub type WaveOutGetDevCapsWFn = unsafe extern "system" fn(usize, *mut WaveOutCapsW, u32) -> u32;
+    pub type WaveOutOpenFn = unsafe extern "system" fn(
+        *mut HWAVEOUT,
+        u32,
+        *const WaveFormatEx,
+        usize,
+        usize,
+        u32,
+    ) -> u32;
+    pub type WaveOutHeaderFn = unsafe extern "system" fn(HWAVEOUT, *mut WaveHdr, u32) -> u32;
+    pub type WaveOutSimpleFn = unsafe extern "system" fn(HWAVEOUT) -> u32;
+
+    unsafe fn load_sym<T>(hmod: HMODULE, name: &[u8]) -> Result<T> {
+        let p = GetProcAddress(hmod, name.as_ptr());
+        match p {
+            Some(f) => Ok(std::mem::transmute_copy(&f)),
+            None => bail!(
+                "Failed to resolve winmm.dll symbol {}",
+                String::from_utf8_lossy(name)
+            ),
+        }
+    }
+
+    pub struct WinmmCapture {
+        hmod: HMODULE,
+        hwi: HWAVEIN,
+        wave_in_unprepare_header: WaveInHeaderFn,
+        wave_in_add_buffer: WaveInHeaderFn,
+        wave_in_reset: WaveInSimpleFn,
+        wave_in_close: WaveInSimpleFn,
+        buffers: Vec<Box<[u8]>>,
+        headers: Vec<Box<WaveHdr>>,
+        next_idx: usize,
+    }
+
+    unsafe impl Send for WinmmCapture {}
+
+    impl WinmmCapture {
+        pub fn open(sample_rate: u32, channels: u16, frame_bytes: usize) -> Result<Self> {
+            unsafe {
+                let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
+                if hmod.is_null() {
+                    bail!("无法加载 Windows winmm.dll 音频库。/ Failed to load winmm.dll.");
+                }
+
+                let init_res: Result<Self> = (|| {
+                    let wave_in_open: WaveInOpenFn = load_sym(hmod, b"waveInOpen\0")?;
+                    let wave_in_prepare_header: WaveInHeaderFn =
+                        load_sym(hmod, b"waveInPrepareHeader\0")?;
+                    let wave_in_unprepare_header: WaveInHeaderFn =
+                        load_sym(hmod, b"waveInUnprepareHeader\0")?;
+                    let wave_in_add_buffer: WaveInHeaderFn =
+                        load_sym(hmod, b"waveInAddBuffer\0")?;
+                    let wave_in_start: WaveInSimpleFn = load_sym(hmod, b"waveInStart\0")?;
+                    let wave_in_reset: WaveInSimpleFn = load_sym(hmod, b"waveInReset\0")?;
+                    let wave_in_close: WaveInSimpleFn = load_sym(hmod, b"waveInClose\0")?;
+
+                    let block_align = channels * 2;
+                    let wfx = WaveFormatEx {
+                        w_format_tag: WAVE_FORMAT_PCM,
+                        n_channels: channels,
+                        n_samples_per_sec: sample_rate,
+                        n_avg_bytes_per_sec: sample_rate * (block_align as u32),
+                        n_block_align: block_align,
+                        w_bits_per_sample: 16,
+                        cb_size: 0,
+                    };
+
+                    let mut hwi: HWAVEIN = null_mut();
+                    let rc = wave_in_open(&mut hwi, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+                    if rc != MMSYSERR_NOERROR || hwi.is_null() {
+                        bail!(
+                            "无法打开 Windows 麦克风输入设备（waveInOpen 错误码 {rc}，请检查麦克风连接及系统隐私权限）。/ Failed to open Windows microphone via waveInOpen (code {rc})."
+                        );
+                    }
+
+                    let num_bufs = 4usize;
+                    let mut buffers: Vec<Box<[u8]>> = Vec::with_capacity(num_bufs);
+                    let mut headers: Vec<Box<WaveHdr>> = Vec::with_capacity(num_bufs);
+
+                    for _ in 0..num_bufs {
+                        let mut buf = vec![0u8; frame_bytes].into_boxed_slice();
+                        let mut hdr = Box::new(WaveHdr {
+                            lp_data: buf.as_mut_ptr(),
+                            dw_buffer_length: frame_bytes as u32,
+                            dw_bytes_recorded: 0,
+                            dw_user: 0,
+                            dw_flags: 0,
+                            dw_loops: 0,
+                            lp_next: null_mut(),
+                            reserved: 0,
+                        });
+                        let prc = wave_in_prepare_header(
+                            hwi,
+                            &mut *hdr as *mut WaveHdr,
+                            size_of::<WaveHdr>() as u32,
+                        );
+                        if prc != MMSYSERR_NOERROR {
+                            wave_in_reset(hwi);
+                            for h in &mut headers {
+                                let _ = wave_in_unprepare_header(
+                                    hwi,
+                                    &mut **h as *mut WaveHdr,
+                                    size_of::<WaveHdr>() as u32,
+                                );
+                            }
+                            let _ = wave_in_close(hwi);
+                            bail!("waveInPrepareHeader failed (code {prc})");
+                        }
+                        let arc = wave_in_add_buffer(
+                            hwi,
+                            &mut *hdr as *mut WaveHdr,
+                            size_of::<WaveHdr>() as u32,
+                        );
+                        if arc != MMSYSERR_NOERROR {
+                            wave_in_reset(hwi);
+                            let _ = wave_in_unprepare_header(
+                                hwi,
+                                &mut *hdr as *mut WaveHdr,
+                                size_of::<WaveHdr>() as u32,
+                            );
+                            for h in &mut headers {
+                                let _ = wave_in_unprepare_header(
+                                    hwi,
+                                    &mut **h as *mut WaveHdr,
+                                    size_of::<WaveHdr>() as u32,
+                                );
+                            }
+                            let _ = wave_in_close(hwi);
+                            bail!("waveInAddBuffer failed (code {arc})");
+                        }
+                        buffers.push(buf);
+                        headers.push(hdr);
+                    }
+
+                    let src = wave_in_start(hwi);
+                    if src != MMSYSERR_NOERROR {
+                        wave_in_reset(hwi);
+                        for h in &mut headers {
+                            let _ = wave_in_unprepare_header(
+                                hwi,
+                                &mut **h as *mut WaveHdr,
+                                size_of::<WaveHdr>() as u32,
+                            );
+                        }
+                        let _ = wave_in_close(hwi);
+                        bail!("waveInStart failed (code {src})");
+                    }
+
+                    Ok(Self {
+                        hmod,
+                        hwi,
+                        wave_in_unprepare_header,
+                        wave_in_add_buffer,
+                        wave_in_reset,
+                        wave_in_close,
+                        buffers,
+                        headers,
+                        next_idx: 0,
+                    })
+                })();
+
+                if init_res.is_err() {
+                    FreeLibrary(hmod);
+                }
+                init_res
+            }
+        }
+
+        pub fn read_frame(&mut self, out: &mut [u8], timeout_ms: u32) -> Result<usize> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+            let idx = self.next_idx;
+            loop {
+                let flags = unsafe { std::ptr::read_volatile(&self.headers[idx].dw_flags) };
+                if (flags & WHDR_DONE) != 0 {
+                    let recorded = unsafe {
+                        std::ptr::read_volatile(&self.headers[idx].dw_bytes_recorded) as usize
+                    };
+                    let n = recorded.min(self.buffers[idx].len()).min(out.len()) & !1usize;
+                    if n > 0 {
+                        out[..n].copy_from_slice(&self.buffers[idx][..n]);
+                    }
+                    self.headers[idx].dw_bytes_recorded = 0;
+                    self.headers[idx].dw_flags &= !WHDR_DONE;
+                    let arc = unsafe {
+                        (self.wave_in_add_buffer)(
+                            self.hwi,
+                            &mut *self.headers[idx] as *mut WaveHdr,
+                            size_of::<WaveHdr>() as u32,
+                        )
+                    };
+                    if arc != MMSYSERR_NOERROR {
+                        bail!("Windows microphone buffer re-queue failed (code {arc})");
+                    }
+                    self.next_idx = (idx + 1) % self.headers.len();
+                    return Ok(n);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+    }
+
+    impl Drop for WinmmCapture {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.wave_in_reset)(self.hwi);
+                for hdr in &mut self.headers {
+                    let _ = (self.wave_in_unprepare_header)(
+                        self.hwi,
+                        &mut **hdr as *mut WaveHdr,
+                        size_of::<WaveHdr>() as u32,
+                    );
+                }
+                let _ = (self.wave_in_close)(self.hwi);
+                self.headers.clear();
+                self.buffers.clear();
+                FreeLibrary(self.hmod);
+            }
+        }
+    }
+
+    /// Optional non-blocking Windows virtual audio output device (e.g. VB-Cable).
+    pub struct WinmmVirtualOut {
+        pub device_name: String,
+        hmod: HMODULE,
+        hwo: HWAVEOUT,
+        wave_out_prepare_header: WaveOutHeaderFn,
+        wave_out_unprepare_header: WaveOutHeaderFn,
+        wave_out_write: WaveOutHeaderFn,
+        wave_out_reset: WaveOutSimpleFn,
+        wave_out_close: WaveOutSimpleFn,
+        slots: Vec<(Box<[u8]>, Box<WaveHdr>)>,
+    }
+
+    unsafe impl Send for WinmmVirtualOut {}
+
+    impl WinmmVirtualOut {
+        pub fn try_open(sample_rate: u32, channels: u16) -> Option<Self> {
+            let preferred = std::env::var("NODEDECK_MIC_SINK")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            unsafe {
+                let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+
+                let init_res: Option<Self> = (|| {
+                    let get_num_devs: WaveOutGetNumDevsFn =
+                        load_sym(hmod, b"waveOutGetNumDevs\0").ok()?;
+                    let get_dev_caps: WaveOutGetDevCapsWFn =
+                        load_sym(hmod, b"waveOutGetDevCapsW\0").ok()?;
+                    let wave_out_open: WaveOutOpenFn = load_sym(hmod, b"waveOutOpen\0").ok()?;
+                    let wave_out_prepare_header: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutPrepareHeader\0").ok()?;
+                    let wave_out_unprepare_header: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutUnprepareHeader\0").ok()?;
+                    let wave_out_write: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutWrite\0").ok()?;
+                    let wave_out_reset: WaveOutSimpleFn =
+                        load_sym(hmod, b"waveOutReset\0").ok()?;
+                    let wave_out_close: WaveOutSimpleFn =
+                        load_sym(hmod, b"waveOutClose\0").ok()?;
+
+                    let num = get_num_devs();
+                    let mut matched: Option<(u32, String)> = None;
+                    for id in 0..num {
+                        let mut caps: WaveOutCapsW = zeroed();
+                        if get_dev_caps(id as usize, &mut caps, size_of::<WaveOutCapsW>() as u32)
+                            != MMSYSERR_NOERROR
+                        {
+                            continue;
+                        }
+                        let end = caps
+                            .sz_pname
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(caps.sz_pname.len());
+                        let name = String::from_utf16_lossy(&caps.sz_pname[..end]).trim().to_string();
+                        let low = name.to_ascii_lowercase();
+                        let is_match = if let Some(ref pref) = preferred {
+                            low == *pref || low.contains(pref)
+                        } else {
+                            low.contains("cable input")
+                                || low.contains("vb-audio")
+                                || low.contains("vbcable")
+                                || low.contains("virtual audio")
+                                || low.contains("nodedeck")
+                        };
+                        if is_match {
+                            matched = Some((id, name));
+                            break;
+                        }
+                    }
+
+                    let (dev_id, device_name) = matched?;
+                    let block_align = channels * 2;
+                    let wfx = WaveFormatEx {
+                        w_format_tag: WAVE_FORMAT_PCM,
+                        n_channels: channels,
+                        n_samples_per_sec: sample_rate,
+                        n_avg_bytes_per_sec: sample_rate * (block_align as u32),
+                        n_block_align: block_align,
+                        w_bits_per_sample: 16,
+                        cb_size: 0,
+                    };
+                    let mut hwo: HWAVEOUT = null_mut();
+                    let rc = wave_out_open(&mut hwo, dev_id, &wfx, 0, 0, CALLBACK_NULL);
+                    if rc != MMSYSERR_NOERROR || hwo.is_null() {
+                        return None;
+                    }
+
+                    let mut slots = Vec::with_capacity(8);
+                    for _ in 0..8 {
+                        let buf = vec![0u8; 16384].into_boxed_slice();
+                        let hdr = Box::new(WaveHdr {
+                            lp_data: null_mut(),
+                            dw_buffer_length: 0,
+                            dw_bytes_recorded: 0,
+                            dw_user: 0,
+                            dw_flags: 0,
+                            dw_loops: 0,
+                            lp_next: null_mut(),
+                            reserved: 0,
+                        });
+                        slots.push((buf, hdr));
+                    }
+
+                    Some(Self {
+                        device_name,
+                        hmod,
+                        hwo,
+                        wave_out_prepare_header,
+                        wave_out_unprepare_header,
+                        wave_out_write,
+                        wave_out_reset,
+                        wave_out_close,
+                        slots,
+                    })
+                })();
+
+                if init_res.is_none() {
+                    FreeLibrary(hmod);
+                }
+                init_res
+            }
+        }
+
+        pub fn write_pcm(&mut self, raw_bytes: &[u8]) -> bool {
+            if raw_bytes.is_empty() {
+                return true;
+            }
+            for chunk in raw_bytes.chunks(16384) {
+                let mut free_idx: Option<usize> = None;
+                for (i, (_, hdr)) in self.slots.iter_mut().enumerate() {
+                    let flags = unsafe { std::ptr::read_volatile(&hdr.dw_flags) };
+                    if (flags & WHDR_PREPARED) == 0 {
+                        free_idx = Some(i);
+                        break;
+                    }
+                    if (flags & WHDR_DONE) != 0 {
+                        let _ = unsafe {
+                            (self.wave_out_unprepare_header)(
+                                self.hwo,
+                                &mut **hdr as *mut WaveHdr,
+                                size_of::<WaveHdr>() as u32,
+                            )
+                        };
+                        hdr.dw_flags = 0;
+                        free_idx = Some(i);
+                        break;
+                    }
+                }
+                let Some(idx) = free_idx else {
+                    // Non-blocking: drop frame cleanly if device queue is full.
+                    return true;
+                };
+                let (buf, hdr) = &mut self.slots[idx];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                hdr.lp_data = buf.as_mut_ptr();
+                hdr.dw_buffer_length = chunk.len() as u32;
+                hdr.dw_flags = 0;
+                unsafe {
+                    if (self.wave_out_prepare_header)(
+                        self.hwo,
+                        &mut **hdr as *mut WaveHdr,
+                        size_of::<WaveHdr>() as u32,
+                    ) != MMSYSERR_NOERROR
+                    {
+                        return false;
+                    }
+                    if (self.wave_out_write)(
+                        self.hwo,
+                        &mut **hdr as *mut WaveHdr,
+                        size_of::<WaveHdr>() as u32,
+                    ) != MMSYSERR_NOERROR
+                    {
+                        let _ = (self.wave_out_unprepare_header)(
+                            self.hwo,
+                            &mut **hdr as *mut WaveHdr,
+                            size_of::<WaveHdr>() as u32,
+                        );
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    impl Drop for WinmmVirtualOut {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.wave_out_reset)(self.hwo);
+                for (_, hdr) in &mut self.slots {
+                    if (hdr.dw_flags & WHDR_PREPARED) != 0 {
+                        let _ = (self.wave_out_unprepare_header)(
+                            self.hwo,
+                            &mut **hdr as *mut WaveHdr,
+                            size_of::<WaveHdr>() as u32,
+                        );
+                    }
+                }
+                let _ = (self.wave_out_close)(self.hwo);
+                self.slots.clear();
+                FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+struct HardwareMicCapture {
+    #[cfg(target_os = "macos")]
+    handle: *mut std::ffi::c_void,
+    #[cfg(target_os = "windows")]
+    winmm: winmm_ffi::WinmmCapture,
+    #[cfg(target_os = "linux")]
+    child: std::process::Child,
+    #[cfg(target_os = "linux")]
+    stdout: std::process::ChildStdout,
+}
+
+#[cfg(not(test))]
+unsafe impl Send for HardwareMicCapture {}
+
+#[cfg(not(test))]
+impl HardwareMicCapture {
+    fn open(sample_rate: u32, channels: u16, frame_bytes: usize) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = frame_bytes;
+            let mut err_code: i32 = 0;
+            let handle =
+                unsafe { macos_mic_ffi::nd_macos_mic_start(sample_rate, channels, &mut err_code) };
+            if handle.is_null() {
+                bail!("{}", macos_mic_ffi::error_message(err_code));
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let winmm = winmm_ffi::WinmmCapture::open(sample_rate, channels, frame_bytes)?;
+            Ok(Self { winmm })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = frame_bytes;
+            use std::process::{Command, Stdio};
+            let rate_arg = format!("--rate={sample_rate}");
+            let ch_arg = format!("--channels={channels}");
+            let mut child = Command::new("parec")
+                .args(["--raw", "--format=s16le", &rate_arg, &ch_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .or_else(|_| {
+                    Command::new("pw-record")
+                        .args([
+                            "--raw",
+                            "--format",
+                            "s16",
+                            "--rate",
+                            &sample_rate.to_string(),
+                            "--channels",
+                            &channels.to_string(),
+                            "-",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                })
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "未找到 Linux 麦克风采集工具（需要 PulseAudio `parec` 或 PipeWire `pw-record`）。/ No Linux microphone capture binary found (install pulseaudio-utils `parec` or pipewire `pw-record`)."
+                    )
+                })?;
+
+            let stdout = child.stdout.take().ok_or_else(|| {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::anyhow!("Failed to open Linux microphone capture stdout pipe")
+            })?;
+            Ok(Self { child, stdout })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (sample_rate, channels, frame_bytes);
+            bail!("Hardware microphone capture is not supported on this platform")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn read_frame(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe {
+                macos_mic_ffi::nd_macos_mic_read(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    timeout_ms,
+                )
+            };
+            if rc < 0 {
+                bail!("macOS microphone capture stream ended");
+            }
+            Ok(rc as usize)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.winmm.read_frame(buf, timeout_ms)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = timeout_ms;
+            use std::io::Read;
+            self.stdout
+                .read_exact(buf)
+                .map_err(|e| anyhow::anyhow!("Linux microphone capture stream closed: {e}"))?;
+            Ok(buf.len())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (buf, timeout_ms);
+            bail!("Hardware microphone capture is not supported on this platform")
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for HardwareMicCapture {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.handle.is_null() {
+                unsafe { macos_mic_ffi::nd_macos_mic_stop(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// =============================================================================
 // Optional Desktop Virtual-Mic Sink (cleanly non-fatal; falls back to "buffer")
 // =============================================================================
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestSinkRecorder {
+    written: Vec<u8>,
+    closed: bool,
+    fail_writes: bool,
+}
 
 struct VirtualMicSink {
     name: String,
     #[cfg(target_os = "linux")]
     child: Option<std::process::Child>,
+    #[cfg(target_os = "linux")]
+    created_module_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    macos_out: *mut std::ffi::c_void,
+    #[cfg(target_os = "windows")]
+    winmm_out: Option<winmm_ffi::WinmmVirtualOut>,
+    #[cfg(test)]
+    test_recorder: Option<Arc<Mutex<TestSinkRecorder>>>,
 }
 
+unsafe impl Send for VirtualMicSink {}
+
 impl VirtualMicSink {
-    /// Attempts to open an OS virtual-mic sink if explicitly installed/configured.
-    /// Returns `None` cleanly (with no error) when no virtual mic driver is available,
-    /// in which case the receiver reports `sink_name: "buffer"`.
+    /// Attempts to open an OS virtual-mic sink:
+    /// - **Linux**: reuses `NODEDECK_MIC_SINK` or existing `nodedeck_virtual_mic` / `nodedeck_mic`,
+    ///   or creates `nodedeck_virtual_mic` via `pactl load-module module-null-sink`, then spawns a
+    ///   persistent `pacat --playback --device=...` process.
+    /// - **macOS**: opens an installed virtual audio output device (e.g. BlackHole / VB-Cable)
+    ///   via CoreAudio/AudioQueue if present.
+    /// - **Windows**: opens an installed virtual audio output device (e.g. VB-Cable) via `winmm.dll`
+    ///   if present.
+    /// Returns `None` cleanly (with no error) when no virtual mic driver is available, in which
+    /// case the receiver reports `sink_name: "buffer"`.
     fn try_open(sample_rate: u32, channels: u16) -> Option<Self> {
         if cfg!(test) {
             return None;
@@ -173,66 +915,202 @@ impl VirtualMicSink {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let device = explicit.or_else(|| {
-                let out = Command::new("pactl")
-                    .args(["list", "short", "sinks"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()?;
-                if !out.status.success() {
-                    return None;
-                }
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let name = line.split_whitespace().nth(1)?;
-                    if name.eq_ignore_ascii_case("nodedeck_mic")
-                        || name.to_ascii_lowercase().contains("nodedeck_virtual_mic")
-                    {
-                        return Some(name.to_string());
-                    }
-                }
-                None
-            })?;
 
-            let child = Command::new("pacat")
+            let mut created_module_id: Option<String> = None;
+            let device = explicit
+                .or_else(|| {
+                    let out = Command::new("pactl")
+                        .args(["list", "short", "sinks"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        let name = line.split_whitespace().nth(1)?;
+                        if name.eq_ignore_ascii_case("nodedeck_mic")
+                            || name.to_ascii_lowercase().contains("nodedeck_virtual_mic")
+                        {
+                            return Some(name.to_string());
+                        }
+                    }
+                    None
+                })
+                .or_else(|| {
+                    // Create a dedicated PulseAudio/PipeWire null sink (`nodedeck_virtual_mic`)
+                    // whose `.monitor` source acts as a virtual microphone for remote Linux apps.
+                    let out = Command::new("pactl")
+                        .args([
+                            "load-module",
+                            "module-null-sink",
+                            "sink_name=nodedeck_virtual_mic",
+                            "sink_properties=device.description=NodeDeck_Virtual_Mic",
+                        ])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let mod_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !mod_id.is_empty() {
+                        created_module_id = Some(mod_id);
+                    }
+                    Some("nodedeck_virtual_mic".to_string())
+                })?;
+
+            let child = match Command::new("pacat")
                 .args([
                     "--playback",
+                    &format!("--device={device}"),
                     "--raw",
                     "--format=s16le",
                     &format!("--rate={sample_rate}"),
                     &format!("--channels={channels}"),
-                    &format!("--device={device}"),
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .ok()?;
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    if let Some(mod_id) = created_module_id.take() {
+                        let _ = Command::new("pactl")
+                            .args(["unload-module", &mod_id])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    return None;
+                }
+            };
             Some(Self {
                 name: device,
                 child: Some(child),
+                created_module_id,
+                #[cfg(test)]
+                test_recorder: None,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_char, CStr, CString};
+            let pref = std::env::var("NODEDECK_MIC_SINK")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| CString::new(s).ok());
+            let pref_ptr = pref.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+            let mut name_buf = [0u8; 256];
+            let handle = unsafe {
+                macos_mic_ffi::nd_macos_virtual_out_open(
+                    sample_rate,
+                    channels,
+                    pref_ptr,
+                    name_buf.as_mut_ptr() as *mut c_char,
+                    name_buf.len(),
+                )
+            };
+            if handle.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr(name_buf.as_ptr() as *const c_char) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            let sink_name = if name.is_empty() {
+                "virtual_audio".to_string()
+            } else {
+                name
+            };
+            Some(Self {
+                name: sink_name,
+                macos_out: handle,
+                #[cfg(test)]
+                test_recorder: None,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let winmm_out = winmm_ffi::WinmmVirtualOut::try_open(sample_rate, channels)?;
+            let name = winmm_out.device_name.clone();
+            Some(Self {
+                name,
+                winmm_out: Some(winmm_out),
+                #[cfg(test)]
+                test_recorder: None,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = (sample_rate, channels);
             None
         }
     }
 
+    #[cfg(test)]
+    fn new_test_sink(name: &str, recorder: Arc<Mutex<TestSinkRecorder>>) -> Self {
+        Self {
+            name: name.to_string(),
+            #[cfg(target_os = "linux")]
+            child: None,
+            #[cfg(target_os = "linux")]
+            created_module_id: None,
+            #[cfg(target_os = "macos")]
+            macos_out: std::ptr::null_mut(),
+            #[cfg(target_os = "windows")]
+            winmm_out: None,
+            test_recorder: Some(recorder),
+        }
+    }
+
     fn write_pcm(&mut self, raw_bytes: &[u8]) -> bool {
+        #[cfg(test)]
+        if let Some(ref rec) = self.test_recorder {
+            let mut g = rec.lock().unwrap();
+            if g.closed || g.fail_writes {
+                return false;
+            }
+            g.written.extend_from_slice(raw_bytes);
+            return true;
+        }
         #[cfg(target_os = "linux")]
         {
             use std::io::Write;
             if let Some(ref mut child) = self.child {
                 if let Some(ref mut stdin) = child.stdin {
-                    return stdin.write_all(raw_bytes).is_ok();
+                    return stdin.write_all(raw_bytes).and_then(|_| stdin.flush()).is_ok();
                 }
             }
             false
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            if !self.macos_out.is_null() {
+                return unsafe {
+                    macos_mic_ffi::nd_macos_virtual_out_write(
+                        self.macos_out,
+                        raw_bytes.as_ptr(),
+                        raw_bytes.len(),
+                    )
+                };
+            }
+            false
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref mut out) = self.winmm_out {
+                return out.write_pcm(raw_bytes);
+            }
+            false
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = raw_bytes;
             true
@@ -240,6 +1118,10 @@ impl VirtualMicSink {
     }
 
     fn close(&mut self) {
+        #[cfg(test)]
+        if let Some(ref rec) = self.test_recorder {
+            rec.lock().unwrap().closed = true;
+        }
         #[cfg(target_os = "linux")]
         {
             if let Some(mut child) = self.child.take() {
@@ -247,6 +1129,26 @@ impl VirtualMicSink {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            if let Some(mod_id) = self.created_module_id.take() {
+                use std::process::{Command, Stdio};
+                let _ = Command::new("pactl")
+                    .args(["unload-module", &mod_id])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.macos_out.is_null() {
+                unsafe { macos_mic_ffi::nd_macos_virtual_out_close(self.macos_out) };
+                self.macos_out = std::ptr::null_mut();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = self.winmm_out.take();
         }
     }
 }
@@ -324,6 +1226,8 @@ struct SenderInner {
     error: String,
     stop_flag: Arc<AtomicBool>,
     task_abort: Option<tokio::task::AbortHandle>,
+    #[cfg(all(target_os = "linux", not(test)))]
+    capture_pid: u32,
 }
 
 impl Default for SenderInner {
@@ -341,6 +1245,8 @@ impl Default for SenderInner {
             error: String::new(),
             stop_flag: Arc::new(AtomicBool::new(true)),
             task_abort: None,
+            #[cfg(all(target_os = "linux", not(test)))]
+            capture_pid: 0,
         }
     }
 }
@@ -356,6 +1262,20 @@ impl SenderInner {
             sample_rate: self.sample_rate,
             channels: self.channels,
             error: self.error.clone(),
+        }
+    }
+
+    fn signal_capture_stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(abort) = self.task_abort.take() {
+            abort.abort();
+        }
+        #[cfg(all(target_os = "linux", not(test)))]
+        if self.capture_pid > 0 {
+            unsafe {
+                libc::kill(self.capture_pid as libc::pid_t, libc::SIGTERM);
+            }
+            self.capture_pid = 0;
         }
     }
 }
@@ -523,7 +1443,40 @@ impl RemoteMicManager {
         // Stop any existing sender session cleanly first.
         let _ = self.stop().await;
 
-        let resp = crate::peer_fs::peer_mic_set_state_on_port(
+        let frame_bytes = capture_frame_bytes(
+            target.sample_rate,
+            target.channels,
+            DEFAULT_CAPTURE_FRAME_MS,
+        );
+
+        #[cfg(not(test))]
+        let mut capture = {
+            let sr = target.sample_rate;
+            let ch = target.channels;
+            match tokio::task::spawn_blocking(move || HardwareMicCapture::open(sr, ch, frame_bytes))
+                .await
+            {
+                Ok(Ok(cap)) => cap,
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let mut g = self.sender.lock().unwrap();
+                    g.active = false;
+                    g.level = 0.0;
+                    g.error = msg;
+                    return Err(e);
+                }
+                Err(e) => {
+                    let err = anyhow::anyhow!("Hardware microphone init task failed: {e}");
+                    let mut g = self.sender.lock().unwrap();
+                    g.active = false;
+                    g.level = 0.0;
+                    g.error = err.to_string();
+                    return Err(err);
+                }
+            }
+        };
+
+        let resp = match crate::peer_fs::peer_mic_set_state_on_port(
             &target.peer_ip,
             target.peer_port,
             &target.peer_token,
@@ -532,7 +1485,19 @@ impl RemoteMicManager {
             target.sample_rate,
             target.channels,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                #[cfg(not(test))]
+                drop(capture);
+                let mut g = self.sender.lock().unwrap();
+                g.active = false;
+                g.level = 0.0;
+                g.error = e.to_string();
+                return Err(e);
+            }
+        };
 
         let sink_name = resp["sink_name"]
             .as_str()
@@ -545,71 +1510,139 @@ impl RemoteMicManager {
         let sender_bg = Arc::clone(&self.sender);
         let target_bg = target.clone();
 
-        // Spawn lightweight cancellable PCM16LE pump task.
-        // Produces 20ms PCM16LE frames at 50ms intervals (keeping PeerFS traffic minimal while
-        // maintaining active remote mic liveness; explicit captured/test frames can also be pushed
-        // directly via `push_test_frame`).
-        let join_handle = tokio::spawn(async move {
-            let frame_samples = ((target_bg.sample_rate as usize) * (target_bg.channels as usize) * 20) / 1000;
-            let silent_frame = vec![0u8; frame_samples.max(160) * 2];
-            let silent_b64 = base64::engine::general_purpose::STANDARD.encode(&silent_frame);
-            let mut consecutive_errs: u32 = 0;
+        #[cfg(all(target_os = "linux", not(test)))]
+        let linux_cap_pid = capture.child_pid();
 
-            while !stop_bg.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let seq = {
-                    let mut g = sender_bg.lock().unwrap();
-                    if !g.active {
-                        break;
-                    }
-                    g.seq = g.seq.saturating_add(1);
-                    g.seq
-                };
+        #[cfg(not(test))]
+        let join_handle = {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let stop_cap = Arc::clone(&stop_flag);
+            let sender_cap = Arc::clone(&self.sender);
 
-                match crate::peer_fs::peer_mic_push_on_port(
-                    &target_bg.peer_ip,
-                    target_bg.peer_port,
-                    &target_bg.peer_token,
-                    &target_bg.client_token,
-                    seq,
-                    &silent_b64,
-                    target_bg.sample_rate,
-                )
-                .await
-                {
-                    Ok(v) => {
-                        consecutive_errs = 0;
-                        let lvl = v["level"].as_f64().unwrap_or(0.0) as f32;
-                        let mut g = sender_bg.lock().unwrap();
-                        if g.active {
-                            g.packets_tx = g.packets_tx.saturating_add(1);
-                            g.level = lvl.clamp(0.0, 1.0);
-                            g.error.clear();
-                        }
-                    }
-                    Err(e) => {
-                        consecutive_errs = consecutive_errs.saturating_add(1);
-                        let msg = e.to_string();
-                        {
-                            let mut g = sender_bg.lock().unwrap();
-                            if g.active {
-                                g.error = msg.clone();
+            // Dedicated real-time blocking hardware microphone reader thread.
+            std::thread::Builder::new()
+                .name("nd-mic-capture".to_string())
+                .spawn(move || {
+                    let mut frame_buf = vec![0u8; frame_bytes];
+                    while !stop_cap.load(Ordering::SeqCst) {
+                        match capture.read_frame(&mut frame_buf, 60) {
+                            Ok(0) => continue,
+                            Ok(n) => {
+                                let aligned = n & !1usize;
+                                if aligned == 0 {
+                                    continue;
+                                }
+                                match tx.try_send(frame_buf[..aligned].to_vec()) {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        // Drop stale frame to keep live voice latency low.
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if !stop_cap.load(Ordering::SeqCst) {
+                                    let mut g = sender_cap.lock().unwrap();
+                                    if g.active {
+                                        g.error = e.to_string();
+                                        g.active = false;
+                                        g.level = 0.0;
+                                    }
+                                }
+                                break;
                             }
                         }
-                        if msg.contains("not active") || consecutive_errs >= 10 {
-                            let mut g = sender_bg.lock().unwrap();
-                            g.active = false;
-                            g.level = 0.0;
+                    }
+                    drop(capture);
+                })
+                .map_err(|e| anyhow::anyhow!("Failed to spawn microphone capture thread: {e}"))?;
+
+            // Async PeerFS audio frame uploader computing real PCM16LE RMS level.
+            tokio::spawn(async move {
+                let mut consecutive_errs: u32 = 0;
+
+                while !stop_bg.load(Ordering::SeqCst) {
+                    let raw_pcm = match rx.recv().await {
+                        Some(buf) => buf,
+                        None => break,
+                    };
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    let local_level = match decode_pcm16le(&raw_pcm) {
+                        Ok(samples) => compute_pcm16_rms_level(&samples),
+                        Err(_) => continue,
+                    };
+                    let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pcm);
+
+                    let seq = {
+                        let mut g = sender_bg.lock().unwrap();
+                        if !g.active {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        g.level = local_level;
+                        g.seq = g.seq.saturating_add(1);
+                        g.seq
+                    };
+
+                    match crate::peer_fs::peer_mic_push_on_port(
+                        &target_bg.peer_ip,
+                        target_bg.peer_port,
+                        &target_bg.peer_token,
+                        &target_bg.client_token,
+                        seq,
+                        &pcm_b64,
+                        target_bg.sample_rate,
+                    )
+                    .await
+                    {
+                        Ok(v) => {
+                            consecutive_errs = 0;
+                            let remote_lvl =
+                                v["level"].as_f64().map(|x| x as f32).unwrap_or(local_level);
+                            let mut g = sender_bg.lock().unwrap();
+                            if g.active {
+                                g.packets_tx = g.packets_tx.saturating_add(1);
+                                g.level = local_level.max(remote_lvl).clamp(0.0, 1.0);
+                                g.error.clear();
+                            }
+                        }
+                        Err(e) => {
+                            consecutive_errs = consecutive_errs.saturating_add(1);
+                            let msg = e.to_string();
+                            {
+                                let mut g = sender_bg.lock().unwrap();
+                                if g.active {
+                                    g.error = msg.clone();
+                                }
+                            }
+                            if msg.contains("not active") || consecutive_errs >= 10 {
+                                stop_bg.store(true, Ordering::SeqCst);
+                                let mut g = sender_bg.lock().unwrap();
+                                g.active = false;
+                                g.level = 0.0;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
                     }
                 }
-            }
-        });
+                stop_bg.store(true, Ordering::SeqCst);
+            })
+        };
+
+        #[cfg(test)]
+        let join_handle = {
+            let _ = (frame_bytes, sender_bg, target_bg);
+            tokio::spawn(async move {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+        };
 
         let status = {
             let mut g = self.sender.lock().unwrap();
@@ -625,6 +1658,10 @@ impl RemoteMicManager {
             g.error.clear();
             g.stop_flag = stop_flag;
             g.task_abort = Some(join_handle.abort_handle());
+            #[cfg(all(target_os = "linux", not(test)))]
+            {
+                g.capture_pid = linux_cap_pid;
+            }
             g.status()
         };
         Ok(status)
@@ -633,10 +1670,7 @@ impl RemoteMicManager {
     pub async fn stop(&self) -> MicSenderStatus {
         let (target_opt, status) = {
             let mut g = self.sender.lock().unwrap();
-            g.stop_flag.store(true, Ordering::SeqCst);
-            if let Some(abort) = g.task_abort.take() {
-                abort.abort();
-            }
+            g.signal_capture_stop();
             let target = g.target.take();
             g.active = false;
             g.host_id.clear();
@@ -669,10 +1703,7 @@ impl RemoteMicManager {
     pub fn stop_all_sync(&self) {
         {
             let mut g = self.sender.lock().unwrap();
-            g.stop_flag.store(true, Ordering::SeqCst);
-            if let Some(abort) = g.task_abort.take() {
-                abort.abort();
-            }
+            g.signal_capture_stop();
             g.target = None;
             g.active = false;
             g.host_id.clear();
@@ -773,6 +1804,23 @@ mod tests {
             "expected ~0.3535 RMS for 0.5 amp sine, got {sine_lvl}"
         );
 
+        // Quiet speech-like tone (amplitude 0.1) -> strictly non-zero (~0.0707)
+        let quiet_bytes = generate_test_sine_pcm16le(48_000, 30, 880.0, 0.1);
+        assert_eq!(quiet_bytes.len(), capture_frame_bytes(48_000, 1, 30));
+        let quiet_samples = decode_pcm16le(&quiet_bytes).unwrap();
+        let quiet_lvl = compute_pcm16_rms_level(&quiet_samples);
+        assert!(
+            quiet_lvl > 0.05 && quiet_lvl < 0.09,
+            "expected ~0.0707 RMS for 0.1 amp sine, got {quiet_lvl}"
+        );
+
+        // Capture frame bytes helper stays in 20ms..=40ms range
+        assert_eq!(capture_frame_bytes(48_000, 1, 20), 1920);
+        assert_eq!(capture_frame_bytes(48_000, 1, 30), 2880);
+        assert_eq!(capture_frame_bytes(48_000, 1, 40), 3840);
+        assert_eq!(capture_frame_bytes(48_000, 1, 5), 1920);
+        assert_eq!(capture_frame_bytes(48_000, 1, 100), 3840);
+
         // Odd byte count must be rejected
         assert!(decode_pcm16le(&[0u8, 1, 2]).is_err());
     }
@@ -813,5 +1861,84 @@ mod tests {
         assert_eq!(closed.buffered_samples, 0);
         let b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 32]);
         assert!(mgr.push_receiver_frame(16, &b64, None).is_err());
+    }
+
+    #[test]
+    fn receiver_playback_sink_forwards_pcm_tracks_rms_and_closes_cleanly() {
+        let mgr = RemoteMicManager::new();
+        let st = mgr.set_receiver_state(true, 48_000, 1);
+        assert!(st.active);
+
+        // Attach a test virtual-mic sink to verify decoded PCM forwarding + clean close on disable/drop.
+        let rec = Arc::new(Mutex::new(TestSinkRecorder::default()));
+        {
+            let mut rx = mgr.receiver.lock().unwrap();
+            rx.sink = Some(VirtualMicSink::new_test_sink(
+                "nodedeck_virtual_mic",
+                Arc::clone(&rec),
+            ));
+            rx.sink_name = "nodedeck_virtual_mic".to_string();
+        }
+        assert_eq!(mgr.receiver_status().sink_name, "nodedeck_virtual_mic");
+
+        // Push a non-zero 30ms 440Hz sine wave frame
+        let raw_pcm = generate_test_sine_pcm16le(48_000, 30, 440.0, 0.6);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pcm);
+        let res = mgr.push_receiver_frame(1, &b64, Some(48_000)).unwrap();
+        assert_eq!(res.packets_rx, 1);
+        assert_eq!(res.bytes_rx, raw_pcm.len() as u64);
+        assert!(
+            res.level > 0.35 && res.level < 0.50,
+            "expected non-zero sine RMS (~0.424), got {}",
+            res.level
+        );
+        assert_eq!(rec.lock().unwrap().written, raw_pcm);
+        assert!(!rec.lock().unwrap().closed);
+
+        // Simulate broken pipe / sink failure -> receiver degrades cleanly to "buffer" without crashing
+        rec.lock().unwrap().fail_writes = true;
+        let res2 = mgr.push_receiver_frame(2, &b64, Some(48_000)).unwrap();
+        assert_eq!(res2.packets_rx, 2);
+        assert!(rec.lock().unwrap().closed);
+        assert_eq!(mgr.receiver_status().sink_name, "buffer");
+
+        // Re-attach fresh sink and verify set_receiver_state(false) closes it cleanly
+        let rec2 = Arc::new(Mutex::new(TestSinkRecorder::default()));
+        {
+            let mut rx = mgr.receiver.lock().unwrap();
+            rx.sink = Some(VirtualMicSink::new_test_sink(
+                "nodedeck_virtual_mic",
+                Arc::clone(&rec2),
+            ));
+            rx.sink_name = "nodedeck_virtual_mic".to_string();
+        }
+        let off = mgr.set_receiver_state(false, 48_000, 1);
+        assert!(!off.active);
+        assert_eq!(off.sink_name, "buffer");
+        assert!(rec2.lock().unwrap().closed);
+
+        // Verify Drop also closes any active sink cleanly
+        let rec3 = Arc::new(Mutex::new(TestSinkRecorder::default()));
+        {
+            let tmp_mgr = RemoteMicManager::new();
+            tmp_mgr.set_receiver_state(true, 48_000, 1);
+            tmp_mgr.receiver.lock().unwrap().sink = Some(VirtualMicSink::new_test_sink(
+                "nodedeck_virtual_mic",
+                Arc::clone(&rec3),
+            ));
+        }
+        assert!(rec3.lock().unwrap().closed);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mic_permission_status_abi_is_callable() {
+        let st = macos_mic_permission_status();
+        assert!(
+            (-2..=1).contains(&st),
+            "unexpected macOS mic permission status code: {st}"
+        );
+        let denied = macos_mic_ffi::error_message(-1);
+        assert!(denied.contains("麦克风") && denied.contains("Microphone"));
     }
 }
