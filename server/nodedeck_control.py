@@ -421,6 +421,44 @@ def upsert_device(
         (user_id, device_id),
     ).fetchone()
 
+    # Deduplicate reinstalled / container-reset devices before allocating a brand-new virtual_ip:
+    # 1) Same user + same platform + overlapping hardware MAC address -> reuse original row & IP.
+    # 2) Mobile (ios / android) with same user + same platform + same device_name whose previous
+    #    record is offline/stale (last_seen > 120s ago) -> reuse original IP instead of burning
+    #    .4, .5, .6 on every LiveContainer / SideStore / PlayCover reinstall.
+    reused_existing_id: int | None = None
+    if existing is None and mac_addresses:
+        mac_set = set(mac_addresses)
+        candidates = conn.execute(
+            "SELECT * FROM devices WHERE user_id = ? AND platform = ? ORDER BY last_seen DESC",
+            (user_id, platform),
+        ).fetchall()
+        for cand in candidates:
+            try:
+                cand_macs = set(json.loads(cand["mac_addresses"] or "[]"))
+            except Exception:
+                cand_macs = set()
+            if cand_macs & mac_set:
+                existing = cand
+                reused_existing_id = int(cand["id"])
+                break
+
+    if existing is None and platform in ("ios", "android") and device_name:
+        stale_cutoff = now - 120
+        stale_cand = conn.execute(
+            """
+            SELECT * FROM devices
+            WHERE user_id = ? AND platform = ? AND LOWER(device_name) = LOWER(?)
+              AND last_seen < ?
+            ORDER BY last_seen DESC
+            LIMIT 1
+            """,
+            (user_id, platform, device_name, stale_cutoff),
+        ).fetchone()
+        if stale_cand is not None:
+            existing = stale_cand
+            reused_existing_id = int(stale_cand["id"])
+
     if existing is None:
         vip = allocate_virtual_ip(conn, user_id, subnet, preferred_ip=preferred_ip)
         conn.execute(
@@ -441,6 +479,7 @@ def upsert_device(
         conn.execute(
             """
             UPDATE devices SET
+                device_id = ?,
                 device_name = ?,
                 platform = ?,
                 role = ?,
@@ -455,6 +494,7 @@ def upsert_device(
             WHERE id = ?
             """,
             (
+                device_id if reused_existing_id is not None else existing["device_id"],
                 device_name, platform, role,
                 ssh_user, ssh_user, ssh_port,
                 sunshine_http_port, sunshine_https_port,

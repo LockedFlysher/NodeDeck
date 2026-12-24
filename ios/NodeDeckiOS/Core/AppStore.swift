@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Security
 import SwiftUI
 import UIKit
 
@@ -762,15 +763,67 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private static let keychainDeviceIdService = "com.nodedeck.app.identity"
+    private static let keychainDeviceIdAccount = "ios_device_id"
+
+    private static func readKeychainDeviceId() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainDeviceIdService,
+            kSecAttrAccount as String: keychainDeviceIdAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let raw = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
+
+    private static func saveKeychainDeviceId(_ value: String) {
+        guard let data = value.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainDeviceIdService,
+            kSecAttrAccount as String: keychainDeviceIdAccount,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updated == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
     func localDeviceId() -> String {
         if !account.deviceId.isEmpty {
+            Self.saveKeychainDeviceId(account.deviceId)
             return account.deviceId
+        }
+        if let kc = Self.readKeychainDeviceId() {
+            try? FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
+            try? kc.write(to: Self.deviceIdFileURL, atomically: true, encoding: .utf8)
+            return kc
         }
         if let saved = try? String(contentsOf: Self.deviceIdFileURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            Self.saveKeychainDeviceId(saved)
             return saved
         }
         let generated = "ios-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        Self.saveKeychainDeviceId(generated)
         try? FileManager.default.createDirectory(at: SunshineClient.appSupportDirectoryURL, withIntermediateDirectories: true)
         try? generated.write(to: Self.deviceIdFileURL, atomically: true, encoding: .utf8)
         return generated

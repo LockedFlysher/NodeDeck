@@ -1,4 +1,5 @@
 import Flutter
+import Security
 import UIKit
 
 @main
@@ -68,6 +69,7 @@ import UIKit
     } catch {
       return .failure(error as NSError)
     }
+    seedKeychainDeviceId(into: stateDir)
 
     var port: UInt16 = 0
     var tokenBuf = [CChar](repeating: 0, count: 256)
@@ -95,5 +97,51 @@ import UIKit
       "port": Int(port),
       "token": token,
     ])
+  }
+
+  /// Persists the iOS/iPadOS `device_id` in Keychain and seeds `stateDir/device_id`
+  /// before `nodedeck-engine` starts so reinstalls / LiveContainer refreshes keep the
+  /// exact same virtual IP instead of creating duplicate iPad entries.
+  private func seedKeychainDeviceId(into stateDir: URL) {
+    let service = "com.nodedeck.app.identity"
+    let account = "ios_device_id"
+    let fileURL = stateDir.appendingPathComponent("device_id")
+
+    let readQuery: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    if SecItemCopyMatching(readQuery as CFDictionary, &item) == errSecSuccess,
+       let data = item as? Data,
+       let kcId = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !kcId.isEmpty {
+      try? kcId.write(to: fileURL, atomically: true, encoding: .utf8)
+      return
+    }
+
+    let existingFileId = (try? String(contentsOf: fileURL, encoding: .utf8))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedId: String
+    if let existingFileId, !existingFileId.isEmpty {
+      resolvedId = existingFileId
+    } else {
+      resolvedId = "ios-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+      try? resolvedId.write(to: fileURL, atomically: true, encoding: .utf8)
+    }
+
+    if let data = resolvedId.data(using: .utf8) {
+      let addQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+        kSecAttrAccount as String: account,
+        kSecValueData as String: data,
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      ]
+      SecItemAdd(addQuery as CFDictionary, nil)
+    }
   }
 }

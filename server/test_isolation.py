@@ -406,10 +406,55 @@ def main():
             assert guest_tokens and all(t.startswith("sha256:") for t in guest_tokens), guest_tokens
             assert tok_a1 not in sess_tokens, "Raw bearer token leaked into SQLite!"
             assert gp_tok not in guest_tokens, "Raw guest token leaked into SQLite!"
+
+            # 27. Device IP deduplication on reinstall:
+            # (a) Desktop with same hardware MAC reuses original virtual_ip
+            st, d_mac1 = req(base, "POST", "/api/v1/auth/login", {
+                "username": "alice", "password": "alice-password",
+                "device_id": "win-desk-old", "device_name": "WorkPC", "platform": "windows",
+                "mac_addresses": ["AA:BB:CC:DD:EE:01"],
+            })
+            assert st == 200
+            vip_mac1 = d_mac1["device"]["virtual_ip"]
+            st, d_mac2 = req(base, "POST", "/api/v1/auth/login", {
+                "username": "alice", "password": "alice-password",
+                "device_id": "win-desk-reinstalled", "device_name": "WorkPC", "platform": "windows",
+                "mac_addresses": ["aa-bb-cc-dd-ee-01"],
+            })
+            assert st == 200 and d_mac2["device"]["virtual_ip"] == vip_mac1, (vip_mac1, d_mac2["device"])
+
+            # (b) Mobile (iPad) reinstall after stale cutoff reuses original virtual_ip,
+            # while a second simultaneously active iPad still gets a distinct IP!
+            st, ipad1 = req(base, "POST", "/api/v1/auth/login", {
+                "username": "alice", "password": "alice-password",
+                "device_id": "ios-ipad-aaa1", "device_name": "iPad", "platform": "ios",
+            })
+            assert st == 200
+            vip_ipad1 = ipad1["device"]["virtual_ip"]
+            # Active second iPad right now -> distinct IP
+            st, ipad2 = req(base, "POST", "/api/v1/auth/login", {
+                "username": "alice", "password": "alice-password",
+                "device_id": "ios-ipad-bbb2", "device_name": "iPad", "platform": "ios",
+            })
+            assert st == 200 and ipad2["device"]["virtual_ip"] != vip_ipad1
+            # Age ios-ipad-aaa1 past 120s stale cutoff, then reinstall with new random device_id -> reuses vip_ipad1!
+            db_conn.execute(
+                "UPDATE devices SET last_seen = last_seen - 600 WHERE device_id = ?",
+                ("ios-ipad-aaa1",),
+            )
+            db_conn.commit()
+            st, ipad1_reinstall = req(base, "POST", "/api/v1/auth/login", {
+                "username": "alice", "password": "alice-password",
+                "device_id": "ios-ipad-ccc3", "device_name": "iPad", "platform": "ios",
+            })
+            assert st == 200 and ipad1_reinstall["device"]["virtual_ip"] == vip_ipad1, (
+                vip_ipad1,
+                ipad1_reinstall["device"],
+            )
         finally:
             db_conn.close()
 
-        print("ALL MULTI-USER ISOLATION, GUEST CO-OP, EPHEMERAL COLLAB, PROFILE, DELETE & HASHED-TOKEN TESTS PASSED (26/26).")
+        print("ALL MULTI-USER ISOLATION, GUEST CO-OP, EPHEMERAL COLLAB, PROFILE, DELETE, HASHED-TOKEN & IP-DEDUP TESTS PASSED (27/27).")
     finally:
         srv.shutdown()
         TMP_DIR.cleanup()

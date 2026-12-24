@@ -726,7 +726,14 @@ pub fn match_peer_transport<'a>(
         }
     }
     if let Some(a) = alias.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        if let Some(p) = peers.iter().find(|p| p.hostname.to_lowercase() == a) {
+        // When a specific target mesh IP was requested (e.g. 10.99.0.4), NEVER fall back
+        // to a peer that owns a *different* mesh IP (e.g. 10.99.0.6 with the same hostname
+        // "iPad"), otherwise offline duplicate devices falsely show up as online.
+        let addr_is_ip = addr.parse::<std::net::Ipv4Addr>().is_ok();
+        if let Some(p) = peers.iter().find(|p| {
+            p.hostname.to_lowercase() == a
+                && (!addr_is_ip || p.ipv4.is_empty() || p.ipv4.to_lowercase() == addr)
+        }) {
             return Some(p);
         }
     }
@@ -921,6 +928,23 @@ mod tests {
         assert!(mech.is_tcp_relay());
         assert_eq!(mech.short_badge(), "TCP Relay");
         assert_eq!(mech.detailed_badge(), "TCP Relay · 229ms · loss 48%");
+    }
+
+    #[test]
+    fn match_peer_transport_does_not_falsely_match_offline_duplicate_alias_on_different_ip() {
+        let peer_json = r#"[
+            {"ipv4": "10.99.0.6/24", "hostname": "iPad", "cost": "p2p", "lat_ms": "22.0", "loss_rate": "0.0%", "tunnel_proto": "udp"}
+        ]"#;
+        let peers = parse_easytier_transports(peer_json, None);
+        assert!(match_peer_transport(&peers, "10.99.0.6", Some("iPad")).is_some());
+        assert!(
+            match_peer_transport(&peers, "10.99.0.4", Some("iPad")).is_none(),
+            "offline duplicate iPad at 10.99.0.4 must NOT match active peer 10.99.0.6 by alias"
+        );
+        assert!(
+            match_peer_transport(&peers, "", Some("iPad")).is_some(),
+            "alias-only lookup when address is empty still works"
+        );
     }
 
     #[test]
