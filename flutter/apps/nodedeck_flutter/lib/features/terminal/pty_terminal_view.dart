@@ -8,15 +8,217 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
-const Color _termBg = Color(0xFF0F1419);
-const Color _termBarBg = Color(0xFF161B22);
-const Color _termSubBarBg = Color(0xFF12171E);
-const Color _termBorder = Color(0xFF28303B);
-const Color _termFg = Color(0xFFE6EDF3);
-const Color _termMuted = Color(0xFF8B949E);
-const Color _termAccent = Color(0xFF14B8A6);
-const Color _termCursorBg = Color(0xFF14B8A6);
-const Color _termCursorFg = Color(0xFF0B1015);
+/// Adaptive Light / Dark terminal theme derived from [NdPalette].
+@immutable
+class _TermTheme {
+  const _TermTheme({
+    required this.isDark,
+    required this.bg,
+    required this.barBg,
+    required this.subBarBg,
+    required this.border,
+    required this.fg,
+    required this.muted,
+    required this.accent,
+    required this.accentHover,
+    required this.cursorBg,
+    required this.cursorFg,
+    required this.pillBg,
+    required this.accentPillFg,
+    required this.btnBg,
+    required this.btnHover,
+    required this.tabBg,
+    required this.tabHover,
+    required this.chipBg,
+    required this.chipHover,
+    required this.onlineDot,
+    required this.errorIcon,
+    required this.ansiStandard,
+    required this.ansiBright,
+  });
+
+  final bool isDark;
+  final Color bg;
+  final Color barBg;
+  final Color subBarBg;
+  final Color border;
+  final Color fg;
+  final Color muted;
+  final Color accent;
+  final Color accentHover;
+  final Color cursorBg;
+  final Color cursorFg;
+  final Color pillBg;
+  final Color accentPillFg;
+  final Color btnBg;
+  final Color btnHover;
+  final Color tabBg;
+  final Color tabHover;
+  final Color chipBg;
+  final Color chipHover;
+  final Color onlineDot;
+  final Color errorIcon;
+  final List<Color> ansiStandard;
+  final List<Color> ansiBright;
+
+  static const List<Color> darkAnsiStandard = <Color>[
+    Color(0xFF484F58), // 0 black (readable on dark bg)
+    Color(0xFFFF7B72), // 1 red
+    Color(0xFF3FB950), // 2 green
+    Color(0xFFD29922), // 3 yellow
+    Color(0xFF58A6FF), // 4 blue
+    Color(0xFFBC8CFF), // 5 magenta
+    Color(0xFF39C5CF), // 6 cyan
+    Color(0xFFD0D7DE), // 7 white
+  ];
+
+  static const List<Color> darkAnsiBright = <Color>[
+    Color(0xFF6E7681), // 8 bright black
+    Color(0xFFFFA198), // 9 bright red
+    Color(0xFF56D364), // 10 bright green
+    Color(0xFFE3B341), // 11 bright yellow
+    Color(0xFF79C0FF), // 12 bright blue
+    Color(0xFFD2A8FF), // 13 bright magenta
+    Color(0xFF56D4DD), // 14 bright cyan
+    Color(0xFFF0F6FC), // 15 bright white
+  ];
+
+  static const List<Color> lightAnsiStandard = <Color>[
+    Color(0xFF1F2937), // 0 black
+    Color(0xFFC73B40), // 1 red
+    Color(0xFF16794B), // 2 green
+    Color(0xFF9A6700), // 3 yellow/amber
+    Color(0xFF1D5FB8), // 4 blue
+    Color(0xFF7C3AED), // 5 magenta
+    Color(0xFF0E7490), // 6 cyan
+    Color(0xFF64748B), // 7 white (readable on light bg)
+  ];
+
+  static const List<Color> lightAnsiBright = <Color>[
+    Color(0xFF475569), // 8 bright black
+    Color(0xFFDC2626), // 9 bright red
+    Color(0xFF15803D), // 10 bright green
+    Color(0xFFB45309), // 11 bright yellow
+    Color(0xFF2563EB), // 12 bright blue
+    Color(0xFF9333EA), // 13 bright magenta
+    Color(0xFF0891B2), // 14 bright cyan
+    Color(0xFF334155), // 15 bright white (readable on light bg)
+  ];
+
+  static const _TermTheme darkDefault = _TermTheme(
+    isDark: true,
+    bg: Color(0xFF13171D),
+    barBg: Color(0xFF22252A),
+    subBarBg: Color(0xFF1A1E24),
+    border: Color(0x1FFFFFFF),
+    fg: Color(0xFFE6EDF3),
+    muted: Color(0xFF8B949E),
+    accent: Color(0xFF22B8A6),
+    accentHover: Color(0xFF2DD4BF),
+    cursorBg: Color(0xFF2DD4BF),
+    cursorFg: Color(0xFF0B1015),
+    pillBg: Color(0xFF2A2F38),
+    accentPillFg: Color(0xFF5EEAD4),
+    btnBg: Color(0xFF292E36),
+    btnHover: Color(0xFF343B46),
+    tabBg: Color(0xFF20252D),
+    tabHover: Color(0xFF2A303B),
+    chipBg: Color(0xFF252A33),
+    chipHover: Color(0xFF323945),
+    onlineDot: Color(0xFF34D399),
+    errorIcon: Color(0xFFF87171),
+    ansiStandard: darkAnsiStandard,
+    ansiBright: darkAnsiBright,
+  );
+
+  static const _TermTheme lightDefault = _TermTheme(
+    isDark: false,
+    bg: Color(0xFFFAFBFD),
+    barBg: Color(0xFFFFFFFF),
+    subBarBg: Color(0xFFF3F4F7),
+    border: Color(0x1F000000),
+    fg: Color(0xFF18222D),
+    muted: Color(0xFF5B6573),
+    accent: Color(0xFF148575),
+    accentHover: Color(0xFF107062),
+    cursorBg: Color(0xFF148575),
+    cursorFg: Color(0xFFFFFFFF),
+    pillBg: Color(0xFFEBEFF4),
+    accentPillFg: Color(0xFF0F6E61),
+    btnBg: Color(0xFFF2F4F8),
+    btnHover: Color(0xFFE5E9F0),
+    tabBg: Color(0xFFFFFFFF),
+    tabHover: Color(0xFFECEFF4),
+    chipBg: Color(0xFFF0F2F6),
+    chipHover: Color(0xFFE2E6EE),
+    onlineDot: Color(0xFF299E5E),
+    errorIcon: Color(0xFFC73B40),
+    ansiStandard: lightAnsiStandard,
+    ansiBright: lightAnsiBright,
+  );
+
+  factory _TermTheme.fromPalette(NdPalette p) {
+    if (p.isDark) {
+      return _TermTheme(
+        isDark: true,
+        bg: const Color(0xFF13171D),
+        barBg: p.cardBg,
+        subBarBg: p.sidebarBg,
+        border: p.border,
+        fg: const Color(0xFFE6EDF3),
+        muted: p.textSecondary,
+        accent: p.accent,
+        accentHover: p.accentHover,
+        cursorBg: const Color(0xFF2DD4BF),
+        cursorFg: const Color(0xFF0B1015),
+        pillBg: p.cardHover,
+        accentPillFg: const Color(0xFF5EEAD4),
+        btnBg: p.cardHover,
+        btnHover: const Color(0xFF3A3A40),
+        tabBg: p.cardBg,
+        tabHover: p.cardHover,
+        chipBg: p.cardHover,
+        chipHover: const Color(0xFF3A3A40),
+        onlineDot: p.online,
+        errorIcon: p.critical,
+        ansiStandard: darkAnsiStandard,
+        ansiBright: darkAnsiBright,
+      );
+    }
+    return _TermTheme(
+      isDark: false,
+      bg: const Color(0xFFFAFBFD),
+      barBg: p.cardBg,
+      subBarBg: p.windowBg,
+      border: p.border,
+      fg: const Color(0xFF18222D),
+      muted: p.textSecondary,
+      accent: p.accent,
+      accentHover: p.accentHover,
+      cursorBg: p.accent,
+      cursorFg: Colors.white,
+      pillBg: p.segmentedBg,
+      accentPillFg: p.accentHover,
+      btnBg: p.windowBg,
+      btnHover: p.cardHover,
+      tabBg: p.cardBg,
+      tabHover: p.cardHover,
+      chipBg: p.windowBg,
+      chipHover: p.cardHover,
+      onlineDot: p.online,
+      errorIcon: p.critical,
+      ansiStandard: lightAnsiStandard,
+      ansiBright: lightAnsiBright,
+    );
+  }
+
+  Color resolveAnsi16(int idx) {
+    final i = idx.clamp(0, 15);
+    return i < 8 ? ansiStandard[i] : ansiBright[i - 8];
+  }
+}
+
+enum _CursorDrawMode { none, solid, unfocused }
 
 /// Styled cell attributes for the VT100/xterm SGR parser.
 @immutable
@@ -24,6 +226,8 @@ class _AnsiStyle {
   const _AnsiStyle({
     this.fg,
     this.bg,
+    this.fgAnsiIndex,
+    this.bgAnsiIndex,
     this.bold = false,
     this.dim = false,
     this.italic = false,
@@ -33,6 +237,8 @@ class _AnsiStyle {
 
   final Color? fg;
   final Color? bg;
+  final int? fgAnsiIndex;
+  final int? bgAnsiIndex;
   final bool bold;
   final bool dim;
   final bool italic;
@@ -41,13 +247,18 @@ class _AnsiStyle {
 
   static const _AnsiStyle normal = _AnsiStyle();
 
-  bool get hasVisibleBlankEffect => bg != null || inverse || underline;
+  bool get hasVisibleBlankEffect =>
+      bg != null || bgAnsiIndex != null || inverse || underline;
 
   _AnsiStyle copyWith({
     Color? fg,
     bool clearFg = false,
     Color? bg,
     bool clearBg = false,
+    int? fgAnsiIndex,
+    bool clearFgAnsi = false,
+    int? bgAnsiIndex,
+    bool clearBgAnsi = false,
     bool? bold,
     bool? dim,
     bool? italic,
@@ -57,6 +268,8 @@ class _AnsiStyle {
     return _AnsiStyle(
       fg: clearFg ? null : (fg ?? this.fg),
       bg: clearBg ? null : (bg ?? this.bg),
+      fgAnsiIndex: clearFgAnsi ? null : (fgAnsiIndex ?? (clearFg ? null : this.fgAnsiIndex)),
+      bgAnsiIndex: clearBgAnsi ? null : (bgAnsiIndex ?? (clearBg ? null : this.bgAnsiIndex)),
       bold: bold ?? this.bold,
       dim: dim ?? this.dim,
       italic: italic ?? this.italic,
@@ -65,17 +278,26 @@ class _AnsiStyle {
     );
   }
 
-  TextStyle toTextStyle(double fontSize, {bool isCursor = false}) {
-    Color resolvedFg = fg ?? _termFg;
-    Color? resolvedBg = bg;
+  TextStyle toTextStyle(
+    double fontSize, {
+    _TermTheme theme = _TermTheme.darkDefault,
+    _CursorDrawMode cursorMode = _CursorDrawMode.none,
+  }) {
+    Color resolvedFg = fgAnsiIndex != null
+        ? theme.resolveAnsi16(fgAnsiIndex!)
+        : (fg ?? theme.fg);
+    Color? resolvedBg =
+        bgAnsiIndex != null ? theme.resolveAnsi16(bgAnsiIndex!) : bg;
     if (inverse) {
       final tmp = resolvedFg;
-      resolvedFg = resolvedBg ?? _termBg;
+      resolvedFg = resolvedBg ?? theme.bg;
       resolvedBg = tmp;
     }
-    if (isCursor) {
-      resolvedFg = _termCursorFg;
-      resolvedBg = _termCursorBg;
+    if (cursorMode == _CursorDrawMode.solid) {
+      resolvedFg = theme.cursorFg;
+      resolvedBg = theme.cursorBg;
+    } else if (cursorMode == _CursorDrawMode.unfocused) {
+      resolvedBg = theme.cursorBg.withValues(alpha: theme.isDark ? 0.30 : 0.24);
     } else if (dim) {
       resolvedFg = resolvedFg.withValues(alpha: 0.62);
     }
@@ -97,6 +319,8 @@ class _AnsiStyle {
     return other is _AnsiStyle &&
         other.fg == fg &&
         other.bg == bg &&
+        other.fgAnsiIndex == fgAnsiIndex &&
+        other.bgAnsiIndex == bgAnsiIndex &&
         other.bold == bold &&
         other.dim == dim &&
         other.italic == italic &&
@@ -105,7 +329,17 @@ class _AnsiStyle {
   }
 
   @override
-  int get hashCode => Object.hash(fg, bg, bold, dim, italic, underline, inverse);
+  int get hashCode => Object.hash(
+        fg,
+        bg,
+        fgAnsiIndex,
+        bgAnsiIndex,
+        bold,
+        dim,
+        italic,
+        underline,
+        inverse,
+      );
 }
 
 class _TermCell {
@@ -176,6 +410,7 @@ class PtyTerminalBuffer {
   late List<TextSpan?> _altSpanCache;
   final List<TextSpan?> _scrollbackSpanCache = <TextSpan?>[];
   double _cachedFontSize = 13.0;
+  bool _cachedIsDark = true;
 
   bool _inAltScreen = false;
   int _cursorRow = 0;
@@ -198,28 +433,6 @@ class PtyTerminalBuffer {
   String _pendingEsc = '';
   final List<int> _pendingUtf8 = <int>[];
   String _windowTitle = '';
-
-  static const List<Color> _ansiStandard = <Color>[
-    Color(0xFF484F58), // 0 black (readable on dark bg)
-    Color(0xFFFF7B72), // 1 red
-    Color(0xFF3FB950), // 2 green
-    Color(0xFFD29922), // 3 yellow
-    Color(0xFF58A6FF), // 4 blue
-    Color(0xFFBC8CFF), // 5 magenta
-    Color(0xFF39C5CF), // 6 cyan
-    Color(0xFFD0D7DE), // 7 white
-  ];
-
-  static const List<Color> _ansiBright = <Color>[
-    Color(0xFF6E7681), // 8 bright black
-    Color(0xFFFFA198), // 9 bright red
-    Color(0xFF56D364), // 10 bright green
-    Color(0xFFE3B341), // 11 bright yellow
-    Color(0xFF79C0FF), // 12 bright blue
-    Color(0xFFD2A8FF), // 13 bright magenta
-    Color(0xFF56D4DD), // 14 bright cyan
-    Color(0xFFF0F6FC), // 15 bright white
-  ];
 
   int get cols => _cols;
   int get rows => _rows;
@@ -466,15 +679,24 @@ class PtyTerminalBuffer {
   /// Builds a styled [TextSpan] for rendered line [index].
   ///
   /// When [showCursor] is true and [index] is the active cursor row (with
-  /// [cursorVisible] enabled), renders a crisp inline block cursor at
-  /// [cursorCol].
+  /// [cursorVisible] enabled), renders a crisp blinking block cursor at
+  /// [cursorCol] (or an unfocused subtle block when the terminal canvas is not
+  /// focused so the user never loses track of the cursor).
   TextSpan lineSpanAt(
     int index, {
     double fontSize = 13.0,
     bool showCursor = false,
+    bool cursorFocused = true,
+    bool cursorBlinkOn = true,
+    bool isDark = true,
+    NdPalette? palette,
   }) {
-    if (fontSize != _cachedFontSize) {
+    final resolvedTheme = palette != null
+        ? _TermTheme.fromPalette(palette)
+        : (isDark ? _TermTheme.darkDefault : _TermTheme.lightDefault);
+    if (fontSize != _cachedFontSize || resolvedTheme.isDark != _cachedIsDark) {
       _cachedFontSize = fontSize;
+      _cachedIsDark = resolvedTheme.isDark;
       _invalidateAllSpans();
     }
     final cells = _rowCellsForRenderedIndex(index);
@@ -484,6 +706,11 @@ class PtyTerminalBuffer {
 
     final renderCursorHere =
         showCursor && _cursorVisible && index == activeCursorLineIndex;
+    final _CursorDrawMode activeCursorMode = !renderCursorHere
+        ? _CursorDrawMode.none
+        : (!cursorFocused
+            ? _CursorDrawMode.unfocused
+            : (cursorBlinkOn ? _CursorDrawMode.solid : _CursorDrawMode.none));
 
     if (!renderCursorHere) {
       if (_inAltScreen) {
@@ -507,7 +734,7 @@ class PtyTerminalBuffer {
     if (renderLen == 0) {
       final empty = TextSpan(
         text: ' ',
-        style: _AnsiStyle.normal.toTextStyle(fontSize),
+        style: _AnsiStyle.normal.toTextStyle(fontSize, theme: resolvedTheme),
       );
       if (!renderCursorHere) {
         _storeSpanCache(index, empty);
@@ -517,7 +744,7 @@ class PtyTerminalBuffer {
 
     final spans = <TextSpan>[];
     _AnsiStyle? runStyle;
-    bool runCursor = false;
+    _CursorDrawMode runCursor = _CursorDrawMode.none;
     final run = StringBuffer();
 
     void flushRun() {
@@ -526,7 +753,11 @@ class PtyTerminalBuffer {
       spans.add(
         TextSpan(
           text: run.toString(),
-          style: style.toTextStyle(fontSize, isCursor: runCursor),
+          style: style.toTextStyle(
+            fontSize,
+            theme: resolvedTheme,
+            cursorMode: runCursor,
+          ),
         ),
       );
       run.clear();
@@ -534,11 +765,12 @@ class PtyTerminalBuffer {
 
     for (var col = 0; col < renderLen; col++) {
       final cell = col < cells.length ? cells[col] : _TermCell();
-      final isCursorCell = renderCursorHere && col == _cursorCol;
-      if (runStyle == null || cell.style != runStyle || isCursorCell != runCursor) {
+      final cellCursorMode =
+          (renderCursorHere && col == _cursorCol) ? activeCursorMode : _CursorDrawMode.none;
+      if (runStyle == null || cell.style != runStyle || cellCursorMode != runCursor) {
         flushRun();
         runStyle = cell.style;
-        runCursor = isCursorCell;
+        runCursor = cellCursorMode;
       }
       run.write(cell.char);
     }
@@ -1320,30 +1552,41 @@ class PtyTerminalBuffer {
       } else if (c == 27) {
         _style = _style.copyWith(inverse: false);
       } else if (c >= 30 && c <= 37) {
-        _style = _style.copyWith(fg: _ansiStandard[c - 30]);
+        _style = _style.copyWith(fgAnsiIndex: c - 30, clearFg: true);
       } else if (c == 39) {
         _style = _style.copyWith(clearFg: true);
       } else if (c >= 40 && c <= 47) {
-        _style = _style.copyWith(bg: _ansiStandard[c - 40]);
+        _style = _style.copyWith(bgAnsiIndex: c - 40, clearBg: true);
       } else if (c == 49) {
         _style = _style.copyWith(clearBg: true);
       } else if (c >= 90 && c <= 97) {
-        _style = _style.copyWith(fg: _ansiBright[c - 90]);
+        _style = _style.copyWith(fgAnsiIndex: 8 + (c - 90), clearFg: true);
       } else if (c >= 100 && c <= 107) {
-        _style = _style.copyWith(bg: _ansiBright[c - 100]);
+        _style = _style.copyWith(bgAnsiIndex: 8 + (c - 100), clearBg: true);
       } else if ((c == 38 || c == 48) && i + 1 < codes.length) {
         final isFg = c == 38;
         final mode = codes[i + 1];
         if (mode == 5 && i + 2 < codes.length) {
-          final color = _colorFrom256(codes[i + 2]);
-          _style = isFg ? _style.copyWith(fg: color) : _style.copyWith(bg: color);
+          final idx = codes[i + 2].clamp(0, 255);
+          if (idx < 16) {
+            _style = isFg
+                ? _style.copyWith(fgAnsiIndex: idx, clearFg: true)
+                : _style.copyWith(bgAnsiIndex: idx, clearBg: true);
+          } else {
+            final color = _colorFrom256(idx);
+            _style = isFg
+                ? _style.copyWith(fg: color, clearFgAnsi: true)
+                : _style.copyWith(bg: color, clearBgAnsi: true);
+          }
           i += 2;
         } else if (mode == 2 && i + 4 < codes.length) {
           final r = codes[i + 2].clamp(0, 255);
           final g = codes[i + 3].clamp(0, 255);
           final b = codes[i + 4].clamp(0, 255);
           final color = Color.fromARGB(255, r, g, b);
-          _style = isFg ? _style.copyWith(fg: color) : _style.copyWith(bg: color);
+          _style = isFg
+              ? _style.copyWith(fg: color, clearFgAnsi: true)
+              : _style.copyWith(bg: color, clearBgAnsi: true);
           i += 4;
         }
       }
@@ -1353,8 +1596,8 @@ class PtyTerminalBuffer {
 
   static Color _colorFrom256(int n) {
     final idx = n.clamp(0, 255);
-    if (idx < 8) return _ansiStandard[idx];
-    if (idx < 16) return _ansiBright[idx - 8];
+    if (idx < 8) return _TermTheme.darkAnsiStandard[idx];
+    if (idx < 16) return _TermTheme.darkAnsiBright[idx - 8];
     if (idx < 232) {
       final v = idx - 16;
       final r = (v ~/ 36) * 51;
@@ -1501,6 +1744,8 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
   int _pollGeneration = 0;
   Timer? _resizeDebounce;
+  Timer? _cursorBlinkTimer;
+  bool _cursorBlinkOn = true;
   bool _autoScroll = true;
   bool _canvasFocused = false;
   bool _showInputBar = true;
@@ -1513,6 +1758,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     super.initState();
     _scrollCtrl.addListener(_onScrollChanged);
     _canvasFocus.addListener(_onCanvasFocusChanged);
+    _startCursorBlink();
     unawaited(_bootstrap());
   }
 
@@ -1536,6 +1782,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   void dispose() {
     _pollGeneration++;
     _resizeDebounce?.cancel();
+    _cursorBlinkTimer?.cancel();
     _scrollCtrl.removeListener(_onScrollChanged);
     _canvasFocus.removeListener(_onCanvasFocusChanged);
     _scrollCtrl.dispose();
@@ -1545,10 +1792,51 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     super.dispose();
   }
 
+  void _startCursorBlink() {
+    _cursorBlinkTimer?.cancel();
+    _cursorBlinkOn = true;
+    _cursorBlinkTimer = Timer.periodic(const Duration(milliseconds: 530), (_) {
+      if (!mounted) return;
+      if (!_alive || !_canvasFocused || _activeSessionId == null) {
+        if (!_cursorBlinkOn) {
+          setState(() => _cursorBlinkOn = true);
+        }
+        return;
+      }
+      setState(() => _cursorBlinkOn = !_cursorBlinkOn);
+    });
+  }
+
+  void _resetCursorBlink() {
+    if (!mounted) return;
+    if (!_cursorBlinkOn) {
+      setState(() => _cursorBlinkOn = true);
+    }
+    _startCursorBlink();
+  }
+
+  void _focusCanvas() {
+    if (!mounted) return;
+    if (_inputFocus.hasFocus) {
+      _inputFocus.unfocus();
+    }
+    if (!_canvasFocus.hasFocus) {
+      _canvasFocus.requestFocus();
+    }
+    _resetCursorBlink();
+  }
+
   void _onCanvasFocusChanged() {
     if (!mounted) return;
-    if (_canvasFocused != _canvasFocus.hasFocus) {
-      setState(() => _canvasFocused = _canvasFocus.hasFocus);
+    final has = _canvasFocus.hasFocus;
+    if (_canvasFocused != has) {
+      setState(() {
+        _canvasFocused = has;
+        _cursorBlinkOn = true;
+      });
+      if (has) {
+        _startCursorBlink();
+      }
     }
   }
 
@@ -1640,8 +1928,14 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
         _loading = false;
         _error = null;
         _autoScroll = true;
+        _cursorBlinkOn = true;
       });
       _scrollToBottom();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _alive && !_inputFocus.hasFocus) {
+          _focusCanvas();
+        }
+      });
 
       if (opened.alive) {
         unawaited(_runPollLoop(gen, opened.sessionId));
@@ -1682,6 +1976,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
         if (changed) {
           setState(() {
+            _cursorBlinkOn = true;
             if (!_alive) {
               _sessions = _sessions
                   .map(
@@ -1702,7 +1997,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
             }
           });
           if (!wasAltScreen && _buffer.inAltScreen) {
-            _canvasFocus.requestFocus();
+            _focusCanvas();
           } else {
             _scrollToBottom();
           }
@@ -1724,6 +2019,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     final sid = _activeSessionId;
     if (sid == null || sid.isEmpty || text.isEmpty) return;
     _autoScroll = true;
+    _resetCursorBlink();
     try {
       await widget.store.sendPtyText(
         hostId: _targetHostId,
@@ -1888,32 +2184,35 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   Widget build(BuildContext context) {
     final l10n = widget.store.l10n;
     final caps = _caps;
+    final p = context.nd;
+    final theme = _TermTheme.fromPalette(p);
     final arrowPrefix = _buffer.applicationCursorKeys ? '\x1bO' : '\x1b[';
 
     return ColoredBox(
-      color: _termBg,
+      color: theme.bg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Top Toolbar
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: const BoxDecoration(
-              color: _termBarBg,
-              border: Border(bottom: BorderSide(color: _termBorder, width: 1)),
+            decoration: BoxDecoration(
+              color: theme.barBg,
+              border: Border(bottom: BorderSide(color: theme.border, width: 1)),
             ),
             child: Row(
               children: [
                 Tooltip(
                   message: l10n.ptyKeepAliveHint,
-                  child: _DarkToolbarButton(
+                  child: _TermToolbarButton(
+                    theme: theme,
                     icon: NdIconData.arrowLeft,
                     label: l10n.ptyBack,
                     onPressed: widget.onClose,
                   ),
                 ),
                 const SizedBox(width: 10),
-                const NdIcon(NdIconData.terminal, size: 15, color: _termAccent),
+                NdIcon(NdIconData.terminal, size: 15, color: theme.accent),
                 const SizedBox(width: 7),
                 Flexible(
                   child: Text(
@@ -1923,12 +2222,13 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                     style: NdTextStyles.ui(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w600,
-                      color: _termFg,
+                      color: theme.fg,
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
-                _DarkPill(
+                _TermPill(
+                  theme: theme,
                   label: caps.isSelf
                       ? l10n.ptyLocalBadge
                       : ((_activeSessionId?.startsWith('ssh-') ?? false)
@@ -1937,32 +2237,40 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                   accent: true,
                 ),
                 const SizedBox(width: 6),
-                _DarkPill(
+                _TermPill(
+                  theme: theme,
                   label: '${_cols}x$_rows',
                   mono: true,
                 ),
                 if (_activeSessionId != null) ...[
                   const SizedBox(width: 6),
-                  _DarkPill(
+                  _TermPill(
+                    theme: theme,
                     label: _alive ? l10n.ptySessionAlive : l10n.ptySessionExited(_exitCode),
-                    dotColor: _alive ? const Color(0xFF3FB950) : _termMuted,
+                    dotColor: _alive ? theme.onlineDot : theme.muted,
                   ),
                 ],
                 const Spacer(),
-                _DarkToolbarButton(
+                _TermToolbarButton(
+                  theme: theme,
                   icon: NdIconData.copy,
                   label: l10n.ptyCopyAll,
                   onPressed: () => unawaited(_copyAll()),
                 ),
                 const SizedBox(width: 6),
-                _DarkToolbarButton(
+                _TermToolbarButton(
+                  theme: theme,
                   icon: NdIconData.trash,
                   label: l10n.ptyClearScreen,
-                  onPressed: () => setState(() => _buffer.clear()),
+                  onPressed: () {
+                    setState(() => _buffer.clear());
+                    _focusCanvas();
+                  },
                 ),
                 if (caps.supportsSsh) ...[
                   const SizedBox(width: 6),
-                  _DarkToolbarButton(
+                  _TermToolbarButton(
+                    theme: theme,
                     icon: NdIconData.externalLink,
                     label: l10n.ptySystemSsh,
                     onPressed: () => unawaited(_openSystemSsh()),
@@ -1976,9 +2284,9 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
           Container(
             height: 36,
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: const BoxDecoration(
-              color: _termSubBarBg,
-              border: Border(bottom: BorderSide(color: _termBorder, width: 1)),
+            decoration: BoxDecoration(
+              color: theme.subBarBg,
+              border: Border(bottom: BorderSide(color: theme.border, width: 1)),
             ),
             child: Row(
               children: [
@@ -1992,12 +2300,15 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                       final s = _sessions[idx];
                       final selected = s.sessionId == _activeSessionId;
                       return _SessionTabChip(
+                        theme: theme,
                         session: s,
                         selected: selected,
                         closeTooltip: l10n.ptyCloseSession,
                         onSelect: () {
                           if (!selected) {
                             unawaited(_openOrAttach(sessionId: s.sessionId));
+                          } else {
+                            _focusCanvas();
                           }
                         },
                         onClose: () => unawaited(_closeSession(s.sessionId)),
@@ -2006,7 +2317,8 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                _DarkToolbarButton(
+                _TermToolbarButton(
+                  theme: theme,
                   icon: NdIconData.plus,
                   label: l10n.ptyNewSession,
                   accent: true,
@@ -2016,7 +2328,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
             ),
           ),
 
-          // Dark 2D VT100/xterm Terminal Output Canvas
+          // Adaptive Light/Dark 2D VT100/xterm Terminal Output Canvas
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -2035,18 +2347,18 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const SizedBox(
+                        SizedBox(
                           width: 20,
                           height: 20,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            valueColor: AlwaysStoppedAnimation<Color>(_termAccent),
+                            valueColor: AlwaysStoppedAnimation<Color>(theme.accent),
                           ),
                         ),
                         const SizedBox(height: 10),
                         Text(
                           l10n.ptyConnecting,
-                          style: NdTextStyles.ui(fontSize: 12.5, color: _termMuted),
+                          style: NdTextStyles.ui(fontSize: 12.5, color: theme.muted),
                         ),
                       ],
                     ),
@@ -2062,14 +2374,14 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const NdIcon(NdIconData.warning, size: 26, color: Color(0xFFFF7B72)),
+                            NdIcon(NdIconData.warning, size: 26, color: theme.errorIcon),
                             const SizedBox(height: 10),
                             Text(
                               _error!,
                               textAlign: TextAlign.center,
                               style: NdTextStyles.ui(
                                 fontSize: 13,
-                                color: _termFg,
+                                color: theme.fg,
                                 height: 1.45,
                               ),
                             ),
@@ -2077,14 +2389,16 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                             Wrap(
                               spacing: 8,
                               children: [
-                                _DarkToolbarButton(
+                                _TermToolbarButton(
+                                  theme: theme,
                                   icon: NdIconData.refresh,
                                   label: l10n.refresh,
                                   accent: true,
                                   onPressed: () => unawaited(_bootstrap()),
                                 ),
                                 if (caps.supportsSsh)
-                                  _DarkToolbarButton(
+                                  _TermToolbarButton(
+                                    theme: theme,
                                     icon: NdIconData.externalLink,
                                     label: l10n.ptySystemSsh,
                                     onPressed: () => unawaited(_openSystemSsh()),
@@ -2100,26 +2414,44 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
                 return Focus(
                   focusNode: _canvasFocus,
+                  autofocus: true,
+                  canRequestFocus: true,
+                  descendantsAreFocusable: false,
                   onKeyEvent: _handleCanvasKey,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onTap: () => _canvasFocus.requestFocus(),
-                    child: SelectionArea(
-                      child: ListView.builder(
-                        controller: _scrollCtrl,
-                        padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
-                        itemCount: _buffer.lineCount,
-                        itemBuilder: (context, index) {
-                          return Text.rich(
-                            _buffer.lineSpanAt(
-                              index,
-                              fontSize: 13.0,
-                              showCursor: _canvasFocused && _alive,
-                            ),
-                            softWrap: false,
-                            overflow: TextOverflow.clip,
-                          );
-                        },
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.text,
+                    child: Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerDown: (_) => _focusCanvas(),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _focusCanvas,
+                        onSecondaryTap: () => unawaited(_pasteClipboard()),
+                        child: Container(
+                          width: double.infinity,
+                          height: double.infinity,
+                          color: theme.bg,
+                          child: ListView.builder(
+                            controller: _scrollCtrl,
+                            padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
+                            itemCount: _buffer.lineCount,
+                            itemBuilder: (context, index) {
+                              return Text.rich(
+                                _buffer.lineSpanAt(
+                                  index,
+                                  fontSize: 13.0,
+                                  showCursor: _alive,
+                                  cursorFocused: _canvasFocused,
+                                  cursorBlinkOn: _cursorBlinkOn,
+                                  isDark: p.isDark,
+                                  palette: p,
+                                ),
+                                softWrap: false,
+                                overflow: TextOverflow.clip,
+                              );
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -2131,9 +2463,9 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
           // Bottom Shortcut Keys & Collapsible IME-Friendly Command Input Bar
           Container(
             padding: EdgeInsets.fromLTRB(10, 6, 10, _showInputBar ? 8 : 6),
-            decoration: const BoxDecoration(
-              color: _termBarBg,
-              border: Border(top: BorderSide(color: _termBorder, width: 1)),
+            decoration: BoxDecoration(
+              color: theme.barBg,
+              border: Border(top: BorderSide(color: theme.border, width: 1)),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2147,53 +2479,89 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                         child: Row(
                           children: [
                             _QuickKeyChip(
+                              theme: theme,
                               label: 'Esc',
-                              onPressed: () => unawaited(_sendRaw('\x1b')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('\x1b'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: 'Ctrl+C',
-                              onPressed: () => unawaited(_sendRaw('\x03')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('\x03'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: 'Ctrl+D',
-                              onPressed: () => unawaited(_sendRaw('\x04')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('\x04'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: 'Tab',
-                              onPressed: () => unawaited(_sendRaw('\t')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('\t'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: '↑',
-                              onPressed: () => unawaited(_sendRaw('${arrowPrefix}A')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('${arrowPrefix}A'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: '↓',
-                              onPressed: () => unawaited(_sendRaw('${arrowPrefix}B')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('${arrowPrefix}B'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: '←',
-                              onPressed: () => unawaited(_sendRaw('${arrowPrefix}D')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('${arrowPrefix}D'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: '→',
-                              onPressed: () => unawaited(_sendRaw('${arrowPrefix}C')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('${arrowPrefix}C'));
+                              },
                             ),
                             const SizedBox(width: 5),
                             _QuickKeyChip(
+                              theme: theme,
                               label: 'Enter',
-                              onPressed: () => unawaited(_sendRaw('\r')),
+                              onPressed: () {
+                                _focusCanvas();
+                                unawaited(_sendRaw('\r'));
+                              },
                             ),
                             const SizedBox(width: 10),
                             Text(
                               l10n.ptyKeepAliveHint,
-                              style: NdTextStyles.ui(fontSize: 11, color: _termMuted),
+                              style: NdTextStyles.ui(fontSize: 11, color: theme.muted),
                             ),
                           ],
                         ),
@@ -2201,6 +2569,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                     ),
                     const SizedBox(width: 8),
                     _QuickKeyChip(
+                      theme: theme,
                       label: _showInputBar ? 'Hide IME' : 'IME Bar',
                       onPressed: _toggleInputBar,
                     ),
@@ -2217,25 +2586,25 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                             controller: _inputCtrl,
                             focusNode: _inputFocus,
                             enabled: _activeSessionId != null && _alive,
-                            style: NdTextStyles.mono(fontSize: 12.5, color: _termFg),
-                            cursorColor: _termAccent,
+                            style: NdTextStyles.mono(fontSize: 12.5, color: theme.fg),
+                            cursorColor: theme.accent,
                             decoration: InputDecoration(
                               filled: true,
-                              fillColor: _termBg,
+                              fillColor: theme.bg,
                               hintText: l10n.ptyInputHint,
-                              hintStyle: NdTextStyles.ui(fontSize: 12, color: _termMuted),
+                              hintStyle: NdTextStyles.ui(fontSize: 12, color: theme.muted),
                               contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                               enabledBorder: OutlineInputBorder(
                                 borderRadius: NdRadii.controlBorder,
-                                borderSide: const BorderSide(color: _termBorder, width: 1),
+                                borderSide: BorderSide(color: theme.border, width: 1),
                               ),
                               focusedBorder: OutlineInputBorder(
                                 borderRadius: NdRadii.controlBorder,
-                                borderSide: const BorderSide(color: _termAccent, width: 1.2),
+                                borderSide: BorderSide(color: theme.accent, width: 1.2),
                               ),
                               disabledBorder: OutlineInputBorder(
                                 borderRadius: NdRadii.controlBorder,
-                                borderSide: const BorderSide(color: _termBorder, width: 1),
+                                borderSide: BorderSide(color: theme.border, width: 1),
                               ),
                             ),
                             onSubmitted: (_) => unawaited(_submitInputBar()),
@@ -2243,7 +2612,8 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      _DarkToolbarButton(
+                      _TermToolbarButton(
+                        theme: theme,
                         icon: NdIconData.sendRight,
                         label: l10n.ptySend,
                         accent: true,
@@ -2262,14 +2632,16 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   }
 }
 
-class _DarkPill extends StatelessWidget {
-  const _DarkPill({
+class _TermPill extends StatelessWidget {
+  const _TermPill({
+    required this.theme,
     required this.label,
     this.accent = false,
     this.mono = false,
     this.dotColor,
   });
 
+  final _TermTheme theme;
   final String label;
   final bool accent;
   final bool mono;
@@ -2277,9 +2649,13 @@ class _DarkPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bg = accent ? _termAccent.withValues(alpha: 0.16) : const Color(0xFF1F2630);
-    final bd = accent ? _termAccent.withValues(alpha: 0.42) : _termBorder;
-    final fg = accent ? const Color(0xFF5EEAD4) : _termMuted;
+    final bg = accent
+        ? theme.accent.withValues(alpha: theme.isDark ? 0.18 : 0.12)
+        : theme.pillBg;
+    final bd = accent
+        ? theme.accent.withValues(alpha: theme.isDark ? 0.44 : 0.34)
+        : theme.border;
+    final fg = accent ? theme.accentPillFg : theme.muted;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
@@ -2311,8 +2687,9 @@ class _DarkPill extends StatelessWidget {
   }
 }
 
-class _DarkToolbarButton extends StatefulWidget {
-  const _DarkToolbarButton({
+class _TermToolbarButton extends StatefulWidget {
+  const _TermToolbarButton({
+    required this.theme,
     this.icon,
     required this.label,
     required this.onPressed,
@@ -2320,6 +2697,7 @@ class _DarkToolbarButton extends StatefulWidget {
     this.enabled = true,
   });
 
+  final _TermTheme theme;
   final NdIconData? icon;
   final String label;
   final VoidCallback onPressed;
@@ -2327,19 +2705,20 @@ class _DarkToolbarButton extends StatefulWidget {
   final bool enabled;
 
   @override
-  State<_DarkToolbarButton> createState() => _DarkToolbarButtonState();
+  State<_TermToolbarButton> createState() => _TermToolbarButtonState();
 }
 
-class _DarkToolbarButtonState extends State<_DarkToolbarButton> {
+class _TermToolbarButtonState extends State<_TermToolbarButton> {
   bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
+    final t = widget.theme;
     final bg = widget.accent
-        ? (_hovered && widget.enabled ? const Color(0xFF0F766E) : const Color(0xFF0D9488))
-        : (_hovered && widget.enabled ? const Color(0xFF26303D) : const Color(0xFF1E252F));
-    final bd = widget.accent ? Colors.transparent : _termBorder;
-    final fg = widget.accent ? Colors.white : _termFg;
+        ? (_hovered && widget.enabled ? t.accentHover : t.accent)
+        : (_hovered && widget.enabled ? t.btnHover : t.btnBg);
+    final bd = widget.accent ? Colors.transparent : t.border;
+    final fg = widget.accent ? Colors.white : t.fg;
 
     return Opacity(
       opacity: widget.enabled ? 1.0 : 0.45,
@@ -2385,6 +2764,7 @@ class _DarkToolbarButtonState extends State<_DarkToolbarButton> {
 
 class _SessionTabChip extends StatefulWidget {
   const _SessionTabChip({
+    required this.theme,
     required this.session,
     required this.selected,
     required this.closeTooltip,
@@ -2392,6 +2772,7 @@ class _SessionTabChip extends StatefulWidget {
     required this.onClose,
   });
 
+  final _TermTheme theme;
   final PtySessionInfo session;
   final bool selected;
   final String closeTooltip;
@@ -2407,11 +2788,12 @@ class _SessionTabChipState extends State<_SessionTabChip> {
 
   @override
   Widget build(BuildContext context) {
+    final t = widget.theme;
     final bg = widget.selected
-        ? _termAccent.withValues(alpha: 0.18)
-        : (_hovered ? const Color(0xFF1F2630) : const Color(0xFF171D26));
-    final bd = widget.selected ? _termAccent.withValues(alpha: 0.50) : _termBorder;
-    final fg = widget.selected ? _termFg : _termMuted;
+        ? t.accent.withValues(alpha: t.isDark ? 0.20 : 0.12)
+        : (_hovered ? t.tabHover : t.tabBg);
+    final bd = widget.selected ? t.accent.withValues(alpha: 0.50) : t.border;
+    final fg = widget.selected ? t.fg : t.muted;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -2434,7 +2816,7 @@ class _SessionTabChipState extends State<_SessionTabChip> {
                 width: 6,
                 height: 6,
                 decoration: BoxDecoration(
-                  color: widget.session.alive ? const Color(0xFF3FB950) : _termMuted,
+                  color: widget.session.alive ? t.onlineDot : t.muted,
                   shape: BoxShape.circle,
                 ),
               ),
@@ -2458,9 +2840,9 @@ class _SessionTabChipState extends State<_SessionTabChip> {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: widget.onClose,
-                  child: const Padding(
-                    padding: EdgeInsets.all(3),
-                    child: NdIcon(NdIconData.close, size: 11, color: _termMuted),
+                  child: Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: NdIcon(NdIconData.close, size: 11, color: t.muted),
                   ),
                 ),
               ),
@@ -2474,10 +2856,12 @@ class _SessionTabChipState extends State<_SessionTabChip> {
 
 class _QuickKeyChip extends StatefulWidget {
   const _QuickKeyChip({
+    required this.theme,
     required this.label,
     required this.onPressed,
   });
 
+  final _TermTheme theme;
   final String label;
   final VoidCallback onPressed;
 
@@ -2490,6 +2874,7 @@ class _QuickKeyChipState extends State<_QuickKeyChip> {
 
   @override
   Widget build(BuildContext context) {
+    final t = widget.theme;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -2502,16 +2887,16 @@ class _QuickKeyChipState extends State<_QuickKeyChip> {
           padding: const EdgeInsets.symmetric(horizontal: 7),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: _hovered ? const Color(0xFF28313E) : const Color(0xFF1C232D),
+            color: _hovered ? t.chipHover : t.chipBg,
             borderRadius: BorderRadius.circular(5),
-            border: Border.all(color: _termBorder, width: 1),
+            border: Border.all(color: t.border, width: 1),
           ),
           child: Text(
             widget.label,
             style: NdTextStyles.mono(
               fontSize: 10.5,
               fontWeight: FontWeight.w600,
-              color: _termFg,
+              color: t.fg,
             ),
           ),
         ),

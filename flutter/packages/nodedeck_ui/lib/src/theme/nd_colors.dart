@@ -89,6 +89,13 @@ class NdPalette extends ThemeExtension<NdPalette> {
     Color(0xFF70578C), // Plum
   ];
 
+  static const List<Color> darkAvatarPalette = <Color>[
+    Color(0xFF2DD4BF), // Bright Teal
+    Color(0xFF60A5FA), // Bright Cobalt
+    Color(0xFFFB923C), // Bright Ochre
+    Color(0xFFC084FC), // Bright Plum
+  ];
+
   static const NdPalette light = NdPalette(
     brightness: Brightness.light,
     windowBg: Color(0xFFF5F5F7),
@@ -135,22 +142,22 @@ class NdPalette extends ThemeExtension<NdPalette> {
     textPrimary: Color(0xFFF2F2F4),
     textSecondary: Color(0x9EEBEBF5), // #EBEBF5 @ 62%
     textTertiary: Color(0x5CEBEBF5), // #EBEBF5 @ 36%
-    accent: Color(0xFF148575),
-    accentHover: Color(0xFF179886),
-    cloud: Color(0xFF0EA5E9),
+    accent: Color(0xFF22B8A6),
+    accentHover: Color(0xFF2DD4BF),
+    cloud: Color(0xFF38BDF8),
     cloudText: Color(0xFF38BDF8),
     ssh: Color(0xFFF59E0B),
     sshText: Color(0xFFFBBF24),
-    online: Color(0xFF299E5E),
-    warning: Color(0xFFD6851F),
-    critical: Color(0xFFC73B40),
-    speaking: Color(0xFF10B981),
-    cpu: Color(0xFF1A8A7A),
-    memory: Color(0xFFC77326),
-    disk: Color(0xFF2E6BB3),
-    load: Color(0xFFAB4A4F),
-    amdGpu: Color(0xFFC7473D),
-    avatarPalette: defaultAvatarPalette,
+    online: Color(0xFF34D399),
+    warning: Color(0xFFF59E0B),
+    critical: Color(0xFFF87171),
+    speaking: Color(0xFF34D399),
+    cpu: Color(0xFF2DD4BF),
+    memory: Color(0xFFFB923C),
+    disk: Color(0xFF60A5FA),
+    load: Color(0xFFF87171),
+    amdGpu: Color(0xFFFB7185),
+    avatarPalette: darkAvatarPalette,
   );
 
   bool get isDark => brightness == Brightness.dark;
@@ -166,7 +173,9 @@ class NdPalette extends ThemeExtension<NdPalette> {
   /// Deterministically maps a host [alias] to one of [avatarPalette] colors,
   /// matching macOS `AppTheme.avatarColor` and `02_core_nav.js` UTF-16 sum hash.
   Color avatarColorFor(String alias) {
-    final palette = avatarPalette.isEmpty ? defaultAvatarPalette : avatarPalette;
+    final palette = avatarPalette.isEmpty
+        ? (isDark ? darkAvatarPalette : defaultAvatarPalette)
+        : avatarPalette;
     var sum = 0;
     for (final unit in alias.codeUnits) {
       sum += unit;
@@ -174,12 +183,15 @@ class NdPalette extends ThemeExtension<NdPalette> {
     return palette[sum % palette.length];
   }
 
-  /// Brightened icon foreground matching `rgb(min(255, r+58), ...)` on dark
-  /// surfaces, or crisp saturated ink on light surfaces.
+  /// Brightened, high-contrast icon foreground on dark surfaces, or crisp
+  /// saturated ink on light surfaces.
   Color avatarForegroundFor(String alias) {
     final base = avatarColorFor(alias);
     if (!isDark) {
       return base;
+    }
+    if (base.computeLuminance() >= 0.25) {
+      return Color.lerp(base, Colors.white, 0.22)!;
     }
     final r = ((base.r * 255.0).round() + 58).clamp(0, 255);
     final g = ((base.g * 255.0).round() + 58).clamp(0, 255);

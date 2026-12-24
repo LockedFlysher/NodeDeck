@@ -810,16 +810,16 @@ class _DesktopShellState extends State<DesktopShell> {
                               padding: const EdgeInsets.all(14),
                               child: DecoratedBox(
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFF0F1419),
+                                  color: p.cardBg,
                                   borderRadius: NdRadii.modalBorder,
                                   border: Border.all(
-                                    color: const Color(0xFF28303B),
+                                    color: p.border,
                                     width: 1,
                                   ),
                                   boxShadow: <BoxShadow>[
                                     BoxShadow(
                                       color: Colors.black.withValues(
-                                        alpha: p.isDark ? 0.55 : 0.22,
+                                        alpha: p.isDark ? 0.55 : 0.16,
                                       ),
                                       blurRadius: 24,
                                       offset: const Offset(0, 8),

@@ -159,7 +159,7 @@ class _MobileShellState extends State<MobileShell> {
     // Full-screen PTY Terminal overlay on mobile
     if (widget.ptyTerminalHost != null) {
       return ColoredBox(
-        color: const Color(0xFF0F1419),
+        color: p.cardBg,
         child: SafeArea(
           child: PtyTerminalView(
             store: store,

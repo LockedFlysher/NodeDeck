@@ -3,6 +3,7 @@ import 'dart:convert';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_flutter/features/modals/lan_pairing_dialog.dart';
@@ -551,6 +552,55 @@ void main() {
           ),
           isTrue,
         );
+      },
+    );
+
+    testWidgets(
+      'PtyTerminalView auto-focuses with blinking cursor, accepts direct keyboard typing, and follows Light/Dark mode',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1680, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final transport = _V4MockTransport();
+        addTearDown(transport.dispose);
+
+        await tester.pumpWidget(NodeDeckApp(transport: transport));
+        await tester.pumpAndSettle();
+
+        // Open terminal in Light Mode (default mock theme = 'light')
+        await tester.tap(find.text('Terminal'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(find.byType(PtyTerminalView), findsOneWidget);
+
+        // Verify Light Mode canvas background (#FAFBFD, NOT dark #0F1419)
+        final lightBgBox = tester.widget<ColoredBox>(
+          find.descendant(
+            of: find.byType(PtyTerminalView),
+            matching: find.byType(ColoredBox),
+          ).first,
+        );
+        expect(lightBgBox.color, const Color(0xFFFAFBFD));
+
+        // Verify direct keyboard input works immediately without clicking the IME TextField
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(transport.sentPtyInputs, containsAllInOrder(<String>['l', 's', '\r']));
+
+        // Advance past 530ms blink interval to exercise blinking timer without errors
+        await tester.pump(const Duration(milliseconds: 560));
+        await tester.pump(const Duration(milliseconds: 560));
+
+        // Close cleanly so periodic timer cancels without leak
+        await tester.tap(find.text('Back'));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(PtyTerminalView), findsNothing);
       },
     );
   });

@@ -1278,7 +1278,8 @@ mod tests {
 
         let mut cursor = opened.cursor;
         let mut collected = String::new();
-        for _ in 0..10 {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
             let p = mgr.poll(&opened.session_id, cursor, 300).await.expect("poll");
             cursor = p.cursor;
             if !p.data_b64.is_empty() {

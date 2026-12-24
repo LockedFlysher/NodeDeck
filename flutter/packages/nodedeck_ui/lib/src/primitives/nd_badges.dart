@@ -180,7 +180,7 @@ class NdStatusDot extends StatelessWidget {
         boxShadow: glow && status == NdStatusKind.online
             ? <BoxShadow>[
                 BoxShadow(
-                  color: color.withValues(alpha: 0.45),
+                  color: color.withValues(alpha: p.isDark ? 0.50 : 0.35),
                   blurRadius: 6,
                   spreadRadius: 1,
                 ),
@@ -212,6 +212,7 @@ class NdMeterBar extends StatelessWidget {
     final clamped = fraction.isNaN ? 0.0 : fraction.clamp(0.0, 1.0);
     final fillColor = applySeverity ? p.severityColor(clamped, baseColor) : baseColor;
     final displayFraction = clamped > 0 ? clamped.clamp(0.02, 1.0) : 0.0;
+    final trackColor = fillColor.withValues(alpha: p.isDark ? 0.22 : 0.14);
 
     return ClipRRect(
       borderRadius: NdRadii.pillBorder,
@@ -219,7 +220,7 @@ class NdMeterBar extends StatelessWidget {
         height: height,
         width: double.infinity,
         child: ColoredBox(
-          color: fillColor.withValues(alpha: 0.16),
+          color: trackColor,
           child: Align(
             alignment: Alignment.centerLeft,
             child: AnimatedFractionallySizedBox(

@@ -3,6 +3,8 @@ import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../theme/nd_colors.dart';
+
 /// Complete set of crisp vector icons used across NodeDeck v4.0.
 ///
 /// Drawn purely via Flutter [CustomPainter] on a 24x24 geometric grid with
@@ -94,7 +96,7 @@ class NdIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final resolvedColor =
-        color ?? IconTheme.of(context).color ?? DefaultTextStyle.of(context).style.color ?? const Color(0xFF1C1C1E);
+        color ?? IconTheme.of(context).color ?? DefaultTextStyle.of(context).style.color ?? context.nd.textPrimary;
 
     final painter = RepaintBoundary(
       child: SizedBox(

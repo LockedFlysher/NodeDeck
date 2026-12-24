@@ -1001,7 +1001,7 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
 
     final isOnline = caps.isSelf || (probe?.online ?? false);
     final stripeColor = !isOnline
-        ? const Color(0xFF94A3B8)
+        ? p.textTertiary
         : (host.isLan ? p.accent : (host.isCloud ? p.cloud : p.ssh));
 
     final bg = widget.isSelected
@@ -1049,7 +1049,7 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
     }
 
     return Opacity(
-      opacity: isOnline ? 1.0 : (widget.isSelected ? 0.85 : 0.58),
+      opacity: isOnline ? 1.0 : (widget.isSelected ? 0.85 : (p.isDark ? 0.62 : 0.58)),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),

@@ -458,6 +458,63 @@ void main() {
   );
 
   testWidgets(
+    'KeyLayoutEditorView adapts canvas surface cleanly to Light and Dark themes',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(960, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const l10n = NdL10n(NdLocale.en);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.light(),
+          home: KeyLayoutEditorView(
+            initialLayout: VirtualKeyPresets.wasd(),
+            l10n: l10n,
+            hostAlias: 'gpu-lab-01',
+            onSave: (_) {},
+            onClose: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final lightCanvas = tester.widget<Container>(
+        find.byKey(const ValueKey<String>('virtual_key_canvas')),
+      );
+      final lightDecoration = lightCanvas.decoration! as BoxDecoration;
+      expect(lightDecoration.color, NdPalette.light.cardBg);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: KeyLayoutEditorView(
+            initialLayout: VirtualKeyPresets.wasd(),
+            l10n: l10n,
+            hostAlias: 'gpu-lab-01',
+            onSave: (_) {},
+            onClose: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final darkCanvas = tester.widget<Container>(
+        find.byKey(const ValueKey<String>('virtual_key_canvas')),
+      );
+      final darkDecoration = darkCanvas.decoration! as BoxDecoration;
+      expect(
+        darkDecoration.color!.computeLuminance(),
+        lessThan(lightDecoration.color!.computeLuminance()),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'VirtualKeyOverlay fires key down/up callbacks on pointer press/release and mouse click callbacks',
     (WidgetTester tester) async {
       final events = <String>[];

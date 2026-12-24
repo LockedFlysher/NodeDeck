@@ -189,6 +189,7 @@ abstract final class NdTheme {
       fontFamily: NdTextStyles.uiFontFamily,
       fontFamilyFallback: NdTextStyles.uiFontFallback,
       textTheme: baseTextTheme,
+      iconTheme: IconThemeData(color: p.textPrimary),
       splashFactory: NoSplash.splashFactory,
       highlightColor: Colors.transparent,
       splashColor: Colors.transparent,

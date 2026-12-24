@@ -19,8 +19,27 @@ void main() {
       expect(NdPalette.dark.sidebarBg, const Color(0xFF252527));
       expect(NdPalette.dark.cardBg, const Color(0xFF29292C));
       expect(NdPalette.dark.textPrimary, const Color(0xFFF2F2F4));
-      expect(NdPalette.dark.accent, const Color(0xFF148575));
-      expect(NdPalette.dark.accentHover, const Color(0xFF179886));
+      expect(NdPalette.dark.accent, const Color(0xFF22B8A6));
+      expect(NdPalette.dark.accentHover, const Color(0xFF2DD4BF));
+      expect(NdPalette.dark.online, const Color(0xFF34D399));
+      expect(NdPalette.dark.warning, const Color(0xFFF59E0B));
+      expect(NdPalette.dark.critical, const Color(0xFFF87171));
+      expect(NdPalette.dark.cpu, const Color(0xFF2DD4BF));
+      expect(NdPalette.dark.memory, const Color(0xFFFB923C));
+      expect(NdPalette.dark.disk, const Color(0xFF60A5FA));
+      expect(NdPalette.dark.load, const Color(0xFFF87171));
+      expect(NdPalette.dark.amdGpu, const Color(0xFFFB7185));
+
+      // Dark-mode telemetry & semantic colors must brighten cleanly over Light Mode.
+      expect(NdPalette.dark.accent.computeLuminance(), greaterThan(NdPalette.light.accent.computeLuminance()));
+      expect(NdPalette.dark.online.computeLuminance(), greaterThan(NdPalette.light.online.computeLuminance()));
+      expect(NdPalette.dark.warning.computeLuminance(), greaterThan(NdPalette.light.warning.computeLuminance()));
+      expect(NdPalette.dark.critical.computeLuminance(), greaterThan(NdPalette.light.critical.computeLuminance()));
+      expect(NdPalette.dark.cpu.computeLuminance(), greaterThan(NdPalette.light.cpu.computeLuminance()));
+      expect(NdPalette.dark.memory.computeLuminance(), greaterThan(NdPalette.light.memory.computeLuminance()));
+      expect(NdPalette.dark.disk.computeLuminance(), greaterThan(NdPalette.light.disk.computeLuminance()));
+      expect(NdPalette.dark.load.computeLuminance(), greaterThan(NdPalette.light.load.computeLuminance()));
+      expect(NdPalette.dark.amdGpu.computeLuminance(), greaterThan(NdPalette.light.amdGpu.computeLuminance()));
     });
 
     test('severityColor thresholds apply warning at 0.80 and critical at 0.92', () {
@@ -33,12 +52,21 @@ void main() {
       expect(p.severityColor(1.0, p.cpu), p.critical);
     });
 
-    test('avatarColorFor deterministically maps alias to avatarPalette', () {
-      const p = NdPalette.dark;
-      final c1 = p.avatarColorFor('gpu-node-01');
-      final c2 = p.avatarColorFor('gpu-node-01');
+    test('avatarColorFor deterministically maps alias and brightens foreground on dark', () {
+      const dark = NdPalette.dark;
+      const light = NdPalette.light;
+      final c1 = dark.avatarColorFor('gpu-node-01');
+      final c2 = dark.avatarColorFor('gpu-node-01');
       expect(c1, c2);
-      expect(p.avatarPalette, contains(c1));
+      expect(dark.avatarPalette, contains(c1));
+
+      for (final alias in const <String>['gpu-node-01', 'mac-studio', 'slurm-hpc', 'db-west']) {
+        expect(
+          dark.avatarForegroundFor(alias).computeLuminance(),
+          greaterThan(light.avatarForegroundFor(alias).computeLuminance()),
+          reason: 'Dark avatar foreground for "$alias" should be brighter than light mode',
+        );
+      }
     });
 
     testWidgets('NdTheme exposes NdPalette extension on context', (tester) async {
@@ -77,6 +105,73 @@ void main() {
         ),
       );
       expect(find.byType(NdIcon), findsNWidgets(NdIconData.values.length));
+    });
+
+    testWidgets('falls back to context.nd.textPrimary when no icon or text color is provided', (tester) async {
+      for (final theme in <ThemeData>[NdTheme.light(), NdTheme.dark()]) {
+        final expected = theme.brightness == Brightness.dark
+            ? NdPalette.dark.textPrimary
+            : NdPalette.light.textPrimary;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            themeAnimationDuration: Duration.zero,
+            home: const IconTheme(
+              data: IconThemeData(color: null),
+              child: DefaultTextStyle(
+                style: TextStyle(),
+                child: NdIcon(NdIconData.terminal, size: 16),
+              ),
+            ),
+          ),
+        );
+        final customPaint = tester.widget<CustomPaint>(
+          find.descendant(
+            of: find.byType(NdIcon),
+            matching: find.byType(CustomPaint),
+          ),
+        );
+        expect(customPaint.painter, isNotNull);
+        expect(Theme.of(tester.element(find.byType(NdIcon))).iconTheme.color, expected);
+      }
+    });
+  });
+
+  group('NdMeterBar', () {
+    testWidgets('adapts track alpha cleanly between Dark (0.22) and Light (0.14)', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          themeAnimationDuration: Duration.zero,
+          home: Scaffold(
+            body: NdMeterBar(fraction: 0.45, baseColor: NdPalette.dark.cpu),
+          ),
+        ),
+      );
+      final darkTrack = tester.widget<ColoredBox>(
+        find.descendant(
+          of: find.byType(NdMeterBar),
+          matching: find.byType(ColoredBox),
+        ),
+      );
+      expect(darkTrack.color, NdPalette.dark.cpu.withValues(alpha: 0.22));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.light(),
+          themeAnimationDuration: Duration.zero,
+          home: Scaffold(
+            body: NdMeterBar(fraction: 0.45, baseColor: NdPalette.light.cpu),
+          ),
+        ),
+      );
+      final lightTrack = tester.widget<ColoredBox>(
+        find.descendant(
+          of: find.byType(NdMeterBar),
+          matching: find.byType(ColoredBox),
+        ),
+      );
+      expect(lightTrack.color, NdPalette.light.cpu.withValues(alpha: 0.14));
     });
   });
 

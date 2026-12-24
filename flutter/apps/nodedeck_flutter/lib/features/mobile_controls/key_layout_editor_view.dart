@@ -310,7 +310,7 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
     final selected = _selectedKey;
 
     return Scaffold(
-      backgroundColor: p.isDark ? const Color(0xFF141619) : p.windowBg,
+      backgroundColor: p.windowBg,
       body: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -502,6 +502,13 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
   }
 
   Widget _buildCanvasArea(BuildContext context, NdPalette p, NdL10n l10n) {
+    final canvasBg = p.isDark
+        ? Color.lerp(p.windowBg, Colors.black, 0.38)!
+        : p.cardBg;
+    final gridColor = p.isDark
+        ? Colors.white.withValues(alpha: 0.065)
+        : p.divider;
+
     return Padding(
       padding: const EdgeInsets.all(14),
       child: Center(
@@ -516,15 +523,15 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
                 child: Container(
                   key: const ValueKey<String>('virtual_key_canvas'),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0E1318),
+                    color: canvasBg,
                     borderRadius: NdRadii.cardBorder,
                     border: Border.all(
-                      color: p.accent.withValues(alpha: 0.35),
+                      color: p.accent.withValues(alpha: p.isDark ? 0.42 : 0.35),
                       width: 1.2,
                     ),
                     boxShadow: <BoxShadow>[
                       BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.32),
+                        color: Colors.black.withValues(alpha: p.isDark ? 0.36 : 0.08),
                         blurRadius: 18,
                         offset: const Offset(0, 6),
                       ),
@@ -538,6 +545,7 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
                         child: CustomPaint(
                           painter: _CanvasGridPainter(
                             accentColor: p.accent,
+                            gridColor: gridColor,
                           ),
                         ),
                       ),
@@ -554,17 +562,17 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color: const Color(0x99111820),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.12),
+                                color: p.cardBg.withValues(
+                                  alpha: p.isDark ? 0.86 : 0.92,
                                 ),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: p.border),
                               ),
                               child: Text(
                                 '16:9 · ${_layout.name} · ${_layout.keys.length} keys',
                                 style: NdTextStyles.mono(
                                   fontSize: 10.5,
-                                  color: Colors.white.withValues(alpha: 0.65),
+                                  color: p.textSecondary,
                                 ),
                               ),
                             ),
@@ -897,6 +905,7 @@ class _VirtualKeyOverlayState extends State<VirtualKeyOverlay> {
           accentColor: p.accent,
           selected: false,
           pressed: active,
+          onDarkStage: true,
         ),
       ),
     );
@@ -924,6 +933,7 @@ class _VirtualKeyCap extends StatelessWidget {
     required this.accentColor,
     required this.selected,
     required this.pressed,
+    this.onDarkStage = false,
   });
 
   final VirtualKeyItem item;
@@ -931,9 +941,16 @@ class _VirtualKeyCap extends StatelessWidget {
   final Color accentColor;
   final bool selected;
   final bool pressed;
+  final bool onDarkStage;
 
   @override
   Widget build(BuildContext context) {
+    final p = context.nd;
+    final useDarkSurface = onDarkStage || p.isDark;
+    final darkBase = p.isDark ? p.cardBg : NdPalette.dark.cardBg;
+    final darkHover = p.isDark ? p.cardHover : NdPalette.dark.cardHover;
+    final darkCloud = p.isDark ? p.cloud : NdPalette.dark.cloud;
+
     final BorderRadius radius = switch (item.shape) {
       VirtualKeyShape.circle || VirtualKeyShape.joystick => BorderRadius.circular(999),
       VirtualKeyShape.pill => BorderRadius.circular(999),
@@ -941,18 +958,38 @@ class _VirtualKeyCap extends StatelessWidget {
     };
 
     final Color baseFill = pressed
-        ? accentColor.withValues(alpha: 0.72)
+        ? accentColor.withValues(alpha: useDarkSurface ? 0.78 : 0.85)
         : (item.isMouseButton
-            ? const Color(0xFF1A3A47).withValues(alpha: 0.84)
-            : const Color(0xFF18222B).withValues(alpha: 0.84));
+            ? (useDarkSurface
+                ? Color.alphaBlend(
+                    darkCloud.withValues(alpha: 0.24),
+                    darkBase,
+                  ).withValues(alpha: 0.90)
+                : Color.alphaBlend(
+                    p.cloud.withValues(alpha: 0.14),
+                    p.cardBg,
+                  ).withValues(alpha: 0.94))
+            : (useDarkSurface
+                ? darkHover.withValues(alpha: 0.88)
+                : p.sidebarBg.withValues(alpha: 0.94)));
 
     final Color borderColor = selected
-        ? const Color(0xFF2EE6C8)
+        ? p.accentHover
         : (pressed
-            ? Colors.white
+            ? (useDarkSurface ? Colors.white : p.accentHover)
             : (item.toggleMode
                 ? accentColor.withValues(alpha: 0.85)
-                : Colors.white.withValues(alpha: 0.34)));
+                : (item.isMouseButton
+                    ? (useDarkSurface ? darkCloud : p.cloud).withValues(
+                        alpha: useDarkSurface ? 0.55 : 0.45,
+                      )
+                    : (useDarkSurface
+                        ? Colors.white.withValues(alpha: 0.30)
+                        : p.border))));
+
+    final Color labelColor = pressed || useDarkSurface
+        ? Colors.white
+        : (item.isMouseButton ? p.cloudText : p.textPrimary);
 
     return Opacity(
       opacity: opacity.clamp(0.2, 1.0),
@@ -968,12 +1005,20 @@ class _VirtualKeyCap extends StatelessWidget {
           boxShadow: selected || pressed
               ? <BoxShadow>[
                   BoxShadow(
-                    color: accentColor.withValues(alpha: 0.45),
+                    color: accentColor.withValues(alpha: useDarkSurface ? 0.45 : 0.30),
                     blurRadius: 10,
                     spreadRadius: 1,
                   ),
                 ]
-              : null,
+              : (!useDarkSurface
+                  ? <BoxShadow>[
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.08),
+                        blurRadius: 4,
+                        offset: const Offset(0, 1.5),
+                      ),
+                    ]
+                  : null),
         ),
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: item.shape == VirtualKeyShape.joystick
@@ -982,9 +1027,13 @@ class _VirtualKeyCap extends StatelessWidget {
                 height: 22 * item.scale,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: accentColor.withValues(alpha: 0.38),
+                  color: accentColor.withValues(alpha: useDarkSurface ? 0.38 : 0.18),
                   shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.55)),
+                  border: Border.all(
+                    color: useDarkSurface
+                        ? Colors.white.withValues(alpha: 0.55)
+                        : accentColor.withValues(alpha: 0.55),
+                  ),
                 ),
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
@@ -994,7 +1043,7 @@ class _VirtualKeyCap extends StatelessWidget {
                     style: NdTextStyles.mono(
                       fontSize: 10,
                       fontWeight: FontWeight.w700,
-                      color: Colors.white,
+                      color: useDarkSurface ? Colors.white : accentColor,
                     ),
                   ),
                 ),
@@ -1007,7 +1056,7 @@ class _VirtualKeyCap extends StatelessWidget {
                   style: NdTextStyles.mono(
                     fontSize: 12 * item.scale.clamp(0.85, 1.25),
                     fontWeight: FontWeight.w700,
-                    color: Colors.white,
+                    color: labelColor,
                   ),
                 ),
               ),
@@ -1017,14 +1066,18 @@ class _VirtualKeyCap extends StatelessWidget {
 }
 
 class _CanvasGridPainter extends CustomPainter {
-  const _CanvasGridPainter({required this.accentColor});
+  const _CanvasGridPainter({
+    required this.accentColor,
+    required this.gridColor,
+  });
 
   final Color accentColor;
+  final Color gridColor;
 
   @override
   void paint(Canvas canvas, Size size) {
     final gridPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.06)
+      ..color = gridColor
       ..strokeWidth = 1;
 
     const cols = 16;
@@ -1040,7 +1093,7 @@ class _CanvasGridPainter extends CustomPainter {
 
     // Subtle center crosshair
     final centerPaint = Paint()
-      ..color = accentColor.withValues(alpha: 0.22)
+      ..color = accentColor.withValues(alpha: 0.28)
       ..strokeWidth = 1;
     final cx = size.width / 2;
     final cy = size.height / 2;
@@ -1050,6 +1103,7 @@ class _CanvasGridPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _CanvasGridPainter oldDelegate) {
-    return oldDelegate.accentColor != accentColor;
+    return oldDelegate.accentColor != accentColor ||
+        oldDelegate.gridColor != gridColor;
   }
 }

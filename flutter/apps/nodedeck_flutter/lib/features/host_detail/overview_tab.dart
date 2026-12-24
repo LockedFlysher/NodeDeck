@@ -363,7 +363,7 @@ class _MobilePeerSummaryCard extends StatelessWidget {
               color: p.cloud.withValues(alpha: p.isDark ? 0.18 : 0.12),
               borderRadius: NdRadii.controlBorder,
               border: Border.all(
-                color: p.cloud.withValues(alpha: 0.32),
+                color: p.cloud.withValues(alpha: p.isDark ? 0.36 : 0.28),
                 width: 1,
               ),
             ),
@@ -765,7 +765,9 @@ class _GpuRow extends StatelessWidget {
                 '${gpu.temperatureC!.round()}°C',
                 style: NdTextStyles.mono(
                   fontSize: 11,
-                  color: gpu.temperatureC! >= 82 ? p.warning : p.textSecondary,
+                  color: gpu.temperatureC! >= 90
+                      ? p.critical
+                      : (gpu.temperatureC! >= 82 ? p.warning : p.textSecondary),
                 ),
               ),
               const SizedBox(width: 10),
@@ -1075,7 +1077,9 @@ class _TopProcessesCard extends StatelessWidget {
                       style: NdTextStyles.mono(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
-                        color: proc.cpuPct >= 80 ? p.warning : p.textPrimary,
+                        color: proc.cpuPct >= 95
+                            ? p.critical
+                            : (proc.cpuPct >= 80 ? p.warning : p.textPrimary),
                       ),
                     ),
                   ),
