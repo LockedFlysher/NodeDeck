@@ -353,18 +353,50 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
         return None;
     }
 
-    // 1. Custom URL scheme: nodedeck://collab?... or nodedeck://room?...
+    // 1. Custom URL scheme: nodedeck://lan-pair?..., nodedeck://collab[?code=|/CODE], nodedeck://join|room[?code=|/CODE]
     if let Some(rest) = trimmed
         .strip_prefix("nodedeck://")
         .or_else(|| trimmed.strip_prefix("NODEDECK://"))
     {
-        let (host_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
-        let kind = if host_part.trim_end_matches('/').eq_ignore_ascii_case("collab") {
+        let (host_and_path, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+        let (host_seg, path_seg) = host_and_path
+            .split_once('/')
+            .map(|(h, p)| (h.trim(), p.trim().trim_matches('/')))
+            .unwrap_or((host_and_path.trim(), ""));
+
+        if host_seg.eq_ignore_ascii_case("lan-pair") {
+            let mut ip = String::new();
+            let mut name = String::new();
+            for pair in query_part.split('&') {
+                let Some((k, v)) = pair.split_once('=') else { continue };
+                let decoded = url_decode_simple(v);
+                match k {
+                    "ip" | "host" => ip = decoded.trim().to_string(),
+                    "name" => name = decoded.trim().to_string(),
+                    _ => {}
+                }
+            }
+            if !ip.is_empty() {
+                return Some(ParsedInviteLink {
+                    kind: "lan-pair".to_string(),
+                    code: trimmed.to_string(),
+                    inviter: name,
+                    server_url: String::new(),
+                });
+            }
+            return None;
+        }
+
+        let kind = if host_seg.eq_ignore_ascii_case("collab") || host_seg.eq_ignore_ascii_case("assist") {
             "collab"
         } else {
             "room"
         };
-        let mut code = String::new();
+        let mut code = if !path_seg.is_empty() {
+            url_decode_simple(path_seg).trim().to_ascii_uppercase()
+        } else {
+            String::new()
+        };
         let mut inviter = String::new();
         let mut server_url = String::new();
         for pair in query_part.split('&') {
