@@ -8,6 +8,7 @@ description = "Pure-Rust zero-Python mesh daemon & CLI replacing linux/nodedeck_
 [dependencies]
 nodedeck-core = { path = "../nodedeck-core" }
 anyhow.workspace = true
+base64 = "0.22"
 clap.workspace = true
 dirs.workspace = true
 serde_json.workspace = true

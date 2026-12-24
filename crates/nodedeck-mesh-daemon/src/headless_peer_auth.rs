@@ -588,6 +588,58 @@ async fn handle_conn(
             }));
             write_json(&mut stream, 200, "OK", resp).await?;
         }
+        ("POST", "/peer/v1/lock-screen") => {
+            #[cfg(target_os = "linux")]
+            {
+                let ok = std::process::Command::new("loginctl")
+                    .arg("lock-sessions")
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": ok,
+                        "method": if ok { "loginctl" } else { "failed" },
+                        "message": if ok { "Linux 桌面已锁屏" } else { "触发 loginctl lock-sessions 失败" }
+                    }),
+                )
+                .await?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                write_json(&mut stream, 200, "OK", json!({"ok": false, "message": "Unsupported OS"})).await?;
+            }
+        }
+        ("POST", "/peer/v1/mic/state") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let active = v["enabled"]
+                .as_bool()
+                .or_else(|| v["active"].as_bool())
+                .unwrap_or(false);
+            let sample_rate = (v["sample_rate"].as_u64().unwrap_or(48_000) as u32).clamp(8_000, 96_000);
+            let channels = (v["channels"].as_u64().unwrap_or(1) as u16).clamp(1, 2);
+            let owner_clone = owner_user.clone();
+            let resp = tokio::task::spawn_blocking(move || {
+                headless_linux_mic_set_state(owner_clone.as_deref(), active, sample_rate, channels)
+            })
+            .await
+            .unwrap_or_else(|e| json!({"ok": false, "error": format!("Task error: {e}")}));
+            write_json(&mut stream, 200, "OK", resp).await?;
+        }
+        ("POST", "/peer/v1/mic/push") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let seq = v["seq"].as_u64().unwrap_or(0);
+            let pcm_b64 = v["pcm_b64"].as_str().unwrap_or("").to_string();
+            let sample_rate = (v["sample_rate"].as_u64().unwrap_or(48_000) as u32).clamp(8_000, 96_000);
+            let resp = headless_linux_mic_push(seq, &pcm_b64, sample_rate);
+            write_json(&mut stream, 200, "OK", resp).await?;
+        }
+        ("GET", "/peer/v1/mic/status") => {
+            write_json(&mut stream, 200, "OK", headless_linux_mic_status()).await?;
+        }
         _ => {
             write_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Endpoint not available in headless mesh daemon"})).await?;
         }
@@ -721,6 +773,7 @@ pub fn restore_on_shutdown(state_dir: &Path) {
         if was_privacy {
             let _ = headless_linux_set_privacy(owner_user.as_deref(), false);
         }
+        let _ = headless_linux_mic_set_state(owner_user.as_deref(), false, 48_000, 1);
         force_disable_headless_vdisplay(state_dir, &hint_user);
     }
     #[cfg(not(target_os = "linux"))]
@@ -1074,13 +1127,13 @@ fn headless_linux_set_virtual_display(
         std::process::Command::new("sh").args(["-c", &cmd]).output()
     };
 
-    // Scans `xrandr --query` in exact XRRGetScreenResourcesCurrent order so `virt_idx`
-    // matches Sunshine's `x11grab.cpp` 0-based `output_name` numeric display index.
-    let find_virt_and_primary = || -> (Option<(String, usize, Vec<String>)>, Option<String>) {
+    // Scans `xrandr --query` in exact XRRGetScreenResourcesCurrent order so `virt_idx` and
+    // `primary_idx` match Sunshine's `x11grab.cpp` 0-based `output_name` numeric display index.
+    let find_virt_and_primary = || -> (Option<(String, usize, Vec<String>)>, Option<(String, usize)>) {
         let Ok(out) = run_xrandr_as_user("--query") else { return (None, None); };
         let txt = String::from_utf8_lossy(&out.stdout);
-        let mut primary: Option<String> = None;
-        let mut first_conn: Option<String> = None;
+        let mut primary: Option<(String, usize)> = None;
+        let mut first_conn: Option<(String, usize)> = None;
         let mut virt: Option<(String, usize, Vec<String>)> = None;
         let mut output_idx: usize = 0;
         let mut cur_is_selected_virt = false;
@@ -1118,8 +1171,8 @@ fn headless_linux_set_virtual_display(
                 continue;
             }
             if status == "connected" {
-                if first_conn.is_none() { first_conn = Some(name.to_string()); }
-                if line.contains(" primary ") { primary = Some(name.to_string()); }
+                if first_conn.is_none() { first_conn = Some((name.to_string(), idx)); }
+                if line.contains(" primary ") { primary = Some((name.to_string(), idx)); }
             }
         }
         (virt, primary.or(first_conn))
@@ -1136,7 +1189,7 @@ fn headless_linux_set_virtual_display(
             g.idle_ticks = 0;
             prev
         };
-        let (virt_opt, _) = find_virt_and_primary();
+        let (virt_opt, pri_opt) = find_virt_and_primary();
         let marker_virt = std::fs::read_to_string(headless_vd_marker_path(user_dir))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1155,7 +1208,8 @@ fn headless_linux_set_virtual_display(
             let _ = run_xrandr_as_user(&format!("--output {v} --off"));
             disabled_any = true;
         }
-        set_conf_output(None);
+        let pri_idx_str = pri_opt.map(|(_, idx)| idx.to_string());
+        set_conf_output(pri_idx_str.as_deref());
         let _ = std::fs::remove_file(headless_vd_marker_path(user_dir));
         if (disabled_any || had_output_name) && nodedeck_core::platform::linux::is_local_port_open(sunshine_port) {
             reload_user_sunshine_for(owner_user);
@@ -1185,7 +1239,29 @@ fn headless_linux_set_virtual_display(
         "extend" | "secondary" | "wireless_secondary" => "extend",
         _ => "isolated",
     };
-    if norm_mode == "extend" {
+    let x99 = Path::new("/tmp/.X11-unix/X99").exists();
+    if norm_mode == "isolated" && x99 {
+        return json!({
+            "ok": true,
+            "os": "linux",
+            "privacy_active": true,
+            "privacy_method": "isolated_virtual_display",
+            "virtual_display_active": true,
+            "virtual_display_supported": true,
+            "virtual_display_id": ":99",
+            "virtual_display_name": "NodeDeck Isolated Virtual Display (:99)",
+            "virtual_display_mode": "isolated",
+            "virtual_display_placement": placement,
+            "virtual_display_width": 1920,
+            "virtual_display_height": 1080,
+            "virtual_display_fps": 60,
+            "virtual_display_hidpi": false,
+            "virtual_display_backend": "linux_isolated_x99",
+            "displays": [],
+            "message": "独立虚拟显示器 (:99) 已在运行中"
+        });
+    }
+    if norm_mode == "extend" || norm_mode == "isolated" {
         let (eff_w, eff_h) = clamp_linux_virtual_dims(width, height);
         let eff_fps = fps.clamp(30, 120);
         let (mut virt_opt, mut pri_opt) = find_virt_and_primary();
@@ -1200,7 +1276,8 @@ fn headless_linux_set_virtual_display(
         if let Some((virt, virt_idx, builtin_modes)) = virt_opt {
             let can_live_reposition = {
                 let g = headless_vd_state().lock().unwrap();
-                !g.active_output.is_empty()
+                norm_mode == "extend"
+                    && !g.active_output.is_empty()
                     && g.active_output == virt
                     && g.width == eff_w
                     && g.height == eff_h
@@ -1233,7 +1310,7 @@ fn headless_linux_set_virtual_display(
                 }
                 mode_name
             };
-            let pos_arg = pri_opt.map(|p| format!("{pos_flag} {p}")).unwrap_or_default();
+            let pos_arg = pri_opt.map(|(p, _)| format!("{pos_flag} {p}")).unwrap_or_default();
             let mut applied = run_xrandr_as_user(&format!("--output {virt} --mode {chosen_mode} {pos_arg}"))
                 .map(|o| o.status.success())
                 .unwrap_or(false);
@@ -1269,7 +1346,7 @@ fn headless_linux_set_virtual_display(
                     if let Ok(marker_json) = serde_json::to_string_pretty(&json!({
                         "os": "linux",
                         "device_id": virt,
-                        "mode": "extend",
+                        "mode": norm_mode,
                         "output_name": idx_str,
                     })) {
                         let _ = std::fs::write(&mp, marker_json);
@@ -1281,13 +1358,13 @@ fn headless_linux_set_virtual_display(
                 return json!({
                     "ok": true,
                     "os": "linux",
-                    "privacy_active": false,
-                    "privacy_method": "none",
+                    "privacy_active": norm_mode == "isolated",
+                    "privacy_method": if norm_mode == "isolated" { "linux_x11_virtual" } else { "none" },
                     "virtual_display_active": true,
                     "virtual_display_supported": true,
                     "virtual_display_id": virt,
                     "virtual_display_name": format!("NodeDeck SideDisplay ({virt})"),
-                    "virtual_display_mode": "extend",
+                    "virtual_display_mode": norm_mode,
                     "virtual_display_placement": placement,
                     "virtual_display_width": eff_w,
                     "virtual_display_height": eff_h,
@@ -1297,6 +1374,8 @@ fn headless_linux_set_virtual_display(
                     "displays": [],
                     "message": if can_live_reposition {
                         format!("Linux 无线副屏 ({virt}) 已实时调整方位至 {placement} ({eff_w}×{eff_h}@{eff_fps}Hz)")
+                    } else if norm_mode == "isolated" {
+                        format!("Linux 仅虚拟屏已开启 ({virt} [id:{virt_idx}], {eff_w}×{eff_h}@{eff_fps}Hz)")
                     } else {
                         format!("Linux 无线扩展副屏已开启 ({virt} [id:{virt_idx}], {eff_w}×{eff_h}@{eff_fps}Hz)")
                     }
@@ -1324,24 +1403,177 @@ fn headless_linux_set_virtual_display(
         });
     }
 
-    let x99 = Path::new("/tmp/.X11-unix/X99").exists();
+    unreachable!()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HeadlessMicState {
+    active: bool,
+    sink_name: String,
+    module_id: Option<String>,
+    owner_user: Option<String>,
+    sample_rate: u32,
+    channels: u16,
+    packets_rx: u64,
+    level: f32,
+    pacat_child: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "linux")]
+fn headless_mic_state() -> &'static std::sync::Mutex<HeadlessMicState> {
+    static ST: std::sync::OnceLock<std::sync::Mutex<HeadlessMicState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| std::sync::Mutex::new(HeadlessMicState::default()))
+}
+
+#[cfg(target_os = "linux")]
+fn run_pulse_cmd_as_owner(owner_user: Option<&str>, cmd: &str) -> std::io::Result<std::process::Output> {
+    let u = owner_user.filter(|s| !s.is_empty() && *s != "root");
+    let sh_cmd = if let Some(user) = u {
+        format!(
+            "UID_NUM=$(id -u {user} 2>/dev/null || echo 1000); \
+             sudo -u {user} XDG_RUNTIME_DIR=/run/user/$UID_NUM PULSE_RUNTIME_PATH=/run/user/$UID_NUM/pulse {cmd}"
+        )
+    } else {
+        cmd.to_string()
+    };
+    std::process::Command::new("sh").args(["-c", &sh_cmd]).output()
+}
+
+#[cfg(target_os = "linux")]
+fn headless_linux_mic_set_state(
+    owner_user: Option<&str>,
+    active: bool,
+    sample_rate: u32,
+    channels: u16,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut g = headless_mic_state().lock().unwrap();
+    if let Some(mut ch) = g.pacat_child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    if !active {
+        if let Some(mid) = g.module_id.take() {
+            let _ = run_pulse_cmd_as_owner(g.owner_user.as_deref().or(owner_user), &format!("pactl unload-module {mid}"));
+        }
+        g.active = false;
+        g.sink_name.clear();
+        g.level = 0.0;
+        return json!({
+            "ok": true,
+            "active": false,
+            "sink_name": "",
+            "packets_rx": g.packets_rx,
+            "level": 0.0,
+        });
+    }
+
+    // Unload any previously created module before creating a fresh sink.
+    if let Some(mid) = g.module_id.take() {
+        let _ = run_pulse_cmd_as_owner(g.owner_user.as_deref().or(owner_user), &format!("pactl unload-module {mid}"));
+    }
+
+    let mut sink_name = "buffer".to_string();
+    let mut created_mod: Option<String> = None;
+    if let Ok(out) = run_pulse_cmd_as_owner(
+        owner_user,
+        "pactl load-module module-null-sink sink_name=nodedeck_virtual_mic sink_properties=device.description=NodeDeck_Remote_Mic",
+    ) {
+        if out.status.success() {
+            let mid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !mid.is_empty() {
+                created_mod = Some(mid);
+            }
+            sink_name = "nodedeck_virtual_mic".to_string();
+        }
+    }
+    if sink_name == "nodedeck_virtual_mic" {
+        let u = owner_user.filter(|s| !s.is_empty() && *s != "root");
+        let mut cmd = std::process::Command::new("sh");
+        let sh_cmd = if let Some(user) = u {
+            format!(
+                "UID_NUM=$(id -u {user} 2>/dev/null || echo 1000); \
+                 exec sudo -u {user} XDG_RUNTIME_DIR=/run/user/$UID_NUM PULSE_RUNTIME_PATH=/run/user/$UID_NUM/pulse \
+                 pacat --playback --device=nodedeck_virtual_mic --raw --format=s16le --rate={sample_rate} --channels={channels}"
+            )
+        } else {
+            format!("exec pacat --playback --device=nodedeck_virtual_mic --raw --format=s16le --rate={sample_rate} --channels={channels}")
+        };
+        cmd.args(["-c", &sh_cmd])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(child) = cmd.spawn() {
+            g.pacat_child = Some(child);
+        }
+    }
+    g.active = true;
+    g.sink_name = sink_name.clone();
+    g.module_id = created_mod;
+    g.owner_user = owner_user.map(|s| s.to_string());
+    g.sample_rate = sample_rate;
+    g.channels = channels;
+    g.packets_rx = 0;
+    g.level = 0.0;
     json!({
-        "ok": x99,
-        "os": "linux",
-        "privacy_active": x99,
-        "privacy_method": if x99 { "isolated_virtual_display" } else { "none" },
-        "virtual_display_active": x99,
-        "virtual_display_supported": true,
-        "virtual_display_id": if x99 { ":99" } else { "" },
-        "virtual_display_name": if x99 { "NodeDeck Isolated Virtual Display (:99)" } else { "" },
-        "virtual_display_mode": if x99 { "isolated" } else { "none" },
-        "virtual_display_placement": placement,
-        "virtual_display_width": if x99 { 1920 } else { 0 },
-        "virtual_display_height": if x99 { 1080 } else { 0 },
-        "virtual_display_fps": if x99 { 60 } else { 0 },
-        "virtual_display_hidpi": false,
-        "virtual_display_backend": if x99 { "linux_isolated_x99" } else { "none" },
-        "displays": [],
-        "message": if x99 { "独立虚拟显示器 (:99) 已在运行中" } else { "请在该 Linux 主机配置中切换为「独立虚拟屏 (:99)」" }
+        "ok": true,
+        "active": true,
+        "sink_name": sink_name,
+        "sample_rate": sample_rate,
+        "channels": channels,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn headless_linux_mic_push(_seq: u64, pcm_b64: &str, _sample_rate: u32) -> serde_json::Value {
+    use base64::Engine as _;
+    use serde_json::json;
+    let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(pcm_b64.trim()) else {
+        return json!({"ok": false, "error": "Invalid base64 PCM payload"});
+    };
+    let mut sum_sq: f64 = 0.0;
+    let mut count: usize = 0;
+    for chunk in pcm.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        sum_sq += s * s;
+        count += 1;
+    }
+    let rms = if count > 0 { (sum_sq / count as f64).sqrt().clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let mut g = headless_mic_state().lock().unwrap();
+    if !g.active {
+        return json!({"ok": false, "error": "Remote mic receiver is inactive"});
+    }
+    g.packets_rx = g.packets_rx.saturating_add(1);
+    g.level = rms;
+    {
+        use std::io::Write;
+        if let Some(ref mut ch) = g.pacat_child {
+            if let Some(ref mut stdin) = ch.stdin {
+                let _ = stdin.write_all(&pcm);
+                let _ = stdin.flush();
+            }
+        }
+    }
+    json!({
+        "ok": true,
+        "packets_rx": g.packets_rx,
+        "level": g.level,
+        "sink_name": g.sink_name,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn headless_linux_mic_status() -> serde_json::Value {
+    use serde_json::json;
+    let g = headless_mic_state().lock().unwrap();
+    json!({
+        "ok": true,
+        "active": g.active,
+        "sink_name": g.sink_name,
+        "sample_rate": g.sample_rate,
+        "channels": g.channels,
+        "packets_rx": g.packets_rx,
+        "level": g.level,
     })
 }
