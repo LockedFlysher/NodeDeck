@@ -20,13 +20,14 @@ int nd_x509_get_signature(const char *cert_pem, uint8_t *out_sig, size_t max_len
     const ASN1_BIT_STRING *sig = NULL;
     const X509_ALGOR *alg = NULL;
     X509_get0_signature(&sig, &alg, cert);
-    if (!sig || sig->length <= 0 || (size_t)sig->length > max_len) {
+    int len = sig ? ASN1_STRING_length(sig) : -1;
+    const unsigned char *sig_data = sig ? ASN1_STRING_get0_data(sig) : NULL;
+    if (!sig_data || len <= 0 || (size_t)len > max_len) {
         X509_free(cert);
         return -4;
     }
 
-    int len = sig->length;
-    memcpy(out_sig, sig->data, (size_t)len);
+    memcpy(out_sig, sig_data, (size_t)len);
     X509_free(cert);
     return len;
 }
@@ -82,8 +83,22 @@ int nd_x509_get_subject_cn(const char *cert_pem, char *out_buf, size_t out_buf_l
     BIO_free(bio);
     if (!cert) return -3;
 
-    X509_NAME *subj = X509_get_subject_name(cert);
-    int len = subj ? X509_NAME_get_text_by_NID(subj, NID_commonName, out_buf, (int)out_buf_len) : -1;
+    const X509_NAME *subj = X509_get_subject_name(cert);
+    int idx = subj ? X509_NAME_get_index_by_NID(subj, NID_commonName, -1) : -1;
+    int rc = -4;
+    if (idx >= 0) {
+        const X509_NAME_ENTRY *entry = X509_NAME_get_entry(subj, idx);
+        const ASN1_STRING *data = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+        const unsigned char *bytes = data ? ASN1_STRING_get0_data(data) : NULL;
+        int len = data ? ASN1_STRING_length(data) : -1;
+        if (bytes && len >= 0) {
+            size_t copy_len = (size_t)len;
+            if (copy_len >= out_buf_len) copy_len = out_buf_len - 1;
+            memcpy(out_buf, bytes, copy_len);
+            out_buf[copy_len] = '\0';
+            rc = 0;
+        }
+    }
     X509_free(cert);
-    return len >= 0 ? 0 : -4;
+    return rc;
 }
