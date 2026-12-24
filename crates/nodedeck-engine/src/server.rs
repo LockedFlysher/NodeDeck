@@ -2468,13 +2468,39 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
                     "sessions": state.pty.list_sessions(),
                 }));
             }
-            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
-            crate::peer_fs::peer_pty_list(&peer_ip, &peer_tok, &client_tok).await
+            let mut peer_err: Option<anyhow::Error> = None;
+            if host_has_peer_fs_candidate(state, host_id) {
+                match resolve_pty_remote_target(state, host_id).await {
+                    Ok((peer_ip, peer_tok, client_tok)) => {
+                        match crate::peer_fs::peer_pty_list(&peer_ip, &peer_tok, &client_tok).await {
+                            Ok(val) => return Ok(val),
+                            Err(e) => {
+                                peer_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        peer_err = Some(e);
+                    }
+                }
+            }
+            if resolve_ssh_pty_command(state, host_id).is_some() {
+                return Ok(json!({
+                    "ok": true,
+                    "sessions": state.pty.list_sessions_for_host(host_id),
+                    "transport": "ssh_pty",
+                }));
+            }
+            Err(peer_err.unwrap_or_else(|| anyhow::anyhow!("找不到目标主机地址")))
         }
 
         ("POST", "/api/pty/open") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
-            let session_id = body["session_id"].as_str().map(|s| s.to_string());
+            let session_id = body["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let cols = body["cols"].as_u64().map(|n| n as u16);
             let rows = body["rows"].as_u64().map(|n| n as u16);
             let cwd = body["cwd"].as_str().map(|s| s.to_string());
@@ -2496,17 +2522,83 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
                     "data_b64": res.data_b64,
                 }));
             }
-            let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
-            crate::peer_fs::peer_pty_open(
-                &peer_ip,
-                &peer_tok,
-                &client_tok,
-                session_id.as_deref(),
-                cols,
-                rows,
-                cwd.as_deref(),
-            )
-            .await
+            if let Some(ref sid) = session_id {
+                if state.pty.has_session(sid) {
+                    let pty = Arc::clone(&state.pty);
+                    let sid_owned = sid.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        pty.open_or_attach(Some(&sid_owned), cols, rows, None)
+                    })
+                    .await??;
+                    return Ok(json!({
+                        "ok": true,
+                        "transport": "ssh_pty",
+                        "session_id": res.session_id,
+                        "title": res.title,
+                        "cols": res.cols,
+                        "rows": res.rows,
+                        "alive": res.alive,
+                        "base_offset": res.base_offset,
+                        "cursor": res.cursor,
+                        "data_b64": res.data_b64,
+                    }));
+                }
+            }
+            let mut peer_err: Option<anyhow::Error> = None;
+            if host_has_peer_fs_candidate(state, host_id) {
+                match resolve_pty_remote_target(state, host_id).await {
+                    Ok((peer_ip, peer_tok, client_tok)) => {
+                        match crate::peer_fs::peer_pty_open(
+                            &peer_ip,
+                            &peer_tok,
+                            &client_tok,
+                            session_id.as_deref(),
+                            cols,
+                            rows,
+                            cwd.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(val) => return Ok(val),
+                            Err(e) => {
+                                peer_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        peer_err = Some(e);
+                    }
+                }
+            }
+            if let Some((title, program, args)) = resolve_ssh_pty_command(state, host_id) {
+                let pty = Arc::clone(&state.pty);
+                let host_tag = host_id.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    pty.open_custom_command(
+                        session_id.as_deref(),
+                        Some(&host_tag),
+                        &title,
+                        &program,
+                        &args,
+                        cols,
+                        rows,
+                    )
+                })
+                .await??;
+                return Ok(json!({
+                    "ok": true,
+                    "transport": "ssh_pty",
+                    "session_id": res.session_id,
+                    "title": res.title,
+                    "cols": res.cols,
+                    "rows": res.rows,
+                    "alive": res.alive,
+                    "base_offset": res.base_offset,
+                    "cursor": res.cursor,
+                    "data_b64": res.data_b64,
+                }));
+            }
+            Err(peer_err.unwrap_or_else(|| anyhow::anyhow!("找不到目标主机地址")))
         }
 
         ("POST", "/api/pty/input") => {
@@ -2516,7 +2608,7 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
             if session_id.is_empty() {
                 anyhow::bail!("session_id 不能为空");
             }
-            if is_self_pty_target(state, host_id) {
+            if is_self_pty_target(state, host_id) || state.pty.has_session(&session_id) {
                 let pty = Arc::clone(&state.pty);
                 let written = tokio::task::spawn_blocking(move || pty.write_input_b64(&session_id, &data_b64)).await??;
                 return Ok(json!({ "ok": true, "written": written }));
@@ -2532,7 +2624,7 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
             if session_id.is_empty() {
                 anyhow::bail!("session_id 不能为空");
             }
-            if is_self_pty_target(state, host_id) {
+            if is_self_pty_target(state, host_id) || state.pty.has_session(session_id) {
                 let res = state
                     .pty
                     .poll(session_id, cursor, crate::pty_terminal::DEFAULT_POLL_TIMEOUT_MS)
@@ -2558,7 +2650,7 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
             if session_id.is_empty() {
                 anyhow::bail!("session_id 不能为空");
             }
-            if is_self_pty_target(state, host_id) {
+            if is_self_pty_target(state, host_id) || state.pty.has_session(session_id) {
                 let (c, r) = state.pty.resize(session_id, cols, rows)?;
                 return Ok(json!({ "ok": true, "session_id": session_id, "cols": c, "rows": r }));
             }
@@ -2572,10 +2664,13 @@ async fn dispatch_pty_api(method: &str, path: &str, body: Value, state: &Arc<App
             if session_id.is_empty() {
                 anyhow::bail!("session_id 不能为空");
             }
-            if is_self_pty_target(state, host_id) {
+            if is_self_pty_target(state, host_id) || state.pty.has_session(&session_id) {
                 let pty = Arc::clone(&state.pty);
                 let closed = tokio::task::spawn_blocking(move || pty.close(&session_id)).await?;
                 return Ok(json!({ "ok": true, "closed": closed }));
+            }
+            if session_id.starts_with("ssh-") {
+                return Ok(json!({ "ok": true, "closed": false }));
             }
             let (peer_ip, peer_tok, client_tok) = resolve_pty_remote_target(state, host_id).await?;
             crate::peer_fs::peer_pty_close(&peer_ip, &peer_tok, &client_tok, &session_id).await
@@ -2601,6 +2696,147 @@ fn is_self_pty_target(state: &AppState, host_id: &str) -> bool {
         .find(|h| h.id == hid)
         .map(|h| state.is_self_host(h))
         .unwrap_or(false)
+}
+
+fn host_has_peer_fs_candidate(state: &AppState, host_id: &str) -> bool {
+    let probe_has_agent = state
+        .probes
+        .lock()
+        .unwrap()
+        .get(host_id)
+        .map(|p| p.file_agent_reachable || p.mesh_reachable)
+        .unwrap_or(false);
+    if probe_has_agent {
+        return true;
+    }
+    let host = state
+        .hosts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|h| h.id == host_id)
+        .cloned();
+    let Some(h) = host else {
+        return false;
+    };
+    if !h.virtual_ip.trim().is_empty()
+        || !h.lan_ip.trim().is_empty()
+        || !h.device_id.trim().is_empty()
+        || h.source == "account"
+    {
+        return true;
+    }
+    if let Some(addr) = state.resolved_peer_address(host_id) {
+        let keys = state.host_auth_keys(host_id, &addr);
+        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+        if state.remembered_auth.token_for_keys(&refs).is_some() {
+            return true;
+        }
+        let pref: Vec<String> = keys.iter().map(|k| format!("peer_token:{k}")).collect();
+        let pref_refs: Vec<&str> = pref.iter().map(|s| s.as_str()).collect();
+        if state.remembered_auth.token_for_keys(&pref_refs).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn ssh_pty_program() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let sys = std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        if sys.is_file() {
+            return sys.to_string_lossy().into_owned();
+        }
+        "ssh.exe".to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "ssh".to_string()
+    }
+}
+
+fn expand_tilde_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    p.to_string()
+}
+
+fn resolve_ssh_pty_command(state: &AppState, host_id: &str) -> Option<(String, String, Vec<String>)> {
+    let host = state
+        .hosts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|h| h.id == host_id)
+        .cloned()?;
+    let target = state.resolved_ssh_target(host_id).ok()?;
+
+    let alias_trimmed = host.alias.trim();
+    let alias_is_ssh_token = !alias_trimmed.is_empty()
+        && !alias_trimmed.chars().any(char::is_whitespace);
+    let host_addr = target.host.trim();
+    let user = target.user.trim();
+
+    let dest = if host.source == "ssh_config" && alias_is_ssh_token {
+        if !user.is_empty() {
+            format!("{user}@{alias_trimmed}")
+        } else {
+            alias_trimmed.to_string()
+        }
+    } else if !host_addr.is_empty() {
+        if !user.is_empty() {
+            format!("{user}@{host_addr}")
+        } else {
+            host_addr.to_string()
+        }
+    } else if alias_is_ssh_token {
+        if !user.is_empty() {
+            format!("{user}@{alias_trimmed}")
+        } else {
+            alias_trimmed.to_string()
+        }
+    } else {
+        return None;
+    };
+
+    let mut args = vec![
+        "-tt".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ];
+
+    if target.port > 0 && target.port != 22 {
+        args.push("-p".to_string());
+        args.push(target.port.to_string());
+    }
+    if !target.identity_file.trim().is_empty() {
+        args.push("-i".to_string());
+        args.push(expand_tilde_path(target.identity_file.trim()));
+    }
+    if !target.proxy_jump.trim().is_empty() {
+        args.push("-J".to_string());
+        args.push(target.proxy_jump.trim().to_string());
+    }
+    args.push(dest);
+
+    let title_label = if !alias_trimmed.is_empty() {
+        alias_trimmed
+    } else if !host_addr.is_empty() {
+        host_addr
+    } else {
+        host_id
+    };
+    let title = format!("ssh:{title_label}");
+
+    Some((title, ssh_pty_program(), args))
 }
 
 async fn resolve_pty_remote_target(state: &AppState, host_id: &str) -> Result<(String, String, String)> {
@@ -3225,6 +3461,188 @@ mod local_api_security_tests {
         );
 
         peer_srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_pty_fallback_routes_list_reattach_input_poll_resize_and_close() {
+        let tmp = std::env::temp_dir().join(format!("nd-ssh-pty-test-{}", rand::random::<u32>()));
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+
+        // Register an SSH-only host (no virtual_ip, no lan_ip, source = ssh_config)
+        let ssh_host: HostRecord = serde_json::from_value(json!({
+            "id": "ssh-cloud-vm-0-10-ubuntu",
+            "alias": "cloud-vm-0-10-ubuntu",
+            "hostname": "198.51.100.10",
+            "ssh_user": "ubuntu",
+            "ssh_port": 2222,
+            "identity_file": "~/.ssh/id_test",
+            "proxy_jump": "bastion",
+            "source": "ssh_config",
+            "platform": "linux"
+        }))
+        .expect("HostRecord");
+        state.upsert_host_record(ssh_host, false);
+
+        // Verify SSH command construction
+        assert!(!host_has_peer_fs_candidate(&state, "ssh-cloud-vm-0-10-ubuntu"));
+        let (title, program, args) =
+            resolve_ssh_pty_command(&state, "ssh-cloud-vm-0-10-ubuntu").expect("ssh cmd");
+        assert_eq!(title, "ssh:cloud-vm-0-10-ubuntu");
+        assert_eq!(program, "ssh");
+        assert!(args.contains(&"-tt".to_string()));
+        assert!(args.contains(&"ServerAliveInterval=15".to_string()));
+        assert!(args.contains(&"ServerAliveCountMax=3".to_string()));
+        assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_string()));
+        assert!(args.contains(&"-p".to_string()) && args.contains(&"2222".to_string()));
+        assert!(args.contains(&"-J".to_string()) && args.contains(&"bastion".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("ubuntu@cloud-vm-0-10-ubuntu"));
+
+        // 1. /api/pty/list on SSH-only host succeeds with empty list + transport = ssh_pty
+        let list0 = dispatch_pty_api(
+            "POST",
+            "/api/pty/list",
+            json!({ "host_id": "ssh-cloud-vm-0-10-ubuntu" }),
+            &state,
+        )
+        .await
+        .expect("list0");
+        assert_eq!(list0["ok"], json!(true));
+        assert_eq!(list0["transport"], json!("ssh_pty"));
+        assert_eq!(list0["sessions"].as_array().unwrap().len(), 0);
+
+        // 2. Spawn a local self session AND a mock SSH-bridge session for the remote host
+        let self_sess = state.pty.open_or_attach(None, Some(80), Some(24), None).expect("self");
+        let ssh_sess = state
+            .pty
+            .open_custom_command(
+                None,
+                Some("ssh-cloud-vm-0-10-ubuntu"),
+                "ssh:cloud-vm-0-10-ubuntu",
+                "/bin/sh",
+                &["-c".to_string(), "echo SSH_ROUTE_OK; cat".to_string()],
+                Some(90),
+                Some(25),
+            )
+            .expect("ssh_sess");
+        assert!(ssh_sess.session_id.starts_with("ssh-"));
+
+        // 3. /api/pty/list isolates remote SSH sessions from local self sessions
+        let list_remote = dispatch_pty_api(
+            "POST",
+            "/api/pty/list",
+            json!({ "host_id": "ssh-cloud-vm-0-10-ubuntu" }),
+            &state,
+        )
+        .await
+        .expect("list_remote");
+        assert_eq!(list_remote["transport"], json!("ssh_pty"));
+        let remote_sessions = list_remote["sessions"].as_array().unwrap();
+        assert_eq!(remote_sessions.len(), 1);
+        assert_eq!(remote_sessions[0]["session_id"], json!(ssh_sess.session_id));
+
+        let list_self = dispatch_pty_api("POST", "/api/pty/list", json!({ "host_id": "self" }), &state)
+            .await
+            .expect("list_self");
+        let self_sessions = list_self["sessions"].as_array().unwrap();
+        assert_eq!(self_sessions.len(), 1);
+        assert_eq!(self_sessions[0]["session_id"], json!(self_sess.session_id));
+
+        // 4. /api/pty/open re-attaches existing local SSH-bridge session via has_session
+        let reattach = dispatch_pty_api(
+            "POST",
+            "/api/pty/open",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id,
+                "cols": 120,
+                "rows": 36
+            }),
+            &state,
+        )
+        .await
+        .expect("reattach");
+        assert_eq!(reattach["ok"], json!(true));
+        assert_eq!(reattach["transport"], json!("ssh_pty"));
+        assert_eq!(reattach["cols"], json!(120));
+        assert_eq!(reattach["rows"], json!(36));
+
+        // 5. /api/pty/input, /api/pty/poll, /api/pty/resize, /api/pty/close route via has_session
+        use base64::Engine as _;
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(b"PING_SSH_PTY\n");
+        let inp = dispatch_pty_api(
+            "POST",
+            "/api/pty/input",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id,
+                "data_b64": data_b64
+            }),
+            &state,
+        )
+        .await
+        .expect("input");
+        assert_eq!(inp["ok"], json!(true));
+
+        let poll = dispatch_pty_api(
+            "POST",
+            "/api/pty/poll",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id,
+                "cursor": 0
+            }),
+            &state,
+        )
+        .await
+        .expect("poll");
+        assert_eq!(poll["ok"], json!(true));
+
+        let rsz = dispatch_pty_api(
+            "POST",
+            "/api/pty/resize",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id,
+                "cols": 132,
+                "rows": 40
+            }),
+            &state,
+        )
+        .await
+        .expect("resize");
+        assert_eq!(rsz["cols"], json!(132));
+        assert_eq!(rsz["rows"], json!(40));
+
+        let cls = dispatch_pty_api(
+            "POST",
+            "/api/pty/close",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id
+            }),
+            &state,
+        )
+        .await
+        .expect("close");
+        assert_eq!(cls["closed"], json!(true));
+
+        // Closing already-closed ssh- session is cleanly idempotent
+        let cls2 = dispatch_pty_api(
+            "POST",
+            "/api/pty/close",
+            json!({
+                "host_id": "ssh-cloud-vm-0-10-ubuntu",
+                "session_id": ssh_sess.session_id
+            }),
+            &state,
+        )
+        .await
+        .expect("close2");
+        assert_eq!(cls2["closed"], json!(false));
+
+        let _ = state.pty.close(&self_sess.session_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

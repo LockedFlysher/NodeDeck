@@ -5,6 +5,7 @@
 //! changes, SSH pubkey & Moonlight cert sync, and live EasyTier P2P/Relay transport inspection.
 
 mod headless_peer_auth;
+mod headless_pty_fs;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

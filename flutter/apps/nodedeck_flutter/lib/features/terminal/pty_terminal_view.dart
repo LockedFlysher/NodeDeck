@@ -1929,7 +1929,11 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                 ),
                 const SizedBox(width: 8),
                 _DarkPill(
-                  label: caps.isSelf ? l10n.ptyLocalBadge : l10n.ptyZeroSshBadge,
+                  label: caps.isSelf
+                      ? l10n.ptyLocalBadge
+                      : ((_activeSessionId?.startsWith('ssh-') ?? false)
+                          ? 'SSH PTY'
+                          : l10n.ptyZeroSshBadge),
                   accent: true,
                 ),
                 const SizedBox(width: 6),

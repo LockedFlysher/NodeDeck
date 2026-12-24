@@ -232,9 +232,9 @@ async fn handle_conn(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
+    let (path, query) = crate::headless_pty_fs::parse_query_map(raw_target);
 
-    let mut content_len: usize = 0;
+    let mut content_len: u64 = 0;
     let mut mesh_hdr = String::new();
     let mut client_token = String::new();
     for line in lines {
@@ -256,18 +256,24 @@ async fn handle_conn(
         return Ok(());
     }
 
-    // Read body if present (bounded at 256 KB)
-    let mut body = buf[header_end..].to_vec();
-    let cap = content_len.min(256 * 1024);
-    while body.len() < cap {
-        let need = (cap - body.len()).min(tmp.len());
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp[..need])).await??;
-        if n == 0 {
-            break;
+    // For /peer/v1/upload, stream the request body directly to disk without 256 KB truncation.
+    let initial_body = buf[header_end..].to_vec();
+    let body = if method == "POST" && path == "/peer/v1/upload" {
+        Vec::new()
+    } else {
+        let mut b = initial_body.clone();
+        let cap = (content_len as usize).min(2 * 1024 * 1024);
+        while b.len() < cap {
+            let need = (cap - b.len()).min(tmp.len());
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp[..need])).await??;
+            if n == 0 {
+                break;
+            }
+            b.extend_from_slice(&tmp[..n]);
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(cap);
+        b.truncate(cap);
+        b
+    };
 
     let hint_user = handle.ssh_user.lock().map(|g| g.clone()).unwrap_or_default();
     let (user_dir, owner_user) = resolve_user_nodedeck_dir(&state_dir, &hint_user);
@@ -640,6 +646,305 @@ async fn handle_conn(
         ("GET", "/peer/v1/mic/status") => {
             write_json(&mut stream, 200, "OK", headless_linux_mic_status()).await?;
         }
+        ("GET", "/peer/v1/clipboard") => {
+            let since = query
+                .get("since")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let owner_clone = owner_user.clone();
+            let text = tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::clipboard_get(owner_clone.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+            if text.is_empty() || text.len() > crate::headless_pty_fs::MAX_CLIPBOARD_BYTES {
+                write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({"ok": true, "changed": false, "text": "", "hash": "", "empty": true}),
+                )
+                .await?;
+            } else {
+                let hash = crate::headless_pty_fs::clipboard_hash(&text);
+                if !since.is_empty() && since == hash {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({"ok": true, "changed": false, "hash": hash, "empty": false}),
+                    )
+                    .await?;
+                } else {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({"ok": true, "changed": true, "text": text, "hash": hash, "empty": false}),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/clipboard") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let Some(text) = v["text"].as_str().map(|s| s.to_string()) else {
+                write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": "Missing text field"})).await?;
+                return Ok(());
+            };
+            if text.len() > crate::headless_pty_fs::MAX_CLIPBOARD_BYTES {
+                write_json(&mut stream, 413, "Payload Too Large", json!({"ok": false, "error": "Clipboard text exceeds 256 KB limit"})).await?;
+                return Ok(());
+            }
+            let hash = crate::headless_pty_fs::clipboard_hash(&text);
+            let bytes = text.len();
+            let owner_clone = owner_user.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::clipboard_set(owner_clone.as_deref(), &text)
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                write_json(&mut stream, 200, "OK", json!({"ok": true, "hash": hash, "bytes": bytes})).await?;
+            } else {
+                write_json(&mut stream, 500, "Internal Server Error", json!({"ok": false, "error": "Failed to set clipboard"})).await?;
+            }
+        }
+        ("POST", "/peer/v1/list") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_path = v["path"].as_str().unwrap_or("~").to_string();
+            let owner_clone = owner_user.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::fs_list_dir(owner_clone.as_deref(), &req_path)
+            })
+            .await?
+            {
+                Ok((cwd, home, entries)) => {
+                    write_json(&mut stream, 200, "OK", json!({"ok": true, "cwd": cwd, "home": home, "entries": entries})).await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/mkdir") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let check_p = crate::headless_pty_fs::expand_owner_path(owner_user.as_deref(), &req_path);
+            if crate::headless_pty_fs::is_protected_security_path(&check_p) {
+                write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let owner_clone = owner_user.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::fs_mkdir(owner_clone.as_deref(), &req_path)
+            })
+            .await?
+            {
+                Ok(created) => {
+                    write_json(&mut stream, 200, "OK", json!({"ok": true, "path": created})).await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/delete") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let check_p = crate::headless_pty_fs::expand_owner_path(owner_user.as_deref(), &req_path);
+            if crate::headless_pty_fs::is_protected_security_path(&check_p) {
+                write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let owner_clone = owner_user.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::fs_delete(owner_clone.as_deref(), &req_path)
+            })
+            .await?
+            {
+                Ok(()) => {
+                    write_json(&mut stream, 200, "OK", json!({"ok": true})).await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/stat") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_path = v["path"].as_str().unwrap_or("").to_string();
+            let p = crate::headless_pty_fs::expand_owner_path(owner_user.as_deref(), &req_path);
+            if crate::headless_pty_fs::is_protected_security_path(&p) {
+                write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    json!({"ok": false, "code": "PROTECTED_PATH", "error": "Access to protected security/credential path is denied"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                write_json(&mut stream, 200, "OK", json!({"ok": true, "exists": true, "is_dir": is_dir, "size": size})).await?;
+            } else {
+                write_json(&mut stream, 200, "OK", json!({"ok": true, "exists": false, "is_dir": false, "size": 0})).await?;
+            }
+        }
+        ("POST", "/peer/v1/upload") => {
+            let (code, reason, val) = crate::headless_pty_fs::handle_upload_stream(
+                &mut stream,
+                &initial_body,
+                content_len,
+                &query,
+                owner_user.as_deref(),
+            )
+            .await?;
+            write_json(&mut stream, code, reason, val).await?;
+        }
+        ("GET", "/peer/v1/download") => {
+            if let Some((code, reason, val)) = crate::headless_pty_fs::handle_download_stream(
+                &mut stream,
+                &query,
+                owner_user.as_deref(),
+            )
+            .await?
+            {
+                write_json(&mut stream, code, reason, val).await?;
+            }
+        }
+        ("GET", "/peer/v1/pty/list") => {
+            let sessions = crate::headless_pty_fs::headless_pty_manager().list_sessions();
+            write_json(&mut stream, 200, "OK", json!({"ok": true, "sessions": sessions})).await?;
+        }
+        ("POST", "/peer/v1/pty/open") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let sid = v["session_id"].as_str().map(|s| s.to_string());
+            let cols = v["cols"].as_u64().map(|n| n as u16);
+            let rows = v["rows"].as_u64().map(|n| n as u16);
+            let cwd = v["cwd"].as_str().map(|s| s.to_string());
+            let owner_clone = owner_user.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::headless_pty_manager().open_or_attach(
+                    owner_clone.as_deref(),
+                    sid.as_deref(),
+                    cols,
+                    rows,
+                    cwd.as_deref(),
+                )
+            })
+            .await?
+            {
+                Ok(res) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "session_id": res.session_id,
+                            "title": res.title,
+                            "cols": res.cols,
+                            "rows": res.rows,
+                            "alive": res.alive,
+                            "base_offset": res.base_offset,
+                            "cursor": res.cursor,
+                            "data_b64": res.data_b64,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/pty/input") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("").to_string();
+            let data_b64 = v["data_b64"].as_str().unwrap_or("").to_string();
+            match tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::headless_pty_manager().write_input_b64(&sid, &data_b64)
+            })
+            .await?
+            {
+                Ok(written) => {
+                    write_json(&mut stream, 200, "OK", json!({"ok": true, "written": written})).await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("GET", "/peer/v1/pty/poll") => {
+            let sid = query.get("session_id").cloned().unwrap_or_default();
+            let cursor: u64 = query.get("cursor").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let timeout_ms: u64 = query
+                .get("timeout_ms")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(crate::headless_pty_fs::DEFAULT_POLL_TIMEOUT_MS);
+            match crate::headless_pty_fs::headless_pty_manager()
+                .poll(&sid, cursor, timeout_ms)
+                .await
+            {
+                Ok(res) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "session_id": res.session_id,
+                            "cursor": res.cursor,
+                            "data_b64": res.data_b64,
+                            "alive": res.alive,
+                            "exit_code": res.exit_code,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/pty/resize") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("");
+            let cols = v["cols"].as_u64().unwrap_or(80) as u16;
+            let rows = v["rows"].as_u64().unwrap_or(24) as u16;
+            match crate::headless_pty_fs::headless_pty_manager().resize(sid, cols, rows) {
+                Ok((c, r)) => {
+                    write_json(&mut stream, 200, "OK", json!({"ok": true, "session_id": sid, "cols": c, "rows": r})).await?;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 400, "Bad Request", json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/pty/close") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let sid = v["session_id"].as_str().unwrap_or("").to_string();
+            let closed = tokio::task::spawn_blocking(move || {
+                crate::headless_pty_fs::headless_pty_manager().close(&sid)
+            })
+            .await?;
+            write_json(&mut stream, 200, "OK", json!({"ok": true, "closed": closed})).await?;
+        }
         _ => {
             write_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Endpoint not available in headless mesh daemon"})).await?;
         }
@@ -774,6 +1079,7 @@ pub fn restore_on_shutdown(state_dir: &Path) {
             let _ = headless_linux_set_privacy(owner_user.as_deref(), false);
         }
         let _ = headless_linux_mic_set_state(owner_user.as_deref(), false, 48_000, 1);
+        crate::headless_pty_fs::headless_pty_manager().close_all();
         force_disable_headless_vdisplay(state_dir, &hint_user);
     }
     #[cfg(not(target_os = "linux"))]

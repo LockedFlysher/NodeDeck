@@ -149,10 +149,14 @@ fn sanitize_session_id(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn generate_session_id() -> String {
+fn generate_session_id_with_prefix(prefix: &str) -> String {
     let mut bytes = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
-    format!("pty-{}", hex::encode(bytes))
+    format!("{prefix}-{}", hex::encode(bytes))
+}
+
+fn generate_session_id() -> String {
+    generate_session_id_with_prefix("pty")
 }
 
 fn clamp_dims(cols: Option<u16>, rows: Option<u16>) -> (u16, u16) {
@@ -420,10 +424,55 @@ mod win_conpty {
         Ok((rh, wh))
     }
 
-    pub(super) fn spawn_conpty(
+    fn quote_windows_arg(arg: &str) -> String {
+        if arg.is_empty() {
+            return "\"\"".to_string();
+        }
+        let needs_quotes = arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+        if !needs_quotes {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    pub(super) fn format_windows_cmdline(program: &str, args: &[String]) -> String {
+        let mut parts = Vec::with_capacity(1 + args.len());
+        parts.push(quote_windows_arg(program));
+        for a in args {
+            parts.push(quote_windows_arg(a));
+        }
+        parts.join(" ")
+    }
+
+    pub(super) fn spawn_conpty_command(
         cols: u16,
         rows: u16,
         cwd: Option<PathBuf>,
+        command_line: &str,
     ) -> Result<SpawnedConPty> {
         let k32_wide: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let h_mod = unsafe { GetModuleHandleW(k32_wide.as_ptr()) };
@@ -515,7 +564,10 @@ mod win_conpty {
         si_ex.startup_info.dw_flags = STARTF_USESTDHANDLES;
         si_ex.lp_attribute_list = attr_ptr;
 
-        let mut cmd_line: Vec<u16> = "powershell.exe -NoLogo\0".encode_utf16().collect();
+        let mut cmd_line: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+            .collect();
         let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
             p.as_os_str()
                 .encode_wide()
@@ -547,7 +599,7 @@ mod win_conpty {
         drop(_attr_guard);
         if ok_spawn == 0 {
             bail!(
-                "CreateProcessW(powershell.exe -NoLogo) failed: {}",
+                "CreateProcessW({command_line}) failed: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -649,6 +701,7 @@ enum PlatformPty {
 
 pub struct PtySession {
     pub session_id: String,
+    pub host_tag: Option<String>,
     pub title: String,
     pub created_at: u64,
     cols: AtomicU16,
@@ -664,9 +717,6 @@ pub struct PtySession {
 impl PtySession {
     #[cfg(unix)]
     fn spawn(session_id: String, cols: u16, rows: u16, cwd: Option<&str>) -> Result<Arc<Self>> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::process::CommandExt;
-
         let shell_path = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty() && std::path::Path::new(s.trim()).is_file())
@@ -690,6 +740,46 @@ impl PtySession {
             .and_then(|s| s.to_str())
             .unwrap_or("shell")
             .to_string();
+
+        Self::spawn_command(
+            session_id,
+            None,
+            title,
+            &shell_path,
+            &[],
+            cols,
+            rows,
+            expand_cwd(cwd),
+        )
+    }
+
+    #[cfg(unix)]
+    fn spawn_custom(
+        session_id: String,
+        host_tag: Option<String>,
+        title: String,
+        program: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<Self>> {
+        Self::spawn_command(session_id, host_tag, title, program, args, cols, rows, None)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_command(
+        session_id: String,
+        host_tag: Option<String>,
+        title: String,
+        program: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        cwd: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
 
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
@@ -725,10 +815,11 @@ impl PtySession {
         let slave_raw_for_child = slave_fd.as_raw_fd();
         let master_raw_for_child = master_fd.as_raw_fd();
 
-        let mut cmd = std::process::Command::new(&shell_path);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        if let Some(dir) = expand_cwd(cwd) {
+        if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
 
@@ -765,7 +856,7 @@ impl PtySession {
             Err(e) => {
                 drop(slave_fd);
                 drop(master_fd);
-                return Err(anyhow!("Failed to spawn shell '{shell_path}': {e}"));
+                return Err(anyhow!("Failed to spawn '{program}': {e}"));
             }
         };
         // Parent MUST close slave FD immediately so master sees EOF when child exits.
@@ -827,6 +918,7 @@ impl PtySession {
 
         Ok(Arc::new(Self {
             session_id,
+            host_tag,
             title,
             created_at: now_epoch_secs(),
             cols: AtomicU16::new(cols),
@@ -846,25 +938,92 @@ impl PtySession {
 
     #[cfg(target_os = "windows")]
     fn spawn(session_id: String, cols: u16, rows: u16, cwd: Option<&str>) -> Result<Arc<Self>> {
-        match Self::spawn_windows_conpty(session_id.clone(), cols, rows, cwd) {
+        let dir = expand_cwd(cwd);
+        match Self::spawn_windows_conpty_command(
+            session_id.clone(),
+            None,
+            "powershell".to_string(),
+            "powershell.exe -NoLogo",
+            cols,
+            rows,
+            dir.clone(),
+        ) {
             Ok(sess) => Ok(sess),
             Err(conpty_err) => {
                 eprintln!(
                     "[pty_terminal] Win32 ConPTY unavailable for session {session_id} ({conpty_err}); falling back to piped PowerShell"
                 );
-                Self::spawn_windows_piped(session_id, cols, rows, cwd)
+                let ps_args: Vec<String> = ["-NoLogo", "-NoExit", "-Command", "-"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                Self::spawn_windows_piped_command(
+                    session_id,
+                    None,
+                    "powershell".to_string(),
+                    "powershell.exe",
+                    &ps_args,
+                    cols,
+                    rows,
+                    dir,
+                    true,
+                )
             }
         }
     }
 
     #[cfg(target_os = "windows")]
-    fn spawn_windows_conpty(
+    fn spawn_custom(
         session_id: String,
+        host_tag: Option<String>,
+        title: String,
+        program: &str,
+        args: &[String],
         cols: u16,
         rows: u16,
-        cwd: Option<&str>,
     ) -> Result<Arc<Self>> {
-        let spawned = win_conpty::spawn_conpty(cols, rows, expand_cwd(cwd))?;
+        let cmd_line = win_conpty::format_windows_cmdline(program, args);
+        match Self::spawn_windows_conpty_command(
+            session_id.clone(),
+            host_tag.clone(),
+            title.clone(),
+            &cmd_line,
+            cols,
+            rows,
+            None,
+        ) {
+            Ok(sess) => Ok(sess),
+            Err(conpty_err) => {
+                eprintln!(
+                    "[pty_terminal] Win32 ConPTY unavailable for custom session {session_id} ({conpty_err}); falling back to piped process"
+                );
+                Self::spawn_windows_piped_command(
+                    session_id,
+                    host_tag,
+                    title,
+                    program,
+                    args,
+                    cols,
+                    rows,
+                    None,
+                    false,
+                )
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_windows_conpty_command(
+        session_id: String,
+        host_tag: Option<String>,
+        title: String,
+        command_line: &str,
+        cols: u16,
+        rows: u16,
+        cwd: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        let spawned = win_conpty::spawn_conpty_command(cols, rows, cwd, command_line)?;
         let alive = Arc::new(AtomicBool::new(true));
         let exit_code = Arc::new(Mutex::new(None));
         let exited_at = Arc::new(Mutex::new(None));
@@ -924,7 +1083,8 @@ impl PtySession {
 
         Ok(Arc::new(Self {
             session_id,
-            title: "powershell".to_string(),
+            host_tag,
+            title,
             created_at: now_epoch_secs(),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
@@ -942,11 +1102,17 @@ impl PtySession {
     }
 
     #[cfg(target_os = "windows")]
-    fn spawn_windows_piped(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_windows_piped_command(
         session_id: String,
+        host_tag: Option<String>,
+        title: String,
+        program: &str,
+        args: &[String],
         cols: u16,
         rows: u16,
-        cwd: Option<&str>,
+        cwd: Option<PathBuf>,
+        init_powershell_utf8: bool,
     ) -> Result<Arc<Self>> {
         use std::io::{Read, Write};
         use std::os::windows::process::CommandExt;
@@ -954,38 +1120,40 @@ impl PtySession {
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let mut cmd = std::process::Command::new("powershell.exe");
-        cmd.args(["-NoLogo", "-NoExit", "-Command", "-"]);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        if let Some(dir) = expand_cwd(cwd) {
+        if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| anyhow!("Failed to spawn powershell.exe: {e}"))?;
+            .map_err(|e| anyhow!("Failed to spawn '{program}': {e}"))?;
         let child_pid = child.id();
         let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| anyhow!("Failed to capture PowerShell stdin"))?;
+            .ok_or_else(|| anyhow!("Failed to capture process stdin"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow!("Failed to capture PowerShell stdout"))?;
+            .ok_or_else(|| anyhow!("Failed to capture process stdout"))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| anyhow!("Failed to capture PowerShell stderr"))?;
+            .ok_or_else(|| anyhow!("Failed to capture process stderr"))?;
 
-        // Configure UTF-8 input/output encoding for piped PowerShell fallback.
-        let _ = stdin.write_all(
-            b"[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding\r\n",
-        );
-        let _ = stdin.flush();
+        if init_powershell_utf8 {
+            // Configure UTF-8 input/output encoding for piped PowerShell fallback.
+            let _ = stdin.write_all(
+                b"[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding\r\n",
+            );
+            let _ = stdin.flush();
+        }
 
         let alive = Arc::new(AtomicBool::new(true));
         let exit_code = Arc::new(Mutex::new(None));
@@ -1057,7 +1225,8 @@ impl PtySession {
 
         Ok(Arc::new(Self {
             session_id,
-            title: "powershell".to_string(),
+            host_tag,
+            title,
             created_at: now_epoch_secs(),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
@@ -1388,10 +1557,64 @@ impl PtyManager {
         let mut list: Vec<PtySessionInfo> = self
             .sessions
             .lock()
-            .map(|m| m.values().map(|s| s.info()).collect())
+            .map(|m| {
+                m.values()
+                    .filter(|s| s.host_tag.is_none())
+                    .map(|s| s.info())
+                    .collect()
+            })
             .unwrap_or_default();
         list.sort_by_key(|s| s.created_at);
         list
+    }
+
+    pub fn list_sessions_for_host(&self, host_id: &str) -> Vec<PtySessionInfo> {
+        self.prune_expired();
+        let target = host_id.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut list: Vec<PtySessionInfo> = self
+            .sessions
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|s| s.host_tag.as_deref() == Some(target))
+                    .map(|s| s.info())
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by_key(|s| s.created_at);
+        list
+    }
+
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.prune_expired();
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        self.sessions
+            .lock()
+            .map(|m| m.contains_key(sid))
+            .unwrap_or(false)
+    }
+
+    fn ensure_capacity(&self) -> Result<()> {
+        let mut map = self.sessions.lock().unwrap();
+        if map.len() >= MAX_PTY_SESSIONS {
+            let oldest_exited = map
+                .iter()
+                .filter_map(|(k, s)| s.exited_since().map(|t| (k.clone(), t)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k);
+            if let Some(evict_key) = oldest_exited {
+                map.remove(&evict_key);
+            } else {
+                bail!("Maximum {MAX_PTY_SESSIONS} concurrent PTY sessions reached");
+            }
+        }
+        Ok(())
     }
 
     pub fn open_or_attach(
@@ -1420,26 +1643,71 @@ impl PtyManager {
             }
         }
 
-        // Enforce concurrent session limit (evict oldest exited session if full).
-        {
-            let mut map = self.sessions.lock().unwrap();
-            if map.len() >= MAX_PTY_SESSIONS {
-                let oldest_exited = map
-                    .iter()
-                    .filter_map(|(k, s)| s.exited_since().map(|t| (k.clone(), t)))
-                    .min_by_key(|(_, t)| *t)
-                    .map(|(k, _)| k);
-                if let Some(evict_key) = oldest_exited {
-                    map.remove(&evict_key);
-                } else {
-                    bail!("Maximum {MAX_PTY_SESSIONS} concurrent PTY sessions reached");
-                }
-            }
-        }
+        self.ensure_capacity()?;
 
         let sid = requested_id.unwrap_or_else(generate_session_id);
         let (c, r) = clamp_dims(cols, rows);
         let sess = PtySession::spawn(sid.clone(), c, r, cwd)?;
+        let snap = sess.snapshot_open();
+        self.sessions.lock().unwrap().insert(sid, sess);
+        Ok(snap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_custom_command(
+        &self,
+        session_id: Option<&str>,
+        host_tag: Option<&str>,
+        title: &str,
+        program: &str,
+        args: &[String],
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<PtyOpenResult> {
+        self.prune_expired();
+        let requested_id = sanitize_session_id(session_id);
+
+        if let Some(ref sid) = requested_id {
+            let existing = self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|m| m.get(sid).cloned());
+            if let Some(sess) = existing {
+                if cols.is_some() || rows.is_some() {
+                    let c = cols.unwrap_or_else(|| sess.cols.load(Ordering::Relaxed));
+                    let r = rows.unwrap_or_else(|| sess.rows.load(Ordering::Relaxed));
+                    let _ = sess.resize(c, r);
+                }
+                return Ok(sess.snapshot_open());
+            }
+        }
+
+        self.ensure_capacity()?;
+
+        let clean_tag = host_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let sid = requested_id.unwrap_or_else(|| {
+            if clean_tag.is_some() {
+                generate_session_id_with_prefix("ssh")
+            } else {
+                generate_session_id()
+            }
+        });
+        let clean_title = if title.trim().is_empty() {
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("terminal")
+                .to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let (c, r) = clamp_dims(cols, rows);
+        let sess = PtySession::spawn_custom(sid.clone(), clean_tag, clean_title, program, args, c, r)?;
         let snap = sess.snapshot_open();
         self.sessions.lock().unwrap().insert(sid, sess);
         Ok(snap)
@@ -1596,6 +1864,119 @@ mod tests {
 
         // Close cleanly
         assert!(mgr.close(&sid));
+        assert!(mgr.list_sessions().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_custom_command_has_session_and_host_tag_isolation() {
+        let mgr = PtyManager::new();
+
+        // 1. Open one local (host_tag = None) session
+        let local = mgr
+            .open_or_attach(None, Some(80), Some(24), None)
+            .expect("open local session");
+        assert!(local.session_id.starts_with("pty-"));
+        assert!(mgr.has_session(&local.session_id));
+        assert!(!mgr.has_session(""));
+        assert!(!mgr.has_session("ssh-nonexistent"));
+
+        // 2. Open two custom-command SSH-tagged sessions for distinct remote hosts
+        let host_a_args = vec![
+            "-c".to_string(),
+            "echo SSH_BRIDGE_A_READY; cat".to_string(),
+        ];
+        let sess_a = mgr
+            .open_custom_command(
+                None,
+                Some("ssh-cloud-vm-0-10-ubuntu"),
+                "ssh:cloud-vm-0-10-ubuntu",
+                "/bin/sh",
+                &host_a_args,
+                Some(96),
+                Some(28),
+            )
+            .expect("open_custom_command host A");
+        assert!(
+            sess_a.session_id.starts_with("ssh-"),
+            "SSH-bridge session ID must start with ssh-, got: {}",
+            sess_a.session_id
+        );
+        assert_eq!(sess_a.title, "ssh:cloud-vm-0-10-ubuntu");
+        assert_eq!(sess_a.cols, 96);
+        assert_eq!(sess_a.rows, 28);
+        assert!(mgr.has_session(&sess_a.session_id));
+
+        let host_b_args = vec![
+            "-c".to_string(),
+            "echo SSH_BRIDGE_B_READY; cat".to_string(),
+        ];
+        let sess_b = mgr
+            .open_custom_command(
+                None,
+                Some("host-5090"),
+                "ssh:5090",
+                "/bin/sh",
+                &host_b_args,
+                Some(100),
+                Some(30),
+            )
+            .expect("open_custom_command host B");
+        assert!(sess_b.session_id.starts_with("ssh-"));
+        assert!(mgr.has_session(&sess_b.session_id));
+
+        // 3. Verify strict isolation between list_sessions() and list_sessions_for_host()
+        let local_list = mgr.list_sessions();
+        assert_eq!(local_list.len(), 1);
+        assert_eq!(local_list[0].session_id, local.session_id);
+
+        let list_a = mgr.list_sessions_for_host("ssh-cloud-vm-0-10-ubuntu");
+        assert_eq!(list_a.len(), 1);
+        assert_eq!(list_a[0].session_id, sess_a.session_id);
+        assert_eq!(list_a[0].title, "ssh:cloud-vm-0-10-ubuntu");
+
+        let list_b = mgr.list_sessions_for_host("host-5090");
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].session_id, sess_b.session_id);
+
+        assert!(mgr.list_sessions_for_host("other-host").is_empty());
+        assert!(mgr.list_sessions_for_host("").is_empty());
+
+        // 4. Verify live output + input echo + re-attach on custom command session A
+        let mut cursor = sess_a.cursor;
+        let mut out = String::new();
+        if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(&sess_a.data_b64) {
+            out.push_str(&String::from_utf8_lossy(&b));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while !out.contains("SSH_BRIDGE_A_READY") && tokio::time::Instant::now() < deadline {
+            let p = mgr.poll(&sess_a.session_id, cursor, 300).await.expect("poll A");
+            cursor = p.cursor;
+            if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(&p.data_b64) {
+                out.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert!(
+            out.contains("SSH_BRIDGE_A_READY"),
+            "Expected custom command output, got: {out:?}"
+        );
+
+        let reattached = mgr
+            .open_or_attach(Some(&sess_a.session_id), Some(110), Some(32), None)
+            .expect("reattach custom session");
+        assert_eq!(reattached.session_id, sess_a.session_id);
+        assert_eq!(reattached.cols, 110);
+        assert_eq!(reattached.rows, 32);
+
+        // 5. Closing removes from has_session and list_sessions_for_host
+        assert!(mgr.close(&sess_a.session_id));
+        assert!(!mgr.has_session(&sess_a.session_id));
+        assert!(mgr.list_sessions_for_host("ssh-cloud-vm-0-10-ubuntu").is_empty());
+        assert_eq!(mgr.list_sessions_for_host("host-5090").len(), 1);
+        assert_eq!(mgr.list_sessions().len(), 1);
+
+        assert!(mgr.close(&sess_b.session_id));
+        assert!(mgr.close(&local.session_id));
         assert!(mgr.list_sessions().is_empty());
     }
 }
