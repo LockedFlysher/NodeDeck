@@ -192,18 +192,6 @@ pub fn run_headless(opts: EngineOptions) -> Result<()> {
         state.enqueue_deeplink(dl);
     }
 
-    state.ensure_mesh_daemon_running();
-    display_privacy::cleanup_orphaned_virtual_output_on_boot(&state.state_dir);
-
-    if state.settings.lock().unwrap().auto_start_host {
-        let bg_host = Arc::clone(&state);
-        std::thread::spawn(move || {
-            if !bg_host.inspect_local_host().running {
-                let _ = bg_host.start_local_host(false);
-            }
-        });
-    }
-
     let (port, token) = rt.block_on(async {
         state.start_peer_file_server();
         let bound = server::start_http_api_with_options(
@@ -216,8 +204,6 @@ pub fn run_headless(opts: EngineOptions) -> Result<()> {
         Ok::<(u16, String), anyhow::Error>(bound)
     })?;
 
-    start_background_loops(&state, rt.handle());
-
     let url = format!("http://127.0.0.1:{port}/");
     let port_file = state.state_dir.join("ui-port.txt");
     let _ = std::fs::write(&port_file, port.to_string());
@@ -229,6 +215,25 @@ pub fn run_headless(opts: EngineOptions) -> Result<()> {
         let _ = writeln!(stdout, "NODEDECK_URL={url}");
         let _ = stdout.flush();
     }
+
+    // Run potentially blocking startup tasks (such as Windows UAC elevation for
+    // nodedeck-mesh-daemon.exe or host startup) on background threads AFTER the
+    // UI HTTP/SSE server is already bound and announced to Flutter.
+    {
+        let bg_boot = Arc::clone(&state);
+        std::thread::spawn(move || {
+            bg_boot.ensure_mesh_daemon_running();
+            display_privacy::cleanup_orphaned_virtual_output_on_boot(&bg_boot.state_dir);
+            if bg_boot.settings.lock().unwrap().auto_start_host {
+                if !bg_boot.inspect_local_host().running {
+                    let _ = bg_boot.start_local_host(false);
+                }
+            }
+            bg_boot.emit_state_changed();
+        });
+    }
+
+    start_background_loops(&state, rt.handle());
 
     let quit_notify = Arc::new(tokio::sync::Notify::new());
     {
