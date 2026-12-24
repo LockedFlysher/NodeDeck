@@ -225,8 +225,8 @@ mod winmm_ffi {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
     pub const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
     pub const WAVE_FORMAT_PCM: u16 = 1;

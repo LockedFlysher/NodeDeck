@@ -7,7 +7,7 @@
 //! - `/peer/v1/{list,mkdir,delete,stat,upload,download}` (streaming binary PeerFS with `owner_user` home & chown)
 //! - `/peer/v1/clipboard` (GET/POST with `xclip`/`xsel`/`wl-clipboard` + headless fallback)
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
