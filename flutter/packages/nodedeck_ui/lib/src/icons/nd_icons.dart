@@ -368,13 +368,25 @@ class _NdIconPainter extends CustomPainter {
         canvas.drawLine(const Offset(5, 12), const Offset(19, 12), s);
 
       case NdIconData.refresh:
+        // Clockwise 284-degree arc ending at top-right (-36 deg -> 18.07, 7.59)
+        // with arrowhead vertex anchored directly on the arc endpoint.
+        const r = 7.5;
+        const startAngle = 0.22 * math.pi;
+        const sweepAngle = 1.58 * math.pi;
+        const endAngle = startAngle + sweepAngle; // 1.80*pi == -0.20*pi
+        final tipX = 12.0 + r * math.cos(endAngle);
+        final tipY = 12.0 + r * math.sin(endAngle);
         final arc1 = Path()
-          ..addArc(Rect.fromCircle(center: const Offset(12, 12), radius: 7.5), -math.pi * 0.85, math.pi * 1.45);
+          ..addArc(
+            Rect.fromCircle(center: const Offset(12, 12), radius: r),
+            startAngle,
+            sweepAngle,
+          );
         canvas.drawPath(arc1, s);
         final head = Path()
-          ..moveTo(18.5, 5.5)
-          ..lineTo(19.2, 10.0)
-          ..lineTo(14.8, 9.5);
+          ..moveTo(tipX, tipY - 4.0)
+          ..lineTo(tipX, tipY)
+          ..lineTo(tipX - 4.0, tipY);
         canvas.drawPath(head, s);
 
       case NdIconData.search:
