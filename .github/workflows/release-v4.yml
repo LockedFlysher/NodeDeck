@@ -439,13 +439,26 @@ jobs:
       - name: Build Android arm64 Release APK
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            KS_TMP="${RUNNER_TEMP:-/tmp}/nodedeck-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_TMP"
+            export KEYSTORE_PATH="$KS_TMP"
+            export KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+          fi
           mkdir -p release-artifacts
           OUT_APK="$PWD/release-artifacts/NodeDeck-android-arm64-v${VERSION}.apk"
           cd flutter/apps/nodedeck_flutter
           flutter pub get
           flutter build apk --release --target-platform android-arm64 --build-name="$VERSION"
           cp -f build/app/outputs/flutter-apk/app-release.apk "$OUT_APK"
+          rm -f "${RUNNER_TEMP:-/tmp}/nodedeck-release.jks"
           unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libnodedeck_mobile_ffi.so"
           unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libeasytier_android_jni.so"
           unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libnodedeck_moonlight.so"
