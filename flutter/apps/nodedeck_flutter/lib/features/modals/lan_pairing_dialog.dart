@@ -118,11 +118,28 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
         includeLoopback: false,
       );
       String? preferred;
+      String? secondary;
       String? fallback;
+      const skipIface = <String>[
+        'lo', 'tun', 'utun', 'wg', 'et', 'rmnet', 'ccmni', 'v4-', 'clat', 'p2p', 'dummy', 'docker',
+      ];
       for (final iface in interfaces) {
+        final ifaceName = iface.name.toLowerCase();
+        if (skipIface.any((p) => ifaceName.startsWith(p))) {
+          continue;
+        }
+        final isWifiOrEth = ifaceName.startsWith('wlan') ||
+            ifaceName.startsWith('eth') ||
+            ifaceName.startsWith('en');
         for (final addr in iface.addresses) {
           final ip = addr.address.trim();
-          if (ip.isEmpty || ip.startsWith('127.') || ip.startsWith('169.254.')) {
+          if (ip.isEmpty ||
+              ip.startsWith('127.') ||
+              ip.startsWith('169.254.') ||
+              ip.startsWith('198.18.') ||
+              ip.startsWith('198.19.') ||
+              ip.startsWith('10.99.') ||
+              ip.startsWith('10.100.')) {
             continue;
           }
           if (virtualIp.isNotEmpty && ip == virtualIp) {
@@ -132,14 +149,16 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
           final isPrivate = ip.startsWith('192.168.') ||
               ip.startsWith('10.') ||
               _is172Private(ip);
-          if (isPrivate) {
+          if (isWifiOrEth && isPrivate) {
             preferred ??= ip;
+          } else if (isPrivate) {
+            secondary ??= ip;
           } else {
             fallback ??= ip;
           }
         }
       }
-      final resolved = preferred ?? fallback ?? '';
+      final resolved = preferred ?? secondary ?? fallback ?? '';
       if (mounted && resolved.isNotEmpty) {
         setState(() => _detectedLocalIp = resolved);
       }
@@ -597,71 +616,87 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
         borderRadius: NdRadii.cardBorder,
         border: Border.all(color: p.border, width: 1),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          NdQrCode(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final qrWidget = NdQrCode(
             data: pairUri,
-            size: 148,
+            size: constraints.maxWidth < 380 ? 156 : 148,
             quietZone: 4,
             semanticLabel: l10n.lanQrCardTitle,
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          );
+          final details = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                l10n.lanQrCardTitle,
+                style: NdTextStyles.ui(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                l10n.lanQrCardSubtitle,
+                style: NdTextStyles.ui(
+                  fontSize: 11.5,
+                  color: p.textSecondary,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: p.cardBg,
+                  borderRadius: NdRadii.controlBorder,
+                  border: Border.all(color: p.divider, width: 1),
+                ),
+                child: SelectableText(
+                  pairUri,
+                  style: NdTextStyles.mono(
+                    fontSize: 10.5,
+                    color: p.textSecondary,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              NdBriefBusyButton(
+                icon: NdIconData.copy,
+                label: l10n.lanCopyPairLink,
+                feedbackLabel: l10n.copied,
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.small,
+                onPressed: () {
+                  unawaited(Clipboard.setData(ClipboardData(text: pairUri)));
+                  widget.toasts.ok(l10n.lanPairLinkCopied);
+                },
+              ),
+            ],
+          );
+
+          if (constraints.maxWidth < 400) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  l10n.lanQrCardTitle,
-                  style: NdTextStyles.ui(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  l10n.lanQrCardSubtitle,
-                  style: NdTextStyles.ui(
-                    fontSize: 11.5,
-                    color: p.textSecondary,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: p.cardBg,
-                    borderRadius: NdRadii.controlBorder,
-                    border: Border.all(color: p.divider, width: 1),
-                  ),
-                  child: SelectableText(
-                    pairUri,
-                    style: NdTextStyles.mono(
-                      fontSize: 10.5,
-                      color: p.textSecondary,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                NdBriefBusyButton(
-                  icon: NdIconData.copy,
-                  label: l10n.lanCopyPairLink,
-                  feedbackLabel: l10n.copied,
-                  variant: NdButtonVariant.secondary,
-                  size: NdButtonSize.small,
-                  onPressed: () {
-                    unawaited(Clipboard.setData(ClipboardData(text: pairUri)));
-                    widget.toasts.ok(l10n.lanPairLinkCopied);
-                  },
-                ),
+                Center(child: qrWidget),
+                const SizedBox(height: 14),
+                details,
               ],
-            ),
-          ),
-        ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              qrWidget,
+              const SizedBox(width: 14),
+              Expanded(child: details),
+            ],
+          );
+        },
       ),
     );
   }
@@ -899,43 +934,40 @@ class _LanPeerRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
+                Text(
+                  peer.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Flexible(
-                      child: Text(
-                        peer.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: NdTextStyles.ui(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                    ),
-                    if (peer.osLabel.isNotEmpty) ...[
-                      const SizedBox(width: 6),
+                    if (peer.osLabel.isNotEmpty)
                       NdBadge(
                         label: peer.osLabel,
                         tone: NdBadgeTone.neutral,
                         compact: true,
                       ),
-                    ],
-                    if (peer.version.isNotEmpty) ...[
-                      const SizedBox(width: 4),
+                    if (peer.version.isNotEmpty)
                       NdBadge(
                         label: 'v${peer.version}',
                         tone: NdBadgeTone.accent,
                         compact: true,
                         mono: true,
                       ),
-                    ],
+                    Text(
+                      '${peer.lanIp}:${peer.peerFsPort}',
+                      style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
+                    ),
                   ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '${peer.lanIp}:${peer.peerFsPort}',
-                  style: NdTextStyles.mono(fontSize: 11, color: p.textSecondary),
                 ),
               ],
             ),

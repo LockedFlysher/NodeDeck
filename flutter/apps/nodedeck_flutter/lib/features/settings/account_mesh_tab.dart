@@ -1,8 +1,14 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
+
+const MethodChannel _mobileMeshChannel = MethodChannel('com.nodedeck.app/mobile_mesh');
 
 enum _AuthMode { login, register }
 
@@ -26,6 +32,7 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
   _AuthMode _mode = _AuthMode.login;
   bool _showPassword = false;
   bool _showServerUrl = false;
+  bool _androidVpnActive = false;
   String? _authError;
 
   final TextEditingController _usernameCtrl = TextEditingController();
@@ -34,12 +41,74 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
   final TextEditingController _deviceCtrl = TextEditingController();
   final TextEditingController _serverCtrl = TextEditingController();
 
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+
   @override
   void initState() {
     super.initState();
     final acc = widget.store.engineState.account;
     _deviceCtrl.text = acc.deviceName;
     _serverCtrl.text = acc.serverUrl;
+    if (_isAndroid) {
+      unawaited(_refreshAndroidMeshStatus());
+    }
+  }
+
+  Future<void> _refreshAndroidMeshStatus() async {
+    if (!_isAndroid) return;
+    try {
+      final raw = await _mobileMeshChannel.invokeMethod<dynamic>('getStatus');
+      if (raw is Map && mounted) {
+        setState(() {
+          _androidVpnActive = raw['tunnelActive'] == true;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _startAndroidMeshVpn() async {
+    final l10n = widget.store.l10n;
+    if (!_isAndroid) return;
+    try {
+      final cfg = await widget.store.fetchMeshRuntimeConfig();
+      if (cfg['configured'] != true) {
+        widget.toasts.err(l10n.t('当前账号尚未分配组网配置，请先同步账号', 'Mesh config not available yet'));
+        return;
+      }
+      final res = await _mobileMeshChannel.invokeMethod<dynamic>(
+        'startMesh',
+        <String, Object>{
+          'instanceName': (cfg['instance_name'] ?? 'nodedeck-mesh').toString(),
+          'ipv4': (cfg['ipv4'] ?? '').toString(),
+          'hostname': (cfg['hostname'] ?? '').toString(),
+          'toml': (cfg['toml'] ?? '').toString(),
+        },
+      );
+      if (res is Map && res['ok'] == true) {
+        if (mounted) setState(() => _androidVpnActive = true);
+        widget.toasts.ok(l10n.t('组网 VPN 已启动，正在建立节点链路…', 'Mesh VPN started'));
+        await Future<void>.delayed(const Duration(seconds: 2));
+        await _refreshAndroidMeshStatus();
+        unawaited(widget.store.refreshState(silent: true));
+      } else {
+        widget.toasts.info(l10n.t('未授予 Android VPN 权限，组网未启动', 'VPN permission was not granted'));
+      }
+    } catch (e) {
+      widget.toasts.err(_friendlyError(e));
+    }
+  }
+
+  Future<void> _stopAndroidMeshVpn() async {
+    final l10n = widget.store.l10n;
+    if (!_isAndroid) return;
+    try {
+      await _mobileMeshChannel.invokeMethod<dynamic>('stopMesh');
+      if (mounted) setState(() => _androidVpnActive = false);
+      widget.toasts.info(l10n.t('已断开组网 VPN', 'Mesh VPN disconnected'));
+      unawaited(widget.store.refreshState(silent: true));
+    } catch (e) {
+      widget.toasts.err(_friendlyError(e));
+    }
   }
 
   @override
@@ -93,6 +162,9 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
         widget.toasts.ok(l10n.t('登录成功，正在同步组网节点', 'Signed in — syncing mesh nodes'));
       }
       _passwordCtrl.clear();
+      if (_isAndroid) {
+        unawaited(_startAndroidMeshVpn());
+      }
     } catch (e) {
       final msg = _friendlyError(e);
       if (mounted) {
@@ -322,6 +394,9 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                       size: NdButtonSize.small,
                       onPressed: () async {
                         try {
+                          if (_isAndroid) {
+                            await _stopAndroidMeshVpn();
+                          }
                           await widget.store.logout();
                           widget.toasts.info(l10n.t('已退出登录', 'Signed out'));
                         } catch (e) {
@@ -377,15 +452,16 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                   ],
                 ),
               ),
-              Divider(height: 20, color: p.divider),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
+              if (_isAndroid) ...[
+                Divider(height: 20, color: p.divider),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final vpnConnected = _androidVpnActive || account.daemonRunning;
+                    final labelBlock = Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          l10n.routingMode,
+                          l10n.t('Android 组网隧道 (EasyTier VPN)', 'Android Mesh Tunnel (EasyTier VPN)'),
                           style: NdTextStyles.ui(
                             fontSize: 13,
                             fontWeight: FontWeight.w500,
@@ -394,17 +470,67 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          l10n.t(
-                            '平衡最低延迟打洞或更稳定的高码率中继链路',
-                            'Choose lowest-latency P2P preference or high-throughput stability.',
-                          ),
+                          vpnConnected
+                              ? l10n.t('分流隧道已开启，仅加密转发 10.99.x.x 组网流量', 'Split-tunnel active for 10.99.x.x mesh traffic')
+                              : l10n.t('开启后可在 5G / 跨网环境下直连所有个人设备', 'Enable to reach your devices over 5G / WAN'),
                           style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
                         ),
                       ],
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  NdSegmentedBar<String>(
+                    );
+                    final btn = NdAsyncButton(
+                      icon: vpnConnected ? NdIconData.close : NdIconData.network,
+                      label: vpnConnected
+                          ? l10n.t('断开组网 VPN', 'Disconnect VPN')
+                          : l10n.t('开启组网 VPN', 'Connect Mesh VPN'),
+                      variant: vpnConnected ? NdButtonVariant.secondary : NdButtonVariant.primary,
+                      size: NdButtonSize.small,
+                      onPressed: vpnConnected ? _stopAndroidMeshVpn : _startAndroidMeshVpn,
+                    );
+                    if (constraints.maxWidth < 420) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          labelBlock,
+                          const SizedBox(height: 10),
+                          btn,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: labelBlock),
+                        const SizedBox(width: 12),
+                        btn,
+                      ],
+                    );
+                  },
+                ),
+              ],
+              Divider(height: 20, color: p.divider),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final titleBlock = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        l10n.routingMode,
+                        style: NdTextStyles.ui(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        l10n.t(
+                          '平衡最低延迟打洞或更稳定的高码率中继链路',
+                          'Choose lowest-latency P2P preference or high-throughput stability.',
+                        ),
+                        style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
+                      ),
+                    ],
+                  );
+                  final segmented = NdSegmentedBar<String>(
                     compact: true,
                     selected: routingMode == 'quality' ? 'quality' : 'latency',
                     items: <NdSegmentItem<String>>[
@@ -417,12 +543,32 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                         widget.toasts.ok(
                           l10n.t('路由策略已更新', 'Mesh routing policy updated'),
                         );
+                        if (_isAndroid && _androidVpnActive) {
+                          unawaited(_startAndroidMeshVpn());
+                        }
                       } catch (e) {
                         widget.toasts.err(_friendlyError(e));
                       }
                     },
-                  ),
-                ],
+                  );
+                  if (constraints.maxWidth < 420) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        titleBlock,
+                        const SizedBox(height: 10),
+                        segmented,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: titleBlock),
+                      const SizedBox(width: 12),
+                      segmented,
+                    ],
+                  );
+                },
               ),
             ],
           ),

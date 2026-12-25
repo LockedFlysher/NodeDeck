@@ -125,11 +125,14 @@ class NdToastHost extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final topInset = MediaQuery.paddingOf(context).top;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final effectiveMaxWidth = (screenWidth - rightOffset * 2).clamp(160.0, maxToastWidth);
     return Stack(
       children: [
         child,
         Positioned(
-          top: topOffset,
+          top: topInset + topOffset,
           right: rightOffset,
           child: ListenableBuilder(
             listenable: controller,
@@ -137,7 +140,7 @@ class NdToastHost extends StatelessWidget {
               final items = controller.items;
               if (items.isEmpty) return const SizedBox.shrink();
               return ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: maxToastWidth),
+                constraints: BoxConstraints(maxWidth: effectiveMaxWidth),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.end,

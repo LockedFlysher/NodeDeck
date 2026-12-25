@@ -47,6 +47,9 @@ class _FakeTextureAdapter implements StreamTextureChannelAdapter {
   }
 
   @override
+  Future<bool> startNativeMoonlight(Map<String, dynamic> params) async => true;
+
+  @override
   Future<bool> sendInput(Map<String, dynamic> event) async {
     sentInputs.add(Map<String, dynamic>.from(event));
     return true;

@@ -40,6 +40,7 @@ class OverviewTab extends StatelessWidget {
             store: store,
             toasts: toasts,
             state: state,
+            caps: caps,
             l10n: l10n,
           ),
           const SizedBox(height: 14),
@@ -122,12 +123,14 @@ class _SelfDeviceSummaryCard extends StatelessWidget {
     required this.store,
     required this.toasts,
     required this.state,
+    required this.caps,
     required this.l10n,
   });
 
   final NdAppStore store;
   final NdToastController toasts;
   final EngineState state;
+  final HostCapabilities caps;
   final NdL10n l10n;
 
   @override
@@ -135,6 +138,78 @@ class _SelfDeviceSummaryCard extends StatelessWidget {
     final p = context.nd;
     final lh = state.localHost;
     final acc = state.account;
+    final hostPlat = state.hostPlatform.toLowerCase();
+    final isMobileSelf = caps.isMobile || hostPlat == 'android' || hostPlat == 'ios';
+
+    if (isMobileSelf) {
+      return NdCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            NdSectionHeader(
+              leading: NdIcon(NdIconData.phone, size: 15, color: p.accent),
+              title: l10n.t('当前移动控制端', 'This Mobile Controller'),
+              detail: acc.deviceName.isNotEmpty ? acc.deviceName : null,
+              trailing: NdButton(
+                label: l10n.t('账号与组网', 'Account & Mesh'),
+                icon: NdIconData.network,
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.small,
+                onPressed: () => store.selectDestination(
+                  NdDestination.settings,
+                  settingsTab: NdSettingsTab.account,
+                ),
+              ),
+            ),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = constraints.maxWidth >= 560 ? 2 : 1;
+                final items = <Widget>[
+                  _SummaryStatBox(
+                    label: l10n.t('设备角色', 'Device Role'),
+                    value: l10n.t('移动控制端', 'Mobile Controller'),
+                    statusDot: NdStatusKind.online,
+                    subtext: l10n.t(
+                      '可远程控制桌面节点、传输文件并使用交互终端',
+                      'Control desktop hosts, transfer files, and open PTY terminals',
+                    ),
+                  ),
+                  _SummaryStatBox(
+                    label: l10n.t('组网虚拟 IP', 'Mesh Virtual IP'),
+                    value: acc.virtualIp.isNotEmpty ? acc.virtualIp : '—',
+                    mono: true,
+                    statusDot: acc.loggedIn && acc.daemonRunning
+                        ? NdStatusKind.online
+                        : NdStatusKind.checking,
+                    subtext: acc.loggedIn
+                        ? (acc.daemonRunning
+                            ? l10n.t('组网链路已连接', 'Mesh tunnel connected')
+                            : l10n.t('局域网直连模式 · 组网待连接', 'LAN direct mode · Mesh standby'))
+                        : l10n.t('未登录云端账号（可使用局域网扫码配对）', 'Not signed in (LAN QR pairing available)'),
+                  ),
+                ];
+                if (cols == 1) {
+                  return Column(
+                    children: [
+                      items[0],
+                      const SizedBox(height: 8),
+                      items[1],
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Expanded(child: items[0]),
+                    const SizedBox(width: 10),
+                    Expanded(child: items[1]),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
+      );
+    }
 
     return NdCard(
       child: Column(

@@ -310,6 +310,32 @@ class _DesktopShellState extends State<DesktopShell> {
         store: store,
         toasts: widget.toasts,
         conflict: conflict,
+        onConfirmTakeover: (c) async {
+          HostConfig? targetHost;
+          for (final h in store.engineState.hosts) {
+            if (h.id == c.hostId) {
+              targetHost = h;
+              break;
+            }
+          }
+          if (targetHost != null) {
+            await openEmbeddedStreamSession(
+              targetHost,
+              forceTakeover: true,
+              secondaryDisplay: c.secondaryDisplay,
+              placement: c.placement,
+            );
+          } else {
+            final res = await store.startStream(
+              c.hostId,
+              appTitle: c.appTitle,
+              forceTakeover: true,
+              secondaryDisplay: c.secondaryDisplay,
+              placement: c.placement,
+            );
+            if (res.message.isNotEmpty) widget.toasts.ok(res.message);
+          }
+        },
       ).whenComplete(() {
         _showingConflictDialog = false;
       });
@@ -467,7 +493,15 @@ class _DesktopShellState extends State<DesktopShell> {
         return;
       }
 
-      if (prep.isEmbeddedTexture) {
+      if (prep.isEmbeddedTexture || prep.isNativeMobileTexture) {
+        if (prep.isNativeMobileTexture) {
+          await controller.startNativeMoonlight(prep.nativeLaunch!);
+          if (!mounted) {
+            await controller.destroySession();
+            controller.dispose();
+            return;
+          }
+        }
         controller.seedMetadata(
           width: prep.width,
           height: prep.height,

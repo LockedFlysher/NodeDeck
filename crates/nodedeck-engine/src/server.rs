@@ -445,6 +445,8 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
             Ok(json!({ "ok": true, "stopped": true }))
         }
 
+        ("GET", "/api/mesh/runtime-config") => Ok(state.mesh_runtime_config()),
+
         ("POST", "/api/stream/prepare") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
             if host_id.is_empty() {
@@ -1884,6 +1886,19 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 .await?;
             let upd = state.updater.snapshot();
             state.emit_event("update_progress", serde_json::to_value(&upd).unwrap_or_default());
+            // Stream throttled progress events until download/verification settles.
+            let st_watch = Arc::clone(state);
+            tokio::spawn(async move {
+                for _ in 0..1200 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let snap = st_watch.updater.snapshot();
+                    st_watch.emit_event("update_progress", serde_json::to_value(&snap).unwrap_or_default());
+                    if !matches!(snap.state.as_str(), "downloading" | "verifying") {
+                        st_watch.emit_state_changed();
+                        break;
+                    }
+                }
+            });
             Ok(json!({ "ok": true, "update": upd, "state": state.snapshot() }))
         }
 
@@ -2375,11 +2390,20 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
 async fn dispatch_lan_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
-        ("GET", "/api/lan/peers") => Ok(json!({
-            "ok": true,
-            "peers": state.lan_discovery.list_peers(),
-            "pending_incoming": state.lan_discovery.list_pending_incoming(),
-        })),
+        ("GET", "/api/lan/peers") => {
+            let local_ip = nodedeck_core::mesh::discover_lan_ips("")
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "local_ip": local_ip,
+                "local_name": state.local_device_name(),
+                "peer_fs_port": crate::peer_fs::PEER_FILE_AGENT_PORT,
+                "peers": state.lan_discovery.list_peers(),
+                "pending_incoming": state.lan_discovery.list_pending_incoming(),
+            }))
+        }
 
         ("POST", "/api/lan/pair/request") => {
             let lan_ip = body["lan_ip"].as_str().unwrap_or("").trim().to_string();
@@ -2798,6 +2822,9 @@ fn expand_tilde_path(p: &str) -> String {
 }
 
 fn resolve_ssh_pty_command(state: &AppState, host_id: &str) -> Option<(String, String, Vec<String>)> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
     let host = state
         .hosts
         .lock()

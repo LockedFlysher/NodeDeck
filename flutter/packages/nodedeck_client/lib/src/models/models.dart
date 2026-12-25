@@ -654,6 +654,10 @@ class HostCapabilities {
       final lp = localHostPlatform.toLowerCase();
       if (lp.contains('mac') || lp.contains('darwin')) {
         platform = 'macos';
+      } else if (lp.contains('android')) {
+        platform = 'android';
+      } else if (lp.contains('ios') || lp.contains('ipad') || lp.contains('iphone')) {
+        platform = 'ios';
       } else if (lp.contains('linux')) {
         platform = 'linux';
       } else {
@@ -1012,12 +1016,13 @@ class UpdateInfo {
     this.bytesReceived = 0,
     this.totalBytes = 0,
     this.message = '',
+    this.downloadedPath = '',
   });
 
   final String currentVersion;
   final String latestVersion;
   final bool hasUpdate;
-  final String state; // idle | checking | up_to_date | available | downloading | verifying | installing | error
+  final String state; // idle | checking | up_to_date | available | downloading | verifying | ready_to_install | installing | error
   final String releaseTitle;
   final String releaseNotes;
   final String releaseUrl;
@@ -1027,11 +1032,14 @@ class UpdateInfo {
   final int bytesReceived;
   final int totalBytes;
   final String message;
+  final String downloadedPath;
 
   double get downloadFraction =>
       totalBytes > 0 ? (bytesReceived / totalBytes).clamp(0.0, 1.0) : 0.0;
 
   int get downloadPercent => (downloadFraction * 100).round();
+
+  bool get isReadyToInstall => state == 'ready_to_install' && downloadedPath.isNotEmpty;
 
   bool get isBusy =>
       state == 'checking' || state == 'downloading' || state == 'verifying' || state == 'installing';
@@ -1051,6 +1059,7 @@ class UpdateInfo {
       bytesReceived: _asInt(json['bytes_received']),
       totalBytes: _asInt(json['total_bytes']),
       message: _asString(json['message']),
+      downloadedPath: _asString(json['downloaded_path']),
     );
   }
 }
@@ -2689,10 +2698,11 @@ class StreamPrepareResult {
     this.promptRemember = false,
     this.code = '',
     this.error = '',
+    this.nativeLaunch,
   });
 
   final bool ok;
-  final String mode; // 'embedded_texture' | 'external_window'
+  final String mode; // 'embedded_texture' | 'native_mobile_texture' | 'external_window'
   final String sessionId;
   final String hostId;
   final String hostAlias;
@@ -2706,8 +2716,10 @@ class StreamPrepareResult {
   final bool promptRemember;
   final String code;
   final String error;
+  final Map<String, dynamic>? nativeLaunch;
 
   bool get isEmbeddedTexture => mode == 'embedded_texture';
+  bool get isNativeMobileTexture => mode == 'native_mobile_texture' && nativeLaunch != null;
   bool get isExternalWindow => mode == 'external_window';
 
   static String normalizeDisplayMode(String raw, {bool secondaryDisplay = false}) {
@@ -2753,6 +2765,10 @@ class StreamPrepareResult {
       promptRemember: _asBool(json['prompt_remember']),
       code: _asString(json['code']),
       error: _asString(json['error']),
+      nativeLaunch: json['native_launch'] is Map
+          ? (json['native_launch'] as Map<dynamic, dynamic>)
+              .map((k, v) => MapEntry(k.toString(), v))
+          : null,
     );
   }
 }

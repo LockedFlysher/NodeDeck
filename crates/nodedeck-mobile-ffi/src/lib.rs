@@ -42,6 +42,21 @@ fn start_engine_internal(state_dir: PathBuf) -> Result<(u16, String), (i32, Stri
         return Err((-4, format!("Failed to create state_dir: {e}")));
     }
 
+    // Ensure sandboxed writable directories for mobile local file browser and APK/IPA updates.
+    let files_dir = state_dir.join("files");
+    let updates_dir = state_dir.join("updates");
+    let _ = std::fs::create_dir_all(&files_dir);
+    let _ = std::fs::create_dir_all(&updates_dir);
+    if std::env::var_os("NODEDECK_LOCAL_FILES_DIR").is_none() {
+        std::env::set_var("NODEDECK_LOCAL_FILES_DIR", &files_dir);
+    }
+    if std::env::var_os("NODEDECK_UPDATE_DIR").is_none() {
+        std::env::set_var("NODEDECK_UPDATE_DIR", &updates_dir);
+    }
+    if std::env::var_os("HOME").is_none() {
+        std::env::set_var("HOME", &files_dir);
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("nodedeck-mobile-engine")

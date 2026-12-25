@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -39,14 +42,75 @@ class _UpdateDialog extends StatefulWidget {
 }
 
 class _UpdateDialogState extends State<_UpdateDialog> {
+  static const MethodChannel _platformChannel = MethodChannel('com.nodedeck.app/platform');
+  String? _autoLaunchedApkPath;
+
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+  bool get _isIos => !kIsWeb && Platform.isIOS;
+
   @override
   void initState() {
     super.initState();
+    widget.store.addListener(_onStoreChanged);
     final st = widget.store.updateInfo?.state ?? 'idle';
     if (widget.autoCheck && st != 'downloading' && st != 'installing' && st != 'verifying') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_runCheck());
       });
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_onStoreChanged);
+    super.dispose();
+  }
+
+  void _onStoreChanged() {
+    if (!mounted || !_isAndroid) return;
+    final info = widget.store.updateInfo;
+    if (info != null &&
+        info.isReadyToInstall &&
+        info.downloadedPath.isNotEmpty &&
+        _autoLaunchedApkPath != info.downloadedPath) {
+      _autoLaunchedApkPath = info.downloadedPath;
+      unawaited(_launchAndroidApkInstaller(info.downloadedPath));
+    }
+  }
+
+  Future<void> _launchAndroidApkInstaller(String apkPath) async {
+    final l10n = widget.store.l10n;
+    try {
+      final status = await _platformChannel.invokeMethod<String>(
+        'installApk',
+        <String, dynamic>{'path': apkPath},
+      );
+      if (!mounted) return;
+      if (status == 'needs_permission') {
+        widget.toasts.info(
+          l10n.t(
+            '请开启「允许安装未知应用」权限后返回，再点「立即安装 APK」',
+            'Enable "Install unknown apps" permission, then return and tap "Install APK"',
+          ),
+        );
+      } else {
+        widget.toasts.ok(l10n.t('已调起系统 APK 安装程序', 'Launched Android APK installer'));
+      }
+    } catch (e) {
+      if (mounted) {
+        widget.toasts.err(
+          l10n.t('调起 APK 安装器失败：$e', 'Failed to launch APK installer: $e'),
+        );
+      }
+    }
+  }
+
+  Future<void> _openReleasePage(String url) async {
+    if (url.isEmpty) return;
+    try {
+      await _platformChannel.invokeMethod<dynamic>('openUrl', <String, dynamic>{'url': url});
+    } catch (_) {
+      await widget.store.openUrl(url);
     }
   }
 
@@ -95,6 +159,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           'verifying' => NdBadge(
               label: l10n.t('校验 SHA-256…', 'Verifying SHA-256…'),
               tone: NdBadgeTone.cloud,
+              compact: true,
+            ),
+          'ready_to_install' => NdBadge(
+              label: l10n.t('安装包已就绪', 'Ready to Install'),
+              tone: NdBadgeTone.online,
               compact: true,
             ),
           'installing' => NdBadge(
@@ -260,13 +329,30 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 variant: NdButtonVariant.secondary,
                 onPressed: _runCheck,
               ),
-            if (info.hasUpdate && !isBusyTransfer)
+            if (info.isReadyToInstall && _isAndroid)
               NdAsyncButton(
                 icon: NdIconData.downloadCircle,
-                label: l10n.t('安装并重启', 'Install & Relaunch'),
+                label: l10n.t('立即安装 APK', 'Install APK'),
+                variant: NdButtonVariant.primary,
+                onPressed: () => _launchAndroidApkInstaller(info.downloadedPath),
+              )
+            else if (info.hasUpdate && !isBusyTransfer && _isIos)
+              NdAsyncButton(
+                icon: NdIconData.externalLink,
+                label: l10n.t('打开下载页', 'Open Release Page'),
+                variant: NdButtonVariant.primary,
+                onPressed: () => _openReleasePage(info.releaseUrl),
+              )
+            else if (info.hasUpdate && !isBusyTransfer)
+              NdAsyncButton(
+                icon: NdIconData.downloadCircle,
+                label: _isAndroid
+                    ? l10n.t('下载并安装 APK', 'Download & Install APK')
+                    : l10n.t('安装并重启', 'Install & Relaunch'),
                 variant: NdButtonVariant.primary,
                 onPressed: () async {
                   try {
+                    _autoLaunchedApkPath = null;
                     await widget.store.installUpdate();
                     widget.toasts.ok(l10n.t('开始下载并安装更新…', 'Starting update installation…'));
                   } catch (e) {

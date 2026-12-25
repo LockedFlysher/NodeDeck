@@ -259,10 +259,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('远程协助'), findsOneWidget);
 
-      // Switch to Settings tab.
+      // Switch to Settings tab (mobile hides desktop-only 本机被控端 tab).
       await tester.tap(find.byKey(const ValueKey<String>('mobile_tab_settings')));
       await tester.pumpAndSettle();
-      expect(find.text('本机与设置'), findsOneWidget);
+      expect(find.text('本机被控端'), findsNothing);
+      expect(find.text('账号与组网'), findsOneWidget);
+      expect(find.text('通用与更新'), findsOneWidget);
 
       // Switch back to Devices tab.
       await tester.tap(find.byKey(const ValueKey<String>('mobile_tab_devices')));

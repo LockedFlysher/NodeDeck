@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -47,6 +50,10 @@ class GeneralAboutTab extends StatelessWidget {
     final themeValue = (currentTheme == 'light' || currentTheme == 'dark')
         ? currentTheme
         : 'system';
+    final hostPlat = store.engineState.hostPlatform.toLowerCase();
+    final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+        hostPlat == 'android' ||
+        hostPlat == 'ios';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -59,46 +66,50 @@ class GeneralAboutTab extends StatelessWidget {
                 leading: NdIcon(NdIconData.gear, size: 15, color: p.accent),
                 title: l10n.t('通用与外观', 'General & Appearance'),
               ),
-              _ToggleRow(
-                title: l10n.launchAtLogin,
-                subtitle: l10n.t(
-                  '登录系统时自动启动 NodeDeck',
-                  'Automatically launch NodeDeck when you sign in',
+              if (!isMobileClient) ...[
+                _ToggleRow(
+                  title: l10n.launchAtLogin,
+                  subtitle: l10n.t(
+                    '登录系统时自动启动 NodeDeck',
+                    'Automatically launch NodeDeck when you sign in',
+                  ),
+                  value: settings.launchAtLogin,
+                  onChanged: (v) => _updateSetting(() => store.updateSettings(launchAtLogin: v)),
                 ),
-                value: settings.launchAtLogin,
-                onChanged: (v) => _updateSetting(() => store.updateSettings(launchAtLogin: v)),
-              ),
-              Divider(height: 16, color: p.divider),
-              _ToggleRow(
-                title: l10n.silentStart,
-                subtitle: l10n.t(
-                  '启动后静默最小化到系统托盘并在后台保活',
-                  'Start minimized to system tray and keep services alive',
+                Divider(height: 16, color: p.divider),
+                _ToggleRow(
+                  title: l10n.silentStart,
+                  subtitle: l10n.t(
+                    '启动后静默最小化到系统托盘并在后台保活',
+                    'Start minimized to system tray and keep services alive',
+                  ),
+                  value: settings.silentStart,
+                  onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
                 ),
-                value: settings.silentStart,
-                onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
-              ),
-              Divider(height: 16, color: p.divider),
-              _ToggleRow(
-                title: l10n.autoStartHost,
-                subtitle: l10n.t(
-                  '打开应用时自动拉起本机远程桌面被控端',
-                  'Start local remote desktop host service automatically on app launch',
+                Divider(height: 16, color: p.divider),
+                _ToggleRow(
+                  title: l10n.autoStartHost,
+                  subtitle: l10n.t(
+                    '打开应用时自动拉起本机远程桌面被控端',
+                    'Start local remote desktop host service automatically on app launch',
+                  ),
+                  value: settings.autoStartHost,
+                  onChanged: (v) => _updateSetting(() => store.updateSettings(autoStartHost: v)),
                 ),
-                value: settings.autoStartHost,
-                onChanged: (v) => _updateSetting(() => store.updateSettings(autoStartHost: v)),
-              ),
-              Divider(height: 18, color: p.divider),
-              Row(
+                Divider(height: 18, color: p.divider),
+              ],
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Expanded(
-                    child: Text(
-                      l10n.themeLabel,
-                      style: NdTextStyles.ui(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: p.textPrimary,
-                      ),
+                  Text(
+                    l10n.themeLabel,
+                    style: NdTextStyles.ui(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: p.textPrimary,
                     ),
                   ),
                   NdSegmentedBar<String>(
@@ -126,16 +137,18 @@ class GeneralAboutTab extends StatelessWidget {
                 ],
               ),
               Divider(height: 18, color: p.divider),
-              Row(
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Expanded(
-                    child: Text(
-                      l10n.languageLabel,
-                      style: NdTextStyles.ui(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: p.textPrimary,
-                      ),
+                  Text(
+                    l10n.languageLabel,
+                    style: NdTextStyles.ui(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: p.textPrimary,
                     ),
                   ),
                   NdSegmentedBar<String>(
@@ -389,8 +402,8 @@ class _DiagnosticsPerformanceCard extends StatelessWidget {
             builder: (context, _) {
               final snap = store.jankMonitor.snapshot;
               final fpsLabel = snap.totalFrames > 0
-                  ? '${snap.estimatedFps.toStringAsFixed(0)} FPS'
-                  : '60 FPS';
+                  ? snap.estimatedFps.toStringAsFixed(0)
+                  : '60';
               final p95Label = '${snap.p95Ms.toStringAsFixed(1)} ms';
               final slowLabel = '${snap.slowFrames} / ${snap.totalFrames}';
 

@@ -1,5 +1,9 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -43,6 +47,11 @@ class RemoteNetworkTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = store.l10n;
     final forwards = store.forwardsForHost(host.id);
+    final hostPlat = store.engineState.hostPlatform.toLowerCase();
+    final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+        hostPlat == 'android' ||
+        hostPlat == 'ios';
+    final showPortForwards = caps.supportsSsh && !isMobileClient;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -55,13 +64,14 @@ class RemoteNetworkTab extends StatelessWidget {
             probe: probe,
             caps: caps,
             l10n: l10n,
+            isMobileClient: isMobileClient,
             onPairPin: onPairPin,
             onOpenEncoderSettings: onOpenEncoderSettings,
             onStartStream: onStartStream,
           ),
-          if (caps.supportsSsh) const SizedBox(height: 14),
+          if (showPortForwards) const SizedBox(height: 14),
         ],
-        if (caps.supportsSsh)
+        if (showPortForwards)
           _PortForwardsCard(
             store: store,
             toasts: toasts,
@@ -82,6 +92,7 @@ class _StreamSettingsCard extends StatelessWidget {
     required this.probe,
     required this.caps,
     required this.l10n,
+    required this.isMobileClient,
     required this.onPairPin,
     required this.onOpenEncoderSettings,
     this.onStartStream,
@@ -93,6 +104,7 @@ class _StreamSettingsCard extends StatelessWidget {
   final HostProbe? probe;
   final HostCapabilities caps;
   final NdL10n l10n;
+  final bool isMobileClient;
   final void Function(HostConfig host) onPairPin;
   final void Function(HostConfig host) onOpenEncoderSettings;
   final Future<void> Function(
@@ -190,8 +202,14 @@ class _StreamSettingsCard extends StatelessWidget {
           toasts.err(l10n.t('设备地址为空', 'Host address is empty'));
           return;
         }
+        final targetUrl = 'https://$addr:${host.httpsPort}';
         try {
-          await store.openUrl('https://$addr:${host.httpsPort}');
+          if (!kIsWeb && Platform.isAndroid) {
+            const ch = MethodChannel('com.nodedeck.app/platform');
+            await ch.invokeMethod<void>('openUrl', <String, Object>{'url': targetUrl});
+          } else {
+            await store.openUrl(targetUrl);
+          }
         } catch (e) {
           toasts.err(e.toString());
         }
@@ -213,7 +231,7 @@ class _StreamSettingsCard extends StatelessWidget {
     final normCodec = _normalizeCodec(host.codec);
     final normHwaccel = _normalizeHwaccel(host.hwaccel);
     final normPlacement = _normalizePlacement(host.extendPlacement);
-    final showHostConfig = caps.supportsSsh || caps.platform == 'linux';
+    final showHostConfig = !isMobileClient && (caps.supportsSsh || caps.platform == 'linux');
 
     return NdCard(
       child: Column(

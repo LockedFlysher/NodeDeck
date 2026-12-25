@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -7,8 +10,9 @@ import 'account_mesh_tab.dart';
 import 'general_about_tab.dart';
 import 'local_host_tab.dart';
 
-/// Unified inline Settings destination with 3 clean sub-tabs:
-/// `Local Host` | `Account & Mesh` | `General & About`.
+/// Unified inline Settings destination:
+/// Desktop: `Local Host` | `Account & Mesh` | `General & About`.
+/// Mobile (Android/iOS): `Account & Mesh` | `General & About` (Local Host hidden).
 class SettingsView extends StatelessWidget {
   const SettingsView({
     super.key,
@@ -25,6 +29,12 @@ class SettingsView extends StatelessWidget {
   final VoidCallback onOpenAgreement;
   final VoidCallback? onQuitRequested;
 
+  bool _isMobileClient() {
+    final plat = store.engineState.hostPlatform.toLowerCase();
+    if (plat == 'android' || plat == 'ios') return true;
+    return !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -32,7 +42,10 @@ class SettingsView extends StatelessWidget {
       builder: (context, _) {
         final p = context.nd;
         final l10n = store.l10n;
-        final activeTab = store.activeSettingsTab;
+        final isMobile = _isMobileClient();
+        final activeTab = (isMobile && store.activeSettingsTab == NdSettingsTab.host)
+            ? NdSettingsTab.account
+            : store.activeSettingsTab;
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -55,7 +68,7 @@ class SettingsView extends StatelessWidget {
                       NdIcon(NdIconData.gear, size: 18, color: p.accent),
                       const SizedBox(width: 8),
                       Text(
-                        l10n.hostAndSettings,
+                        isMobile ? l10n.t('设置', 'Settings') : l10n.hostAndSettings,
                         style: NdTextStyles.ui(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
@@ -69,11 +82,12 @@ class SettingsView extends StatelessWidget {
                     child: NdSegmentedBar<NdSettingsTab>(
                       selected: activeTab,
                       items: <NdSegmentItem<NdSettingsTab>>[
-                        NdSegmentItem<NdSettingsTab>(
-                          value: NdSettingsTab.host,
-                          label: l10n.settingsTabHost,
-                          icon: NdIconData.desktop,
-                        ),
+                        if (!isMobile)
+                          NdSegmentItem<NdSettingsTab>(
+                            value: NdSettingsTab.host,
+                            label: l10n.settingsTabHost,
+                            icon: NdIconData.desktop,
+                          ),
                         NdSegmentItem<NdSettingsTab>(
                           value: NdSettingsTab.account,
                           label: l10n.settingsTabAccount,

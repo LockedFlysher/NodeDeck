@@ -39,7 +39,7 @@ pub struct UpdateSnapshot {
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
-    pub state: String, // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "installing" | "error"
+    pub state: String, // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "ready_to_install" | "installing" | "error"
     pub release_title: String,
     pub release_notes: String,
     pub release_url: String,
@@ -49,6 +49,8 @@ pub struct UpdateSnapshot {
     pub bytes_received: u64,
     pub total_bytes: u64,
     pub message: String,
+    #[serde(default)]
+    pub downloaded_path: String,
 }
 
 impl Default for UpdateSnapshot {
@@ -67,6 +69,7 @@ impl Default for UpdateSnapshot {
             bytes_received: 0,
             total_bytes: 0,
             message: String::new(),
+            downloaded_path: String::new(),
         }
     }
 }
@@ -152,6 +155,36 @@ pub fn select_platform_asset<'a>(assets: &'a [GhAsset], platform: &str) -> Optio
                 assets
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+            })
+    } else if platform.eq_ignore_ascii_case("android") {
+        assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("nodedeck-android-arm64") && n.ends_with(".apk")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.starts_with("nodedeck-android") && n.ends_with(".apk")
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
+            })
+    } else if platform.eq_ignore_ascii_case("ios") {
+        assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("nodedeck-ios-arm64") && n.ends_with(".ipa")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".ipa"))
             })
     } else {
         assets
@@ -269,6 +302,10 @@ impl UpdateManager {
             "windows"
         } else if cfg!(target_os = "macos") {
             "macos"
+        } else if cfg!(target_os = "android") {
+            "android"
+        } else if cfg!(target_os = "ios") {
+            "ios"
         } else {
             "linux"
         };
@@ -368,7 +405,11 @@ impl UpdateManager {
         info: UpdateSnapshot,
         on_request_quit: impl Fn() + Send + Sync + 'static,
     ) -> Result<()> {
-        let work_dir = std::env::temp_dir().join(format!("nodedeck-update-{}", info.latest_version));
+        let base_dir = std::env::var_os("NODEDECK_UPDATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let work_dir = base_dir.join(format!("nodedeck-update-{}", info.latest_version));
         fs::create_dir_all(&work_dir).context("create update staging directory")?;
         let pkg_path = work_dir.join(&info.asset_name);
 
@@ -427,8 +468,17 @@ impl UpdateManager {
 
         {
             let mut s = self.snapshot.lock().unwrap();
-            s.state = "installing".to_string();
-            s.message = "Launching installer…".to_string();
+            s.downloaded_path = pkg_path.to_string_lossy().to_string();
+            if cfg!(target_os = "android") {
+                s.state = "ready_to_install".to_string();
+                s.message = "APK 已下载并完成 SHA-256 校验，正在调起系统安装器…".to_string();
+            } else if cfg!(target_os = "ios") {
+                s.state = "ready_to_install".to_string();
+                s.message = "IPA 已就绪，请通过 SideStore / LiveContainer 或浏览器下载页安装。".to_string();
+            } else {
+                s.state = "installing".to_string();
+                s.message = "Launching installer…".to_string();
+            }
         }
 
         launch_platform_installer(&pkg_path, &on_request_quit)?;
@@ -555,7 +605,22 @@ fn launch_platform_installer(
     Ok(())
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn launch_platform_installer(
+    _pkg_path: &PathBuf,
+    _on_request_quit: &(impl Fn() + Send + Sync + 'static),
+) -> Result<()> {
+    // On Android/iOS the Flutter shell observes `state == "ready_to_install"` with
+    // `downloaded_path` and invokes Android FileProvider ACTION_VIEW / iOS release URL.
+    Ok(())
+}
+
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
 fn launch_platform_installer(
     pkg_path: &PathBuf,
     on_request_quit: &(impl Fn() + Send + Sync + 'static),
@@ -639,14 +704,18 @@ e89e30421eb7479c5a5ba1a40260f6e3883f951ca9ee7ae2297f31c760e5dbc1 *nodedeck_2.3.9
     }
 
     #[test]
-    fn platform_asset_selector_matches_msi_and_deb() {
+    fn platform_asset_selector_matches_all_five_platforms() {
         let assets = vec![
-            GhAsset { name: "NodeDeck-macos-arm64-v2.3.10.zip".into(), size: 1, browser_download_url: "u1".into() },
-            GhAsset { name: "NodeDeck-windows-x86_64-v2.3.10.msi".into(), size: 2, browser_download_url: "u2".into() },
-            GhAsset { name: "nodedeck_2.3.10_amd64.deb".into(), size: 3, browser_download_url: "u3".into() },
+            GhAsset { name: "NodeDeck-macos-arm64-v4.0.1.zip".into(), size: 1, browser_download_url: "u1".into() },
+            GhAsset { name: "NodeDeck-windows-x86_64-v4.0.1.msi".into(), size: 2, browser_download_url: "u2".into() },
+            GhAsset { name: "nodedeck_4.0.1_amd64.deb".into(), size: 3, browser_download_url: "u3".into() },
+            GhAsset { name: "NodeDeck-android-arm64-v4.0.1.apk".into(), size: 4, browser_download_url: "u4".into() },
+            GhAsset { name: "NodeDeck-ios-arm64-v4.0.1-unsigned.ipa".into(), size: 5, browser_download_url: "u5".into() },
         ];
-        assert_eq!(select_platform_asset(&assets, "windows").map(|a| a.name.as_str()), Some("NodeDeck-windows-x86_64-v2.3.10.msi"));
-        assert_eq!(select_platform_asset(&assets, "linux").map(|a| a.name.as_str()), Some("nodedeck_2.3.10_amd64.deb"));
-        assert_eq!(select_platform_asset(&assets, "macos").map(|a| a.name.as_str()), Some("NodeDeck-macos-arm64-v2.3.10.zip"));
+        assert_eq!(select_platform_asset(&assets, "windows").map(|a| a.name.as_str()), Some("NodeDeck-windows-x86_64-v4.0.1.msi"));
+        assert_eq!(select_platform_asset(&assets, "linux").map(|a| a.name.as_str()), Some("nodedeck_4.0.1_amd64.deb"));
+        assert_eq!(select_platform_asset(&assets, "macos").map(|a| a.name.as_str()), Some("NodeDeck-macos-arm64-v4.0.1.zip"));
+        assert_eq!(select_platform_asset(&assets, "android").map(|a| a.name.as_str()), Some("NodeDeck-android-arm64-v4.0.1.apk"));
+        assert_eq!(select_platform_asset(&assets, "ios").map(|a| a.name.as_str()), Some("NodeDeck-ios-arm64-v4.0.1-unsigned.ipa"));
     }
 }

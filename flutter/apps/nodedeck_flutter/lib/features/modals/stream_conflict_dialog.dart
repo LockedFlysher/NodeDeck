@@ -10,6 +10,7 @@ Future<bool?> showStreamConflictDialog(
   required NdAppStore store,
   required NdToastController toasts,
   required StreamConflictInfo conflict,
+  Future<void> Function(StreamConflictInfo conflict)? onConfirmTakeover,
 }) {
   return showDialog<bool>(
     context: context,
@@ -18,6 +19,7 @@ Future<bool?> showStreamConflictDialog(
       store: store,
       toasts: toasts,
       conflict: conflict,
+      onConfirmTakeover: onConfirmTakeover,
     ),
   );
 }
@@ -27,11 +29,13 @@ class _StreamConflictDialog extends StatelessWidget {
     required this.store,
     required this.toasts,
     required this.conflict,
+    this.onConfirmTakeover,
   });
 
   final NdAppStore store;
   final NdToastController toasts;
   final StreamConflictInfo conflict;
+  final Future<void> Function(StreamConflictInfo conflict)? onConfirmTakeover;
 
   String _hostAlias() {
     for (final h in store.engineState.hosts) {
@@ -83,6 +87,12 @@ class _StreamConflictDialog extends StatelessWidget {
           variant: NdButtonVariant.primary,
           onPressed: () async {
             try {
+              if (onConfirmTakeover != null) {
+                store.clearPendingStreamConflict();
+                if (context.mounted) Navigator.of(context).pop(true);
+                await onConfirmTakeover!(conflict);
+                return;
+              }
               final res = await store.startStream(
                 conflict.hostId,
                 appTitle: conflict.appTitle,

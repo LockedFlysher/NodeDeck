@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -268,6 +270,10 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
         final p = context.nd;
         final l10n = widget.store.l10n;
         final account = widget.store.engineState.account;
+        final hostPlat = widget.store.engineState.hostPlatform.toLowerCase();
+        final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+            hostPlat == 'android' ||
+            hostPlat == 'ios';
         final collab = widget.store.roomsPayload.activeCollabRoom;
         final isHosting = _isHostingRoom(collab);
         final isAssisting = collab != null && !isHosting;
@@ -287,15 +293,17 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        _buildThisDeviceCard(
-                          context,
-                          p,
-                          l10n,
-                          account: account,
-                          collab: isHosting ? collab : null,
-                          isHosting: isHosting,
-                        ),
-                        const SizedBox(height: 16),
+                        if (!isMobileClient) ...[
+                          _buildThisDeviceCard(
+                            context,
+                            p,
+                            l10n,
+                            account: account,
+                            collab: isHosting ? collab : null,
+                            isHosting: isHosting,
+                          ),
+                          const SizedBox(height: 16),
+                        ],
                         _buildPartnerCard(
                           context,
                           p,

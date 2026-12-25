@@ -477,6 +477,24 @@ pub fn classify_stream_log_line(line: &str) -> StreamLogSignal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeStreamLaunchParams {
+    pub address: String,
+    pub app_version: String,
+    pub gfe_version: String,
+    pub rtsp_session_url: String,
+    pub rikey_hex: String,
+    pub rikey_id: u32,
+    pub server_codec_mode_support: i32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub enable_hevc: bool,
+    pub remote_os: String,
+    pub route_badge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedStreamSession {
     pub ok: bool,
     pub mode: String,
@@ -494,6 +512,8 @@ pub struct PreparedStreamSession {
     pub privacy_active: bool,
     pub message: String,
     pub prompt_remember: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_launch: Option<NativeStreamLaunchParams>,
 }
 
 #[derive(Clone)]
@@ -583,7 +603,7 @@ impl AppState {
         // Always reflect real OS autostart registration state on boot
         settings.launch_at_login = read_os_launch_at_login();
 
-        let account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
+        let mut account: Option<AccountSession> = fs::read_to_string(state_dir.join("account.json"))
             .ok()
             .or_else(|| {
                 #[cfg(target_os = "linux")]
@@ -596,6 +616,17 @@ impl AppState {
                 }
             })
             .and_then(|s| AccountSession::parse_compat_json(&s).ok());
+        // Auto-heal legacy Android/iOS sessions that previously persisted `localhost` as device_name.
+        if let Some(ref mut acct) = account {
+            if acct.device.device_name.trim().is_empty()
+                || acct.device.device_name.eq_ignore_ascii_case("localhost")
+            {
+                let healed = default_device_name();
+                if !healed.is_empty() && !healed.eq_ignore_ascii_case("localhost") {
+                    acct.device.device_name = healed;
+                }
+            }
+        }
 
         let mut hosts: Vec<HostRecord> = fs::read_to_string(state_dir.join("hosts.json"))
             .ok()
@@ -1561,6 +1592,11 @@ impl AppState {
             .unwrap_or_else(|_| "user".to_string());
         let lan_ips = discover_lan_ips("");
 
+        let device_role = if matches!(current_platform_name(), "android" | "ios") {
+            "client"
+        } else {
+            "both"
+        };
         let resp = if is_register {
             self.cp
                 .register(
@@ -1571,7 +1607,7 @@ impl AppState {
                     &dev_id,
                     &dname,
                     current_platform_name(),
-                    "both",
+                    device_role,
                     &ssh_user,
                     &lan_ips,
                 )
@@ -1585,7 +1621,7 @@ impl AppState {
                     &dev_id,
                     &dname,
                     current_platform_name(),
-                    "both",
+                    device_role,
                     &ssh_user,
                     &lan_ips,
                 )
@@ -3108,33 +3144,46 @@ $out = @{{
             mon.stall_emitted = false;
         }
 
-        let stream_bin = resolve_stream_exe()
-            .ok_or_else(|| anyhow!(if cfg!(target_os = "windows") {
-                "nodedeck-stream.exe not found next to NodeDeck.exe"
-            } else {
-                "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
-            }))?;
-
-        let embedded_texture_args: Option<(u16, String)> = match (
-            texture_port.filter(|&p| p > 0),
-            texture_token.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(tport), Some(ttok)) => {
-                let bin_probe = stream_bin.clone();
-                let supported = tokio::task::spawn_blocking(move || {
-                    stream_binary_supports_texture_port(&bin_probe)
-                })
-                .await
-                .unwrap_or(false);
-                if supported {
-                    Some((tport, ttok.to_string()))
+        let is_mobile_native = cfg!(any(target_os = "android", target_os = "ios"));
+        let stream_bin_opt: Option<PathBuf> = if is_mobile_native {
+            None
+        } else {
+            Some(resolve_stream_exe().ok_or_else(|| {
+                anyhow!(if cfg!(target_os = "windows") {
+                    "nodedeck-stream.exe not found next to NodeDeck.exe"
                 } else {
-                    None
-                }
-            }
-            _ => None,
+                    "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+                })
+            })?)
         };
-        let stream_mode = if embedded_texture_args.is_some() {
+
+        let embedded_texture_args: Option<(u16, String)> = if is_mobile_native {
+            None
+        } else {
+            match (
+                texture_port.filter(|&p| p > 0),
+                texture_token.map(str::trim).filter(|s| !s.is_empty()),
+                stream_bin_opt.as_ref(),
+            ) {
+                (Some(tport), Some(ttok), Some(bin_path)) => {
+                    let bin_probe = bin_path.clone();
+                    let supported = tokio::task::spawn_blocking(move || {
+                        stream_binary_supports_texture_port(&bin_probe)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if supported {
+                        Some((tport, ttok.to_string()))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let stream_mode = if is_mobile_native {
+            "native_mobile_texture"
+        } else if embedded_texture_args.is_some() {
             "embedded_texture"
         } else {
             "external_window"
@@ -3602,8 +3651,71 @@ $out = @{{
                         .map(|m| m.os_name.clone())
                         .unwrap_or_default()
                 };
+
+                if is_mobile_native {
+                    let host_os = normalize_remote_os(&remote_os_hint);
+                    let codec = normalize_stream_codec(&host.codec, launched.server_codec_mode_support);
+                    let enable_hevc = !codec.eq_ignore_ascii_case("h264")
+                        && ((launched.server_codec_mode_support & 0x0100) != 0
+                            || codec.eq_ignore_ascii_case("hevc"));
+                    let prompt_remember = self.remembered_auth.is_ephemeral_only(&auth_key_refs);
+                    let effective_display_mode = if secondary_display {
+                        "extend".to_string()
+                    } else if enabled_remote_virtual_display {
+                        if vd_mode == "extend" {
+                            "extend".to_string()
+                        } else {
+                            "virtual_only".to_string()
+                        }
+                    } else {
+                        inherited_vd_mode
+                    };
+                    let mut summary = format!("已准备连接 {}（{}x{} @ {}Hz）", host.alias, width, height, fps);
+                    if let Some(note) = bitrate_cap_note {
+                        summary.push_str(&format!(" · {}", note));
+                    }
+                    if !launch_warnings.is_empty() {
+                        summary.push_str(&format!(" · 注意：{}", launch_warnings.join("；")));
+                    }
+                    return Ok(PreparedStreamSession {
+                        ok: true,
+                        mode: "native_mobile_texture".to_string(),
+                        host_id: host.id.clone(),
+                        host_name: host.alias.clone(),
+                        host_os,
+                        active_ip: launched.address.clone(),
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps: bitrate,
+                        codec,
+                        secondary_display,
+                        display_mode: effective_display_mode,
+                        privacy_active: enabled_remote_privacy,
+                        message: summary,
+                        prompt_remember,
+                        native_launch: Some(NativeStreamLaunchParams {
+                            address: launched.address,
+                            app_version: launched.app_version,
+                            gfe_version: launched.gfe_version,
+                            rtsp_session_url: launched.rtsp_session_url,
+                            rikey_hex: launched.rikey_hex,
+                            rikey_id: launched.rikey_id,
+                            server_codec_mode_support: launched.server_codec_mode_support,
+                            width,
+                            height,
+                            fps,
+                            bitrate_kbps: bitrate,
+                            enable_hevc,
+                            remote_os: effective_remote_os,
+                            route_badge,
+                        }),
+                    });
+                }
+
+                let stream_bin = stream_bin_opt.as_ref().expect("desktop stream binary resolved");
                 let _ = fs::remove_file(&exit_file);
-                let mut cmd = std::process::Command::new(&stream_bin);
+                let mut cmd = std::process::Command::new(stream_bin);
                 cmd.args([
                     "--host", &launched.address,
                     "--alias", &host.alias,
@@ -4281,6 +4393,47 @@ $out = @{{
             privacy_active: enabled_remote_privacy,
             message: summary,
             prompt_remember,
+            native_launch: None,
+        })
+    }
+
+    /// Returns the EasyTier runtime TOML and identity metadata for mobile VPN clients
+    /// (`NodeDeckMeshVpnService` on Android / `NEPacketTunnelProvider` on iOS).
+    pub fn mesh_runtime_config(&self) -> serde_json::Value {
+        let acct = self.account.lock().unwrap().clone();
+        let Some(sess) = acct else {
+            return serde_json::json!({
+                "ok": true,
+                "configured": false,
+            });
+        };
+        let ipv4 = if !sess.device.virtual_cidr.trim().is_empty() {
+            sess.device.virtual_cidr.trim().to_string()
+        } else if !sess.device.virtual_ip.trim().is_empty() {
+            format!("{}/24", sess.device.virtual_ip.trim())
+        } else {
+            String::new()
+        };
+        if sess.mesh.network_name.trim().is_empty()
+            || sess.mesh.network_secret.trim().is_empty()
+            || sess.mesh.seed_uri.trim().is_empty()
+            || ipv4.is_empty()
+        {
+            return serde_json::json!({
+                "ok": true,
+                "configured": false,
+            });
+        }
+        let mode = nodedeck_core::mesh::MeshRoutingMode::from_str_loose(&self.settings.lock().unwrap().mesh_routing_mode);
+        let toml = nodedeck_core::mesh::build_easytier_mobile_toml(&sess, mode, "nodedeck-mesh");
+        serde_json::json!({
+            "ok": true,
+            "configured": true,
+            "instance_name": "nodedeck-mesh",
+            "ipv4": ipv4,
+            "hostname": sess.device.device_name,
+            "routing_mode": mode.as_str(),
+            "toml": toml,
         })
     }
 
@@ -4614,11 +4767,17 @@ $out = @{{
                 return acct.device.device_name.clone();
             }
         }
+        if let Ok(env_name) = std::env::var("NODEDECK_DEVICE_NAME") {
+            let t = env_name.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
         hostname::get()
             .ok()
             .and_then(|s| s.into_string().ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "NodeDeck-Guest".to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"))
+            .unwrap_or_else(|| "NodeDeck-Device".to_string())
     }
 
     pub fn ensure_local_host_for_collab(&self) -> u16 {
@@ -5764,13 +5923,22 @@ fn resolve_local_host_exe() -> Option<PathBuf> {
 }
 
 fn default_device_name() -> String {
+    if let Ok(env_name) = std::env::var("NODEDECK_DEVICE_NAME") {
+        let trimmed = env_name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     hostname::get()
         .ok()
         .and_then(|s| s.into_string().ok())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"))
         .unwrap_or_else(|| match current_platform_name() {
             "windows" => "Windows-PC".to_string(),
             "macos" => "Mac".to_string(),
+            "android" => "Android".to_string(),
+            "ios" => "iOS".to_string(),
             _ => "Linux-Host".to_string(),
         })
 }

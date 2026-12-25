@@ -123,13 +123,15 @@ class _NdButtonState extends State<NdButton> {
         padding: isIconOnly
             ? EdgeInsets.zero
             : EdgeInsets.symmetric(horizontal: widget.size == NdButtonSize.regular ? 10 : 8),
-        alignment: Alignment.center,
+        alignment: (isIconOnly || widget.expand) ? Alignment.center : null,
         decoration: BoxDecoration(
           color: bg,
           borderRadius: NdRadii.buttonBorder,
           border: Border.all(color: bd, width: 1),
         ),
-        child: content,
+        child: (isIconOnly || widget.expand)
+            ? content
+            : Center(widthFactor: 1.0, child: content),
       ),
     );
 

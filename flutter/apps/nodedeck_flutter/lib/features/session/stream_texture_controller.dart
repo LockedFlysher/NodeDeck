@@ -43,6 +43,7 @@ class StreamTextureSessionInfo {
 /// desktop platform plugins to be registered in `flutter test`.
 abstract class StreamTextureChannelAdapter {
   Future<Map<String, dynamic>?> createSession();
+  Future<bool> startNativeMoonlight(Map<String, dynamic> params) async => false;
   Future<bool> sendInput(Map<String, dynamic> event);
   Future<void> destroySession();
   Stream<dynamic> events();
@@ -70,6 +71,12 @@ class MethodChannelStreamTextureAdapter implements StreamTextureChannelAdapter {
       return raw.map((key, value) => MapEntry(key.toString(), value));
     }
     return null;
+  }
+
+  @override
+  Future<bool> startNativeMoonlight(Map<String, dynamic> params) async {
+    final res = await _methodChannel.invokeMethod<dynamic>('startNativeMoonlight', params);
+    return res == true;
   }
 
   @override
@@ -173,6 +180,13 @@ class StreamTextureController extends ChangeNotifier {
 
     _notify();
     return info;
+  }
+
+  /// Starts an in-process native Moonlight + hardware MediaCodec session (Android/iOS)
+  /// rendering zero-copy onto this controller's `SurfaceTexture`.
+  Future<bool> startNativeMoonlight(Map<String, dynamic> params) async {
+    if (_disposed || !_sessionCreated) return false;
+    return _adapter.startNativeMoonlight(params);
   }
 
   /// Applies initial stream resolution/codec metadata from `StreamPrepareResult`

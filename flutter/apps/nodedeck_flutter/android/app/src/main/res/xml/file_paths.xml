@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="nodedeck_updates" path="nodedeck/updates/" />
+    <files-path name="nodedeck_files" path="nodedeck/files/" />
+    <cache-path name="nodedeck_cache" path="." />
+</paths>

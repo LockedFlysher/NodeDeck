@@ -4,6 +4,7 @@ import 'dart:ui';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -162,10 +163,30 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
 
   void _handleQuit() {
     unawaited(_cleanupEngine().whenComplete(() {
-      if (widget.transport == null && !_launcher.isMobilePlatform) {
-        exit(0);
+      if (widget.transport == null) {
+        if (_launcher.isMobilePlatform) {
+          unawaited(SystemNavigator.pop());
+        } else {
+          exit(0);
+        }
       }
     }));
+  }
+
+  Widget _wrapSystemUiOverlay(BuildContext context, Widget? child) {
+    final brightness = Theme.of(context).brightness;
+    final isDark = brightness == Brightness.dark;
+    final style = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      systemNavigationBarColor: Colors.transparent,
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+      systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+    );
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: style,
+      child: child ?? const SizedBox.shrink(),
+    );
   }
 
   @override
@@ -178,6 +199,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
         theme: NdTheme.light(),
         darkTheme: NdTheme.dark(),
         themeMode: ThemeMode.system,
+        builder: _wrapSystemUiOverlay,
         home: _EngineBootScreen(
           booting: _booting,
           error: _bootError,
@@ -198,6 +220,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
           theme: NdTheme.light(),
           darkTheme: NdTheme.dark(),
           themeMode: _resolveThemeMode(store),
+          builder: _wrapSystemUiOverlay,
           home: DesktopShell(
             store: store,
             toasts: _toasts,

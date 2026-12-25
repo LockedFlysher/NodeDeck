@@ -5,7 +5,12 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Surface
+import com.nodedeck.android.stream.MediaCodecVideoDecoder
+import com.nodedeck.android.stream.MoonlightCallbackListener
+import com.nodedeck.android.stream.MoonlightNative
+import com.nodedeck.android.stream.OpusAudioPlayer
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -45,12 +50,23 @@ class StreamTexturePlugin(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val acceptExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val readerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val moonlightExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "nd-moonlight-connect").apply { isDaemon = true }
+    }
     private val stateLock = Any()
     private val writeLock = Any()
     private val secureRandom = SecureRandom()
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
+
+    @Volatile
+    private var nativeMoonlightActive: Boolean = false
+    private var nativeVideoDecoder: MediaCodecVideoDecoder? = null
+    private var nativeAudioPlayer: OpusAudioPlayer? = null
+    private var nativeStreamWidth: Int = 1920
+    private var nativeStreamHeight: Int = 1080
+    private var nativeRouteBadge: String = ""
 
     private var surfaceEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var renderSurface: Surface? = null
@@ -76,6 +92,7 @@ class StreamTexturePlugin(
         teardownSessionInternal(sendStopPacket = false)
         acceptExecutor.shutdownNow()
         readerExecutor.shutdownNow()
+        moonlightExecutor.shutdownNow()
     }
 
     // -------------------------------------------------------------------------
@@ -97,13 +114,25 @@ class StreamTexturePlugin(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "createSession" -> handleCreateSession(result)
+            "startNativeMoonlight" -> {
+                val args = call.arguments as? Map<*, *>
+                if (args == null) {
+                    result.error("INVALID_ARGS", "startNativeMoonlight expects a map argument", null)
+                    return
+                }
+                handleStartNativeMoonlight(args, result)
+            }
             "sendInput" -> {
                 val args = call.arguments as? Map<*, *>
                 if (args == null) {
                     result.error("INVALID_ARGS", "sendInput expects a map argument", null)
                     return
                 }
-                result.success(sendControlJson(args))
+                if (nativeMoonlightActive) {
+                    result.success(handleNativeMoonlightInput(args))
+                } else {
+                    result.success(sendControlJson(args))
+                }
             }
             "destroySession" -> {
                 teardownSessionInternal(sendStopPacket = true)
@@ -164,7 +193,26 @@ class StreamTexturePlugin(
     }
 
     private fun teardownSessionInternal(sendStopPacket: Boolean) {
-        if (sendStopPacket) {
+        val wasNative = nativeMoonlightActive
+        nativeMoonlightActive = false
+        if (wasNative) {
+            MoonlightNative.interruptAndDisableInput()
+            val oldDecoder = synchronized(stateLock) {
+                val d = nativeVideoDecoder
+                nativeVideoDecoder = null
+                d
+            }
+            val oldAudio = synchronized(stateLock) {
+                val a = nativeAudioPlayer
+                nativeAudioPlayer = null
+                a
+            }
+            moonlightExecutor.execute {
+                runCatching { MoonlightNative.stopConnectionBlocking() }
+                runCatching { oldDecoder?.cleanup() }
+                runCatching { oldAudio?.cleanup() }
+            }
+        } else if (sendStopPacket) {
             sendControlJson(mapOf("op" to "stop"))
         }
 
@@ -205,6 +253,252 @@ class StreamTexturePlugin(
                 mainHandler.post { runCatching { oldEntry.release() } }
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Android Moonlight + Hardware MediaCodec (Zero-Copy onto Flutter SurfaceTexture)
+    // -------------------------------------------------------------------------
+
+    private fun handleStartNativeMoonlight(args: Map<*, *>, result: MethodChannel.Result) {
+        val entry = synchronized(stateLock) { surfaceEntry }
+        if (entry == null) {
+            result.error("NO_SESSION", "Call createSession before startNativeMoonlight", null)
+            return
+        }
+
+        val address = (args["address"] ?: "").toString().trim()
+        val appVersion = (args["app_version"] ?: args["appVersion"] ?: "").toString().trim()
+        val gfeVersion = (args["gfe_version"] ?: args["gfeVersion"] ?: "").toString().trim()
+        val rtspUrl = (args["rtsp_session_url"] ?: args["rtspUrl"] ?: "").toString().trim()
+        val rikeyHex = (args["rikey_hex"] ?: args["rikeyHex"] ?: "").toString().trim()
+        val rikeyId = ((args["rikey_id"] ?: args["rikeyId"]) as? Number)?.toInt()
+            ?: (args["rikey_id"] ?: args["rikeyId"])?.toString()?.toIntOrNull()
+            ?: 0
+        val codecSupport = ((args["server_codec_mode_support"] ?: args["serverCodecModeSupport"]) as? Number)?.toInt() ?: 0
+        val width = (((args["width"]) as? Number)?.toInt() ?: 1920).coerceIn(320, 4096)
+        val height = (((args["height"]) as? Number)?.toInt() ?: 1080).coerceIn(240, 2160)
+        val fps = (((args["fps"]) as? Number)?.toInt() ?: 60).coerceIn(24, 120)
+        val bitrateKbps = (((args["bitrate_kbps"] ?: args["bitrateKbps"]) as? Number)?.toInt() ?: 10000).coerceIn(1000, 100000)
+        val enableHevc = (args["enable_hevc"] ?: args["enableHevc"]) == true
+        val routeBadge = (args["route_badge"] ?: args["routeBadge"] ?: "").toString().trim()
+
+        val rikeyBytes = decodeHexBytes(rikeyHex)
+        if (address.isEmpty() || rtspUrl.isEmpty() || rikeyBytes.size != 16) {
+            result.error("INVALID_LAUNCH", "Missing address, rtsp_session_url, or 16-byte rikey_hex", null)
+            return
+        }
+
+        // Prepare zero-copy hardware Surface backed by Flutter's SurfaceTexture.
+        val surfTex = entry.surfaceTexture()
+        surfTex.setDefaultBufferSize(width, height)
+        val surface = Surface(surfTex)
+
+        val decoder = MediaCodecVideoDecoder { stats ->
+            if (!nativeMoonlightActive) return@MediaCodecVideoDecoder
+            val dims = stats.resolution.split("×")
+            val curW = dims.getOrNull(0)?.toIntOrNull() ?: nativeStreamWidth
+            val curH = dims.getOrNull(1)?.toIntOrNull() ?: nativeStreamHeight
+            emitEvent(
+                mapOf(
+                    "type" to "telemetry",
+                    "data" to mapOf(
+                        "width" to curW,
+                        "height" to curH,
+                        "fps" to stats.fps.toDouble(),
+                        "bitrate_kbps" to (stats.bitrateMbps * 1000.0).toInt(),
+                        "rtt_ms" to stats.networkRttMs.toDouble(),
+                        "decode_ms" to stats.hostLatencyMs,
+                        "codec" to stats.codec,
+                        "hwaccel" to stats.rendererStatus,
+                        "route" to nativeRouteBadge,
+                    ),
+                ),
+            )
+        }
+        val audio = OpusAudioPlayer()
+        decoder.attachSurface(surface)
+
+        val oldSurface: Surface?
+        synchronized(stateLock) {
+            oldSurface = renderSurface
+            renderSurface = surface
+            surfaceWidth = width
+            surfaceHeight = height
+            nativeStreamWidth = width
+            nativeStreamHeight = height
+            nativeRouteBadge = routeBadge
+            nativeVideoDecoder = decoder
+            nativeAudioPlayer = audio
+            nativeMoonlightActive = true
+        }
+        runCatching { oldSurface?.release() }
+
+        val gen = MoonlightNative.nextGeneration()
+        val listener = object : MoonlightCallbackListener {
+            override fun onVideoSetup(videoFormat: Int, w: Int, h: Int, redrawRate: Int): Int {
+                nativeStreamWidth = w.coerceAtLeast(16)
+                nativeStreamHeight = h.coerceAtLeast(16)
+                mainHandler.post {
+                    runCatching { entry.surfaceTexture().setDefaultBufferSize(nativeStreamWidth, nativeStreamHeight) }
+                }
+                return decoder.setup(videoFormat, nativeStreamWidth, nativeStreamHeight, redrawRate)
+            }
+
+            override fun onVideoCleanup() {
+                decoder.cleanup()
+            }
+
+            override fun onSubmitDecodeUnit(
+                data: ByteArray,
+                frameType: Int,
+                hostLatencyTenthsMs: Int,
+                presentationTimeUs: Long,
+            ): Int = decoder.submitDecodeUnit(data, frameType, hostLatencyTenthsMs, presentationTimeUs)
+
+            override fun onAudioInit(sampleRate: Int, channelCount: Int, samplesPerFrame: Int): Int =
+                audio.init(sampleRate, channelCount, samplesPerFrame)
+
+            override fun onAudioDecodeAndPlay(data: ByteArray) {
+                audio.decodeAndPlay(data)
+            }
+
+            override fun onAudioCleanup() {
+                audio.cleanup()
+            }
+
+            override fun onStageStarting(stageName: String) {
+                Log.i("NodeDeckStream", "Moonlight stage starting: $stageName")
+            }
+
+            override fun onStageFailed(stageName: String, errorCode: Int) {
+                Log.e("NodeDeckStream", "Moonlight stage failed: $stageName ($errorCode)")
+                emitEvent(mapOf("type" to "error", "message" to "Moonlight stage $stageName failed ($errorCode)"))
+            }
+
+            override fun onConnectionStarted() {
+                Log.i("NodeDeckStream", "Moonlight hardware MediaCodec stream connected (${width}x${height}@${fps})")
+                emitEvent(mapOf("type" to "connected"))
+            }
+
+            override fun onConnectionTerminated(errorCode: Int) {
+                Log.w("NodeDeckStream", "Moonlight stream terminated (code=$errorCode)")
+                nativeMoonlightActive = false
+                emitEvent(mapOf("type" to "disconnected", "reason" to "terminated:$errorCode"))
+            }
+        }
+
+        // Start Limelight handshake asynchronously so Flutter UI stays responsive.
+        moonlightExecutor.execute {
+            try {
+                val rc = MoonlightNative.startConnectionBlocking(
+                    generation = gen,
+                    listener = listener,
+                    address = address,
+                    appVersion = appVersion,
+                    gfeVersion = gfeVersion,
+                    rtspUrl = rtspUrl,
+                    serverCodecModeSupport = codecSupport,
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    bitrateKbps = bitrateKbps,
+                    rikey = rikeyBytes,
+                    rikeyId = rikeyId,
+                    enableHevc = enableHevc,
+                )
+                if (rc == 0) {
+                    mainHandler.post { result.success(true) }
+                } else {
+                    nativeMoonlightActive = false
+                    decoder.cleanup()
+                    audio.cleanup()
+                    val msg = "Moonlight connection failed (rc=$rc)"
+                    emitEvent(mapOf("type" to "error", "message" to msg))
+                    mainHandler.post { result.error("MOONLIGHT_CONNECT_FAILED", msg, null) }
+                }
+            } catch (t: Throwable) {
+                nativeMoonlightActive = false
+                decoder.cleanup()
+                audio.cleanup()
+                val msg = t.message ?: t.javaClass.simpleName
+                emitEvent(mapOf("type" to "error", "message" to msg))
+                mainHandler.post { result.error("MOONLIGHT_EXCEPTION", msg, null) }
+            }
+        }
+    }
+
+    private fun handleNativeMoonlightInput(args: Map<*, *>): Boolean {
+        val op = (args["op"] ?: "").toString()
+        when (op) {
+            "mouse_abs" -> {
+                val xNorm = (args["x"] as? Number)?.toDouble() ?: return false
+                val yNorm = (args["y"] as? Number)?.toDouble() ?: return false
+                val refW = ((args["w"] as? Number)?.toInt() ?: nativeStreamWidth).coerceAtLeast(1)
+                val refH = ((args["h"] as? Number)?.toInt() ?: nativeStreamHeight).coerceAtLeast(1)
+                val px = (xNorm.coerceIn(0.0, 1.0) * refW).toInt()
+                val py = (yNorm.coerceIn(0.0, 1.0) * refH).toInt()
+                MoonlightNative.sendMousePosition(px, py, refW, refH)
+                return true
+            }
+            "mouse_rel" -> {
+                val dx = (args["dx"] as? Number)?.toInt() ?: 0
+                val dy = (args["dy"] as? Number)?.toInt() ?: 0
+                MoonlightNative.sendMouseMove(dx, dy)
+                return true
+            }
+            "mouse_btn", "mouse_button" -> {
+                val btn = (args["button"] as? Number)?.toInt() ?: 1
+                val down = args["down"] == true
+                val mapped = when (btn) {
+                    2 -> MoonlightNative.BUTTON_MIDDLE
+                    3 -> MoonlightNative.BUTTON_RIGHT
+                    else -> MoonlightNative.BUTTON_LEFT
+                }
+                MoonlightNative.sendMouseButton(down, mapped)
+                return true
+            }
+            "scroll" -> {
+                val dx = (args["dx"] as? Number)?.toInt() ?: 0
+                val dy = (args["dy"] as? Number)?.toInt() ?: 0
+                if (dy != 0) MoonlightNative.sendScroll(dy)
+                if (dx != 0) MoonlightNative.sendHScroll(dx)
+                return true
+            }
+            "key" -> {
+                val vk = (args["vk"] as? Number)?.toInt() ?: return false
+                val down = args["down"] == true
+                val mods = ((args["mods"] as? Number)?.toInt() ?: 0).toByte()
+                MoonlightNative.sendVirtualKey(vk, down, false, mods)
+                return true
+            }
+            "text" -> {
+                val text = (args["text"] ?: "").toString()
+                if (text.isNotEmpty()) MoonlightNative.sendUtf8Text(text)
+                return true
+            }
+            "release_modifiers" -> {
+                MoonlightNative.releaseAllRemoteModifiers()
+                return true
+            }
+            "stop" -> {
+                teardownSessionInternal(sendStopPacket = false)
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun decodeHexBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        if (clean.length % 2 != 0) return ByteArray(0)
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            val hi = Character.digit(clean[i * 2], 16)
+            val lo = Character.digit(clean[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return ByteArray(0)
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
     }
 
     // -------------------------------------------------------------------------

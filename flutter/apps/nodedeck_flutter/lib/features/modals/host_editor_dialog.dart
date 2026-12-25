@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -48,11 +51,18 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
   String? _error;
 
   bool get _isEdit => widget.existing != null;
+  bool get _isMobileClient {
+    final hostPlat = widget.store.engineState.hostPlatform.toLowerCase();
+    return (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+        hostPlat == 'android' ||
+        hostPlat == 'ios';
+  }
 
   @override
   void initState() {
     super.initState();
     final ex = widget.existing;
+    _writeSshConfig = !_isMobileClient;
     _aliasCtrl = TextEditingController(text: ex?.alias ?? '');
     _hostnameCtrl = TextEditingController(text: ex?.hostname ?? '');
     _sshUserCtrl = TextEditingController(text: ex?.sshUser ?? '');
@@ -140,11 +150,18 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
       icon: NdIconData.server,
       title: _isEdit
           ? l10n.t('编辑设备配置', 'Edit Host Configuration')
-          : l10n.t('添加 SSH / 手动设备', 'Add SSH / Manual Host'),
-      subtitle: l10n.t(
-        '支持自动写入 ~/.ssh/config，并配置远程桌面端口',
-        'Supports syncing to ~/.ssh/config and custom remote desktop ports',
-      ),
+          : (_isMobileClient
+              ? l10n.t('添加手动设备', 'Add Manual Host')
+              : l10n.t('添加 SSH / 手动设备', 'Add SSH / Manual Host')),
+      subtitle: _isMobileClient
+          ? l10n.t(
+              '手动添加局域网或远程主机地址及桌面端口',
+              'Manually add a LAN or remote host address and desktop port',
+            )
+          : l10n.t(
+              '支持自动写入 ~/.ssh/config，并配置远程桌面端口',
+              'Supports syncing to ~/.ssh/config and custom remote desktop ports',
+            ),
       maxWidth: 500,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -176,10 +193,17 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
                     dropdownColor: p.modalBg,
                     style: NdTextStyles.ui(fontSize: 12.5, color: p.textPrimary),
                     items: <DropdownMenuItem<String>>[
-                      DropdownMenuItem(value: '', child: Text(l10n.t('自动检测', 'Auto Detect'))),
-                      const DropdownMenuItem(value: 'linux', child: Text('Linux')),
-                      const DropdownMenuItem(value: 'macos', child: Text('macOS')),
-                      const DropdownMenuItem(value: 'windows', child: Text('Windows')),
+                      DropdownMenuItem(
+                        value: '',
+                        child: Text(
+                          l10n.t('自动检测', 'Auto Detect'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const DropdownMenuItem(value: 'linux', child: Text('Linux', maxLines: 1)),
+                      const DropdownMenuItem(value: 'macos', child: Text('macOS', maxLines: 1)),
+                      const DropdownMenuItem(value: 'windows', child: Text('Windows', maxLines: 1)),
                     ],
                     onChanged: (v) => setState(() => _platform = v ?? ''),
                   ),
@@ -197,79 +221,94 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
             ),
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: _DialogField(
-                  label: l10n.t('SSH 用户名', 'SSH Username'),
-                  child: TextField(
-                    controller: _sshUserCtrl,
-                    style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                    decoration: const InputDecoration(hintText: 'ubuntu / root'),
+          if (_isMobileClient)
+            _DialogField(
+              label: l10n.t('远程桌面端口 (HTTP)', 'Host HTTP Port'),
+              child: TextField(
+                controller: _httpPortCtrl,
+                keyboardType: TextInputType.number,
+                inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
+                style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                decoration: const InputDecoration(hintText: '47989'),
+              ),
+            )
+          else ...[
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: _DialogField(
+                    label: l10n.t('SSH 用户名', 'SSH Username'),
+                    child: TextField(
+                      controller: _sshUserCtrl,
+                      style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                      decoration: const InputDecoration(hintText: 'ubuntu / root'),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 1,
-                child: _DialogField(
-                  label: l10n.t('SSH 端口', 'SSH Port'),
-                  child: TextField(
-                    controller: _sshPortCtrl,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
-                    style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                    decoration: const InputDecoration(hintText: '22'),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 1,
+                  child: _DialogField(
+                    label: l10n.t('SSH 端口', 'SSH Port'),
+                    child: TextField(
+                      controller: _sshPortCtrl,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
+                      style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                      decoration: const InputDecoration(hintText: '22'),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 2,
-                child: _DialogField(
-                  label: l10n.t('桌面端口 (HTTP)', 'Host HTTP Port'),
-                  child: TextField(
-                    controller: _httpPortCtrl,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
-                    style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                    decoration: const InputDecoration(hintText: '47989'),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 2,
+                  child: _DialogField(
+                    label: l10n.t('桌面端口 (HTTP)', 'Host HTTP Port'),
+                    child: TextField(
+                      controller: _httpPortCtrl,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
+                      style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                      decoration: const InputDecoration(hintText: '47989'),
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          _DialogField(
-            label: l10n.t('SSH 私钥路径（可选）', 'Identity File (optional)'),
-            child: TextField(
-              controller: _identityCtrl,
-              style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-              decoration: const InputDecoration(hintText: '~/.ssh/id_ed25519'),
+              ],
             ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              SizedBox(
-                width: 20,
-                height: 20,
-                child: Checkbox(
-                  value: _writeSshConfig,
-                  activeColor: p.accent,
-                  onChanged: (v) => setState(() => _writeSshConfig = v ?? true),
-                ),
+            const SizedBox(height: 10),
+            _DialogField(
+              label: l10n.t('SSH 私钥路径（可选）', 'Identity File (optional)'),
+              child: TextField(
+                controller: _identityCtrl,
+                style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                decoration: const InputDecoration(hintText: '~/.ssh/id_ed25519'),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  l10n.t('同时写入本机 ~/.ssh/config', 'Sync entry to ~/.ssh/config'),
-                  style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
+            ),
+          ],
+          if (!_isMobileClient) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Checkbox(
+                    value: _writeSshConfig,
+                    activeColor: p.accent,
+                    onChanged: (v) => setState(() => _writeSshConfig = v ?? true),
+                  ),
                 ),
-              ),
-            ],
-          ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l10n.t('同时写入本机 ~/.ssh/config', 'Sync entry to ~/.ssh/config'),
+                    style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (_error != null && _error!.isNotEmpty) ...[
             const SizedBox(height: 10),
             Text(

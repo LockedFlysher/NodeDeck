@@ -141,16 +141,44 @@ class _MobileShellState extends State<MobileShell> {
     final store = widget.store;
     final l10n = store.l10n;
 
+    final activeTab = _currentTab(store.activeDestination);
+    final selectedHost = store.selectedHost;
+    final inHostDetail =
+        activeTab == _MobileTab.devices && _showingHostDetail && selectedHost != null;
+
+    final canPopApp = widget.fileTransferHost == null &&
+        widget.ptyTerminalHost == null &&
+        !inHostDetail &&
+        activeTab == _MobileTab.devices;
+
+    void handleBackNavigation() {
+      if (widget.fileTransferHost != null) {
+        widget.onCloseFileTransfer();
+      } else if (widget.ptyTerminalHost != null) {
+        widget.onClosePtyTerminal();
+      } else if (inHostDetail) {
+        _popHostDetail();
+      } else if (activeTab != _MobileTab.devices) {
+        _selectBottomTab(_MobileTab.devices);
+      }
+    }
+
     // Full-screen File Transfer overlay on mobile
     if (widget.fileTransferHost != null) {
-      return ColoredBox(
-        color: p.modalBg,
-        child: SafeArea(
-          child: FileTransferOverlay(
-            store: store,
-            toasts: widget.toasts,
-            host: widget.fileTransferHost!,
-            onClose: widget.onCloseFileTransfer,
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) handleBackNavigation();
+        },
+        child: ColoredBox(
+          color: p.modalBg,
+          child: SafeArea(
+            child: FileTransferOverlay(
+              store: store,
+              toasts: widget.toasts,
+              host: widget.fileTransferHost!,
+              onClose: widget.onCloseFileTransfer,
+            ),
           ),
         ),
       );
@@ -158,23 +186,24 @@ class _MobileShellState extends State<MobileShell> {
 
     // Full-screen PTY Terminal overlay on mobile
     if (widget.ptyTerminalHost != null) {
-      return ColoredBox(
-        color: p.cardBg,
-        child: SafeArea(
-          child: PtyTerminalView(
-            store: store,
-            toasts: widget.toasts,
-            host: widget.ptyTerminalHost!,
-            onClose: widget.onClosePtyTerminal,
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) handleBackNavigation();
+        },
+        child: ColoredBox(
+          color: p.cardBg,
+          child: SafeArea(
+            child: PtyTerminalView(
+              store: store,
+              toasts: widget.toasts,
+              host: widget.ptyTerminalHost!,
+              onClose: widget.onClosePtyTerminal,
+            ),
           ),
         ),
       );
     }
-
-    final activeTab = _currentTab(store.activeDestination);
-    final selectedHost = store.selectedHost;
-    final inHostDetail =
-        activeTab == _MobileTab.devices && _showingHostDetail && selectedHost != null;
 
     if (store.activeDestination == NdDestination.assist &&
         _coopMode != _MobileCoopMode.assist) {
@@ -184,38 +213,44 @@ class _MobileShellState extends State<MobileShell> {
       _coopMode = _MobileCoopMode.rooms;
     }
 
-    return ColoredBox(
-      color: p.windowBg,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.stallBanner != null)
-            SafeArea(bottom: false, child: widget.stallBanner!),
-          Expanded(
-            child: SafeArea(
-              top: widget.stallBanner == null,
-              bottom: false,
-              child: switch (activeTab) {
-                _MobileTab.devices => inHostDetail
-                    ? _buildHostDetailScreen(context, p, l10n, selectedHost)
-                    : _buildDevicesListScreen(context, p, l10n),
-                _MobileTab.coop => _buildCoopScreen(context, p, l10n),
-                _MobileTab.settings => SettingsView(
-                    store: store,
-                    toasts: widget.toasts,
-                    onOpenUpdater: widget.onOpenUpdater,
-                    onOpenAgreement: widget.onOpenAgreement,
-                    onQuitRequested: widget.onQuitRequested,
-                  ),
-              },
+    return PopScope(
+      canPop: canPopApp,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) handleBackNavigation();
+      },
+      child: ColoredBox(
+        color: p.windowBg,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.stallBanner != null)
+              SafeArea(bottom: false, child: widget.stallBanner!),
+            Expanded(
+              child: SafeArea(
+                top: widget.stallBanner == null,
+                bottom: false,
+                child: switch (activeTab) {
+                  _MobileTab.devices => inHostDetail
+                      ? _buildHostDetailScreen(context, p, l10n, selectedHost)
+                      : _buildDevicesListScreen(context, p, l10n),
+                  _MobileTab.coop => _buildCoopScreen(context, p, l10n),
+                  _MobileTab.settings => SettingsView(
+                      store: store,
+                      toasts: widget.toasts,
+                      onOpenUpdater: widget.onOpenUpdater,
+                      onOpenAgreement: widget.onOpenAgreement,
+                      onQuitRequested: widget.onQuitRequested,
+                    ),
+                },
+              ),
             ),
-          ),
-          _MobileBottomNavBar(
-            activeTab: activeTab,
-            l10n: l10n,
-            onSelect: _selectBottomTab,
-          ),
-        ],
+            _MobileBottomNavBar(
+              activeTab: activeTab,
+              l10n: l10n,
+              onSelect: _selectBottomTab,
+            ),
+          ],
+        ),
       ),
     );
   }

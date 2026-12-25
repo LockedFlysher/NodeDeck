@@ -89,6 +89,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     _showGameKeys = widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+      _dockEdge = _HudDockEdge.top;
+      _edgeFraction = 0.5;
+    }
     final hostPlatform = widget.host.platform.toLowerCase();
     final hostIsMac = hostPlatform.contains('mac') || hostPlatform.contains('darwin');
     _swapCmdCtrl = !kIsWeb && (Platform.isMacOS != hostIsMac);
@@ -544,10 +548,12 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         final stall = widget.store.activeStreamStall;
         final micActive = widget.store.remoteMicStatus.active;
 
-        return ColoredBox(
-          key: const ValueKey<String>('stream_session_stage'),
-          color: _stageBg,
-          child: KeyboardListener(
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle.light,
+          child: ColoredBox(
+            key: const ValueKey<String>('stream_session_stage'),
+            color: _stageBg,
+            child: KeyboardListener(
             focusNode: _keyboardFocusNode,
             autofocus: true,
             onKeyEvent: _handleKeyEvent,
@@ -675,9 +681,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                           onDisconnect: _disconnect,
                         ),
                       ),
-                  ],
-                );
-              },
+                    ],
+                  );
+                },
+              ),
             ),
           ),
         );
@@ -790,7 +797,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         );
       case _HudDockEdge.top:
         return Positioned(
-          top: 38,
+          top: (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ? 8 : 38,
           left: 12,
           right: 12,
           child: SafeArea(
@@ -903,6 +910,207 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     Size stage,
   ) {
     final telemetryText = tel.formatCompactBadge();
+    final isCompactMobileHud = stage.width < 600;
+
+    final Widget headerIdentity = GestureDetector(
+      key: const ValueKey<String>('stream_toolbar_drag_handle'),
+      behavior: HitTestBehavior.opaque,
+      onPanStart: (d) => _onHudDragStart(d, stage),
+      onPanUpdate: (d) => _onHudDragUpdate(d, stage),
+      onPanEnd: (_) => _onHudDragEnd(stage),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.grab,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _DragGripDots(color: p.textTertiary),
+            const SizedBox(width: 6),
+            NdStatusDot(
+              status: widget.controller.connected
+                  ? NdStatusKind.online
+                  : NdStatusKind.warning,
+              size: 7.5,
+              glow: widget.controller.connected,
+            ),
+            const SizedBox(width: 7),
+            Text(
+              widget.host.alias,
+              style: NdTextStyles.ui(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final Widget? telemetryChip = telemetryText.isEmpty
+        ? null
+        : Container(
+            key: const ValueKey<String>('stream_telemetry_badge'),
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+            decoration: BoxDecoration(
+              color: p.segmentedBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: p.divider, width: 0.8),
+            ),
+            child: Text(
+              telemetryText,
+              style: NdTextStyles.mono(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: p.textSecondary,
+              ),
+            ),
+          );
+
+    final List<Widget> actionChips = <Widget>[
+      // Display Switcher popup
+      PopupMenuButton<String>(
+        key: const ValueKey<String>('stream_display_switcher'),
+        tooltip: l10n.streamDisplaySwitcher,
+        color: p.modalBg,
+        surfaceTintColor: Colors.transparent,
+        elevation: 10,
+        offset: const Offset(0, 34),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: p.border),
+        ),
+        onOpened: () {
+          _popupMenuOpen = true;
+          _cancelAutoHide();
+        },
+        onCanceled: () {
+          _popupMenuOpen = false;
+          _scheduleAutoHide();
+        },
+        onSelected: _switchDisplay,
+        itemBuilder: (_) => <PopupMenuEntry<String>>[
+          _displayMenuItem(p, 'primary', l10n.streamDisplayPrimary),
+          _displayMenuItem(p, 'extend', l10n.streamDisplayExtendVirtual),
+          _displayMenuItem(p, 'virtual_only', l10n.streamDisplayOnlyVirtual),
+        ],
+        child: _ToolbarChip(
+          icon: NdIconData.display2,
+          label: _displayLabel(l10n, _displayMode),
+          active: _displayMode != 'primary',
+          busy: _busyDisplay,
+        ),
+      ),
+
+      // Privacy Screen toggle
+      _ToolbarChip(
+        key: const ValueKey<String>('stream_privacy_toggle'),
+        icon: _privacyEnabled ? NdIconData.eyeOff : NdIconData.eye,
+        label: l10n.streamPrivacyShort,
+        active: _privacyEnabled,
+        busy: _busyPrivacy,
+        onTap: _togglePrivacy,
+      ),
+
+      // Remote Mic toggle
+      _ToolbarChip(
+        key: const ValueKey<String>('stream_mic_toggle'),
+        icon: micActive ? NdIconData.mic : NdIconData.micOff,
+        label: l10n.streamRemoteMic,
+        active: micActive,
+        busy: _busyMic,
+        onTap: _toggleRemoteMic,
+      ),
+
+      // Game Keys Overlay toggle
+      _ToolbarChip(
+        key: const ValueKey<String>('stream_game_keys_toggle'),
+        icon: NdIconData.gamepad,
+        label: l10n.streamGameKeys,
+        active: _showGameKeys,
+        onTap: () {
+          setState(() => _showGameKeys = !_showGameKeys);
+          _scheduleAutoHide();
+        },
+      ),
+      if (_showGameKeys)
+        _ToolbarChip(
+          key: const ValueKey<String>('stream_edit_key_layout_btn'),
+          icon: NdIconData.edit,
+          label: l10n.streamEditKeyLayout,
+          onTap: _openKeyEditor,
+        ),
+
+      // Quick Actions popup
+      PopupMenuButton<String>(
+        key: const ValueKey<String>('stream_quick_actions_menu'),
+        tooltip: l10n.streamQuickActions,
+        color: p.modalBg,
+        surfaceTintColor: Colors.transparent,
+        elevation: 10,
+        offset: const Offset(0, 34),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: p.border),
+        ),
+        onOpened: () {
+          _popupMenuOpen = true;
+          _cancelAutoHide();
+        },
+        onCanceled: () {
+          _popupMenuOpen = false;
+          _scheduleAutoHide();
+        },
+        onSelected: _handleQuickAction,
+        itemBuilder: (_) => <PopupMenuEntry<String>>[
+          _quickActionItem(p, 'ctrl_alt_del', NdIconData.bolt, l10n.streamCtrlAltDel),
+          _quickActionItem(
+            p,
+            'swap_cmd_ctrl',
+            _swapCmdCtrl ? NdIconData.check : NdIconData.key,
+            l10n.streamSwapCmdCtrl,
+            highlighted: _swapCmdCtrl,
+          ),
+          _quickActionItem(p, 'lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
+          _quickActionItem(p, 'sync_clipboard', NdIconData.copy, l10n.streamSyncClipboard),
+        ],
+        child: _ToolbarChip(
+          icon: NdIconData.moreHorizontal,
+          label: l10n.streamQuickActions,
+        ),
+      ),
+    ];
+
+    final List<Widget> trailingControls = <Widget>[
+      Tooltip(
+        message: _toolbarPinned ? l10n.streamUnpinToolbar : l10n.streamPinToolbar,
+        child: _ToolbarChip(
+          key: const ValueKey<String>('stream_toolbar_pin_btn'),
+          icon: _toolbarPinned ? NdIconData.pinFilled : NdIconData.pin,
+          active: _toolbarPinned,
+          onTap: _togglePin,
+        ),
+      ),
+      const SizedBox(width: 4),
+      Tooltip(
+        message: l10n.streamCollapseToolbar,
+        child: _ToolbarChip(
+          key: const ValueKey<String>('stream_toolbar_collapse_btn'),
+          icon: _dockEdge == _HudDockEdge.right
+              ? NdIconData.chevronRight
+              : NdIconData.arrowUp,
+          onTap: _collapseToolbar,
+        ),
+      ),
+      const SizedBox(width: 4),
+      _ToolbarChip(
+        key: const ValueKey<String>('stream_disconnect_btn'),
+        icon: NdIconData.close,
+        label: l10n.streamDisconnect,
+        danger: true,
+        busy: _disconnecting,
+        onTap: _disconnect,
+      ),
+    ];
 
     return MouseRegion(
       onEnter: (_) {
@@ -918,231 +1126,67 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         palette: p,
         borderRadius: BorderRadius.circular(12),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Flexible(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // Drag handle + host identity
-                    GestureDetector(
-                      key: const ValueKey<String>('stream_toolbar_drag_handle'),
-                      behavior: HitTestBehavior.opaque,
-                      onPanStart: (d) => _onHudDragStart(d, stage),
-                      onPanUpdate: (d) => _onHudDragUpdate(d, stage),
-                      onPanEnd: (_) => _onHudDragEnd(stage),
-                      child: MouseRegion(
-                        cursor: SystemMouseCursors.grab,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _DragGripDots(color: p.textTertiary),
-                            const SizedBox(width: 6),
-                            NdStatusDot(
-                              status: widget.controller.connected
-                                  ? NdStatusKind.online
-                                  : NdStatusKind.warning,
-                              size: 7.5,
-                              glow: widget.controller.connected,
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              widget.host.alias,
-                              style: NdTextStyles.ui(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: p.textPrimary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    if (telemetryText.isNotEmpty) ...[
-                      const SizedBox(width: 8),
-                      Container(
-                        key: const ValueKey<String>('stream_telemetry_badge'),
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: p.segmentedBg,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: p.divider, width: 0.8),
-                        ),
-                        child: Text(
-                          telemetryText,
-                          style: NdTextStyles.mono(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: p.textSecondary,
+        child: isCompactMobileHud
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              headerIdentity,
+                              if (telemetryChip != null) ...[
+                                const SizedBox(width: 8),
+                                telemetryChip,
+                              ],
+                            ],
                           ),
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      ...trailingControls,
                     ],
-                    _barDivider(p),
-
-                    // Display Switcher popup
-                    PopupMenuButton<String>(
-                      key: const ValueKey<String>('stream_display_switcher'),
-                      tooltip: l10n.streamDisplaySwitcher,
-                      color: p.modalBg,
-                      surfaceTintColor: Colors.transparent,
-                      elevation: 10,
-                      offset: const Offset(0, 34),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        side: BorderSide(color: p.border),
-                      ),
-                      onOpened: () {
-                        _popupMenuOpen = true;
-                        _cancelAutoHide();
-                      },
-                      onCanceled: () {
-                        _popupMenuOpen = false;
-                        _scheduleAutoHide();
-                      },
-                      onSelected: _switchDisplay,
-                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                        _displayMenuItem(p, 'primary', l10n.streamDisplayPrimary),
-                        _displayMenuItem(p, 'extend', l10n.streamDisplayExtendVirtual),
-                        _displayMenuItem(p, 'virtual_only', l10n.streamDisplayOnlyVirtual),
-                      ],
-                      child: _ToolbarChip(
-                        icon: NdIconData.display2,
-                        label: _displayLabel(l10n, _displayMode),
-                        active: _displayMode != 'primary',
-                        busy: _busyDisplay,
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 5,
+                    runSpacing: 5,
+                    children: actionChips,
+                  ),
+                ],
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          headerIdentity,
+                          if (telemetryChip != null) ...[
+                            const SizedBox(width: 8),
+                            telemetryChip,
+                          ],
+                          _barDivider(p),
+                          for (var i = 0; i < actionChips.length; i++) ...[
+                            if (i > 0) const SizedBox(width: 4),
+                            actionChips[i],
+                          ],
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 4),
-
-                    // Privacy Screen toggle
-                    _ToolbarChip(
-                      key: const ValueKey<String>('stream_privacy_toggle'),
-                      icon: _privacyEnabled ? NdIconData.eyeOff : NdIconData.eye,
-                      label: l10n.streamPrivacyShort,
-                      active: _privacyEnabled,
-                      busy: _busyPrivacy,
-                      onTap: _togglePrivacy,
-                    ),
-                    const SizedBox(width: 4),
-
-                    // Remote Mic toggle
-                    _ToolbarChip(
-                      key: const ValueKey<String>('stream_mic_toggle'),
-                      icon: micActive ? NdIconData.mic : NdIconData.micOff,
-                      label: l10n.streamRemoteMic,
-                      active: micActive,
-                      busy: _busyMic,
-                      onTap: _toggleRemoteMic,
-                    ),
-                    const SizedBox(width: 4),
-
-                    // Game Keys Overlay toggle
-                    _ToolbarChip(
-                      key: const ValueKey<String>('stream_game_keys_toggle'),
-                      icon: NdIconData.gamepad,
-                      label: l10n.streamGameKeys,
-                      active: _showGameKeys,
-                      onTap: () {
-                        setState(() => _showGameKeys = !_showGameKeys);
-                        _scheduleAutoHide();
-                      },
-                    ),
-                    if (_showGameKeys) ...[
-                      const SizedBox(width: 4),
-                      _ToolbarChip(
-                        key: const ValueKey<String>('stream_edit_key_layout_btn'),
-                        icon: NdIconData.edit,
-                        label: l10n.streamEditKeyLayout,
-                        onTap: _openKeyEditor,
-                      ),
-                    ],
-                    const SizedBox(width: 4),
-
-                    // Quick Actions popup
-                    PopupMenuButton<String>(
-                      key: const ValueKey<String>('stream_quick_actions_menu'),
-                      tooltip: l10n.streamQuickActions,
-                      color: p.modalBg,
-                      surfaceTintColor: Colors.transparent,
-                      elevation: 10,
-                      offset: const Offset(0, 34),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        side: BorderSide(color: p.border),
-                      ),
-                      onOpened: () {
-                        _popupMenuOpen = true;
-                        _cancelAutoHide();
-                      },
-                      onCanceled: () {
-                        _popupMenuOpen = false;
-                        _scheduleAutoHide();
-                      },
-                      onSelected: _handleQuickAction,
-                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                        _quickActionItem(p, 'ctrl_alt_del', NdIconData.bolt, l10n.streamCtrlAltDel),
-                        _quickActionItem(
-                          p,
-                          'swap_cmd_ctrl',
-                          _swapCmdCtrl ? NdIconData.check : NdIconData.key,
-                          l10n.streamSwapCmdCtrl,
-                          highlighted: _swapCmdCtrl,
-                        ),
-                        _quickActionItem(p, 'lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
-                        _quickActionItem(p, 'sync_clipboard', NdIconData.copy, l10n.streamSyncClipboard),
-                      ],
-                      child: _ToolbarChip(
-                        icon: NdIconData.moreHorizontal,
-                        label: l10n.streamQuickActions,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  _barDivider(p),
+                  ...trailingControls,
+                ],
               ),
-            ),
-
-            _barDivider(p),
-
-            // Pin toggle (keeps toolbar open instead of auto-hiding)
-            Tooltip(
-              message: _toolbarPinned ? l10n.streamUnpinToolbar : l10n.streamPinToolbar,
-              child: _ToolbarChip(
-                key: const ValueKey<String>('stream_toolbar_pin_btn'),
-                icon: _toolbarPinned ? NdIconData.pinFilled : NdIconData.pin,
-                active: _toolbarPinned,
-                onTap: _togglePin,
-              ),
-            ),
-            const SizedBox(width: 4),
-
-            // Collapse toolbar button
-            Tooltip(
-              message: l10n.streamCollapseToolbar,
-              child: _ToolbarChip(
-                key: const ValueKey<String>('stream_toolbar_collapse_btn'),
-                icon: _dockEdge == _HudDockEdge.right
-                    ? NdIconData.chevronRight
-                    : NdIconData.arrowUp,
-                onTap: _collapseToolbar,
-              ),
-            ),
-            const SizedBox(width: 4),
-
-            // Disconnect button (matches NdButtonVariant.danger aesthetic)
-            _ToolbarChip(
-              key: const ValueKey<String>('stream_disconnect_btn'),
-              icon: NdIconData.close,
-              label: l10n.streamDisconnect,
-              danger: true,
-              busy: _disconnecting,
-              onTap: _disconnect,
-            ),
-          ],
-        ),
       ),
     );
   }

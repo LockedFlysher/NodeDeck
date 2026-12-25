@@ -194,6 +194,19 @@ pub fn discover_lan_ips(virtual_cidr: &str) -> Vec<String> {
     };
 
     let mut ips = Vec::new();
+    // Respect explicit LAN IP hint injected by mobile OS native bridge (e.g. Android Wi-Fi NIC)
+    // so VPN TUN interfaces like Clash/ikuuu (172.19.0.1 / 198.18.x.x) never hijack LAN QR links.
+    if let Ok(hint) = std::env::var("NODEDECK_LAN_IP") {
+        for part in hint.split(',') {
+            let ip = part.trim().to_string();
+            if is_usable_lan_ip(&ip, &mesh_prefix3) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    if !ips.is_empty() {
+        return ips;
+    }
     for probe in ["119.29.29.29:53", "8.8.8.8:53", "1.1.1.1:53"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(probe).is_ok() {
@@ -247,7 +260,7 @@ fn enumerate_os_lan_ips() -> Vec<String> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(res) = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output() {
             let text = String::from_utf8_lossy(&res.stdout);
@@ -255,7 +268,17 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                 let cols: Vec<&str> = line.split_whitespace().collect();
                 if cols.len() >= 4 {
                     let iface = cols[1];
-                    if iface.starts_with("tun") || iface.starts_with("utun") || iface.starts_with("wg") || iface.starts_with("docker") {
+                    if iface.starts_with("tun")
+                        || iface.starts_with("utun")
+                        || iface.starts_with("wg")
+                        || iface.starts_with("docker")
+                        || iface.starts_with("rmnet")
+                        || iface.starts_with("ccmni")
+                        || iface.starts_with("v4-")
+                        || iface.starts_with("clat")
+                        || iface.starts_with("dummy")
+                        || iface.starts_with("p2p")
+                    {
                         continue;
                     }
                     if let Some(ip) = cols[3].split('/').next() {
@@ -355,6 +378,23 @@ pub fn build_easytier_runtime_toml_with_mode(
         }
     }
     out
+}
+
+/// Generates an EasyTier runtime TOML for mobile embedded JNI (`EasyTierJNI`) with
+/// `instance_name` and loopback `rpc_portal = "127.0.0.1:15888"` so `nodedeck-engine`'s
+/// direct TCP RPC reader can inspect live mobile Mesh peers without any CLI binary.
+pub fn build_easytier_mobile_toml(
+    session: &AccountSession,
+    mode: MeshRoutingMode,
+    instance_name: &str,
+) -> String {
+    let base = build_easytier_runtime_toml_with_mode(session, &[], None, mode);
+    let clean_inst = instance_name.replace('"', "");
+    format!(
+        "instance_name = \"{clean_inst}\"\n\
+         rpc_portal = \"127.0.0.1:15888\"\n\
+         {base}"
+    )
 }
 
 pub const ROOM_EASYTIER_RPC_PORTAL: &str = "127.0.0.1:15889";

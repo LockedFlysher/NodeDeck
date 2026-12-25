@@ -819,12 +819,27 @@ mod imp {
     }
 
     pub fn collect_static_host_info() -> StaticHostInfo {
-        let os = if cfg!(target_os = "macos") { "macos" } else { "linux" }.to_string();
-        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
-            .or_else(|_| fs::read_to_string("/etc/hostname"))
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "android") {
+            "android"
+        } else if cfg!(target_os = "ios") {
+            "ios"
+        } else {
+            "linux"
+        }
+        .to_string();
+        let hostname = std::env::var("NODEDECK_DEVICE_NAME")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::read_to_string("/proc/sys/kernel/hostname")
+                    .or_else(|_| fs::read_to_string("/etc/hostname"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"))
+            })
             .unwrap_or_else(|| os.clone());
         let os_version = fs::read_to_string("/etc/os-release")
             .ok()
@@ -833,7 +848,17 @@ mod imp {
                     .find(|l| l.starts_with("PRETTY_NAME="))
                     .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
             })
-            .unwrap_or_else(|| if cfg!(target_os = "macos") { "macOS".into() } else { "Linux".into() });
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "macOS".into()
+                } else if cfg!(target_os = "android") {
+                    "Android".into()
+                } else if cfg!(target_os = "ios") {
+                    "iOS".into()
+                } else {
+                    "Linux".into()
+                }
+            });
         let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
             .map(|s| s.trim().to_string())

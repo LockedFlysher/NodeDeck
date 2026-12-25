@@ -84,7 +84,13 @@ fn parse_query_map(raw_target: &str) -> (&str, HashMap<String, String>) {
 
 fn expand_local_path(raw: &str) -> PathBuf {
     let t = raw.trim();
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::var("NODEDECK_LOCAL_FILES_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
     if t.is_empty() || t == "~" {
         return home;
     }

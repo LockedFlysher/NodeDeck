@@ -96,41 +96,57 @@ class NdSectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    return Padding(
-      padding: padding,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          if (leading != null) ...[
-            leading!,
-            const SizedBox(width: 6),
-          ],
-          Text(
+    final titleRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        if (leading != null) ...[
+          leading!,
+          const SizedBox(width: 6),
+        ],
+        Flexible(
+          child: Text(
             title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: NdTextStyles.ui(
               fontSize: 13,
               fontWeight: FontWeight.w600,
               color: p.textPrimary,
             ),
           ),
-          if (detail != null && detail!.isNotEmpty) ...[
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                detail!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: NdTextStyles.ui(
-                  fontSize: 11.5,
-                  color: p.textTertiary,
-                ),
+        ),
+        if (detail != null && detail!.isNotEmpty) ...[
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              detail!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: NdTextStyles.ui(
+                fontSize: 11.5,
+                color: p.textTertiary,
               ),
             ),
-          ] else
-            const Spacer(),
-          if (trailing != null) trailing!,
+          ),
         ],
-      ),
+      ],
+    );
+
+    return Padding(
+      padding: padding,
+      child: trailing == null
+          ? titleRow
+          : Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                titleRow,
+                trailing!,
+              ],
+            ),
     );
   }
 }

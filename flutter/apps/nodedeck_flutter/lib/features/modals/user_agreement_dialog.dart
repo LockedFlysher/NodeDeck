@@ -1,5 +1,9 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -228,7 +232,13 @@ class _UserAgreementDialog extends StatelessWidget {
           label: l10n.t('查看开源许可', 'View Licenses'),
           variant: NdButtonVariant.secondary,
           onPressed: () {
-            store.openUrl(_licensesUrl).catchError((_) {});
+            if (!kIsWeb && Platform.isAndroid) {
+              const MethodChannel('com.nodedeck.app/platform')
+                  .invokeMethod<void>('openUrl', <String, Object>{'url': _licensesUrl})
+                  .catchError((_) {});
+            } else {
+              store.openUrl(_licensesUrl).catchError((_) {});
+            }
           },
         ),
         if (requireAcceptance) ...[

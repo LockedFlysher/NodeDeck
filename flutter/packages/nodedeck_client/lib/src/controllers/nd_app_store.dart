@@ -286,6 +286,14 @@ class NdAppStore extends ChangeNotifier {
         if (_activeDestination == NdDestination.rooms || _activeDestination == NdDestination.assist) {
           unawaited(refreshRooms(silent: true));
         }
+      case 'update_progress':
+        final updRaw = event.data['data'] is Map<String, dynamic>
+            ? event.data['data'] as Map<String, dynamic>
+            : event.data;
+        if (updRaw.containsKey('state') || updRaw.containsKey('bytes_received')) {
+          _updateInfo = UpdateInfo.fromJson(updRaw);
+          _notify();
+        }
       case 'poll_tick':
         unawaited(refreshState(silent: true));
         unawaited(refreshLanPeers(silent: true));
@@ -1749,6 +1757,10 @@ class NdAppStore extends ChangeNotifier {
       'cursor': cursor,
     });
     return PtyPollResult.fromJson(res);
+  }
+
+  Future<Map<String, dynamic>> fetchMeshRuntimeConfig() async {
+    return transport.call('GET', '/api/mesh/runtime-config');
   }
 
   Future<void> resizePtySession({

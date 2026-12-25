@@ -244,6 +244,9 @@ pub async fn run_ssh_command(
     stdin_bytes: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<(i32, String, String)> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        bail!("移动端不支持本地 OpenSSH 回退：请确认目标主机 NodeDeck PeerFS (48025) 可达，或在「设置 → 账号与组网」中开启组网 VPN。");
+    }
     let mut cmd = Command::new(ssh_binary());
     cmd.kill_on_drop(true);
     configure_ssh_cmd(&mut cmd, target, timeout_secs.min(10));
@@ -1009,7 +1012,11 @@ fn build_scp_command(target: &SshTarget) -> Command {
 }
 
 pub fn local_list_dir(req_path: &str) -> Result<(String, String, Vec<SftpEntry>)> {
-    let home_pb = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home_pb = std::env::var_os("NODEDECK_LOCAL_FILES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
     let home_str = home_pb.to_string_lossy().into_owned();
     let trimmed = req_path.trim();
 

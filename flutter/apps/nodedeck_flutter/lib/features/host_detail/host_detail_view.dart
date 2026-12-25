@@ -91,6 +91,11 @@ class HostDetailView extends StatelessWidget {
 
         final probe = store.probeFor(host.id);
         final caps = store.capabilitiesFor(host);
+        final hostPlat = store.engineState.hostPlatform.toLowerCase();
+        final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+            hostPlat == 'android' ||
+            hostPlat == 'ios';
+        final showOpsTab = caps.supportsSsh && !isMobileClient;
 
         final tabs = <NdSegmentItem<NdHostTab>>[
           NdSegmentItem<NdHostTab>(
@@ -98,13 +103,13 @@ class HostDetailView extends StatelessWidget {
             label: l10n.tabOverview,
             icon: NdIconData.gauge,
           ),
-          if (caps.supportsRemoteDesktop || caps.supportsSsh)
+          if (caps.supportsRemoteDesktop || (caps.supportsSsh && !isMobileClient))
             NdSegmentItem<NdHostTab>(
               value: NdHostTab.remote,
               label: l10n.tabRemote,
               icon: NdIconData.desktop,
             ),
-          if (caps.supportsSsh)
+          if (showOpsTab)
             NdSegmentItem<NdHostTab>(
               value: NdHostTab.ops,
               label: l10n.tabOps,
@@ -115,8 +120,8 @@ class HostDetailView extends StatelessWidget {
         final NdHostTab effectiveTab;
         if (caps.isSelf || caps.isMobile) {
           effectiveTab = NdHostTab.overview;
-        } else if (!caps.supportsSsh && store.activeHostTab == NdHostTab.ops) {
-          effectiveTab = NdHostTab.remote;
+        } else if (!showOpsTab && store.activeHostTab == NdHostTab.ops) {
+          effectiveTab = caps.supportsRemoteDesktop ? NdHostTab.remote : NdHostTab.overview;
         } else {
           effectiveTab = store.activeHostTab;
         }
@@ -438,15 +443,16 @@ class _HeroLaunchpadHeader extends StatelessWidget {
       ],
     );
 
-    final rightActions = _buildRightActionBar(
-      context,
-      isOnline: isOnline,
-      sunshineReachable: sunshineReachable,
-    );
-
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth >= 820) {
+        final wide = constraints.maxWidth >= 820;
+        final rightActions = _buildRightActionBar(
+          context,
+          isOnline: isOnline,
+          sunshineReachable: sunshineReachable,
+          alignEnd: wide,
+        );
+        if (wide) {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -472,6 +478,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     BuildContext context, {
     required bool isOnline,
     required bool sunshineReachable,
+    bool alignEnd = true,
   }) {
     final p = context.nd;
     final connecting = store.isConnectingStream;
@@ -480,26 +487,37 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     return Wrap(
       spacing: 7,
       runSpacing: 7,
-      alignment: WrapAlignment.end,
+      alignment: alignEnd ? WrapAlignment.end : WrapAlignment.start,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (caps.isSelf) ...[
-          if (caps.supportsPty)
+          if (!caps.isMobile && caps.supportsPty)
             NdButton(
               label: l10n.openTerminal,
               icon: NdIconData.terminal,
               variant: NdButtonVariant.secondary,
               onPressed: () => onOpenPtyTerminal(host),
             ),
-          NdButton(
-            label: l10n.t('本机被控设置', 'Local Host Settings'),
-            icon: NdIconData.gear,
-            variant: NdButtonVariant.primary,
-            onPressed: () => store.selectDestination(
-              NdDestination.settings,
-              settingsTab: NdSettingsTab.host,
+          if (caps.isMobile)
+            NdButton(
+              label: l10n.t('账号与组网', 'Account & Mesh'),
+              icon: NdIconData.network,
+              variant: NdButtonVariant.primary,
+              onPressed: () => store.selectDestination(
+                NdDestination.settings,
+                settingsTab: NdSettingsTab.account,
+              ),
+            )
+          else
+            NdButton(
+              label: l10n.t('本机被控设置', 'Local Host Settings'),
+              icon: NdIconData.gear,
+              variant: NdButtonVariant.primary,
+              onPressed: () => store.selectDestination(
+                NdDestination.settings,
+                settingsTab: NdSettingsTab.host,
+              ),
             ),
-          ),
         ] else if (caps.isMobile) ...[
           NdBadge(
             label: l10n.t('移动节点 · 只读', 'Mobile Peer · Read-only'),

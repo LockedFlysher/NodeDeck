@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1867,6 +1869,14 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
   void _focusCanvas() {
     if (!mounted) return;
+    final isMobileTouch = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+    if (isMobileTouch) {
+      if (!_inputFocus.hasFocus) {
+        FocusScope.of(context).requestFocus(_inputFocus);
+      }
+      _resetCursorBlink();
+      return;
+    }
     if (_inputFocus.hasFocus) {
       _inputFocus.unfocus();
     }
@@ -2237,6 +2247,11 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     final p = context.nd;
     final theme = _TermTheme.fromPalette(p);
     final arrowPrefix = _buffer.applicationCursorKeys ? '\x1bO' : '\x1b[';
+    final hostPlat = widget.store.engineState.hostPlatform.toLowerCase();
+    final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+        hostPlat == 'android' ||
+        hostPlat == 'ios';
+    final showSystemSsh = caps.supportsSsh && !isMobileClient;
 
     return ColoredBox(
       color: theme.bg,
@@ -2317,7 +2332,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                     _focusCanvas();
                   },
                 ),
-                if (caps.supportsSsh) ...[
+                if (showSystemSsh) ...[
                   const SizedBox(width: 6),
                   _TermToolbarButton(
                     theme: theme,
@@ -2446,7 +2461,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                                   accent: true,
                                   onPressed: () => unawaited(_bootstrap()),
                                 ),
-                                if (caps.supportsSsh)
+                                if (showSystemSsh)
                                   _TermToolbarButton(
                                     theme: theme,
                                     icon: NdIconData.externalLink,
