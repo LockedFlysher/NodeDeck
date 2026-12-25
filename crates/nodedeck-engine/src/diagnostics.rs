@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app_state::AppState;
 
-pub const ENGINE_VERSION: &str = "4.0.0";
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_LOG_TAIL_LINES: usize = 150;
 
 // =============================================================================
@@ -933,11 +933,11 @@ MIIEowIBAAKCAQEA1234567890SECRETKEYMATERIAL
         let res = export_diagnostics(&state, Some(&out_file.to_string_lossy()))
             .expect("export_diagnostics");
         assert!(res.bytes > 100);
-        assert_eq!(res.summary.engine_version, "4.0.0");
+        assert_eq!(res.summary.engine_version, ENGINE_VERSION);
 
         let raw = fs::read_to_string(&out_file).expect("read exported json");
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
-        assert_eq!(parsed["engine_version"].as_str(), Some("4.0.0"));
+        assert_eq!(parsed["engine_version"].as_str(), Some(ENGINE_VERSION));
 
         for secret in [
             "00112233445566778899aabbccddeeff",

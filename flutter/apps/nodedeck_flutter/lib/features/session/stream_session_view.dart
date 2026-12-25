@@ -89,7 +89,9 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     _showGameKeys = widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
-    _swapCmdCtrl = !kIsWeb && Platform.isMacOS;
+    final hostPlatform = widget.host.platform.toLowerCase();
+    final hostIsMac = hostPlatform.contains('mac') || hostPlatform.contains('darwin');
+    _swapCmdCtrl = !kIsWeb && (Platform.isMacOS != hostIsMac);
     _keyLayout = VirtualKeyLayoutRegistry.layoutForHost(widget.host.id);
     _scheduleAutoHide();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -318,8 +320,15 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
   void _handlePointerSignal(PointerSignalEvent event) {
     if (event is PointerScrollEvent) {
-      final dx = (-event.scrollDelta.dx).round();
-      final dy = (-event.scrollDelta.dy).round();
+      int scaleDelta(double raw) {
+        if (raw == 0) return 0;
+        final scaled = (-raw * 1.5).round();
+        if (scaled != 0) return scaled;
+        return raw > 0 ? -1 : 1;
+      }
+
+      final dx = scaleDelta(event.scrollDelta.dx);
+      final dy = scaleDelta(event.scrollDelta.dy);
       if (dx != 0 || dy != 0) {
         unawaited(widget.controller.sendScroll(dx: dx, dy: dy));
       }
@@ -327,8 +336,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   void _handleKeyEvent(KeyEvent event) {
-    if (event is KeyRepeatEvent) return;
-    final down = event is KeyDownEvent;
+    final down = event is KeyDownEvent || event is KeyRepeatEvent;
     final up = event is KeyUpEvent;
     if (!down && !up) return;
 
@@ -486,10 +494,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
             widget.toasts.info(l10n.streamClipboardEmpty);
             return;
           }
-          await widget.controller.sendClipboard(text);
+          await widget.store.pushHostClipboard(widget.host.id, text);
           widget.toasts.ok(l10n.streamClipboardSynced);
         } catch (e) {
-          widget.toasts.err(e.toString());
+          widget.toasts.err(e is EngineApiException ? e.message : e.toString());
         }
     }
     _scheduleAutoHide();

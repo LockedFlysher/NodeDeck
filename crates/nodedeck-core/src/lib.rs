@@ -5,6 +5,7 @@
 //! system OpenSSL/Python/GTK ABI dependencies.
 
 pub mod control_plane;
+pub mod easytier_rpc;
 pub mod host_access;
 pub mod local_metrics;
 pub mod mesh;
@@ -23,7 +24,8 @@ pub use local_metrics::{collect_local_metrics, collect_local_metrics_json, warm_
 pub use mesh::{
     build_easytier_runtime_toml_with_mode,
     build_room_easytier_runtime_toml, derive_collab_pin, discover_lan_ips, expand_seed_uris,
-    fetch_live_peer_transports, fetch_live_peer_transports_on_portal, load_routing_mode,
+    fetch_live_peer_transports, fetch_live_peer_transports_direct,
+    fetch_live_peer_transports_on_portal, load_routing_mode,
     match_peer_transport, parse_easytier_transports, MeshPeerTransport, MeshRoutingMode,
     TransportKind, ROOM_EASYTIER_RPC_PORTAL, ROOM_VOICE_UDP_PORT,
 };

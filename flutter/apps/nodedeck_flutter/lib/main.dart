@@ -14,7 +14,15 @@ void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   final useMock = args.contains('--mock') ||
       Platform.environment['NODEDECK_MOCK'] == '1';
-  runApp(NodeDeckApp(useMock: useMock));
+  String? initialDeepLink;
+  for (final arg in args) {
+    final trimmed = arg.trim();
+    if (trimmed.toLowerCase().startsWith('nodedeck://')) {
+      initialDeepLink = trimmed;
+      break;
+    }
+  }
+  runApp(NodeDeckApp(useMock: useMock, initialDeepLink: initialDeepLink));
 }
 
 /// Root Flutter application for NodeDeck v4.0 Desktop.
@@ -27,6 +35,7 @@ class NodeDeckApp extends StatefulWidget {
     this.transport,
     this.launcher,
     this.useMock = false,
+    this.initialDeepLink,
   });
 
   /// Optional pre-constructed transport (used in widget tests or headless previews).
@@ -37,6 +46,9 @@ class NodeDeckApp extends StatefulWidget {
 
   /// When true and [transport] is null, runs with an in-memory demo transport.
   final bool useMock;
+
+  /// Optional initial `nodedeck://` URI passed via CLI arguments on Windows/Linux.
+  final String? initialDeepLink;
 
   @override
   State<NodeDeckApp> createState() => _NodeDeckAppState();
@@ -190,6 +202,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
             store: store,
             toasts: _toasts,
             onQuitRequested: _handleQuit,
+            initialDeepLink: widget.initialDeepLink,
           ),
         );
       },

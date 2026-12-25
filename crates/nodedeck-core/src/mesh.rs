@@ -206,14 +206,92 @@ pub fn discover_lan_ips(virtual_cidr: &str) -> Vec<String> {
             }
         }
     }
+    // When a system proxy/VPN TUN (e.g. Clash/Surge 198.18.0.1) hijacks the default route,
+    // UDP default-route probes miss the physical NIC; enumerate local interface IPv4s as fallback.
+    if ips.is_empty() {
+        for ip in enumerate_os_lan_ips() {
+            if is_usable_lan_ip(&ip, &mesh_prefix3) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
     ips.sort();
     ips
+}
+
+fn enumerate_os_lan_ips() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(res) = Command::new("/sbin/ifconfig").output() {
+            let text = String::from_utf8_lossy(&res.stdout);
+            let mut cur_iface = "";
+            for line in text.lines() {
+                if !line.starts_with('\t') && !line.starts_with(' ') {
+                    cur_iface = line.split(':').next().unwrap_or("").trim();
+                }
+                // Prefer physical/bridge interfaces; skip utun/lo/awdl/llw
+                if cur_iface.starts_with("utun")
+                    || cur_iface.starts_with("lo")
+                    || cur_iface.starts_with("awdl")
+                    || cur_iface.starts_with("llw")
+                {
+                    continue;
+                }
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("inet ") {
+                    if let Some(ip) = rest.split_whitespace().next() {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(res) = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output() {
+            let text = String::from_utf8_lossy(&res.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    let iface = cols[1];
+                    if iface.starts_with("tun") || iface.starts_with("utun") || iface.starts_with("wg") || iface.starts_with("docker") {
+                        continue;
+                    }
+                    if let Some(ip) = cols[3].split('/').next() {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(res) = Command::new("ipconfig").creation_flags(CREATE_NO_WINDOW).output() {
+            let text = String::from_utf8_lossy(&res.stdout);
+            for line in text.lines() {
+                if (line.contains("IPv4") || line.contains("IP Address")) && line.contains(':') {
+                    if let Some(rhs) = line.rsplit(':').next() {
+                        let ip = rhs.trim().trim_end_matches("(Preferred)").trim();
+                        if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                            out.push(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
     if ip.is_empty()
         || ip.starts_with("127.")
         || ip.starts_with("169.254.")
+        || ip.starts_with("198.18.")
+        || ip.starts_with("198.19.")
         || ip.contains(':')
     {
         return false;
@@ -740,6 +818,12 @@ pub fn match_peer_transport<'a>(
     None
 }
 
+/// Queries EasyTier's local RPC portal directly over loopback TCP without spawning
+/// `easytier-cli`. Falls back to an empty list when no `easytier-core` is listening.
+pub fn fetch_live_peer_transports_direct(rpc_portal: Option<&str>) -> Vec<MeshPeerTransport> {
+    crate::easytier_rpc::fetch_live_peer_transports_rpc(rpc_portal).unwrap_or_default()
+}
+
 pub fn fetch_live_peer_transports(cli_path: &Path) -> Vec<MeshPeerTransport> {
     fetch_live_peer_transports_on_portal(cli_path, None)
 }
@@ -748,6 +832,13 @@ pub fn fetch_live_peer_transports_on_portal(
     cli_path: &Path,
     rpc_portal: Option<&str>,
 ) -> Vec<MeshPeerTransport> {
+    // Prefer direct in-process TCP RPC (zero CreateProcess overhead, no easytier-cli needed).
+    if let Some(peers) = crate::easytier_rpc::fetch_live_peer_transports_rpc(rpc_portal) {
+        return peers;
+    }
+    if !cli_path.is_file() {
+        return Vec::new();
+    }
     let mut peer_cmd = Command::new(cli_path);
     if let Some(portal) = rpc_portal {
         if !portal.trim().is_empty() {
@@ -1040,5 +1131,18 @@ mod tests {
         assert_eq!(p2.code, "C-ABCD1234");
         assert_eq!(p2.inviter, "sunnypea");
         assert_eq!(p2.server_url, "https://lockedflysher.duckdns.org:8443/nodedeck-api");
+    }
+
+    #[test]
+    fn usable_lan_ip_rejects_proxy_fake_ip_and_mesh_subnet() {
+        assert!(!is_usable_lan_ip("198.18.0.1", "10.99.0."));
+        assert!(!is_usable_lan_ip("198.19.255.1", "10.99.0."));
+        assert!(!is_usable_lan_ip("10.99.0.10", "10.99.0."));
+        assert!(!is_usable_lan_ip("127.0.0.1", "10.99.0."));
+        assert!(!is_usable_lan_ip("169.254.1.2", "10.99.0."));
+        assert!(is_usable_lan_ip("192.168.31.184", "10.99.0."));
+        assert!(is_usable_lan_ip("10.211.55.2", "10.99.0."));
+        let discovered = discover_lan_ips("10.99.0.10/24");
+        assert!(discovered.iter().all(|ip| !ip.starts_with("198.18.") && !ip.starts_with("198.19.")));
     }
 }

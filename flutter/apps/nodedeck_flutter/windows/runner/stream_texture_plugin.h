@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,6 +50,9 @@ class StreamTexturePlugin : public flutter::Plugin {
                     const std::string& expected_token);
   bool SendControlJson(const std::string& json_payload);
   void EmitEvent(const flutter::EncodableMap& event);
+  void DrainPendingEventsOnUiThread();
+  void InitDispatchWindow();
+  void DestroyDispatchWindow();
   void UpdateFrameFromBgra(uint32_t width, uint32_t height, uint32_t stride,
                            const uint8_t* bgra_pixels);
 
@@ -64,6 +68,9 @@ class StreamTexturePlugin : public flutter::Plugin {
 
   std::mutex event_mutex_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
+  std::deque<flutter::EncodableMap> pending_events_;
+  void* dispatch_hwnd_ = nullptr;
+  unsigned long ui_thread_id_ = 0;
 
   std::mutex state_mutex_;
   std::mutex write_mutex_;

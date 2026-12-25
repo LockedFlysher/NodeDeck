@@ -490,7 +490,7 @@ if shutil.which("sinfo"):
             })
 
 # Top 5 CPU processes
-ps_out = run_cmd(["ps", "-eo", "pid,user,pcpu,pmem,args", "--sort=-pcpu"]) if sys_name == "Linux" else run_cmd(["ps", "-axo", "pid,user,%cpu,%mem,command"])
+ps_out = run_cmd(["ps", "-eo", "pid,user,pcpu,pmem,args", "--sort=-pcpu"]) if sys_name == "Linux" else run_cmd(["ps", "-axro", "pid,user,%cpu,%mem,command"])
 for ln in ps_out.splitlines()[1:6]:
     parts = ln.strip().split(None, 4)
     if len(parts) >= 5:
@@ -560,9 +560,10 @@ pub async fn collect_full_metrics(target: &SshTarget) -> Result<FullHostMetrics>
 
 pub async fn fetch_remote_encoder_status(target: &SshTarget) -> Result<RemoteEncoderStatus> {
     let py = r#"
-import glob, json, os, re, shutil, subprocess
+import glob, json, os, platform, re, shutil, subprocess
 
 home = os.path.expanduser('~')
+sys_name = platform.system()
 uid_num = os.getuid() if hasattr(os, 'getuid') else 1000
 env = os.environ.copy()
 env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid_num}')
@@ -575,19 +576,27 @@ try:
     for ln in ps.splitlines():
         low = ln.lower()
         if ('nodedeck-host' in low or '/sunshine' in low or ' sunshine' in low) and 'python' not in low and 'grep' not in low:
-            m = re.search(r'(\S+\.conf)', ln)
-            if m and os.path.isfile(m.group(1)):
-                active_conf = m.group(1)
+            # Support paths with spaces such as ".../Application Support/NodeDeck/host/host.conf"
+            m = re.search(r'(?:nodedeck-host|sunshine)\s+((?:/|~)[^\r\n]+?\.conf)(?:\s|$)', ln)
+            if not m:
+                m = re.search(r'(\S+\.conf)', ln)
+            if m:
+                cand = os.path.expanduser(m.group(1).strip().strip('"').strip("'"))
+                if os.path.isfile(cand):
+                    active_conf = cand
             break
 except Exception:
     pass
 
+macos_conf = os.path.join(home, 'Library/Application Support/NodeDeck/host/host.conf')
+default_conf = macos_conf if sys_name == 'Darwin' else os.path.join(home, '.config/nodedeck/host.conf')
 conf_path = next((p for p in [
     active_conf,
+    macos_conf if sys_name == 'Darwin' else None,
     os.path.join(home, '.config/nodedeck/host.conf'),
     os.path.join(home, '.config/nodedeck/host/host.conf'),
     os.path.join(home, '.config/sunshine/sunshine.conf'),
-] if p and os.path.isfile(p)), os.path.join(home, '.config/nodedeck/host.conf'))
+] if p and os.path.isfile(p)), default_conf)
 
 cfg = {}
 if os.path.isfile(conf_path):
@@ -597,7 +606,7 @@ if os.path.isfile(conf_path):
         k, v = [x.strip() for x in s.split('=', 1)]
         cfg[k] = v
 
-session_type = os.environ.get('XDG_SESSION_TYPE', '')
+session_type = 'quartz' if sys_name == 'Darwin' else os.environ.get('XDG_SESSION_TYPE', '')
 if not session_type and shutil.which('loginctl'):
     try:
         out = subprocess.run(['loginctl', 'show-user', os.environ.get('USER', ''), '-p', 'Display', '--value'], capture_output=True, text=True, timeout=2).stdout.strip()
@@ -610,7 +619,21 @@ if not session_type:
 
 active_enc = ''
 enc_warn = ''
-if shutil.which('journalctl'):
+if sys_name == 'Darwin':
+    host_log = os.path.join(os.path.dirname(conf_path), 'host.log')
+    if os.path.isfile(host_log):
+        try:
+            with open(host_log, errors='ignore') as f:
+                lines = f.readlines()[-120:]
+            for ln in reversed(lines):
+                m = re.search(r'Creating encoder \[([^\]]+)\]', ln) or re.search(r'Found (?:H\.264|HEVC|AV1) encoder:\s*(.+)$', ln)
+                if m and not active_enc:
+                    active_enc = m.group(1).strip()
+                if ('Unable to find display or encoder' in ln or 'No working encoder found' in ln) and not enc_warn:
+                    enc_warn = ln.strip()
+        except Exception:
+            pass
+elif shutil.which('journalctl'):
     try:
         j = subprocess.run(['journalctl', '--user', '-u', 'nodedeck-host.service', '-n', '80', '--no-pager'], env=env, capture_output=True, text=True, timeout=3).stdout
         for ln in reversed(j.splitlines()):
@@ -636,7 +659,7 @@ print(json.dumps({
     'encoder_warning': enc_warn,
     'render_nodes': render_nodes,
     'virtual_mode': virtual_mode,
-    'display': ':99' if virtual_mode else ':0'
+    'display': 'main' if sys_name == 'Darwin' else (':99' if virtual_mode else ':0')
 }))
 "#;
     let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
@@ -666,10 +689,11 @@ pub async fn reconcile_remote_encoder_profile(
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes());
 
     let py = format!(r#"
-import base64, glob, json, os, re, shutil, subprocess, time
+import base64, glob, json, os, platform, re, shutil, subprocess, time
 
 req = json.loads(base64.b64decode('{payload_b64}').decode())
 home = os.path.expanduser('~')
+sys_name = platform.system()
 uid_num = os.getuid() if hasattr(os, 'getuid') else 1000
 env = os.environ.copy()
 env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{{uid_num}}')
@@ -682,19 +706,26 @@ try:
     for ln in ps.splitlines():
         low = ln.lower()
         if ('nodedeck-host' in low or '/sunshine' in low or ' sunshine' in low) and 'python' not in low and 'grep' not in low:
-            m = re.search(r'(\S+\.conf)', ln)
-            if m and os.path.isfile(m.group(1)):
-                active_conf = m.group(1)
+            m = re.search(r'(?:nodedeck-host|sunshine)\s+((?:/|~)[^\r\n]+?\.conf)(?:\s|$)', ln)
+            if not m:
+                m = re.search(r'(\S+\.conf)', ln)
+            if m:
+                cand = os.path.expanduser(m.group(1).strip().strip('"').strip("'"))
+                if os.path.isfile(cand):
+                    active_conf = cand
             break
 except Exception:
     pass
 
+macos_conf = os.path.join(home, 'Library/Application Support/NodeDeck/host/host.conf')
+default_conf = macos_conf if sys_name == 'Darwin' else os.path.join(home, '.config/nodedeck/host.conf')
 conf_path = next((p for p in [
     active_conf,
+    macos_conf if sys_name == 'Darwin' else None,
     os.path.join(home, '.config/nodedeck/host.conf'),
     os.path.join(home, '.config/nodedeck/host/host.conf'),
     os.path.join(home, '.config/sunshine/sunshine.conf'),
-] if p and os.path.isfile(p)), os.path.join(home, '.config/nodedeck/host.conf'))
+] if p and os.path.isfile(p)), default_conf)
 
 os.makedirs(os.path.dirname(conf_path), exist_ok=True)
 cfg = {{}}

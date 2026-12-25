@@ -2816,7 +2816,7 @@ static bool texpipe_connect_and_auth(uint16_t port, const char *token) {
         return false;
     }
 
-    char resp[256];
+    char resp[256] = {0};
     if (!nd_sock_recv_line(s, resp, sizeof(resp)) || strcmp(resp, "OK") != 0) {
         fprintf(stderr, "[nodedeck-stream] Texture pipe AUTH rejected (got '%s', expected 'OK')\n", resp);
         fflush(stderr);

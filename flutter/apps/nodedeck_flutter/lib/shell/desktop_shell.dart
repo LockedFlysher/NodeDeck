@@ -28,12 +28,14 @@ class DesktopShell extends StatefulWidget {
     required this.toasts,
     this.onQuitRequested,
     this.streamTextureControllerFactory,
+    this.initialDeepLink,
   });
 
   final NdAppStore store;
   final NdToastController toasts;
   final VoidCallback? onQuitRequested;
   final StreamTextureController Function()? streamTextureControllerFactory;
+  final String? initialDeepLink;
 
   @override
   State<DesktopShell> createState() => _DesktopShellState();
@@ -84,6 +86,10 @@ class _DesktopShellState extends State<DesktopShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _checkReactiveDialogs();
+      final cliLink = widget.initialDeepLink?.trim();
+      if (cliLink != null && cliLink.isNotEmpty) {
+        _handleIncomingDeepLink(cliLink);
+      }
       unawaited(_fetchInitialNativeDeepLink());
       unawaited(_pollPendingDeepLinks());
     });

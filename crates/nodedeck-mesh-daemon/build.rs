@@ -30,5 +30,5 @@ fn main() {
         .status()
         .expect("Failed to invoke windres for nodedeck_mesh_daemon.rc");
     assert!(status.success(), "windres failed compiling nodedeck_mesh_daemon.rc");
-    println!("cargo:rustc-link-arg={}", res_obj.display());
+    println!("cargo:rustc-link-arg-bin=nodedeck-mesh-daemon={}", res_obj.display());
 }

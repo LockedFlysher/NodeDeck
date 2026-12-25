@@ -1019,7 +1019,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let has_active_room = guest_room_out.is_some() || !rooms.is_empty();
             let room_peers = if has_active_room {
                 tokio::task::spawn_blocking(|| {
-                    // Fast 40ms loopback probe avoids spawning easytier-cli when no room tunnel is up.
+                    // Direct in-process TCP RPC to room EasyTier portal (15889), zero easytier-cli spawn.
                     let portal_open = std::net::TcpStream::connect_timeout(
                         &std::net::SocketAddr::from(([127, 0, 0, 1], 15889)),
                         Duration::from_millis(40),
@@ -1028,15 +1028,9 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                     if !portal_open {
                         return Vec::new();
                     }
-                    let paths = nodedeck_core::platform::default_platform_paths();
-                    if let Some(cli) = nodedeck_core::platform::resolve_first_executable(&paths.easytier_cli_candidates) {
-                        nodedeck_core::fetch_live_peer_transports_on_portal(
-                            &cli,
-                            Some(nodedeck_core::ROOM_EASYTIER_RPC_PORTAL),
-                        )
-                    } else {
-                        Vec::new()
-                    }
+                    nodedeck_core::fetch_live_peer_transports_direct(Some(
+                        nodedeck_core::ROOM_EASYTIER_RPC_PORTAL,
+                    ))
                 })
                 .await
                 .unwrap_or_default()
@@ -2027,6 +2021,44 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(serde_json::to_value(st)?)
         }
 
+        ("POST", "/api/hosts/clipboard") => {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let text = body["text"].as_str().unwrap_or("");
+            if host_id.is_empty() {
+                anyhow::bail!("host_id is required");
+            }
+            let mut last_err: Option<String> = None;
+            if let Some(peer_ip) = state.resolved_peer_address(host_id) {
+                let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
+                let mut client_tok = state.client_token_for_host(host_id, &peer_ip);
+                if !peer_tok.is_empty() && client_tok.is_empty() {
+                    if let Some((tok, _)) = state.ensure_same_account_auto_auth(host_id, &peer_ip, &peer_tok).await {
+                        client_tok = tok;
+                    }
+                }
+                if !peer_tok.is_empty() {
+                    match crate::peer_fs::peer_set_clipboard(&peer_ip, &peer_tok, &client_tok, text).await {
+                        Ok(hash) => {
+                            return Ok(json!({ "ok": true, "transport": "peer_fs", "hash": hash }));
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            match state.resolved_ssh_target(host_id) {
+                Ok(target) => {
+                    ssh_ops::push_remote_clipboard(&target, text).await?;
+                    Ok(json!({ "ok": true, "transport": "ssh" }))
+                }
+                Err(e) => {
+                    let msg = last_err.unwrap_or_else(|| e.to_string());
+                    anyhow::bail!("剪贴板同步失败: {msg}")
+                }
+            }
+        }
+
         ("POST", "/api/hosts/virtual-display") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let enabled = body["enabled"].as_bool().unwrap_or(false);
@@ -2897,7 +2929,15 @@ mod local_api_security_tests {
 
     #[tokio::test]
     async fn local_ui_api_blocks_dns_rebinding_csrf_and_unauthenticated_requests() {
-        let state = AppState::new().expect("AppState::new");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nodedeck-server-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let state = AppState::new_with_state_dir(Some(tmp_dir.clone())).expect("AppState::new_with_state_dir");
         let port = start_http_api(Arc::clone(&state)).await.expect("start_http_api");
         let token = std::fs::read_to_string(state.state_dir.join("ui-token.txt"))
             .expect("ui-token.txt written")
@@ -3204,7 +3244,7 @@ mod local_api_security_tests {
         assert!(r_diag.contains("\"ok\":true") && r_diag.contains("\"bytes\":"));
         let exported_raw = std::fs::read_to_string(&diag_out).expect("read exported diagnostics");
         let exported_json: Value = serde_json::from_str(&exported_raw).expect("valid JSON");
-        assert_eq!(exported_json["engine_version"].as_str(), Some("4.0.0"));
+        assert_eq!(exported_json["engine_version"].as_str(), Some(crate::diagnostics::ENGINE_VERSION));
         assert_eq!(exported_json["local_host"]["auto_lock_on_disconnect"].as_bool(), Some(true));
         assert!(!exported_raw.contains("top_secret_leak_check"));
 

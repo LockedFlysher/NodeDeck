@@ -148,13 +148,13 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
     <CustomAction
       Id="StopRunningNodeDeckImmediate"
       Property="TASKKILL_EXE"
-      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
+      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
       Execute="immediate"
       Return="ignore" />
     <CustomAction
       Id="StopRunningNodeDeckDeferred"
       Property="TASKKILL_EXE"
-      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
+      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />

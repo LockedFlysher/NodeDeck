@@ -27,6 +27,20 @@ constexpr const char* kMethodChannelName = "com.nodedeck.app/stream_texture";
 constexpr const char* kEventChannelName = "com.nodedeck.app/stream_texture/events";
 constexpr uint32_t kMaxPayloadBytes = 128u * 1024u * 1024u;
 constexpr uintptr_t kInvalidSocketVal = static_cast<uintptr_t>(INVALID_SOCKET);
+constexpr UINT kDrainEventsMsg = WM_APP + 101;
+constexpr const wchar_t* kDispatchWindowClass = L"NodeDeckStreamTextureEventDispatch";
+
+LRESULT CALLBACK DispatchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == kDrainEventsMsg) {
+    auto* fn = reinterpret_cast<void (*)(void*)>(wp);
+    auto* ctx = reinterpret_cast<void*>(lp);
+    if (fn && ctx) {
+      fn(ctx);
+    }
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
 
 inline SOCKET ToSocket(uintptr_t s) { return static_cast<SOCKET>(s); }
 inline uintptr_t FromSocket(SOCKET s) { return static_cast<uintptr_t>(s); }
@@ -187,6 +201,8 @@ StreamTexturePlugin::StreamTexturePlugin(
   if (WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0) {
     wsa_initialized_ = true;
   }
+  ui_thread_id_ = GetCurrentThreadId();
+  InitDispatchWindow();
 
   method_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -226,6 +242,7 @@ StreamTexturePlugin::StreamTexturePlugin(
 
 StreamTexturePlugin::~StreamTexturePlugin() {
   TeardownSession(false);
+  DestroyDispatchWindow();
   if (wsa_initialized_) {
     WSACleanup();
     wsa_initialized_ = false;
@@ -606,10 +623,76 @@ bool StreamTexturePlugin::SendControlJson(const std::string& json_payload) {
   return SendAll(ToSocket(sock_val), packet.data(), packet.size());
 }
 
+void StreamTexturePlugin::InitDispatchWindow() {
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = DispatchWndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = kDispatchWindowClass;
+  RegisterClassExW(&wc);
+  HWND hwnd = CreateWindowExW(
+      0, kDispatchWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+      wc.hInstance, nullptr);
+  dispatch_hwnd_ = static_cast<void*>(hwnd);
+}
+
+void StreamTexturePlugin::DestroyDispatchWindow() {
+  HWND hwnd = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    hwnd = static_cast<HWND>(dispatch_hwnd_);
+    dispatch_hwnd_ = nullptr;
+    pending_events_.clear();
+  }
+  if (hwnd) {
+    DestroyWindow(hwnd);
+  }
+}
+
+void StreamTexturePlugin::DrainPendingEventsOnUiThread() {
+  std::deque<flutter::EncodableMap> local_queue;
+  {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    local_queue.swap(pending_events_);
+  }
+  for (const auto& ev : local_queue) {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    if (!event_sink_) {
+      break;
+    }
+    event_sink_->Success(flutter::EncodableValue(ev));
+  }
+}
+
 void StreamTexturePlugin::EmitEvent(const flutter::EncodableMap& event) {
-  std::lock_guard<std::mutex> lock(event_mutex_);
-  if (event_sink_) {
-    event_sink_->Success(flutter::EncodableValue(event));
+  if (GetCurrentThreadId() == ui_thread_id_) {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    if (event_sink_) {
+      event_sink_->Success(flutter::EncodableValue(event));
+    }
+    return;
+  }
+
+  HWND hwnd = nullptr;
+  bool should_post = false;
+  {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    if (!event_sink_ || !dispatch_hwnd_) {
+      return;
+    }
+    if (pending_events_.size() >= 64) {
+      pending_events_.pop_front();
+    }
+    should_post = pending_events_.empty();
+    pending_events_.push_back(event);
+    hwnd = static_cast<HWND>(dispatch_hwnd_);
+  }
+  if (should_post && hwnd) {
+    auto trampoline = +[](void* ctx) {
+      static_cast<StreamTexturePlugin*>(ctx)->DrainPendingEventsOnUiThread();
+    };
+    PostMessageW(hwnd, kDrainEventsMsg, reinterpret_cast<WPARAM>(trampoline),
+                 reinterpret_cast<LPARAM>(this));
   }
 }
 

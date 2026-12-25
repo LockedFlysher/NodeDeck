@@ -1,7 +1,7 @@
 name: nodedeck_flutter
 description: "NodeDeck Unified Desktop Client (macOS, Windows, Linux)"
 publish_to: 'none'
-version: 4.0.0+1
+version: 4.0.1+2
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -21,3 +21,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icon.png

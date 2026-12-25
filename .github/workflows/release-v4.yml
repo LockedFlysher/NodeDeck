@@ -199,7 +199,7 @@ jobs:
             Write-Host "Using MSVC OpenSSL: $msvcLib"
             Copy-Item -Recurse -Force (Join-Path $msvcInc "openssl") $winDepsInc
             Copy-Item -Force $msvcLib (Join-Path $winDepsLib "crypto.lib")
-            cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon
+            cargo build --release -p nodedeck-engine --bin nodedeck-engine
             $targetRelease = "target/release"
           } else {
             Write-Host "Falling back to MSYS2 MinGW (x86_64-pc-windows-gnu)"
@@ -212,11 +212,11 @@ jobs:
             $env:AR_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\ar.exe"
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "C:\msys64\mingw64\bin\gcc.exe"
             rustup target add x86_64-pc-windows-gnu
-            cargo build --release --target x86_64-pc-windows-gnu -p nodedeck-engine -p nodedeck-mesh-daemon
+            cargo build --release --target x86_64-pc-windows-gnu -p nodedeck-engine --bin nodedeck-engine
             $targetRelease = "target/x86_64-pc-windows-gnu/release"
           }
 
-          foreach ($exe in @("nodedeck-engine.exe", "nodedeck-ctl.exe", "nodedeck-mesh-daemon.exe")) {
+          foreach ($exe in @("nodedeck-engine.exe")) {
             Copy-Item -Force (Join-Path $targetRelease $exe) (Join-Path "dist-engine" $exe)
           }
 

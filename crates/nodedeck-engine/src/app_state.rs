@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
-use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
+use nodedeck_core::platform::{current_platform_name, default_platform_paths};
 use nodedeck_core::{
-    delete_ssh_host, discover_lan_ips, fetch_live_peer_transports, lookup_arp_mac_for_ips,
+    delete_ssh_host, discover_lan_ips, fetch_live_peer_transports_direct, lookup_arp_mac_for_ips,
     match_peer_transport, normalize_mac_list, parse_host_conf, parse_ssh_config,
     recommended_bitrate_kbps, resolve_state_file_path, send_wol_magic_packets,
     upsert_ssh_host, write_host_conf, AccountSession,
@@ -1368,14 +1368,20 @@ impl AppState {
         }
     }
 
+    fn read_mesh_daemon_pid_file(&self) -> Option<u32> {
+        let raw = fs::read_to_string(self.state_dir.join("mesh-daemon.pid")).ok()?;
+        let pid = raw.trim().parse::<u32>().ok()?;
+        if pid > 0 && pid != std::process::id() {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
     pub fn is_mesh_daemon_running(&self) -> bool {
-        let paths = default_platform_paths();
-        let cli = resolve_sibling_exe(if cfg!(target_os = "windows") { "easytier-cli.exe" } else { "easytier-cli" })
-            .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
-        if let Some(cli_path) = cli {
-            if !fetch_live_peer_transports(&cli_path).is_empty() {
-                return true;
-            }
+        // Direct loopback TCP RPC to easytier-core (127.0.0.1:15888) — zero easytier-cli process spawn.
+        if !fetch_live_peer_transports_direct(None).is_empty() {
+            return true;
         }
         #[cfg(target_os = "linux")]
         {
@@ -1396,27 +1402,63 @@ impl AppState {
                 }
             }
         }
-        let guard = self.mesh_daemon_pid.lock().unwrap();
-        if let Some(pid) = *guard {
+        let pid_from_file = self.read_mesh_daemon_pid_file();
+        let tracked_pid = *self.mesh_daemon_pid.lock().unwrap();
+        let candidate_pid = pid_from_file.or_else(|| tracked_pid.filter(|&p| p != u32::MAX && p != std::process::id()));
+        if let Some(pid) = candidate_pid {
             #[cfg(target_os = "linux")]
             {
-                return Path::new(&format!("/proc/{pid}")).exists();
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    return true;
+                }
             }
             #[cfg(target_os = "macos")]
             {
-                return std::process::Command::new("/bin/kill")
+                if std::process::Command::new("/bin/kill")
                     .args(["-0", &pid.to_string()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
                     .map(|s| s.success())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(target_os = "windows")]
             {
-                let _ = pid;
-                return true;
+                use std::os::windows::process::CommandExt;
+                let filter = format!("PID eq {pid}");
+                if let Ok(out) = std::process::Command::new("tasklist")
+                    .args(["/FI", &filter, "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if s.contains(&pid.to_string()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            for img in ["easytier-core.exe", "nodedeck-mesh-daemon.exe"] {
+                let filter = format!("IMAGENAME eq {img}");
+                if let Ok(out) = std::process::Command::new("tasklist")
+                    .args(["/FI", &filter, "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                    if s.contains(&img.to_ascii_lowercase()) {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -1424,11 +1466,13 @@ impl AppState {
 
     pub fn stop_mesh_daemon(&self) {
         let tracked_pid = self.mesh_daemon_pid.lock().unwrap().take();
+        let pid_from_file = self.read_mesh_daemon_pid_file();
+        let self_pid = std::process::id();
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            if let Some(pid) = tracked_pid {
-                if pid != u32::MAX {
+            for pid in [tracked_pid, pid_from_file].into_iter().flatten() {
+                if pid != u32::MAX && pid != self_pid {
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
                         .creation_flags(CREATE_NO_WINDOW)
@@ -1438,8 +1482,8 @@ impl AppState {
                         .status();
                 }
             }
-            // Always clean up any elevated or prior-session daemon instances so old accounts cannot
-            // keep running or overwrite account.json after logout / account switch.
+            // Clean up easytier-core.exe and any legacy standalone nodedeck-mesh-daemon.exe
+            // (never kill nodedeck-engine.exe by image name, since this process IS nodedeck-engine.exe).
             let _ = std::process::Command::new("taskkill")
                 .args(["/F", "/IM", "nodedeck-mesh-daemon.exe", "/IM", "easytier-core.exe"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -1447,16 +1491,19 @@ impl AppState {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            let _ = fs::remove_file(self.state_dir.join("mesh-daemon.pid"));
         }
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(pid) = tracked_pid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            for pid in [tracked_pid, pid_from_file].into_iter().flatten() {
+                if pid != self_pid {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
             #[cfg(target_os = "linux")]
             {
@@ -1467,6 +1514,7 @@ impl AppState {
                     .stderr(Stdio::null())
                     .status();
             }
+            let _ = fs::remove_file(self.state_dir.join("mesh-daemon.pid"));
         }
     }
 
@@ -1474,13 +1522,8 @@ impl AppState {
         if self.is_shutting_down() {
             return;
         }
-        let paths = default_platform_paths();
-        let cli = resolve_sibling_exe(if cfg!(target_os = "windows") { "easytier-cli.exe" } else { "easytier-cli" })
-            .or_else(|| resolve_first_executable(&paths.easytier_cli_candidates));
-        if let Some(cli_path) = cli {
-            let peers = fetch_live_peer_transports(&cli_path);
-            *self.mesh_peers.lock().unwrap() = peers;
-        }
+        let peers = fetch_live_peer_transports_direct(None);
+        *self.mesh_peers.lock().unwrap() = peers;
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -2175,6 +2218,7 @@ try {{
 $fwRules = @(
     @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports=@('22') }},
     @{{ Name='NodeDeck-PeerFile-TCP'; Proto='TCP'; Ports=@('48025') }},
+    @{{ Name='NodeDeck-LANDiscovery-UDP'; Proto='UDP'; Ports=@('48026') }},
     @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports=@('47984','47989','48010') }},
     @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports=@('47998-48000','48010') }},
     @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010','28443-28445') }}
@@ -2190,6 +2234,8 @@ foreach ($r in $fwRules) {{
 $sunshineCandidates = @(
     'C:\Program Files\NodeDeck\host\sunshine.exe',
     'C:\Program Files\NodeDeck\NodeDeck.exe',
+    'C:\Program Files\NodeDeck\nodedeck-engine.exe',
+    'C:\Program Files\NodeDeck\nodedeck-mesh-daemon.exe',
     (Join-Path $PSScriptRoot 'host\sunshine.exe')
 ) | Where-Object {{ Test-Path $_ }} | Select-Object -Unique
 foreach ($exe in $sunshineCandidates) {{
@@ -5625,13 +5671,28 @@ fn resolve_stream_exe() -> Option<PathBuf> {
 }
 
 fn resolve_mesh_daemon_exe() -> Option<PathBuf> {
+    // Prefer self-invocation via the unified multi-mode `nodedeck-engine` binary
+    // (`nodedeck-engine --state-dir <dir> daemon`), eliminating a separate mesh-daemon binary.
+    if let Ok(exe) = std::env::current_exe() {
+        let is_nodedeck_engine = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("nodedeck-engine"))
+            .unwrap_or(false);
+        if is_nodedeck_engine && exe.is_file() {
+            return Some(exe);
+        }
+    }
     #[cfg(target_os = "windows")]
     {
-        resolve_sibling_exe("nodedeck-mesh-daemon.exe")
+        resolve_sibling_exe("nodedeck-engine.exe")
+            .or_else(|| resolve_sibling_exe("nodedeck-mesh-daemon.exe"))
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(p) = resolve_sibling_exe("nodedeck-mesh-daemon") {
+        if let Some(p) = resolve_sibling_exe("nodedeck-engine")
+            .or_else(|| resolve_sibling_exe("nodedeck-mesh-daemon"))
+        {
             return Some(p);
         }
         let mut cands = Vec::new();
@@ -5640,6 +5701,7 @@ fn resolve_mesh_daemon_exe() -> Option<PathBuf> {
             .and_then(|p| p.parent().map(Path::to_path_buf))
         {
             if let Some(contents) = exe_dir.parent() {
+                cands.push(contents.join("MacOS").join("nodedeck-engine"));
                 cands.push(contents.join("MacOS").join("nodedeck-mesh-daemon"));
                 cands.push(contents.join("Helpers").join("nodedeck-mesh-daemon"));
             }

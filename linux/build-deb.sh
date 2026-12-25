@@ -16,7 +16,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-${NODEDECK_VERSION:-4.0.0}}"
+VERSION="${VERSION:-${NODEDECK_VERSION:-4.0.1}}"
 BUNDLE_HOST="${BUNDLE_HOST:-1}"
 STATIC_FFMPEG="${STATIC_FFMPEG:-1}"
 STATIC_SDL2="${STATIC_SDL2:-1}"

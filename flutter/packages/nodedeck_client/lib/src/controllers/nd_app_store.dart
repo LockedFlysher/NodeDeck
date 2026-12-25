@@ -868,6 +868,16 @@ class NdAppStore extends ChangeNotifier {
     });
   }
 
+  Future<Map<String, dynamic>> pushHostClipboard(String hostId, String text) {
+    return _runBusy('pushClipboard:$hostId', () async {
+      final res = await transport.call('POST', '/api/hosts/clipboard', <String, dynamic>{
+        'host_id': hostId,
+        'text': text,
+      });
+      return res;
+    });
+  }
+
   Future<DiagnosticsExportResult> exportDiagnostics() {
     return _runBusy('exportDiagnostics', () async {
       final res = await transport.call('POST', '/api/diagnostics/export');

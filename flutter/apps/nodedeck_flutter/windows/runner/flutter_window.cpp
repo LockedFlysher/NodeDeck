@@ -141,7 +141,9 @@ void FlutterWindow::ShowTrayContextMenu() {
   } else if (selected == kTrayMenuQuitId) {
     quit_requested_ = true;
     RemoveTrayIcon();
-    DestroyWindow(hwnd);
+    // Post WM_CLOSE (instead of raw DestroyWindow) so Flutter invokes
+    // didRequestAppExit() and cleanly shuts down the owned nodedeck-engine.
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }
 }
 

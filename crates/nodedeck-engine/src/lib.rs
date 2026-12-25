@@ -6,6 +6,7 @@
 
 pub mod app_state;
 pub mod crypto;
+pub mod ctl;
 pub mod diagnostics;
 pub mod display_privacy;
 pub mod lan_discovery;

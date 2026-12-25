@@ -22,7 +22,7 @@ use crate::peer_fs::PEER_FILE_AGENT_PORT;
 
 pub const LAN_DISCOVERY_PORT: u16 = 48026;
 pub const LAN_BEACON_MAGIC: &str = "nodedeck-lan-v1";
-pub const LAN_BEACON_VERSION: &str = "4.0.0";
+pub const LAN_BEACON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LAN_PEER_TTL: Duration = Duration::from_secs(15);
 pub const LAN_PAIR_REQUEST_TTL_SECS: u64 = 90;
 

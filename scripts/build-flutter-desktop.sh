@@ -16,8 +16,8 @@ export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 case "$TARGET" in
   darwin|macos)
-    echo "=== [1/4] Building unified Rust engine (nodedeck-engine) for macOS ==="
-    (cd "$ROOT" && cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon)
+    echo "=== [1/4] Building unified 3-in-1 Rust engine (nodedeck-engine: engine + ctl + daemon) for macOS ==="
+    (cd "$ROOT" && cargo build --release -p nodedeck-engine --bin nodedeck-engine)
 
     echo "=== [2/4] Building standalone VideoToolbox streamer (nodedeck-stream) ==="
     (cd "$ROOT" && swift build -c release --product nodedeck-stream)
@@ -35,14 +35,8 @@ case "$TARGET" in
 
     cp "$ROOT/target/release/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-engine"
     chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-engine"
-    if [[ -x "$ROOT/target/release/nodedeck-ctl" ]]; then
-      cp "$ROOT/target/release/nodedeck-ctl" "$DEST_APP/Contents/MacOS/nodedeck-ctl"
-      chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-ctl"
-    fi
     cp "$ROOT/.build/release/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-stream"
     chmod 0755 "$DEST_APP/Contents/MacOS/nodedeck-stream"
-    cp "$ROOT/target/release/nodedeck-mesh-daemon" "$DEST_APP/Contents/Helpers/nodedeck-mesh-daemon"
-    chmod 0755 "$DEST_APP/Contents/Helpers/nodedeck-mesh-daemon"
 
     HOST_APP="${HOST_APP:-$ROOT/.build/host/NodeDeckHost.app}"
     if [[ -d "$HOST_APP" && -x "$HOST_APP/Contents/MacOS/nodedeck-host" ]]; then
@@ -51,12 +45,11 @@ case "$TARGET" in
       [[ -d "$HOST_APP/Contents/MacOS/host-lib" ]] && ditto "$HOST_APP/Contents/MacOS/host-lib" "$DEST_APP/Contents/MacOS/host-lib"
       [[ -d "$HOST_APP/Contents/Resources/assets" ]] && ditto "$HOST_APP/Contents/Resources/assets" "$DEST_APP/Contents/Resources/assets"
     fi
-    for bin in /usr/local/bin/easytier-core /usr/local/bin/easytier-cli; do
-      if [[ -x "$bin" ]]; then
-        cp "$bin" "$DEST_APP/Contents/Helpers/$(basename "$bin")"
-        chmod 0755 "$DEST_APP/Contents/Helpers/$(basename "$bin")"
-      fi
-    done
+    # easytier-cli is no longer needed (nodedeck-engine talks directly to EasyTier RPC portal)
+    if [[ -x /usr/local/bin/easytier-core ]]; then
+      cp /usr/local/bin/easytier-core "$DEST_APP/Contents/Helpers/easytier-core"
+      chmod 0755 "$DEST_APP/Contents/Helpers/easytier-core"
+    fi
 
     # Sign with persistent local signing identity if available
     SIGN_IDENTITY="${SIGN_IDENTITY:-}"
@@ -72,7 +65,7 @@ case "$TARGET" in
     fi
     if [[ -n "$SIGN_IDENTITY" ]]; then
       echo "==> Signing $DEST_APP with $SIGN_IDENTITY"
-      for f in "$DEST_APP/Contents/MacOS/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-ctl" "$DEST_APP/Contents/MacOS/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-host" "$DEST_APP/Contents/Helpers/"*; do
+      for f in "$DEST_APP/Contents/MacOS/nodedeck-engine" "$DEST_APP/Contents/MacOS/nodedeck-stream" "$DEST_APP/Contents/MacOS/nodedeck-host" "$DEST_APP/Contents/Helpers/"*; do
         [[ -f "$f" ]] && codesign --force --sign "$SIGN_IDENTITY" "$f"
       done
       if [[ -d "$DEST_APP/Contents/MacOS/host-lib" ]]; then
@@ -86,8 +79,8 @@ case "$TARGET" in
     ;;
 
   linux)
-    echo "=== [1/3] Building unified Rust engine (nodedeck-engine) for Linux ==="
-    (cd "$ROOT" && cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon)
+    echo "=== [1/3] Building unified 3-in-1 Rust engine (nodedeck-engine) for Linux ==="
+    (cd "$ROOT" && cargo build --release -p nodedeck-engine --bin nodedeck-engine)
 
     echo "=== [2/3] Building Flutter Linux Release Bundle ==="
     (cd "$APP_DIR" && flutter pub get && flutter build linux --release)
@@ -97,15 +90,13 @@ case "$TARGET" in
     mkdir -p "$OUT_DIR"
     cp -a "$APP_DIR/build/linux/x64/release/bundle/." "$OUT_DIR/"
     cp "$ROOT/target/release/nodedeck-engine" "$OUT_DIR/nodedeck-engine"
-    [[ -x "$ROOT/target/release/nodedeck-ctl" ]] && cp "$ROOT/target/release/nodedeck-ctl" "$OUT_DIR/nodedeck-ctl"
-    cp "$ROOT/target/release/nodedeck-mesh-daemon" "$OUT_DIR/nodedeck-mesh-daemon"
     [[ -x "$ROOT/.build/nodedeck-stream" ]] && cp "$ROOT/.build/nodedeck-stream" "$OUT_DIR/nodedeck-stream"
     echo "DONE: $OUT_DIR"
     ;;
 
   windows|mingw*|msys*|cygwin*)
-    echo "=== [1/3] Building unified Rust engine (nodedeck-engine.exe) for Windows ==="
-    (cd "$ROOT" && cargo build --release -p nodedeck-engine -p nodedeck-mesh-daemon)
+    echo "=== [1/3] Building unified 3-in-1 Rust engine (nodedeck-engine.exe) for Windows ==="
+    (cd "$ROOT" && cargo build --release -p nodedeck-engine --bin nodedeck-engine)
 
     echo "=== [2/3] Building Flutter Windows Release Bundle ==="
     (cd "$APP_DIR" && flutter pub get && flutter build windows --release)
@@ -115,7 +106,6 @@ case "$TARGET" in
     mkdir -p "$OUT_DIR"
     cp -a "$APP_DIR/build/windows/x64/runner/Release/." "$OUT_DIR/"
     cp "$ROOT/target/release/nodedeck-engine.exe" "$OUT_DIR/nodedeck-engine.exe"
-    cp "$ROOT/target/release/nodedeck-mesh-daemon.exe" "$OUT_DIR/nodedeck-mesh-daemon.exe"
     [[ -f "$ROOT/.build/win-out/nodedeck-stream.exe" ]] && cp "$ROOT/.build/win-out/nodedeck-stream.exe" "$OUT_DIR/nodedeck-stream.exe"
     echo "DONE: $OUT_DIR"
     ;;
