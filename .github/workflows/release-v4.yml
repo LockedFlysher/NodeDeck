@@ -27,7 +27,7 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS (arm64 .zip)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -305,7 +305,7 @@ jobs:
 
   build-ios:
     name: Build iOS (arm64 unsigned .ipa)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
