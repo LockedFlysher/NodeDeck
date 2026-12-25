@@ -2635,7 +2635,9 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                     const SizedBox(width: 8),
                     _QuickKeyChip(
                       theme: theme,
-                      label: _showInputBar ? 'Hide IME' : 'IME Bar',
+                      label: _showInputBar
+                          ? l10n.t('收起键盘', 'Hide IME')
+                          : l10n.t('显示键盘', 'IME Bar'),
                       onPressed: _toggleInputBar,
                     ),
                   ],

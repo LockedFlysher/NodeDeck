@@ -707,6 +707,7 @@ mod imp {
     use super::*;
     use std::fs;
 
+    #[cfg(not(target_os = "macos"))]
     struct CpuPrev {
         idle: u64,
         total: u64,
@@ -714,9 +715,30 @@ mod imp {
         last_pct: f64,
     }
 
+    #[cfg(not(target_os = "macos"))]
     static CPU_PREV: OnceLock<Mutex<Option<CpuPrev>>> = OnceLock::new();
 
     pub fn sample_cpu_percent() -> f64 {
+        #[cfg(target_os = "macos")]
+        {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(1.0)
+                .max(1.0);
+            if let Ok(out) = Command::new("/bin/ps").args(["-A", "-o", "%cpu"]).output() {
+                if out.status.success() {
+                    let sum: f64 = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .skip(1)
+                        .filter_map(|l| l.trim().parse::<f64>().ok())
+                        .sum();
+                    return (sum / cores).clamp(0.0, 100.0);
+                }
+            }
+            return 0.0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         let Ok(raw) = fs::read_to_string("/proc/stat") else {
             return 0.0;
         };
@@ -765,13 +787,64 @@ mod imp {
             });
             pct
         }
+        }
     }
 
     pub fn sample_memory_mb() -> (u64, u64) {
+        #[cfg(target_os = "macos")]
+        {
+            let total_bytes = Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let total_mb = total_bytes / (1024 * 1024);
+            if total_mb == 0 {
+                return (0, 0);
+            }
+            if let Ok(out) = Command::new("/usr/bin/vm_stat").output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let mut page_size: u64 = 16384;
+                    let mut active: u64 = 0;
+                    let mut wired: u64 = 0;
+                    let mut compressed: u64 = 0;
+                    for line in txt.lines() {
+                        if let Some(pos) = line.find("page size of ") {
+                            let rest = &line[pos + "page size of ".len()..];
+                            if let Some(ps) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                                if ps >= 4096 {
+                                    page_size = ps;
+                                }
+                            }
+                        } else if let Some((k, v)) = line.split_once(':') {
+                            let n = v.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
+                            match k.trim() {
+                                "Pages active" => active = n,
+                                "Pages wired down" => wired = n,
+                                "Pages occupied by compressor" => compressed = n,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let used_mb = active
+                        .saturating_add(wired)
+                        .saturating_add(compressed)
+                        .saturating_mul(page_size)
+                        / (1024 * 1024);
+                    return (used_mb.min(total_mb), total_mb);
+                }
+            }
+            return (0, total_mb);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
             return parse_proc_meminfo_mb(&raw);
         }
         (0, 0)
+        }
     }
 
     pub fn collect_unix_root_disk() -> Option<(f64, f64, f64)> {
@@ -780,7 +853,17 @@ mod imp {
             return None;
         }
         let txt = String::from_utf8_lossy(&out.stdout);
-        parse_df_kp_root(&txt)
+        let (used_pct, free_gb, total_gb) = parse_df_kp_root(&txt)?;
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS APFS, `/` is the tiny sealed system snapshot (`used_pct` ≈ 0%), while
+            // `free_gb` / `total_gb` reflect the real APFS container capacity.
+            if total_gb > 0.0 && used_pct < 1.0 && free_gb < total_gb {
+                let real_pct = ((total_gb - free_gb) / total_gb * 100.0).clamp(0.0, 100.0);
+                return Some((real_pct, free_gb, total_gb));
+            }
+        }
+        Some((used_pct, free_gb, total_gb))
     }
 
     pub fn sample_root_disk() -> (f64, f64, f64) {
@@ -799,6 +882,25 @@ mod imp {
     }
 
     pub fn sample_load_avg() -> (f64, f64, f64) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = Command::new("/usr/sbin/sysctl").args(["-n", "vm.loadavg"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let nums: Vec<f64> = txt
+                        .trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace())
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<f64>().ok())
+                        .collect();
+                    if nums.len() >= 3 {
+                        return (nums[0], nums[1], nums[2]);
+                    }
+                }
+            }
+            return (0.0, 0.0, 0.0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         if let Ok(raw) = fs::read_to_string("/proc/loadavg") {
             let mut it = raw.split_whitespace();
             let l1 = it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -807,15 +909,38 @@ mod imp {
             return (l1, l5, l15);
         }
         (0.0, 0.0, 0.0)
+        }
     }
 
     pub fn sample_uptime_secs() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if let Some(pos) = txt.find("sec = ") {
+                        let rest = &txt[pos + "sec = ".len()..];
+                        if let Some(boot) = rest.split(',').next().and_then(|s| s.trim().parse::<u64>().ok()) {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            return now.saturating_sub(boot);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         if let Ok(raw) = fs::read_to_string("/proc/uptime") {
             if let Some(secs) = raw.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
                 return secs.max(0.0) as u64;
             }
         }
         0
+        }
     }
 
     pub fn collect_static_host_info() -> StaticHostInfo {

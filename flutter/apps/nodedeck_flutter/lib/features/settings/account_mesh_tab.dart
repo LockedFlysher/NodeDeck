@@ -86,9 +86,22 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
       );
       if (res is Map && res['ok'] == true) {
         if (mounted) setState(() => _androidVpnActive = true);
-        widget.toasts.ok(l10n.t('组网 VPN 已启动，正在建立节点链路…', 'Mesh VPN started'));
-        await Future<void>.delayed(const Duration(seconds: 2));
-        await _refreshAndroidMeshStatus();
+        await Future<void>.delayed(const Duration(milliseconds: 1800));
+        final stRaw = await _mobileMeshChannel.invokeMethod<dynamic>('getStatus');
+        final active = stRaw is Map && stRaw['tunnelActive'] == true;
+        final lastErr = stRaw is Map ? (stRaw['lastError'] ?? '').toString().trim() : '';
+        if (mounted) {
+          setState(() => _androidVpnActive = active);
+        }
+        if (active) {
+          widget.toasts.ok(l10n.t('组网 VPN 已连接，正在发现组网设备…', 'Mesh VPN connected — discovering peers…'));
+          unawaited(widget.store.refreshState(silent: true));
+          unawaited(widget.store.probeAll());
+        } else if (lastErr.isNotEmpty) {
+          widget.toasts.err(l10n.t('组网 VPN 启动失败：$lastErr', 'Mesh VPN failed: $lastErr'));
+        } else {
+          widget.toasts.info(l10n.t('组网 VPN 正在初始化，请稍候…', 'Mesh VPN initializing…'));
+        }
         unawaited(widget.store.refreshState(silent: true));
       } else {
         widget.toasts.info(l10n.t('未授予 Android VPN 权限，组网未启动', 'VPN permission was not granted'));
@@ -615,57 +628,63 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                   ),
                 )
               else
-                Column(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                      color: p.segmentedBg,
-                      child: Row(
-                        children: [
-                          Expanded(
-                            flex: 3,
-                            child: Text(
-                              l10n.t('节点名称', 'Hostname'),
-                              style: NdTextStyles.ui(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: p.textTertiary,
-                              ),
-                            ),
-                          ),
-                          Expanded(
-                            flex: 2,
-                            child: Text(
-                              'IPv4',
-                              style: NdTextStyles.ui(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: p.textTertiary,
-                              ),
-                            ),
-                          ),
-                          Expanded(
-                            flex: 3,
-                            child: Align(
-                              alignment: Alignment.centerRight,
-                              child: Text(
-                                l10n.t('链路状态', 'Route & RTT'),
-                                style: NdTextStyles.ui(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: p.textTertiary,
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compactPeers = constraints.maxWidth < 460;
+                    return Column(
+                      children: [
+                        if (!compactPeers)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                            color: p.segmentedBg,
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  flex: 3,
+                                  child: Text(
+                                    l10n.t('节点名称', 'Hostname'),
+                                    style: NdTextStyles.ui(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.textTertiary,
+                                    ),
+                                  ),
                                 ),
-                              ),
+                                Expanded(
+                                  flex: 2,
+                                  child: Text(
+                                    'IPv4',
+                                    style: NdTextStyles.ui(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 3,
+                                  child: Align(
+                                    alignment: Alignment.centerRight,
+                                    child: Text(
+                                      l10n.t('链路状态', 'Route & RTT'),
+                                      style: NdTextStyles.ui(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: p.textTertiary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
+                        for (var i = 0; i < account.peers.length; i++) ...[
+                          if (i > 0) Divider(height: 1, color: p.divider),
+                          _PeerRow(peer: account.peers[i], compact: compactPeers),
                         ],
-                      ),
-                    ),
-                    for (var i = 0; i < account.peers.length; i++) ...[
-                      if (i > 0) Divider(height: 1, color: p.divider),
-                      _PeerRow(peer: account.peers[i]),
-                    ],
-                  ],
+                      ],
+                    );
+                  },
                 ),
             ],
           ),
@@ -676,9 +695,10 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
 }
 
 class _PeerRow extends StatelessWidget {
-  const _PeerRow({required this.peer});
+  const _PeerRow({required this.peer, this.compact = false});
 
   final MeshPeer peer;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -686,6 +706,46 @@ class _PeerRow extends StatelessWidget {
     final proto = peer.tunnelProto.isNotEmpty ? peer.tunnelProto.toLowerCase() : 'udp';
     final rtt = peer.latencyMs != null ? ' · ${peer.latencyMs!.round()}ms' : '';
     final badgeLabel = '${peer.isP2p ? 'P2P' : 'Relay'} · $proto$rtt';
+
+    if (compact) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    peer.hostname.isNotEmpty ? peer.hostname : '—',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: NdTextStyles.ui(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  SelectableText(
+                    peer.ipv4,
+                    style: NdTextStyles.mono(fontSize: 11.5, color: p.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            NdBadge(
+              label: badgeLabel,
+              tone: peer.isP2p ? NdBadgeTone.online : NdBadgeTone.warning,
+              compact: true,
+              mono: true,
+            ),
+          ],
+        ),
+      );
+    }
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),

@@ -445,8 +445,6 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
             Ok(json!({ "ok": true, "stopped": true }))
         }
 
-        ("GET", "/api/mesh/runtime-config") => Ok(state.mesh_runtime_config()),
-
         ("POST", "/api/stream/prepare") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
             if host_id.is_empty() {
@@ -702,6 +700,26 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
 async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/state") => Ok(serde_json::to_value(state.snapshot())?),
+
+        ("GET", "/api/mesh/runtime-config") => Ok(state.mesh_runtime_config()),
+
+        ("POST", "/api/mesh/mobile-status") => {
+            let running = body["running"].as_bool().unwrap_or(false);
+            let peers: Vec<nodedeck_core::MeshPeerTransport> = body
+                .get("peers")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let count = peers.len();
+            let should_probe = state.update_mobile_mesh_status(running, peers);
+            if should_probe {
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    st.probe_all_hosts().await;
+                });
+            }
+            Ok(json!({ "ok": true, "running": running, "peers_count": count, "probe_triggered": should_probe }))
+        }
 
         ("POST", "/api/probe") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
@@ -3710,6 +3728,60 @@ mod local_api_security_tests {
         assert_eq!(cls2["closed"], json!(false));
 
         let _ = state.pty.close(&self_sess.session_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mesh_runtime_config_route_dispatches_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("nodedeck-mesh-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = Arc::new(AppState::new_with_state_dir(Some(tmp.clone())).expect("state"));
+        let res = dispatch_api("GET", "/api/mesh/runtime-config", "", json!({}), &state)
+            .await
+            .expect("GET /api/mesh/runtime-config must dispatch in dispatch_api");
+        assert_eq!(res["ok"], json!(true));
+
+        let push = dispatch_api(
+            "POST",
+            "/api/mesh/mobile-status",
+            "",
+            json!({
+                "running": true,
+                "peers": [{
+                    "ipv4": "10.99.0.10",
+                    "hostname": "MacBook",
+                    "is_p2p": true,
+                    "hop_count": 1,
+                    "tunnel_proto": "udp",
+                    "relay_via": "",
+                    "latency_ms": 12.5,
+                    "loss_rate_pct": 0.0
+                }]
+            }),
+            &state,
+        )
+        .await
+        .expect("POST /api/mesh/mobile-status");
+        assert_eq!(push["ok"], json!(true));
+        assert_eq!(push["peers_count"], json!(1));
+        assert!(state.is_mesh_daemon_running());
+        let snap = state.snapshot();
+        assert!(snap.mesh.daemon_running);
+        assert_eq!(snap.mesh.peers.len(), 1);
+        assert_eq!(snap.mesh.peers[0].ipv4, "10.99.0.10");
+
+        let stop = dispatch_api(
+            "POST",
+            "/api/mesh/mobile-status",
+            "",
+            json!({ "running": false, "peers": [] }),
+            &state,
+        )
+        .await
+        .expect("POST /api/mesh/mobile-status stop");
+        assert_eq!(stop["running"], json!(false));
+        assert!(!state.is_mesh_daemon_running());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

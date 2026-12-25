@@ -228,12 +228,14 @@ pub fn discover_lan_ips(virtual_cidr: &str) -> Vec<String> {
             }
         }
     }
-    ips.sort();
+    // Preserve physical-NIC preference (en0 / wlan0 / 192.168.x.x first) rather than
+    // lexicographical sorting that could put VM bridge 10.211.x.x ahead of Wi-Fi 192.168.x.x.
     ips
 }
 
 fn enumerate_os_lan_ips() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut preferred = Vec::new();
+    let mut fallback = Vec::new();
     #[cfg(target_os = "macos")]
     {
         if let Ok(res) = Command::new("/sbin/ifconfig").output() {
@@ -243,18 +245,30 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                 if !line.starts_with('\t') && !line.starts_with(' ') {
                     cur_iface = line.split(':').next().unwrap_or("").trim();
                 }
-                // Prefer physical/bridge interfaces; skip utun/lo/awdl/llw
+                // Skip VPN TUN, loopback, Apple Wireless Direct, VM bridges (Parallels/VMware/Docker),
+                // and virtual USB/tethering interfaces.
                 if cur_iface.starts_with("utun")
                     || cur_iface.starts_with("lo")
                     || cur_iface.starts_with("awdl")
                     || cur_iface.starts_with("llw")
+                    || cur_iface.starts_with("bridge")
+                    || cur_iface.starts_with("vmnet")
+                    || cur_iface.starts_with("vmenet")
+                    || cur_iface.starts_with("anpi")
+                    || cur_iface.starts_with("ap")
+                    || cur_iface.starts_with("gif")
+                    || cur_iface.starts_with("stf")
                 {
                     continue;
                 }
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix("inet ") {
                     if let Some(ip) = rest.split_whitespace().next() {
-                        out.push(ip.to_string());
+                        if cur_iface.starts_with("en") {
+                            preferred.push(ip.to_string());
+                        } else {
+                            fallback.push(ip.to_string());
+                        }
                     }
                 }
             }
@@ -272,6 +286,9 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                         || iface.starts_with("utun")
                         || iface.starts_with("wg")
                         || iface.starts_with("docker")
+                        || iface.starts_with("br-")
+                        || iface.starts_with("virbr")
+                        || iface.starts_with("veth")
                         || iface.starts_with("rmnet")
                         || iface.starts_with("ccmni")
                         || iface.starts_with("v4-")
@@ -282,7 +299,11 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                         continue;
                     }
                     if let Some(ip) = cols[3].split('/').next() {
-                        out.push(ip.to_string());
+                        if iface.starts_with("wlan") || iface.starts_with("eth") || iface.starts_with("en") {
+                            preferred.push(ip.to_string());
+                        } else {
+                            fallback.push(ip.to_string());
+                        }
                     }
                 }
             }
@@ -299,14 +320,15 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                     if let Some(rhs) = line.rsplit(':').next() {
                         let ip = rhs.trim().trim_end_matches("(Preferred)").trim();
                         if ip.parse::<std::net::Ipv4Addr>().is_ok() {
-                            out.push(ip.to_string());
+                            preferred.push(ip.to_string());
                         }
                     }
                 }
             }
         }
     }
-    out
+    preferred.extend(fallback);
+    preferred
 }
 
 fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
@@ -380,9 +402,8 @@ pub fn build_easytier_runtime_toml_with_mode(
     out
 }
 
-/// Generates an EasyTier runtime TOML for mobile embedded JNI (`EasyTierJNI`) with
-/// `instance_name` and loopback `rpc_portal = "127.0.0.1:15888"` so `nodedeck-engine`'s
-/// direct TCP RPC reader can inspect live mobile Mesh peers without any CLI binary.
+/// Generates an EasyTier runtime TOML for mobile embedded JNI (`EasyTierJNI`).
+/// Mobile JNI reports live peers via `EasyTierJNI.collectNetworkInfos(16)` (no TCP RPC portal needed).
 pub fn build_easytier_mobile_toml(
     session: &AccountSession,
     mode: MeshRoutingMode,
@@ -392,7 +413,6 @@ pub fn build_easytier_mobile_toml(
     let clean_inst = instance_name.replace('"', "");
     format!(
         "instance_name = \"{clean_inst}\"\n\
-         rpc_portal = \"127.0.0.1:15888\"\n\
          {base}"
     )
 }

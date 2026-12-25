@@ -102,6 +102,19 @@ fn default_true() -> bool { true }
 fn default_bitrate() -> u32 { 25000 }
 fn default_extend_placement() -> String { "right".into() }
 
+fn is_unusable_remote_lan_ip(ip: &str) -> bool {
+    let s = ip.trim();
+    s.starts_with("127.")
+        || s.starts_with("169.254.")
+        || s.starts_with("198.18.")
+        || s.starts_with("198.19.")
+}
+
+fn is_mesh_virtual_ip(addr: &str) -> bool {
+    let s = addr.trim();
+    s.starts_with("10.99.") || s.starts_with("10.100.")
+}
+
 impl HostRecord {
     pub fn primary_address(&self) -> String {
         if !self.virtual_ip.is_empty() {
@@ -118,19 +131,22 @@ impl HostRecord {
         let mut out = Vec::new();
         // Always prioritize EasyTier virtual_ip / hostname first (EasyTier already uses direct
         // <1ms LAN P2P when on the same LAN, and virtual_ip NEVER collides across separate home routers).
-        // Only fall back to lan_ip if it is NOT one of this machine's own local interface IPs.
+        // Fall back to ALL usable lan_ip / lan_ips (filtering out proxy TUN 198.18.0.0/15 and local collisions).
         for addr in [&self.virtual_ip, &self.hostname] {
             let s = addr.trim();
-            if !s.is_empty() && !out.iter().any(|x| x == s) {
+            if !s.is_empty() && !is_unusable_remote_lan_ip(s) && !out.iter().any(|x| x == s) {
                 out.push(s.to_string());
             }
         }
-        let lan = self.lan_ip.trim();
-        if !lan.is_empty()
-            && !local_ips.iter().any(|lip| lip == lan)
-            && !out.iter().any(|x| x == lan)
-        {
-            out.push(lan.to_string());
+        for lan in std::iter::once(self.lan_ip.as_str()).chain(self.lan_ips.iter().map(|s| s.as_str())) {
+            let s = lan.trim();
+            if !s.is_empty()
+                && !is_unusable_remote_lan_ip(s)
+                && !local_ips.iter().any(|lip| lip == s)
+                && !out.iter().any(|x| x == s)
+            {
+                out.push(s.to_string());
+            }
         }
         out
     }
@@ -582,6 +598,7 @@ pub struct AppState {
     pub room_voice: crate::room_voice::RoomVoiceEngine,
     pub cached_local_host: Mutex<Option<LocalHostStatus>>,
     pub cached_daemon_running: AtomicBool,
+    pub mobile_mesh_state: Mutex<Option<(bool, Vec<MeshPeerTransport>, std::time::Instant)>>,
     pub events_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -713,6 +730,7 @@ impl AppState {
             room_voice: crate::room_voice::RoomVoiceEngine::default(),
             cached_local_host: Mutex::new(None),
             cached_daemon_running: AtomicBool::new(false),
+            mobile_mesh_state: Mutex::new(None),
             events_tx,
         });
         state.save_hosts();
@@ -1409,7 +1427,39 @@ impl AppState {
         }
     }
 
+    /// Called by Android/iOS native Mesh VPN service (polling `EasyTierJNI.collectNetworkInfos`)
+    /// so `nodedeck-engine` reflects live mobile tunnel state & peer transports without TCP RPC.
+    /// Returns `true` when tunnel just came online or the discovered peer IP set changed.
+    pub fn update_mobile_mesh_status(&self, running: bool, peers: Vec<MeshPeerTransport>) -> bool {
+        let prev_running = self.cached_daemon_running.load(Ordering::Relaxed);
+        let prev_ips: HashSet<String> = self
+            .mesh_peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.ipv4.clone())
+            .collect();
+        let next_ips: HashSet<String> = peers.iter().map(|p| p.ipv4.clone()).collect();
+        let peers_changed = prev_ips != next_ips;
+
+        *self.mobile_mesh_state.lock().unwrap() = Some((running, peers.clone(), std::time::Instant::now()));
+        *self.mesh_peers.lock().unwrap() = if running { peers } else { Vec::new() };
+        self.cached_daemon_running.store(running, Ordering::Relaxed);
+        if let Ok(mut lh_guard) = self.cached_local_host.lock() {
+            if let Some(ref mut lh) = *lh_guard {
+                lh.mesh_running = running;
+            }
+        }
+        self.emit_state_changed();
+        (running && !prev_running) || (running && peers_changed && !next_ips.is_empty())
+    }
+
     pub fn is_mesh_daemon_running(&self) -> bool {
+        if let Some((running, _, ts)) = self.mobile_mesh_state.lock().unwrap().as_ref() {
+            if ts.elapsed() < std::time::Duration::from_secs(20) {
+                return *running;
+            }
+        }
         // Direct loopback TCP RPC to easytier-core (127.0.0.1:15888) — zero easytier-cli process spawn.
         if !fetch_live_peer_transports_direct(None).is_empty() {
             return true;
@@ -1553,8 +1603,51 @@ impl AppState {
         if self.is_shutting_down() {
             return;
         }
+        if let Some((running, peers, ts)) = self.mobile_mesh_state.lock().unwrap().as_ref() {
+            if ts.elapsed() < std::time::Duration::from_secs(20) {
+                *self.mesh_peers.lock().unwrap() = if *running { peers.clone() } else { Vec::new() };
+                self.cached_daemon_running.store(*running, Ordering::Relaxed);
+                return;
+            }
+        }
         let peers = fetch_live_peer_transports_direct(None);
         *self.mesh_peers.lock().unwrap() = peers;
+    }
+
+    /// Trigger an immediate background probe for any currently offline host matching a freshly
+    /// discovered LAN UDP beacon (so same-Wi-Fi hosts flip online within ~1s even without VPN).
+    pub fn trigger_probe_for_lan_peer(self: &Arc<Self>, dev_id: &str, dev_name: &str) {
+        let dev_id_clean = dev_id.trim();
+        let dev_name_clean = dev_name.trim();
+        if dev_id_clean.is_empty() && dev_name_clean.is_empty() {
+            return;
+        }
+        let matching_ids: Vec<String> = {
+            let hs = self.hosts.lock().unwrap();
+            let probes = self.probes.lock().unwrap();
+            hs.iter()
+                .filter(|h| {
+                    let id_hit = !dev_id_clean.is_empty()
+                        && !h.device_id.is_empty()
+                        && h.device_id.eq_ignore_ascii_case(dev_id_clean);
+                    let name_hit = !dev_name_clean.is_empty()
+                        && !h.alias.is_empty()
+                        && h.alias.eq_ignore_ascii_case(dev_name_clean);
+                    if !(id_hit || name_hit) {
+                        return false;
+                    }
+                    let already_online = probes.get(&h.id).map(|p| p.online).unwrap_or(false);
+                    !already_online
+                })
+                .map(|h| h.id.clone())
+                .collect()
+        };
+        for hid in matching_ids {
+            let st = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = st.probe_host(&hid).await;
+            });
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -2826,6 +2919,7 @@ $out = @{{
             )
         };
         let mesh_reachable = matched_peer.is_some();
+        let mesh_running = !peers.is_empty() || self.cached_daemon_running.load(Ordering::Relaxed);
 
         let mut active_addr = host.primary_address();
         let mut route_badge = matched_peer
@@ -2834,14 +2928,52 @@ $out = @{{
         let mut is_p2p = matched_peer.map(|p| p.is_p2p).unwrap_or(true);
         let mut latency_ms = matched_peer.and_then(|p| p.latency_ms);
 
+        // Fuse live UDP LAN Discovery peers matching this host by device_id or alias so
+        // same-Wi-Fi hosts (e.g. Mac with stale/proxy Control Plane lan_ips) are discovered instantly.
+        let local_ips = discover_lan_ips("");
+        let mut probe_candidates = host.candidate_addresses();
+        for lp in self.lan_discovery.list_peers() {
+            let id_match = !host.device_id.is_empty()
+                && !lp.device_id.is_empty()
+                && lp.device_id.eq_ignore_ascii_case(&host.device_id);
+            let name_match = !host.alias.is_empty()
+                && !lp.device_name.is_empty()
+                && lp.device_name.eq_ignore_ascii_case(&host.alias);
+            if id_match || name_match {
+                let ip = lp.lan_ip.trim().to_string();
+                if !ip.is_empty()
+                    && !is_unusable_remote_lan_ip(&ip)
+                    && !local_ips.iter().any(|lip| lip == &ip)
+                    && !probe_candidates.iter().any(|c| c == &ip)
+                {
+                    probe_candidates.push(ip);
+                }
+            }
+        }
+        // When EasyTier Mesh daemon/VPN is NOT running, skip 10.99.x.x / 10.100.x.x probes so we
+        // neither stall 4s per host nor hit cellular carrier CGNAT routers (e.g. 10.99.0.1)!
+        if !mesh_running {
+            probe_candidates.retain(|c| !is_mesh_virtual_ip(c));
+        }
+
         let plat_low = host.platform.trim().to_ascii_lowercase();
         let is_mobile = plat_low == "ios" || plat_low == "android" || plat_low == "ipad";
         if is_mobile {
-            let ping_ms = if !mesh_reachable && !active_addr.is_empty() {
-                icmp_ping_ms(&active_addr).await
+            let ping_target = if !mesh_running && is_mesh_virtual_ip(&active_addr) {
+                probe_candidates.first().cloned().unwrap_or_default()
+            } else {
+                active_addr.clone()
+            };
+            let ping_ms = if !mesh_reachable && !ping_target.is_empty() {
+                icmp_ping_ms(&ping_target).await
             } else {
                 None
             };
+            if ping_ms.is_some() && !ping_target.is_empty() && ping_target != active_addr {
+                active_addr = ping_target;
+                route_badge = "LAN".to_string();
+                is_p2p = true;
+            }
             let online = mesh_reachable || ping_ms.is_some();
             if latency_ms.is_none() {
                 latency_ms = ping_ms;
@@ -2868,13 +3000,13 @@ $out = @{{
             return Ok(self.commit_probe_snapshot(host_id, snap));
         }
 
-        // Prefer reachable direct LAN address if Sunshine answers fast
+        // Prefer reachable Mesh or direct LAN address if Sunshine answers fast
         let mut sun_info = None;
-        for cand in host.candidate_addresses() {
-            let tout = if cand == host.virtual_ip { 4 } else { 2 };
-            if let Ok(info) = sunshine::fetch_server_info(&self.identity, &cand, host.http_port, tout, true).await {
+        for cand in &probe_candidates {
+            let tout = if cand == &host.virtual_ip { 4 } else { 2 };
+            if let Ok(info) = sunshine::fetch_server_info(&self.identity, cand, host.http_port, tout, true).await {
                 active_addr = cand.clone();
-                if cand != host.virtual_ip {
+                if cand != &host.virtual_ip {
                     route_badge = "LAN".to_string();
                     is_p2p = true;
                 }
@@ -2882,11 +3014,18 @@ $out = @{{
                 break;
             }
         }
+        // If Sunshine didn't respond and Mesh is off, prefer first LAN candidate over unreachable 10.99.x.x
+        if sun_info.is_none() && !mesh_running && is_mesh_virtual_ip(&active_addr) {
+            if let Some(lan_cand) = probe_candidates.first() {
+                active_addr = lan_cand.clone();
+            }
+        }
 
         let mut ssh_metrics: Option<FullHostMetrics> = None;
         let mut last_error = String::new();
         let ssh_target = host.ssh_target(Some(&active_addr));
-        if !ssh_target.host.is_empty() {
+        let skip_unroutable_mesh = !mesh_running && is_mesh_virtual_ip(&ssh_target.host);
+        if !ssh_target.host.is_empty() && !skip_unroutable_mesh {
             // Fast TCP preflight on direct connections so Windows targets without sshd don't stall
             let ssh_port_open = if !ssh_target.proxy_jump.is_empty() {
                 true
@@ -2937,14 +3076,44 @@ $out = @{{
             prev.as_ref().map(|p| p.sunshine_paired).unwrap_or(false)
         };
 
-        let peer_auth_tok = self.peer_auth_token_for_host(&host.id, &active_addr);
-        let client_tok = self.client_token_for_host(&host.id, &active_addr);
-        let has_peer_creds = !peer_auth_tok.is_empty() || !client_tok.is_empty();
-        let peer_ping = if !active_addr.is_empty() && has_peer_creds {
+        let mut peer_auth_tok = self.peer_auth_token_for_host(&host.id, &active_addr);
+        let mut client_tok = self.client_token_for_host(&host.id, &active_addr);
+        let mut has_peer_creds = !peer_auth_tok.is_empty() || !client_tok.is_empty();
+        let mut peer_ping = if !active_addr.is_empty()
+            && has_peer_creds
+            && (mesh_running || !is_mesh_virtual_ip(&active_addr))
+        {
             crate::peer_fs::peer_ping_status(&active_addr, &peer_auth_tok, &client_tok).await
         } else {
             crate::peer_fs::PeerPingStatus::default()
         };
+        // If primary active_addr didn't answer PeerFS and Sunshine wasn't found, also try remaining
+        // probe candidates (e.g. LAN-discovered IP when host's Sunshine isn't running).
+        if !peer_ping.reachable && sun_info.is_none() {
+            for cand in &probe_candidates {
+                if cand == &active_addr {
+                    continue;
+                }
+                let p_tok = self.peer_auth_token_for_host(&host.id, cand);
+                let c_tok = self.client_token_for_host(&host.id, cand);
+                if p_tok.is_empty() && c_tok.is_empty() {
+                    continue;
+                }
+                let st = crate::peer_fs::peer_ping_status(cand, &p_tok, &c_tok).await;
+                if st.reachable {
+                    active_addr = cand.clone();
+                    if cand != &host.virtual_ip {
+                        route_badge = "LAN".to_string();
+                        is_p2p = true;
+                    }
+                    peer_auth_tok = p_tok;
+                    client_tok = c_tok;
+                    has_peer_creds = true;
+                    peer_ping = st;
+                    break;
+                }
+            }
+        }
         let file_agent_reachable = peer_ping.reachable;
 
         // Same-account zero-password auto-trust: silently pair our Sunshine mTLS cert on probe
@@ -2969,8 +3138,10 @@ $out = @{{
             }
         }
 
-        // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability
-        let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !file_agent_reachable && !active_addr.is_empty() {
+        // ICMP ping fallback if neither Sunshine nor SSH nor Mesh peer nor File Agent confirmed reachability.
+        // Never ICMP-ping 10.99.x.x / 10.100.x.x when Mesh daemon/VPN is stopped (prevents cellular CGNAT false online!).
+        let can_icmp_ping = !active_addr.is_empty() && (mesh_running || !is_mesh_virtual_ip(&active_addr));
+        let ping_ms = if !sunshine_reachable && !ssh_reachable && !mesh_reachable && !file_agent_reachable && can_icmp_ping {
             icmp_ping_ms(&active_addr).await
         } else {
             None
@@ -6128,11 +6299,24 @@ fn merge_account_devices(hosts: &mut Vec<HostRecord>, acct: &AccountSession) {
                 existing.http_port = dev.sunshine_http_port;
                 existing.https_port = dev.sunshine_https_port;
             }
-            if !dev.lan_ips.is_empty() {
-                existing.lan_ips = dev.lan_ips.clone();
-                if existing.lan_ip.is_empty() {
-                    existing.lan_ip = dev.lan_ips[0].clone();
+            let clean_lan_ips: Vec<String> = dev
+                .lan_ips
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !is_unusable_remote_lan_ip(s))
+                .collect();
+            if !clean_lan_ips.is_empty() {
+                existing.lan_ips = clean_lan_ips.clone();
+                if existing.lan_ip.is_empty()
+                    || is_unusable_remote_lan_ip(&existing.lan_ip)
+                    || (existing.source == "account"
+                        && !clean_lan_ips.iter().any(|ip| ip == &existing.lan_ip))
+                {
+                    existing.lan_ip = clean_lan_ips[0].clone();
                 }
+            } else if is_unusable_remote_lan_ip(&existing.lan_ip) {
+                existing.lan_ip.clear();
+                existing.lan_ips.retain(|ip| !is_unusable_remote_lan_ip(ip));
             }
             let mut merged_macs = existing.mac_addresses.clone();
             merged_macs.extend(dev.mac_addresses.iter().cloned());

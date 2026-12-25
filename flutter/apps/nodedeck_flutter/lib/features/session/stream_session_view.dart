@@ -933,12 +933,17 @@ class _StreamSessionViewState extends State<StreamSessionView> {
               glow: widget.controller.connected,
             ),
             const SizedBox(width: 7),
-            Text(
-              widget.host.alias,
-              style: NdTextStyles.ui(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: p.textPrimary,
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: isCompactMobileHud ? 120 : 240),
+              child: Text(
+                widget.host.alias,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: NdTextStyles.ui(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
               ),
             ),
           ],

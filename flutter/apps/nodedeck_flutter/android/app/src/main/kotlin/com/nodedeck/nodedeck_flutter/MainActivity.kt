@@ -40,6 +40,10 @@ class MainActivity : FlutterActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pendingMeshStartArgs: Map<String, String>? = null
     private var pendingMeshResult: MethodChannel.Result? = null
+    @Volatile
+    private var activeEnginePort: Int = 0
+    @Volatile
+    private var activeEngineToken: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -135,6 +139,7 @@ class MainActivity : FlutterActivity() {
                         "tunnelActive" to NodeDeckMeshVpnService.isRunning,
                         "easytierEmbedded" to true,
                         "activeIpv4" to NodeDeckMeshVpnService.activeIpv4,
+                        "peersCount" to NodeDeckMeshVpnService.peersCount,
                         "lastError" to (NodeDeckMeshVpnService.lastError ?: ""),
                     ),
                 )
@@ -206,6 +211,8 @@ class MainActivity : FlutterActivity() {
                                     val port = json.optInt("port", 0)
                                     val token = json.optString("token", "")
                                     if (port > 0 && token.isNotEmpty()) {
+                                        activeEnginePort = port
+                                        activeEngineToken = token
                                         val payload = mapOf(
                                             "baseUrl" to "http://127.0.0.1:$port",
                                             "port" to port,
@@ -415,6 +422,10 @@ class MainActivity : FlutterActivity() {
             putExtra(NodeDeckMeshVpnService.EXTRA_IPV4, args["ipv4"])
             putExtra(NodeDeckMeshVpnService.EXTRA_HOSTNAME, args["hostname"])
             putExtra(NodeDeckMeshVpnService.EXTRA_TOML, args["toml"])
+            if (activeEnginePort > 0 && activeEngineToken.isNotEmpty()) {
+                putExtra(NodeDeckMeshVpnService.EXTRA_ENGINE_PORT, activeEnginePort)
+                putExtra(NodeDeckMeshVpnService.EXTRA_ENGINE_TOKEN, activeEngineToken)
+            }
         }
         startForegroundService(intent)
     }

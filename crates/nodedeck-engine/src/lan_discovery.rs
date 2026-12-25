@@ -303,24 +303,26 @@ impl LanDiscoveryManager {
         &self.lan_peer_token
     }
 
+    /// Records an incoming LAN UDP beacon and returns `true` when this peer is newly discovered
+    /// or changed its LAN IPv4 address (so callers can immediately probe matching offline hosts).
     pub fn record_beacon(
         &self,
         payload: LanBeaconPayload,
         src_ip: IpAddr,
         self_device_ids: &[String],
-    ) {
+    ) -> bool {
         if payload.magic != LAN_BEACON_MAGIC {
-            return;
+            return false;
         }
         let dev_id = payload.device_id.trim();
         if dev_id.is_empty() {
-            return;
+            return false;
         }
         if self_device_ids
             .iter()
             .any(|id| !id.is_empty() && id.eq_ignore_ascii_case(dev_id))
         {
-            return;
+            return false;
         }
         let lan_ip = normalize_ip_string(src_ip);
         let peer_fs_port = if payload.peer_fs_port >= 1024 {
@@ -345,13 +347,17 @@ impl LanDiscoveryManager {
             device_id: dev_id.to_string(),
             device_name,
             os: payload.os.trim().to_ascii_lowercase(),
-            lan_ip,
+            lan_ip: lan_ip.clone(),
             peer_fs_port,
             sunshine_port,
             version: payload.version.trim().to_string(),
             last_seen_epoch: now_epoch_secs(),
         };
         if let Ok(mut map) = self.peers.lock() {
+            let is_new_or_changed = match map.get(dev_id) {
+                Some(prev) => prev.peer.lan_ip != lan_ip,
+                None => true,
+            };
             map.insert(
                 dev_id.to_string(),
                 LanPeerEntry {
@@ -359,7 +365,9 @@ impl LanDiscoveryManager {
                     last_seen: Instant::now(),
                 },
             );
+            return is_new_or_changed;
         }
+        false
     }
 
     pub fn prune_stale_peers(&self) {
@@ -651,7 +659,12 @@ pub fn spawn_lan_beacon_loop(state: Arc<crate::AppState>) {
                         if let Ok((n, src)) = res {
                             if let Ok(payload) = serde_json::from_slice::<LanBeaconPayload>(&recv_buf[..n]) {
                                 let self_ids = state.local_self_device_ids();
-                                state.lan_discovery.record_beacon(payload, src.ip(), &self_ids);
+                                let dev_id = payload.device_id.clone();
+                                let dev_name = payload.device_name.clone();
+                                let changed = state.lan_discovery.record_beacon(payload, src.ip(), &self_ids);
+                                if changed {
+                                    state.trigger_probe_for_lan_peer(&dev_id, &dev_name);
+                                }
                             }
                         }
                     }

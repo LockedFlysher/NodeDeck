@@ -487,7 +487,10 @@ async fn handle_peer_conn(
         return Ok(());
     }
 
-    let via_cloud_mesh = is_mesh_or_loopback && mesh_auth_matched;
+    // Same-account devices holding the 256-bit derived account auth token may communicate
+    // over EITHER encrypted EasyTier Mesh (10.99.x.x) OR a direct private RFC1918 LAN
+    // (public WAN, CGNAT, and co-op 10.100.x.x are already blocked with 403 above).
+    let via_cloud_mesh = (is_mesh_or_loopback || is_lan_or_loopback) && mesh_auth_matched;
     let via_trusted_lan_client =
         client_tok_authorized && (provided.is_empty() || lan_peer_tok_matched || mesh_auth_matched);
 
