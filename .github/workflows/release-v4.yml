@@ -423,6 +423,9 @@ jobs:
           if [[ ! -d "$SDK_ROOT/ndk/$NDK_VER" ]]; then
             yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "ndk;$NDK_VER"
           fi
+          if [[ ! -d "$SDK_ROOT/cmake/3.22.1" ]]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "cmake;3.22.1"
+          fi
           export ANDROID_NDK_HOME="$SDK_ROOT/ndk/$NDK_VER"
           if [[ ! -e "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64" ]]; then
             ln -sfn linux-x86_64 "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64"
@@ -431,6 +434,7 @@ jobs:
           ln -sfn "$(rustc --print sysroot)" "$PWD/.build/rust-toolchain-ios-1.100.1"
           BUILD_IOS=0 BUILD_ANDROID=1 ./scripts/build-mobile-ffi.sh android
           test -s flutter/apps/nodedeck_flutter/android/app/src/main/jniLibs/arm64-v8a/libnodedeck_mobile_ffi.so
+          test -s flutter/apps/nodedeck_flutter/android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
 
       - name: Build Android arm64 Release APK
         env:
@@ -442,6 +446,9 @@ jobs:
           flutter pub get
           flutter build apk --release --target-platform android-arm64 --build-name="$VERSION"
           cp -f build/app/outputs/flutter-apk/app-release.apk "$OUT_APK"
+          unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libnodedeck_mobile_ffi.so"
+          unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libeasytier_android_jni.so"
+          unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libnodedeck_moonlight.so"
           ls -lh "$OUT_APK"
 
       - name: Upload Android release artifact

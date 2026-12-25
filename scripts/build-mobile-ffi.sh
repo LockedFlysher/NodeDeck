@@ -114,8 +114,13 @@ if [[ "$BUILD_ANDROID" == "1" ]]; then
           "$FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so"
     "$NDK_BIN/llvm-strip" --strip-unneeded "$FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so" 2>/dev/null || true
 
+    if [[ -f "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" ]]; then
+        cp -f "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" \
+              "$FLUTTER_ANDROID_JNILIBS/libeasytier_android_jni.so"
+    fi
+
     echo "==> [Android] Installed $FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so"
-    ls -lh "$FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so"
+    ls -lh "$FLUTTER_ANDROID_JNILIBS/"
 fi
 
 echo "==> Mobile FFI build complete!"
