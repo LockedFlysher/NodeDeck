@@ -60,14 +60,23 @@ jobs:
           architecture: arm64
           cache: true
 
-      - name: Install macOS native dependencies (OpenSSL 3 + Opus)
+      - name: Install macOS native dependencies (OpenSSL 3 + Opus + EasyTier v2.6.4)
         run: |
           brew install openssl@3 opus
+          mkdir -p .build/et-mac
+          curl -fsSL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-macos-aarch64-v2.6.4.zip" -o .build/et-mac/easytier.zip
+          unzip -qo .build/et-mac/easytier.zip -d .build/et-mac/extract
+          ET_BIN="$(find .build/et-mac/extract -name easytier-core -type f | head -n 1)"
+          test -s "$ET_BIN"
+          sudo mkdir -p /usr/local/bin
+          sudo install -m 0755 "$ET_BIN" /usr/local/bin/easytier-core
+          ls -lh /usr/local/bin/easytier-core
 
       - name: Build NodeDeck v4.0 macOS app bundle
         run: |
           flutter config --enable-macos-desktop --no-analytics
           bash scripts/build-flutter-desktop.sh macos
+          test -x dist/NodeDeck-Flutter.app/Contents/Helpers/easytier-core
 
       - name: Package NodeDeck-macos-arm64-v${{ steps.ver.outputs.version }}.zip
         env:
@@ -227,12 +236,40 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "release-stage/NodeDeck-windows-x64"
-          New-Item -ItemType Directory -Force -Path $stage, "release-artifacts" | Out-Null
+          $deps = ".build/win-bundle-deps"
+          New-Item -ItemType Directory -Force -Path $stage, "$stage/host", $deps, "release-artifacts" | Out-Null
           Copy-Item -Recurse -Force "flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/*" $stage
           if (Test-Path "$stage/nodedeck_flutter.exe") {
             Move-Item -Force "$stage/nodedeck_flutter.exe" "$stage/NodeDeck.exe"
           }
           Copy-Item -Force "dist-engine/*.exe" $stage
+
+          # Bundle EasyTier v2.6.4 Windows x86_64 (easytier-core.exe + easytier-cli.exe + wintun.dll)
+          $etZip = "$deps/easytier-windows-x86_64-v2.6.4.zip"
+          $etDir = "$deps/easytier"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip" -OutFile $etZip
+          Expand-Archive -Path $etZip -DestinationPath $etDir -Force
+          foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll")) {
+            $found = Get-ChildItem -Path $etDir -Recurse -Filter $f | Select-Object -First 1
+            if (-not $found) { throw "Missing $f in EasyTier Windows archive" }
+            Copy-Item -Force $found.FullName (Join-Path $stage $f)
+          }
+
+          # Bundle Sunshine Windows AMD64 Lite portable host (host/sunshine.exe + assets)
+          $sunZip = "$deps/Sunshine-Windows-AMD64-lite.zip"
+          $sunDir = "$deps/sunshine"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip" -OutFile $sunZip
+          Expand-Archive -Path $sunZip -DestinationPath $sunDir -Force
+          $sunExe = Get-ChildItem -Path $sunDir -Recurse -Filter "sunshine.exe" | Select-Object -First 1
+          if (-not $sunExe) { throw "Missing sunshine.exe in Sunshine Windows archive" }
+          Copy-Item -Recurse -Force "$($sunExe.DirectoryName)/*" "$stage/host"
+
+          # Verify all critical Windows runtime binaries are present before zipping/MSI
+          foreach ($req in @("NodeDeck.exe", "nodedeck-engine.exe", "easytier-core.exe", "wintun.dll", "host/sunshine.exe")) {
+            if (-not (Test-Path (Join-Path $stage $req))) {
+              throw "CRITICAL: Missing required Windows bundle asset: $req"
+            }
+          }
           Get-ChildItem $stage
           $zipPath = "release-artifacts/NodeDeck-windows-x64-v$($env:VERSION).zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
@@ -280,21 +317,29 @@ jobs:
           architecture: x64
           cache: true
 
-      - name: Install Linux build prerequisites
+      - name: Install Linux build prerequisites & EasyTier v2.6.4
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config nasm patchelf curl xz-utils \
+            build-essential clang cmake ninja-build pkg-config nasm patchelf curl xz-utils unzip \
             libgtk-3-dev liblzma-dev \
             libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev \
             libwayland-dev libxkbcommon-dev libpulse-dev \
             libopus-dev libssl-dev libva-dev libdrm-dev zlib1g-dev
+          mkdir -p .build/et-linux
+          curl -fsSL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-x86_64-v2.6.4.zip" -o .build/et-linux/easytier.zip
+          unzip -qo .build/et-linux/easytier.zip -d .build/et-linux/extract
+          ET_BIN="$(find .build/et-linux/extract -name easytier-core -type f | head -n 1)"
+          test -s "$ET_BIN"
+          sudo install -m 0755 "$ET_BIN" /usr/local/bin/easytier-core
+          ls -lh /usr/local/bin/easytier-core
 
       - name: Build nodedeck_${{ steps.ver.outputs.version }}_amd64.deb
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           VERSION="$VERSION" BUNDLE_HOST=0 STATIC_FFMPEG=1 STATIC_SDL2=1 bash linux/build-deb.sh
+          dpkg-deb -c "artifacts/nodedeck_${VERSION}_amd64.deb" | grep -q "opt/nodedeck/easytier/easytier-core"
           mkdir -p release-artifacts
           cp -f "artifacts/nodedeck_${VERSION}_amd64.deb" "release-artifacts/nodedeck_${VERSION}_amd64.deb"
           ls -lh "release-artifacts/nodedeck_${VERSION}_amd64.deb"

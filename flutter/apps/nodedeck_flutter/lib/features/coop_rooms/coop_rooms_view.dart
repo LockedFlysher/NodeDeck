@@ -1448,6 +1448,48 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
             ],
           ),
           const SizedBox(height: 14),
+          if (room.isActiveOnThisDevice &&
+              roomPeers.isEmpty &&
+              !widget.store.engineState.localHost.meshRunning) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: p.warning.withValues(alpha: 0.12),
+                borderRadius: NdRadii.buttonBorder,
+                border: Border.all(color: p.warning.withValues(alpha: 0.35)),
+              ),
+              child: Row(
+                children: [
+                  NdIcon(NdIconData.warning, size: 15, color: p.warning),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.t(
+                        '本机联机网络通道尚未启动，可能无法直连房主；点击右侧重试（Windows 需允许管理员授权）。',
+                        'Local room tunnel is not running yet; click Retry to start it (approve UAC prompt on Windows).',
+                      ),
+                      style: NdTextStyles.ui(fontSize: 12, color: p.textPrimary),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  NdAsyncButton(
+                    label: l10n.t('启动通道', 'Start Tunnel'),
+                    size: NdButtonSize.small,
+                    variant: NdButtonVariant.primary,
+                    onPressed: () async {
+                      try {
+                        await widget.store.activateRoom(room.id);
+                        await widget.store.refreshRooms();
+                      } catch (e) {
+                        widget.toasts.err(_friendlyError(e, l10n));
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           // Host & Exposed Ports sub-panel
           _buildHostAndPortsPanel(context, p, l10n, room, canManageHost),
           const SizedBox(height: 14),

@@ -271,7 +271,7 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default)]
     pub silent_start: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_start_host: bool,
     #[serde(default)]
     pub auto_lock_on_disconnect: bool,
@@ -291,7 +291,7 @@ impl Default for AppSettings {
             theme: default_theme(),
             launch_at_login: false,
             silent_start: false,
-            auto_start_host: false,
+            auto_start_host: true,
             auto_lock_on_disconnect: false,
             accepted_terms_version: String::new(),
         }
@@ -1366,7 +1366,8 @@ impl AppState {
             .as_ref()
             .map(|a| !a.token.is_empty())
             .unwrap_or(false);
-        if !logged_in {
+        let has_guest_room = self.load_guest_room().is_some();
+        if !logged_in && !has_guest_room {
             self.stop_mesh_daemon();
             return;
         }
@@ -1779,6 +1780,9 @@ impl AppState {
         self.save_hosts();
         self.refresh_peer_file_server_auth();
         self.ensure_mesh_daemon_running();
+        if self.settings.lock().unwrap().auto_start_host && !self.inspect_local_host().running {
+            let _ = self.start_local_host(false);
+        }
         Ok(())
     }
 

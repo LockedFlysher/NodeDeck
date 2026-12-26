@@ -87,9 +87,12 @@ def emit_dir(abs_dir: str, rel_dir: str, indent: int) -> str:
     for dname in dirs:
         dpath = os.path.join(abs_dir, dname)
         rdir = os.path.join(rel_dir, dname) if rel_dir else dname
+        inner = emit_dir(dpath, rdir, indent + 2)
+        if not inner.strip():
+            continue
         did = safe_id("Dir", rdir)
         out.append(f'{pad}<Directory Id="{did}" Name="{esc(dname)}">')
-        out.append(emit_dir(dpath, rdir, indent + 2))
+        out.append(inner)
         out.append(f'{pad}</Directory>')
 
     return "\n".join(out)

@@ -945,7 +945,51 @@ async fn run_cli(cli: Cli) -> Result<()> {
 
         Commands::Daemon => {
             #[cfg(target_os = "windows")]
-            install_windows_shutdown_guards();
+            {
+                install_windows_shutdown_guards();
+                // Silently ensure Windows Firewall rules (EasyTier/Room/Voice 28443-28445,
+                // Remote Desktop 47984/47989/48010/47998-48000, PeerFS 48025) & start sshd if
+                // already installed — zero extra UAC prompts and zero console windows.
+                std::thread::spawn(|| {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let fw_rules: &[(&str, &str, &str)] = &[
+                        ("NodeDeck EasyTier Mesh UDP", "UDP", "28443-28445"),
+                        ("NodeDeck Remote Desktop TCP", "TCP", "47984,47989,47990,48010"),
+                        ("NodeDeck Remote Desktop UDP", "UDP", "47998-48000,48002,48010"),
+                        ("NodeDeck PeerFS TCP", "TCP", "48025"),
+                    ];
+                    for (name, proto, ports) in fw_rules {
+                        let exists = std::process::Command::new("netsh")
+                            .args(["advfirewall", "firewall", "show", "rule", &format!("name={name}")])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                        if !exists {
+                            let _ = std::process::Command::new("netsh")
+                                .args([
+                                    "advfirewall", "firewall", "add", "rule",
+                                    &format!("name={name}"),
+                                    "dir=in", "action=allow",
+                                    &format!("protocol={proto}"),
+                                    &format!("localport={ports}"),
+                                ])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output();
+                        }
+                    }
+                    // Start OpenSSH Server silently if installed and currently stopped.
+                    let _ = std::process::Command::new("sc")
+                        .args(["config", "sshd", "start=", "auto"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    let _ = std::process::Command::new("sc")
+                        .args(["start", "sshd"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                });
+            }
 
             let boot_exe_fp = current_exe_fingerprint();
             let _ = fs::create_dir_all(&state_dir);
@@ -1231,6 +1275,13 @@ async fn run_cli(cli: Cli) -> Result<()> {
                                 );
                                 let _ = child.kill().await;
                                 break;
+                            }
+                            // Instant (<2s) room tunnel reconciliation whenever the UI writes a newly
+                            // joined/activated room to account.json or guest_room.json on disk.
+                            if let Some(ref disk_quick) = load_session(&state_dir) {
+                                if disk_quick.token == sess.token && disk_quick.active_room.is_some() {
+                                    room_sup.reconcile(&et_bin, &state_dir, disk_quick, now_mode).await;
+                                }
                             }
                             // During active remote assistance, poll every 2s so ephemeral cert injection
                             // happens almost instantaneously once the collaborator clicks Accept.

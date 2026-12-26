@@ -286,6 +286,7 @@ fn enumerate_os_lan_ips() -> Vec<String> {
                     let iface = cols[1];
                     if iface.starts_with("tun")
                         || iface.starts_with("utun")
+                        || iface.starts_with("et-")
                         || iface.starts_with("wg")
                         || iface.starts_with("docker")
                         || iface.starts_with("br-")
@@ -339,6 +340,8 @@ fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
         || ip.starts_with("169.254.")
         || ip.starts_with("198.18.")
         || ip.starts_with("198.19.")
+        || ip.starts_with("10.99.")
+        || ip.starts_with("10.100.")
         || ip.contains(':')
     {
         return false;
@@ -448,10 +451,11 @@ pub fn build_room_easytier_runtime_toml(
         .into_iter()
         .map(|uri| format!("[[peer]]\nuri = \"{uri}\""))
         .collect();
-    let (disable_sym, disable_upnp) = match mode {
-        MeshRoutingMode::Latency => (true, true),
-        MeshRoutingMode::Quality => (false, false),
-    };
+    // Co-op Rooms connect friends across heterogeneous home/campus/mobile ISPs where
+    // Symmetric NAT is common. Always allow UDP symmetric hole-punching & UPnP so peers
+    // achieve reliable P2P traversal while still falling back to UDP relay when needed.
+    let _ = mode;
+    let (disable_sym, disable_upnp) = (false, false);
     let clean_host = device_name.replace('"', "");
     let is_host = room.my_role.eq_ignore_ascii_case("host") || room.is_host;
     let role_tag = if is_host { "host" } else { "member" };

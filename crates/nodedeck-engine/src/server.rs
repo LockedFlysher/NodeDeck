@@ -1098,6 +1098,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 .create_room(&server_url, &token, name, game_name, password, &ports)
                 .await?;
             let _ = state.sync_account_now().await;
+            state.ensure_mesh_daemon_running();
             Ok(json!({ "ok": true, "room": res.room }))
         }
 
@@ -1107,6 +1108,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let password = body["password"].as_str().unwrap_or("");
             let res = state.cp.join_room(&server_url, &token, room_code, password).await?;
             let _ = state.sync_account_now().await;
+            state.ensure_mesh_daemon_running();
             Ok(json!({ "ok": true, "room": res.room }))
         }
 
@@ -1115,6 +1117,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let room_id = body["room_id"].as_str().unwrap_or("");
             let res = state.cp.activate_room(&server_url, &token, room_id).await?;
             let _ = state.sync_account_now().await;
+            state.ensure_mesh_daemon_running();
             Ok(json!({ "ok": true, "room": res.room }))
         }
 
@@ -1244,6 +1247,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 room: room.clone(),
             };
             state.save_guest_room(&guest_sess)?;
+            state.ensure_mesh_daemon_running();
             Ok(json!({ "ok": true, "guest_token": res.guest_token, "room": room }))
         }
 
@@ -1269,6 +1273,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 .create_collab(&server_url, &token, title, http_port)
                 .await?;
             let _ = state.sync_account_now().await;
+            state.ensure_mesh_daemon_running();
             Ok(json!({
                 "ok": true,
                 "invite_code": res.invite_code,
@@ -1356,6 +1361,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             } else {
                 let _ = state.sync_account_now().await;
             }
+            state.ensure_mesh_daemon_running();
             Ok(json!({
                 "ok": true,
                 "server_url": server_url,
