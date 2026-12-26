@@ -57,8 +57,58 @@ if [[ "$BUILD_IOS" == "1" ]]; then
     cp -f "$ROOT/crates/nodedeck-mobile-ffi/include/nodedeck_mobile_ffi.h" \
           "$FLUTTER_IOS_RUNNER/nodedeck_mobile_ffi.h"
 
-    echo "==> [iOS] Installed $FLUTTER_IOS_FRAMEWORKS/libnodedeck_mobile_ffi.a"
-    ls -lh "$FLUTTER_IOS_FRAMEWORKS/libnodedeck_mobile_ffi.a"
+    echo "==> [iOS] Building libnodedeck_moonlight_ios.a (CMoonlightCommon + ENet + NanoRS)..."
+    MOON_OBJ_DIR="$ROOT/.build/moonlight-ios-obj"
+    rm -rf "$MOON_OBJ_DIR"
+    mkdir -p "$MOON_OBJ_DIR"
+    MOON_CFLAGS=(
+        -arch arm64
+        -isysroot "$SDK_PATH"
+        -mios-version-min=15.0
+        -O2
+        -fPIC
+        -I"$ROOT/Sources/CMoonlightCommon/include"
+        -I"$ROOT/Sources/CMoonlightCommon/src"
+        -I"$ROOT/Sources/CMoonlightCommon/enet/include"
+        -I"$ROOT/Sources/CMoonlightCommon/nanors"
+        -I"$ROOT/Sources/CMoonlightCommon/nanors/deps"
+        -I"$ROOT/Sources/CMoonlightCommon/nanors/deps/obl"
+        -I"$IOS_OPENSSL_PREFIX/include"
+        -DHAS_FCNTL=1
+        -DHAS_IOCTL=1
+        -DHAS_POLL=1
+        -DHAS_GETNAMEINFO=1
+        -DHAS_GETADDRINFO=1
+        -DHAS_INET_PTON=1
+        -DHAS_INET_NTOP=1
+        -DHAS_MSGHDR_FLAGS=1
+        -DHAS_SOCKLEN_T=1
+        -D__APPLE_USE_RFC_3542=1
+        -DNDEBUG=1
+        -Wno-deprecated-declarations
+        -Wno-unused-parameter
+        -Wno-shorten-64-to-32
+    )
+    MOON_OBJS=()
+    for cfile in $(find "$ROOT/Sources/CMoonlightCommon" -name "*.c" ! -name "win32.c" | sort); do
+        base="$(echo "${cfile#$ROOT/Sources/CMoonlightCommon/}" | tr '/' '_')"
+        obj="$MOON_OBJ_DIR/${base%.c}.o"
+        "$CC_BIN" "${MOON_CFLAGS[@]}" -c "$cfile" -o "$obj"
+        MOON_OBJS+=("$obj")
+    done
+    rm -f "$FLUTTER_IOS_FRAMEWORKS/libnodedeck_moonlight_ios.a"
+    "$AR_BIN" rcs "$FLUTTER_IOS_FRAMEWORKS/libnodedeck_moonlight_ios.a" "${MOON_OBJS[@]}"
+    cp -f "$IOS_OPENSSL_PREFIX/lib/libopus.a" "$FLUTTER_IOS_FRAMEWORKS/libopus.a"
+    cp -f "$IOS_OPENSSL_PREFIX/lib/libcrypto.a" "$FLUTTER_IOS_FRAMEWORKS/libcrypto.a"
+    cp -f "$ROOT/Sources/CMoonlightCommon/include/Limelight.h" "$FLUTTER_IOS_RUNNER/Limelight.h"
+    cp -f "$ROOT/Sources/CMoonlightCommon/include/CMoonlightBridge.h" "$FLUTTER_IOS_RUNNER/CMoonlightBridge.h"
+    cp -f "$ROOT/Sources/CMoonlightCommon/include/SunshinePairingCrypto.h" "$FLUTTER_IOS_RUNNER/SunshinePairingCrypto.h"
+
+    echo "==> [iOS] Installed iOS native libraries into $FLUTTER_IOS_FRAMEWORKS"
+    ls -lh "$FLUTTER_IOS_FRAMEWORKS/libnodedeck_mobile_ffi.a" \
+           "$FLUTTER_IOS_FRAMEWORKS/libnodedeck_moonlight_ios.a" \
+           "$FLUTTER_IOS_FRAMEWORKS/libopus.a" \
+           "$FLUTTER_IOS_FRAMEWORKS/libcrypto.a"
 fi
 
 if [[ "$BUILD_ANDROID" == "1" ]]; then

@@ -1,4 +1,5 @@
 import CoreMedia
+import Darwin
 import Flutter
 import Security
 import UIKit
@@ -10,6 +11,7 @@ import VideoToolbox
   private var engineChannel: FlutterMethodChannel?
   private var deepLinkChannel: FlutterMethodChannel?
   private var mobileMeshChannel: FlutterMethodChannel?
+  private var platformChannel: FlutterMethodChannel?
   private var pendingDeepLink: String?
 
   override func application(
@@ -127,6 +129,30 @@ import VideoToolbox
       }
     }
     self.mobileMeshChannel = meshChannel
+
+    let platChannel = FlutterMethodChannel(
+      name: "com.nodedeck.app/platform",
+      binaryMessenger: messenger
+    )
+    platChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "openUrl":
+        if let args = call.arguments as? [String: Any],
+           let raw = args["url"] as? String,
+           let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+          DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:]) { ok in
+              result(ok)
+            }
+          }
+        } else {
+          result(false)
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.platformChannel = platChannel
   }
 
   private func deliverDeepLink(_ rawURL: String) {
@@ -176,6 +202,23 @@ import VideoToolbox
       return .failure(error as NSError)
     }
     seedKeychainDeviceId(into: stateDir)
+
+    let devName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !devName.isEmpty {
+      setenv("NODEDECK_DEVICE_NAME", devName, 1)
+    }
+    if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+      try? FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+      setenv("NODEDECK_LOCAL_FILES_DIR", docsDir.path, 1)
+    }
+    if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+      let updDir = cachesDir.appendingPathComponent("nodedeck-updates", isDirectory: true)
+      try? FileManager.default.createDirectory(at: updDir, withIntermediateDirectories: true)
+      setenv("NODEDECK_UPDATE_DIR", updDir.path, 1)
+    }
+    if let lanIp = Self.detectPrimaryLanIPv4() {
+      setenv("NODEDECK_LAN_IP", lanIp, 1)
+    }
 
     var port: UInt16 = 0
     var tokenBuf = [CChar](repeating: 0, count: 256)
@@ -249,5 +292,54 @@ import VideoToolbox
       ]
       SecItemAdd(addQuery as CFDictionary, nil)
     }
+  }
+
+  /// Detects the primary private LAN IPv4 address (skipping loopback, utun/VPN,
+  /// Apple AWDL, and Clash/sing-box fake-IP 198.18.x.x ranges) so LAN discovery
+  /// and peer signaling work identically on real iPadOS and PlayCover.
+  private static func detectPrimaryLanIPv4() -> String? {
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+    defer { freeifaddrs(ifaddr) }
+
+    var preferred: String?
+    var fallback: String?
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let ptr = cursor {
+      let flags = Int32(ptr.pointee.ifa_flags)
+      let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+      let isLoopback = (flags & IFF_LOOPBACK) != 0
+      if isUp && !isLoopback, let sa = ptr.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+        let name = String(cString: ptr.pointee.ifa_name)
+        if !name.hasPrefix("lo") && !name.hasPrefix("utun") && !name.hasPrefix("awdl")
+          && !name.hasPrefix("llw") && !name.hasPrefix("bridge")
+        {
+          var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+          if getnameinfo(
+            sa,
+            socklen_t(sa.pointee.sa_len),
+            &hostBuf,
+            socklen_t(hostBuf.count),
+            nil,
+            0,
+            NI_NUMERICHOST
+          ) == 0 {
+            let ip = String(cString: hostBuf)
+            if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") && !ip.hasPrefix("198.18.")
+              && !ip.hasPrefix("198.19.") && !ip.hasPrefix("10.99.")
+            {
+              if name == "en0" {
+                preferred = ip
+                break
+              } else if fallback == nil {
+                fallback = ip
+              }
+            }
+          }
+        }
+      }
+      cursor = ptr.pointee.ifa_next
+    }
+    return preferred ?? fallback
   }
 }

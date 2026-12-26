@@ -394,6 +394,9 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lnodedeck_mobile_ffi",
+					"-lnodedeck_moonlight_ios",
+					"-lopus",
+					"-lcrypto",
 					"-lresolv",
 					"-lz",
 					"-lc++",
@@ -401,6 +404,14 @@
 					"Security",
 					"-framework",
 					"SystemConfiguration",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"AVFoundation",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"CoreVideo",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.nodedeck.nodedeckFlutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -590,6 +601,9 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lnodedeck_mobile_ffi",
+					"-lnodedeck_moonlight_ios",
+					"-lopus",
+					"-lcrypto",
 					"-lresolv",
 					"-lz",
 					"-lc++",
@@ -597,6 +611,14 @@
 					"Security",
 					"-framework",
 					"SystemConfiguration",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"AVFoundation",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"CoreVideo",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.nodedeck.nodedeckFlutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -627,6 +649,9 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lnodedeck_mobile_ffi",
+					"-lnodedeck_moonlight_ios",
+					"-lopus",
+					"-lcrypto",
 					"-lresolv",
 					"-lz",
 					"-lc++",
@@ -634,6 +659,14 @@
 					"Security",
 					"-framework",
 					"SystemConfiguration",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"AVFoundation",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"CoreVideo",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.nodedeck.nodedeckFlutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";

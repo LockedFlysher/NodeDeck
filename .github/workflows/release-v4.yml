@@ -229,6 +229,9 @@ jobs:
           $stage = "release-stage/NodeDeck-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, "release-artifacts" | Out-Null
           Copy-Item -Recurse -Force "flutter/apps/nodedeck_flutter/build/windows/x64/runner/Release/*" $stage
+          if (Test-Path "$stage/nodedeck_flutter.exe") {
+            Move-Item -Force "$stage/nodedeck_flutter.exe" "$stage/NodeDeck.exe"
+          }
           Copy-Item -Force "dist-engine/*.exe" $stage
           Get-ChildItem $stage
           $zipPath = "release-artifacts/NodeDeck-windows-x64-v$($env:VERSION).zip"

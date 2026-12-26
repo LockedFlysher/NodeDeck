@@ -266,24 +266,26 @@ class SidebarView extends StatelessWidget {
                       onTap: () =>
                           store.selectDestination(NdDestination.assist),
                     ),
-                    const SizedBox(height: 3),
-                    _QuickNavBarItem(
-                      icon: NdIconData.server,
-                      label: l10n.settingsTabHost,
-                      active:
-                          store.activeDestination == NdDestination.settings &&
-                              store.activeSettingsTab == NdSettingsTab.host,
-                      statusDot: state.localHost.running
-                          ? NdStatusKind.online
-                          : NdStatusKind.warning,
-                      statusLabel: state.localHost.running
-                          ? l10n.running
-                          : l10n.stopped,
-                      onTap: () => store.selectDestination(
-                        NdDestination.settings,
-                        settingsTab: NdSettingsTab.host,
+                    if (!(!kIsWeb && (Platform.isIOS || Platform.isAndroid))) ...[
+                      const SizedBox(height: 3),
+                      _QuickNavBarItem(
+                        icon: NdIconData.server,
+                        label: l10n.settingsTabHost,
+                        active:
+                            store.activeDestination == NdDestination.settings &&
+                                store.activeSettingsTab == NdSettingsTab.host,
+                        statusDot: state.localHost.running
+                            ? NdStatusKind.online
+                            : NdStatusKind.warning,
+                        statusLabel: state.localHost.running
+                            ? l10n.running
+                            : l10n.stopped,
+                        onTap: () => store.selectDestination(
+                          NdDestination.settings,
+                          settingsTab: NdSettingsTab.host,
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),

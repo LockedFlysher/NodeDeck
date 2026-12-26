@@ -1266,7 +1266,11 @@ class _InfoPanelsRow extends StatelessWidget {
     final connRows = <(String, String, bool)>[
       (
         l10n.t('来源', 'Source'),
-        host.isCloud ? l10n.cloudBadge : l10n.t('本地 SSH', 'Local SSH'),
+        host.isCloud
+            ? l10n.cloudBadge
+            : (host.isLan
+                ? l10n.t('局域网配对', 'LAN Paired')
+                : l10n.t('本地 SSH', 'Local SSH')),
         false,
       ),
       if ((probe?.activeAddress ?? '').isNotEmpty)

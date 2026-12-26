@@ -217,6 +217,8 @@ class _NdToastTile extends StatelessWidget {
                 Flexible(
                   child: Text(
                     item.message,
+                    maxLines: 5,
+                    overflow: TextOverflow.ellipsis,
                     style: NdTextStyles.ui(
                       fontSize: 12.5,
                       color: p.textPrimary,

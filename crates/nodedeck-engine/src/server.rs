@@ -1853,6 +1853,18 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                             if let Some(rest) = msg.strip_prefix("[PROTECTED_PATH] ") {
                                 return Ok(json!({ "ok": false, "code": "PROTECTED_PATH", "error": rest }));
                             }
+                            // Only fall back to SSH if PeerFS itself was unreachable/unauthorized,
+                            // NOT when the peer agent answered with an actual filesystem error.
+                            let lower = msg.to_ascii_lowercase();
+                            let is_transport_err = lower.contains("connect")
+                                || lower.contains("timeout")
+                                || lower.contains("refused")
+                                || lower.contains("401")
+                                || lower.contains("unauthorized")
+                                || lower.contains("eof");
+                            if !is_transport_err {
+                                return Ok(json!({ "ok": false, "error": msg }));
+                            }
                         }
                     }
                 }
@@ -1878,6 +1890,18 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                             }
                             if let Some(rest) = msg.strip_prefix("[PROTECTED_PATH] ") {
                                 return Ok(json!({ "ok": false, "code": "PROTECTED_PATH", "error": rest }));
+                            }
+                            // Only fall back to SSH if PeerFS itself was unreachable/unauthorized,
+                            // NOT when the peer agent answered with an actual filesystem error.
+                            let lower = msg.to_ascii_lowercase();
+                            let is_transport_err = lower.contains("connect")
+                                || lower.contains("timeout")
+                                || lower.contains("refused")
+                                || lower.contains("401")
+                                || lower.contains("unauthorized")
+                                || lower.contains("eof");
+                            if !is_transport_err {
+                                return Ok(json!({ "ok": false, "error": msg }));
                             }
                         }
                     }

@@ -240,6 +240,18 @@ class _DesktopShellState extends State<DesktopShell> {
 
   void _onStoreChanged() {
     if (!mounted) return;
+    final dest = widget.store.activeDestination;
+    final selId = widget.store.selectedHostId;
+    final closePty = _ptyTerminalHost != null &&
+        (dest != NdDestination.hosts || _ptyTerminalHost!.id != selId);
+    final closeFt = _fileTransferHost != null &&
+        (dest != NdDestination.hosts || _fileTransferHost!.id != selId);
+    if (closePty || closeFt) {
+      setState(() {
+        if (closePty) _ptyTerminalHost = null;
+        if (closeFt) _fileTransferHost = null;
+      });
+    }
     final notice = widget.store.consumeStreamExitNotice();
     if (notice != null) {
       final msg = notice.localizedMessage(widget.store.locale);

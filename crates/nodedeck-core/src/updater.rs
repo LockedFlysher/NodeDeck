@@ -230,6 +230,83 @@ impl UpdateManager {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
+    /// Rate-limit-free fallback when `api.github.com` returns HTTP 403/429.
+    /// Follows `github.com/<owner>/<repo>/releases/latest` -> `/releases/tag/<tag>`
+    /// and reads `SHA256SUMS.txt` to reconstruct the exact asset list.
+    async fn fetch_latest_release_via_web_redirect(&self) -> Result<GhRelease> {
+        let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+        let resp = self
+            .http
+            .get(&latest_url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .context("fetch GitHub releases/latest redirect")?;
+        let final_url = resp.url().to_string();
+        let tag_name = final_url
+            .split("/releases/tag/")
+            .nth(1)
+            .map(|s| s.split(['?', '#']).next().unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Could not extract tag from redirect URL: {final_url}"))?;
+
+        let ver = normalize_version(&tag_name);
+        let dl_base = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag_name}");
+        let sums_url = format!("{dl_base}/SHA256SUMS.txt");
+
+        let mut assets: Vec<GhAsset> = Vec::new();
+        if let Ok(sums_resp) = self.http.get(&sums_url).timeout(Duration::from_secs(10)).send().await {
+            if sums_resp.status().is_success() {
+                if let Ok(text) = sums_resp.text().await {
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 2 {
+                            let name = parts[1].trim_start_matches('*').trim().to_string();
+                            if !name.is_empty() {
+                                assets.push(GhAsset {
+                                    browser_download_url: format!("{dl_base}/{name}"),
+                                    name,
+                                    size: 0,
+                                });
+                            }
+                        }
+                    }
+                    assets.push(GhAsset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        size: 0,
+                        browser_download_url: sums_url,
+                    });
+                }
+            }
+        }
+        // Always include standard release asset names as fallback if SHA256SUMS.txt was absent.
+        if assets.is_empty() {
+            for name in [
+                format!("NodeDeck-macos-arm64-v{ver}.zip"),
+                format!("NodeDeck-windows-x86_64-v{ver}.msi"),
+                format!("NodeDeck-windows-x64-v{ver}.zip"),
+                format!("nodedeck_{ver}_amd64.deb"),
+                format!("NodeDeck-android-arm64-v{ver}.apk"),
+                format!("NodeDeck-ios-arm64-v{ver}.ipa"),
+            ] {
+                assets.push(GhAsset {
+                    browser_download_url: format!("{dl_base}/{name}"),
+                    name,
+                    size: 0,
+                });
+            }
+        }
+
+        Ok(GhRelease {
+            tag_name: tag_name.clone(),
+            name: Some(format!("NodeDeck {tag_name}")),
+            body: None,
+            html_url: final_url,
+            draft: false,
+            assets,
+        })
+    }
+
     pub async fn check_latest(&self, user_initiated: bool) -> Result<UpdateSnapshot> {
         {
             let mut s = self.snapshot.lock().unwrap();
@@ -243,7 +320,7 @@ impl UpdateManager {
         }
 
         let api_url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-        let resp = match self
+        let release: GhRelease = match self
             .http
             .get(&api_url)
             .header("Accept", "application/vnd.github+json")
@@ -251,33 +328,43 @@ impl UpdateManager {
             .send()
             .await
         {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("Unable to reach GitHub Releases: {e}");
-                let mut s = self.snapshot.lock().unwrap();
-                if user_initiated {
-                    s.state = "error".to_string();
-                    s.message = msg.clone();
-                } else if s.state == "checking" {
-                    s.state = "idle".to_string();
+            Ok(resp) if resp.status().is_success() => {
+                resp.json().await.context("parse GitHub Release JSON")?
+            }
+            Ok(resp) => {
+                let status_code = resp.status().as_u16();
+                // GitHub unauthenticated API often returns HTTP 403/429 on shared/NAT IPs.
+                // Fall back to the rate-limit-free web redirect + SHA256SUMS.txt manifest.
+                match self.fetch_latest_release_via_web_redirect().await {
+                    Ok(rel) => rel,
+                    Err(_) => {
+                        let msg = format!("GitHub Releases API returned HTTP {status_code}");
+                        let mut s = self.snapshot.lock().unwrap();
+                        if user_initiated {
+                            s.state = "error".to_string();
+                            s.message = msg.clone();
+                        } else if s.state == "checking" {
+                            s.state = "idle".to_string();
+                        }
+                        bail!(msg);
+                    }
                 }
-                return Err(anyhow!(msg));
             }
+            Err(e) => match self.fetch_latest_release_via_web_redirect().await {
+                Ok(rel) => rel,
+                Err(_) => {
+                    let msg = format!("Unable to reach GitHub Releases: {e}");
+                    let mut s = self.snapshot.lock().unwrap();
+                    if user_initiated {
+                        s.state = "error".to_string();
+                        s.message = msg.clone();
+                    } else if s.state == "checking" {
+                        s.state = "idle".to_string();
+                    }
+                    return Err(anyhow!(msg));
+                }
+            },
         };
-
-        if !resp.status().is_success() {
-            let msg = format!("GitHub Releases API returned HTTP {}", resp.status().as_u16());
-            let mut s = self.snapshot.lock().unwrap();
-            if user_initiated {
-                s.state = "error".to_string();
-                s.message = msg.clone();
-            } else if s.state == "checking" {
-                s.state = "idle".to_string();
-            }
-            bail!(msg);
-        }
-
-        let release: GhRelease = resp.json().await.context("parse GitHub Release JSON")?;
         if release.draft {
             let mut s = self.snapshot.lock().unwrap();
             s.state = "up_to_date".to_string();

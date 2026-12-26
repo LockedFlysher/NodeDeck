@@ -62,6 +62,15 @@ class _WorkspaceTabState extends State<WorkspaceTab> {
     if (host.recentVscodePaths.isNotEmpty) {
       return host.recentVscodePaths.first;
     }
+    final plat = host.platform.toLowerCase();
+    if (plat.contains('win')) {
+      return host.sshUser.isNotEmpty ? 'C:/Users/${host.sshUser}' : 'C:/Users';
+    }
+    if (plat.contains('mac') || plat.contains('darwin')) {
+      return host.sshUser.isNotEmpty && host.sshUser != 'root'
+          ? '/Users/${host.sshUser}'
+          : '/Users';
+    }
     if (host.sshUser.isNotEmpty && host.sshUser != 'root') {
       return '/home/${host.sshUser}';
     }

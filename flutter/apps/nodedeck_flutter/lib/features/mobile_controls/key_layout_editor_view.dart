@@ -1,5 +1,7 @@
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -329,9 +331,10 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
   }
 
   Widget _buildTopToolbar(BuildContext context, NdPalette p, NdL10n l10n) {
+    final macLeadingInset = (!kIsWeb && Platform.isMacOS) ? 76.0 : 0.0;
     return Container(
       color: p.sidebarBg,
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: EdgeInsets.fromLTRB(12 + macLeadingInset, 10, 12, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,

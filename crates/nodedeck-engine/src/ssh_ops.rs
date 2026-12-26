@@ -669,7 +669,14 @@ print(json.dumps({
     let cmd = format!("python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"");
     let (code, stdout, stderr) = run_ssh_command(target, &cmd, None, 12).await?;
     if code != 0 {
-        bail!("Read remote encoder config failed: {}", stderr.trim());
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("SSH command exited with code {code} (remote host may not have python3 or SSH configured)")
+        };
+        bail!("Read remote encoder config failed: {detail}");
     }
     let last = stdout.lines().rev().find(|l| l.trim().starts_with('{')).unwrap_or("{}");
     let status: RemoteEncoderStatus = serde_json::from_str(last)?;

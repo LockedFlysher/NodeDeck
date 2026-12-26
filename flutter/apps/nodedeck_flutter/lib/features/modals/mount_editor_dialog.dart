@@ -53,7 +53,19 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
     final ex = widget.existing;
     final cleanAlias = widget.host.alias.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     _nameCtrl = TextEditingController(text: ex?.name ?? '${widget.host.alias} Home');
-    _remotePathCtrl = TextEditingController(text: ex?.remotePath ?? '/home');
+    final plat = widget.host.platform.toLowerCase();
+    final defaultRemote = plat.contains('win')
+        ? (widget.host.sshUser.isNotEmpty
+            ? 'C:/Users/${widget.host.sshUser}'
+            : 'C:/Users')
+        : (plat.contains('mac') || plat.contains('darwin'))
+            ? (widget.host.sshUser.isNotEmpty && widget.host.sshUser != 'root'
+                ? '/Users/${widget.host.sshUser}'
+                : '/Users')
+            : (widget.host.sshUser.isNotEmpty && widget.host.sshUser != 'root'
+                ? '/home/${widget.host.sshUser}'
+                : '/home');
+    _remotePathCtrl = TextEditingController(text: ex?.remotePath ?? defaultRemote);
     _localMountCtrl = TextEditingController(
       text: ex?.localPath ?? '~/Mounts/$cleanAlias',
     );
