@@ -78,11 +78,19 @@ class _LocalHostTabState extends State<LocalHostTab> {
         ('vaapi', 'VA-API (Intel / AMD)'),
         ('software', l10n.t('CPU 软编 (libx264)', 'Software (libx264)')),
       ];
+    } else if (plat.contains('win')) {
+      base = <(String, String)>[
+        ('auto', l10n.t('自动 (auto)', 'Auto')),
+        ('nvenc', 'NVIDIA NVENC'),
+        ('amdvce', 'AMD AMF / VCE'),
+        ('quicksync', 'Intel QuickSync'),
+        ('software', l10n.t('CPU 软编 (libx264)', 'Software (libx264)')),
+      ];
     } else {
       base = <(String, String)>[
         ('auto', l10n.t('自动 (auto)', 'Auto')),
         ('nvenc', 'NVIDIA NVENC'),
-        ('amf', 'AMD AMF'),
+        ('amdvce', 'AMD AMF / VCE'),
         ('quicksync', 'Intel QuickSync'),
         ('vaapi', 'VA-API'),
         ('videotoolbox', 'VideoToolbox'),
@@ -261,15 +269,24 @@ class _LocalHostTabState extends State<LocalHostTab> {
                       }
                     },
                   ),
-                  if (isWin && !lh.sshInstalled)
+                  if (isWin && (!lh.sshInstalled || !lh.sshRunning))
                     NdAsyncButton(
                       icon: NdIconData.terminal,
-                      label: l10n.t('安装 OpenSSH', 'Install OpenSSH'),
+                      label: lh.sshInstalled
+                          ? l10n.t('启动 OpenSSH', 'Start OpenSSH')
+                          : l10n.t('静默安装 OpenSSH', 'Install OpenSSH'),
+                      busyLabel: lh.sshInstalled
+                          ? l10n.t('启动中…', 'Starting…')
+                          : l10n.t('静默安装中…', 'Installing silently…'),
                       variant: NdButtonVariant.secondary,
                       onPressed: () async {
                         try {
-                          await widget.store.activateFullHost(includeOpenssh: true);
-                          widget.toasts.ok(l10n.t('OpenSSH 配置完成', 'OpenSSH configured'));
+                          final msg = await widget.store.activateFullHost(includeOpenssh: true);
+                          widget.toasts.ok(
+                            msg.isNotEmpty
+                                ? msg
+                                : l10n.t('OpenSSH 服务已就绪', 'OpenSSH service ready'),
+                          );
                         } catch (e) {
                           widget.toasts.err(_friendlyError(e));
                         }

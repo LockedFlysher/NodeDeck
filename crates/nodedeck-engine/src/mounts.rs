@@ -434,7 +434,7 @@ pub fn mount_folder(
             }
         }
         let rclone = find_rclone_executable()
-            .ok_or_else(|| anyhow!("rclone.exe not found in PATH"))?;
+            .ok_or_else(|| anyhow::anyhow!("rclone.exe not found in PATH"))?;
         let remote_spec = format!(":sftp:{}", cfg.remote_path.trim());
         let mut cmd = Command::new(&rclone);
         cmd.args([

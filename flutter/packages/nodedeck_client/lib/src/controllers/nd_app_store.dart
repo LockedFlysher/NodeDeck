@@ -1222,7 +1222,53 @@ class NdAppStore extends ChangeNotifier {
         'include_openssh': includeOpenssh,
       });
       _applyStateFromResponse(res);
-      return (res['detail'] ?? '').toString();
+      final rawDetail = res['detail'];
+      if (rawDetail is String) {
+        return rawDetail.trim();
+      }
+      if (rawDetail is Map) {
+        final hostErr = rawDetail['host_error'] is String
+            ? (rawDetail['host_error'] as String).trim()
+            : '';
+        final script = rawDetail['script'] is Map ? rawDetail['script'] as Map : null;
+        final localHost = rawDetail['local_host'] is Map ? rawDetail['local_host'] as Map : null;
+        final sshRunning = (localHost?['ssh_running'] == true) || (script?['ssh_running'] == true);
+        final scriptErrors = <String>[
+          if (script?['errors'] is List)
+            for (final item in (script!['errors'] as List))
+              if (item is String && item.trim().isNotEmpty) item.trim(),
+        ];
+        final backendSummary = rawDetail['summary'] is String
+            ? (rawDetail['summary'] as String).trim()
+            : '';
+
+        if (hostErr.isNotEmpty) {
+          throw EngineApiException(
+            statusCode: 500,
+            code: 'LOCAL_HOST_START_FAILED',
+            message: l10n.t('本机被控服务启动失败：$hostErr', 'Local host failed to start: $hostErr'),
+          );
+        }
+        if (includeOpenssh && !sshRunning) {
+          final reason = scriptErrors.isNotEmpty ? '（${scriptErrors.first}）' : '';
+          throw EngineApiException(
+            statusCode: 500,
+            code: 'OPENSSH_NOT_READY',
+            message: l10n.t(
+              'OpenSSH 未能就绪$reason；远程桌面与内置终端仍可正常使用。',
+              'OpenSSH could not be started${scriptErrors.isNotEmpty ? ' (${scriptErrors.first})' : ''}; remote desktop & built-in terminal still work normally.',
+            ),
+          );
+        }
+        if (backendSummary.isNotEmpty) {
+          return backendSummary;
+        }
+        if (includeOpenssh) {
+          return l10n.t('OpenSSH 服务已静默配置并启动', 'OpenSSH service configured and running');
+        }
+        return l10n.t('本机被控服务已就绪，防火墙与网络放行已同步', 'Local host ready and firewall rules synced');
+      }
+      return '';
     });
   }
 

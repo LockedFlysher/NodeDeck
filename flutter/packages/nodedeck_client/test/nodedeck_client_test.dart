@@ -1082,5 +1082,52 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(store.transferTasks.any((t) => t.id == 'tx-live-1' && t.bytesTransferred == 512), isTrue);
     });
+
+    test('activateFullHost formats structured Map detail cleanly without raw JSON toast leaks', () async {
+      final transport = MockEngineTransport();
+      transport.whenCall('GET', '/api/state', (_) async => sampleEngineStateJson());
+      transport.whenCall('POST', '/api/local_host/activate_full', (body) async {
+        final incSsh = body?['include_openssh'] == true;
+        return <String, dynamic>{
+          'ok': true,
+          'detail': <String, dynamic>{
+            'host_error': null,
+            'local_host': <String, dynamic>{
+              'running': true,
+              'ssh_running': !incSsh ? true : false,
+              'encoder': 'amdvce',
+            },
+            'script': <String, dynamic>{
+              'ok': true,
+              'ssh_running': !incSsh ? true : false,
+              'steps': <String>['Configured Windows Firewall rules'],
+              'errors': incSsh ? <String>['OpenSSH MSI download timed out'] : <String>[],
+            },
+            'summary': incSsh ? '' : '本机被控服务已就绪，防火墙与网络放行已静默同步',
+          },
+          'state': sampleEngineStateJson(),
+        };
+      });
+
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+      await store.initialize();
+
+      final msg = await store.activateFullHost(includeOpenssh: false);
+      expect(msg, isNot(contains('{host_error')));
+      expect(msg, contains('本机被控服务已就绪'));
+
+      await expectLater(
+        () => store.activateFullHost(includeOpenssh: true),
+        throwsA(
+          isA<EngineApiException>()
+              .having((e) => e.code, 'code', 'OPENSSH_NOT_READY')
+              .having((e) => e.message, 'message', contains('OpenSSH')),
+        ),
+      );
+    });
   });
 }

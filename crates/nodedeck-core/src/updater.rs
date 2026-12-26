@@ -500,15 +500,34 @@ impl UpdateManager {
         fs::create_dir_all(&work_dir).context("create update staging directory")?;
         let pkg_path = work_dir.join(&info.asset_name);
 
-        let mut resp = self
-            .http
-            .get(&info.download_url)
-            .send()
-            .await
-            .context("download update package")?;
-        if !resp.status().is_success() {
-            bail!("Download failed (HTTP {})", resp.status().as_u16());
+        let download_candidates: Vec<String> = if info.download_url.starts_with("https://github.com/") {
+            vec![
+                info.download_url.clone(),
+                format!("https://edgeone.gh-proxy.com/{}", info.download_url),
+                format!("https://hk.gh-proxy.com/{}", info.download_url),
+                format!("https://gh-proxy.org/{}", info.download_url),
+            ]
+        } else {
+            vec![info.download_url.clone()]
+        };
+
+        let mut resp_opt = None;
+        let mut last_dl_err = String::new();
+        for url in &download_candidates {
+            match self.http.get(url).send().await {
+                Ok(r) if r.status().is_success() => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Ok(r) => {
+                    last_dl_err = format!("HTTP {}", r.status().as_u16());
+                }
+                Err(e) => {
+                    last_dl_err = e.to_string();
+                }
+            }
         }
+        let mut resp = resp_opt.ok_or_else(|| anyhow!("Download failed ({last_dl_err})"))?;
         let total = resp.content_length().unwrap_or(info.total_bytes);
         {
             let mut s = self.snapshot.lock().unwrap();
@@ -580,6 +599,7 @@ fn launch_platform_installer(
 ) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("NodeDeck.exe"));
     let script_path = pkg_path
@@ -591,6 +611,7 @@ fn launch_platform_installer(
         "@echo off\r\n\
          ping 127.0.0.1 -n 3 >nul\r\n\
          taskkill /F /IM NodeDeck.exe >nul 2>&1\r\n\
+         taskkill /F /IM nodedeck-engine.exe >nul 2>&1\r\n\
          taskkill /F /IM nodedeck-stream.exe >nul 2>&1\r\n\
          taskkill /F /IM sunshine.exe >nul 2>&1\r\n\
          msiexec.exe /i \"{msi}\" /passive /norestart\r\n\
@@ -606,8 +627,11 @@ fn launch_platform_installer(
     fs::write(&script_path, script).context("write Windows update script")?;
 
     std::process::Command::new("cmd.exe")
-        .args(["/C", "start", "", "/MIN", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", &script_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .context("launch Windows MSI updater")?;
 

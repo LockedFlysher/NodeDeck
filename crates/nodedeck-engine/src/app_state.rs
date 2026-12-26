@@ -2191,7 +2191,8 @@ impl AppState {
 
         #[cfg(target_os = "windows")]
         let ssh_installed = Path::new(r"C:\Windows\System32\OpenSSH\sshd.exe").exists()
-            || Path::new(r"C:\Program Files\OpenSSH\sshd.exe").exists();
+            || Path::new(r"C:\Program Files\OpenSSH\sshd.exe").exists()
+            || Path::new(r"C:\Program Files\OpenSSH-Win64\sshd.exe").exists();
         #[cfg(not(target_os = "windows"))]
         let ssh_installed = Path::new("/usr/sbin/sshd").exists() || Path::new("/usr/bin/sshd").exists();
 
@@ -2321,15 +2322,44 @@ impl AppState {
                     errors.push("OpenSSH server (sshd) is not listening on TCP 22 — run: sudo apt install -y openssh-server && sudo systemctl enable --now ssh".into());
                 }
             }
+            let summary = if let Some(ref he) = host_err {
+                format!("本机被控端启动失败：{he}")
+            } else if include_openssh && !lh.ssh_running {
+                if cfg!(target_os = "macos") {
+                    "远程桌面宿主已就绪；请在系统设置 → 共享中开启「远程登录」以启用 OpenSSH".to_string()
+                } else {
+                    "远程桌面宿主已就绪；如需 OpenSSH，请安装 openssh-server 并启动 ssh 服务".to_string()
+                }
+            } else {
+                "本机被控服务已同步并就绪".to_string()
+            };
             return Ok(serde_json::json!({
                 "local_host": lh,
                 "script": { "ok": lh.running, "ssh_running": lh.ssh_running, "steps": steps, "errors": errors },
                 "host_error": host_err,
+                "summary": summary,
             }));
         }
 
         #[cfg(target_os = "windows")]
         {
+        // Pre-download official Microsoft-signed Win32-OpenSSH MSI via China-friendly mirrors
+        // BEFORE UAC elevation so installation is 100% silent (msiexec /qn), fast in China,
+        // SHA-256 verified, and never hangs on Windows Update (0x800f0954).
+        let mut openssh_msi_path = String::new();
+        let mut openssh_download_note = String::new();
+        if include_openssh && !self.inspect_local_host().ssh_installed {
+            match download_windows_openssh_msi(&self.state_dir).await {
+                Ok((msi_path, source)) => {
+                    openssh_msi_path = msi_path.to_string_lossy().to_string();
+                    openssh_download_note = format!("Downloaded verified OpenSSH MSI via {source}");
+                }
+                Err(e) => {
+                    openssh_download_note = format!("Mirror MSI download skipped ({e}); will try Windows Update fallback");
+                }
+            }
+        }
+
         let keys_stage = self.state_dir.join("authorized_keys_stage.txt");
         let ps1_path = self.state_dir.join("activate-full-host.ps1");
         let res_path = self.state_dir.join("activate-full-result.json");
@@ -2340,9 +2370,11 @@ impl AppState {
         let do_ssh_ps = if include_openssh { "$true" } else { "$false" };
         let ps_script = format!(
             r#"$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
 $keysStage = '{keys_stage}'
 $userProfile = '{user_profile}'
 $resPath = '{res_path}'
+$opensshMsi = '{openssh_msi}'
 $includeOpenSsh = {do_ssh_ps}
 $steps = @()
 $errors = @()
@@ -2388,17 +2420,45 @@ foreach ($exe in $sunshineCandidates) {{
         }}
     }}
 }}
-$steps += 'Configured Windows Firewall rules (Remote Desktop 47984/47989/48010/47998-48000 + PeerFS 48025 + EasyTier/Voice 28443-28445)'
+$steps += 'Configured Windows Firewall rules'
 
-# 2. OPTIONAL: Only install/start Windows OpenSSH Server if explicitly requested by user
+# 2. OPTIONAL: Silently install & start Windows OpenSSH Server if requested
 if ($includeOpenSsh) {{
     $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if (-not $sshdSvc) {{
+        # Fast path A: If Win32-OpenSSH files are already unpacked, register service silently
+        foreach ($installScript in @('C:\Program Files\OpenSSH\install-sshd.ps1', 'C:\Program Files\OpenSSH-Win64\install-sshd.ps1')) {{
+            if (-not $sshdSvc -and (Test-Path $installScript)) {{
+                try {{
+                    & $installScript *>$null
+                    $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+                    if ($sshdSvc) {{ $steps += 'Registered existing OpenSSH Server service' }}
+                }} catch {{}}
+            }}
+        }}
+    }}
+    if (-not $sshdSvc -and $opensshMsi -ne '' -and (Test-Path $opensshMsi)) {{
+        # Fast path B (China-friendly): Silent install of SHA-256 verified Microsoft Win32-OpenSSH MSI
+        try {{
+            $mp = Start-Process -FilePath 'msiexec.exe' -WindowStyle Hidden -Wait -PassThru -ArgumentList @('/i', $opensshMsi, '/qn', '/norestart', 'ADDLOCAL=Server')
+            if ($mp -and ($mp.ExitCode -eq 0 -or $mp.ExitCode -eq 3010)) {{
+                $steps += 'Installed OpenSSH Server silently via verified MSI'
+            }} else {{
+                $code = if ($mp) {{ $mp.ExitCode }} else {{ -1 }}
+                $errors += ("OpenSSH MSI silent install exited with code " + $code)
+            }}
+        }} catch {{
+            $errors += ("OpenSSH MSI silent install failed: " + $_.Exception.Message)
+        }}
+        $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    }}
+    if (-not $sshdSvc) {{
+        # Fallback C: Windows Update FOD (for corporate intranets with local WSUS/FOD mirror)
         try {{
             Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
             $steps += 'Installed OpenSSH.Server capability'
         }} catch {{
-            $errors += ("OpenSSH install (needs Windows Update): " + $_.Exception.Message)
+            $errors += ("OpenSSH install fallback failed: " + $_.Exception.Message)
         }}
         $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     }}
@@ -2424,7 +2484,7 @@ if ($includeOpenSsh) {{
             $errors += ("sshd start: " + $_.Exception.Message)
         }}
     }} else {{
-        $errors += 'OpenSSH Server not installed (optional; remote desktop & file transfer do not require OpenSSH)'
+        $errors += 'OpenSSH Server not installed (optional; remote desktop, Zero-SSH PTY & file transfer do not require OpenSSH)'
     }}
     if (Test-Path $keysStage) {{
         $newKeys = @(Get-Content $keysStage | Where-Object {{ $_.Trim() -ne '' }})
@@ -2474,11 +2534,13 @@ $out = @{{
             keys_stage = keys_stage.to_string_lossy().replace('\'', "''"),
             user_profile = user_profile.replace('\'', "''"),
             res_path = res_path.to_string_lossy().replace('\'', "''"),
+            openssh_msi = openssh_msi_path.replace('\'', "''"),
             do_ssh_ps = do_ssh_ps,
         );
         fs::write(&ps1_path, ps_script)?;
 
-        // 3. (Windows) Run elevated PowerShell script and wait cleanly for completion
+        // 3. (Windows) Run elevated PowerShell script 100% SILENTLY (SW_HIDE + -WindowStyle Hidden)
+        // so Windows users NEVER see a confusing blank blue PowerShell console window!
         let ps1_clone = ps1_path.clone();
         let elevated_ok = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(target_os = "windows")]
@@ -2486,26 +2548,39 @@ $out = @{{
                 use std::os::windows::process::CommandExt;
                 if is_process_elevated() {
                     let st = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File"])
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                        ])
                         .arg(&ps1_clone)
                         .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status()
                         .context("run activate-full-host.ps1")?;
                     if !st.success() {
-                        bail!("Provisioning script exited with status {}", st);
+                        bail!("后台配置脚本执行失败（退出码 {}）", st);
                     }
                 } else {
-                    let escaped = ps1_clone.to_string_lossy().replace('\'', "''");
-                    let launcher = format!(
-                        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','RemoteSigned','-File','{escaped}'); if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
+                    let params = format!(
+                        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
+                        ps1_clone.to_string_lossy().replace('"', "\\\"")
                     );
-                    let st = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-Command", &launcher])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status()
-                        .context("launch elevated activate-full-host.ps1")?;
-                    if !st.success() {
-                        bail!("UAC authorization was cancelled or failed (exit {}).", st);
+                    let work_dir = ps1_clone.parent().unwrap_or(Path::new("."));
+                    let code = run_elevated_hidden_wait(
+                        Path::new("powershell.exe"),
+                        &params,
+                        work_dir,
+                        180_000,
+                    )?;
+                    if code != 0 {
+                        bail!("管理员配置脚本执行失败（退出码 {}）", code);
                     }
                 }
                 Ok(())
@@ -2534,10 +2609,32 @@ $out = @{{
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         let lh = self.inspect_local_host();
+        let summary = if include_openssh {
+            if lh.ssh_running {
+                "OpenSSH 服务已静默安装并启动（端口 22）".to_string()
+            } else {
+                let err_hint = script_json["errors"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if err_hint.is_empty() {
+                    "OpenSSH 安装未完成，但不影响远程桌面与内置终端使用".to_string()
+                } else {
+                    format!("OpenSSH 安装未完成（{err_hint}），远程桌面与内置终端仍可正常使用")
+                }
+            }
+        } else if let Some(ref he) = host_err {
+            format!("防火墙已放行，但被控端启动失败：{he}")
+        } else {
+            "本机被控服务已就绪，防火墙与网络放行已静默同步".to_string()
+        };
         Ok(serde_json::json!({
             "local_host": lh,
             "script": script_json,
             "host_error": host_err,
+            "openssh_download_note": openssh_download_note,
+            "summary": summary,
         }))
         }
     }
@@ -6476,6 +6573,159 @@ fn launch_elevated_hidden(exe: &Path, params: &str, work_dir: &Path) -> bool {
         )
     };
     (ret as isize) > 32
+}
+
+/// Elevates `exe` with UAC (`runas`) completely hidden (`SW_HIDE`, zero blue PowerShell window)
+/// and waits up to `timeout_ms` for completion, returning its exit code.
+#[cfg(target_os = "windows")]
+fn run_elevated_hidden_wait(
+    exe: &Path,
+    params: &str,
+    work_dir: &Path,
+    timeout_ms: u32,
+) -> Result<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(&exe.to_string_lossy());
+    let args = to_wide_null(params);
+    let dir = to_wide_null(&work_dir.to_string_lossy());
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = args.as_ptr();
+    sei.lpDirectory = dir.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        bail!("UAC 管理员授权被取消或启动失败");
+    }
+    if sei.hProcess.is_null() {
+        return Ok(0);
+    }
+    let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, timeout_ms) };
+    let mut exit_code: u32 = 0;
+    if wait_rc == WAIT_OBJECT_0 {
+        unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+    }
+    unsafe { CloseHandle(sei.hProcess) };
+    if wait_rc == WAIT_TIMEOUT {
+        bail!("管理员配置脚本执行超时");
+    }
+    Ok(exit_code)
+}
+
+/// China-friendly silent downloader for official Microsoft-signed Win32-OpenSSH MSI.
+/// Tries domestic CDN mirrors first (EdgeOne / HK / gh-proxy), then direct GitHub,
+/// verifying exact pinned SHA-256 before ever passing the MSI to `msiexec /qn`.
+#[cfg(target_os = "windows")]
+async fn download_windows_openssh_msi(state_dir: &Path) -> Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let arch_env = std::env::var("PROCESSOR_ARCHITEW6432")
+        .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let (file_name, expected_sha) = if arch_env.contains("ARM64") {
+        (
+            "OpenSSH-ARM64-v10.4.0.0.msi",
+            "75fa139d8975eedb706d9180f454e2148af09d417692825f383fe00610b00e21",
+        )
+    } else {
+        (
+            "OpenSSH-Win64-v10.4.0.0.msi",
+            "788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9",
+        )
+    };
+    let origin_url = format!(
+        "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/{file_name}"
+    );
+
+    let cache_dir = state_dir.join("openssh-cache");
+    fs::create_dir_all(&cache_dir).context("create openssh-cache directory")?;
+    let dest_path = cache_dir.join(file_name);
+
+    // Reuse cached MSI if SHA-256 already matches
+    if let Ok(bytes) = fs::read(&dest_path) {
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual.eq_ignore_ascii_case(expected_sha) {
+            return Ok((dest_path, "local-cache".to_string()));
+        }
+        let _ = fs::remove_file(&dest_path);
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(45))
+        .user_agent("NodeDeck/4.0")
+        .build()
+        .context("build reqwest client for OpenSSH MSI")?;
+
+    let mirrors: &[(&str, &str)] = &[
+        ("edgeone-cn", "https://edgeone.gh-proxy.com/"),
+        ("hk-mirror", "https://hk.gh-proxy.com/"),
+        ("gh-proxy", "https://gh-proxy.org/"),
+        ("ghproxy-net", "https://ghproxy.net/"),
+        ("github-direct", ""),
+    ];
+
+    let tmp_path = cache_dir.join(format!("{file_name}.part"));
+    let mut last_err = String::from("all mirrors failed");
+    for (label, prefix) in mirrors {
+        let url = format!("{prefix}{origin_url}");
+        let resp = match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("{label}: HTTP {}", r.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("{label}: {e}");
+                continue;
+            }
+        };
+        let mut resp = resp;
+        let mut file = match fs::File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("create temp msi: {e}");
+                continue;
+            }
+        };
+        let mut hasher = Sha256::new();
+        let mut ok_dl = true;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if let Err(e) = file.write_all(&chunk) {
+                last_err = format!("{label} write: {e}");
+                ok_dl = false;
+                break;
+            }
+            hasher.update(&chunk);
+        }
+        let _ = file.flush();
+        drop(file);
+        if !ok_dl {
+            let _ = fs::remove_file(&tmp_path);
+            continue;
+        }
+        let actual = hex::encode(hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected_sha) {
+            last_err = format!("{label}: SHA-256 mismatch");
+            let _ = fs::remove_file(&tmp_path);
+            continue;
+        }
+        fs::rename(&tmp_path, &dest_path).context("finalize OpenSSH MSI cache file")?;
+        return Ok((dest_path, (*label).to_string()));
+    }
+    bail!("{last_err}")
 }
 
 async fn fast_tcp_probe(host: &str, port: u16, timeout_ms: u64) -> bool {
