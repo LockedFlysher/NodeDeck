@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1450,6 +1452,9 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
           const SizedBox(height: 14),
           if (room.isActiveOnThisDevice &&
               roomPeers.isEmpty &&
+              !kIsWeb &&
+              !Platform.isAndroid &&
+              !Platform.isIOS &&
               !widget.store.engineState.localHost.meshRunning) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),

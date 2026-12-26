@@ -70,6 +70,8 @@ pub fn write_host_conf(conf_dir: &Path, conf_path: &Path, patch: &HostConfPatch)
         }
     }
     cfg.entry("port".to_string()).or_insert_with(|| "47989".to_string());
+    // Hard-lock Sunshine Admin Web UI (:47990) to localhost only so LAN/Wi-Fi peers cannot reach it.
+    cfg.insert("origin_web_ui_allowed".to_string(), "pc".to_string());
     #[cfg(target_os = "windows")]
     {
         // Avoid 27s+ ViGEmBus driver probe stalls and duplicate tray icon on Windows hosts
@@ -122,10 +124,33 @@ fn expand_home_path(p: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Resolves the active `file_state` JSON path from `host.conf` (checking active
-/// `~/.config/nodedeck/host/host.conf` first, then legacy `~/.config/nodedeck/host.conf`).
+/// Reads the configured Sunshine HTTP port from `host.conf` (default `47989`).
+pub fn read_configured_port(conf_dir: &Path) -> u16 {
+    #[cfg(target_os = "macos")]
+    let cands = [conf_dir.join("host").join("host.conf"), conf_dir.join("host.conf")];
+    #[cfg(not(target_os = "macos"))]
+    let cands = [conf_dir.join("host.conf"), conf_dir.join("host").join("host.conf")];
+    for cand in cands {
+        if let Ok(txt) = fs::read_to_string(&cand) {
+            let cfg = parse_host_conf(&txt);
+            if let Some(p) = cfg.get("port").and_then(|s| s.parse::<u16>().ok()) {
+                if p >= 1024 {
+                    return p;
+                }
+            }
+        }
+    }
+    47989
+}
+
+/// Resolves the active `file_state` JSON path from `host.conf` (OS-aware order:
+/// macOS uses `host/host.conf` first; Windows/Linux use flat `host.conf` first).
 pub fn resolve_state_file_path(conf_dir: &Path) -> PathBuf {
-    for cand in [conf_dir.join("host").join("host.conf"), conf_dir.join("host.conf")] {
+    #[cfg(target_os = "macos")]
+    let cands = [conf_dir.join("host").join("host.conf"), conf_dir.join("host.conf")];
+    #[cfg(not(target_os = "macos"))]
+    let cands = [conf_dir.join("host.conf"), conf_dir.join("host").join("host.conf")];
+    for cand in cands {
         if cand.exists() {
             if let Ok(txt) = fs::read_to_string(&cand) {
                 let cfg = parse_host_conf(&txt);
@@ -710,12 +735,42 @@ fn read_local_sunshine_log_tail(state_dir: &Path, linux_user: Option<&str>) -> O
     #[cfg(target_os = "linux")]
     {
         let mut out_text = String::new();
-        let jctl = if let Some(u) = linux_user.filter(|s| !s.is_empty() && *s != "root") {
-            let script = format!(
-                "UID_NUM=$(id -u {u} 2>/dev/null || echo 1000); \
-                 sudo -u {u} XDG_RUNTIME_DIR=/run/user/$UID_NUM journalctl --user -u nodedeck-host.service -n 200 --no-pager 2>/dev/null || true"
-            );
-            std::process::Command::new("sh").args(["-c", &script]).output().ok()
+        let is_valid_posix_user = |u: &str| -> bool {
+            !u.is_empty()
+                && u != "root"
+                && u.len() <= 32
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let jctl = if let Some(u) = linux_user.filter(|s| is_valid_posix_user(s)) {
+            let uid_str = std::process::Command::new("id")
+                .args(["-u", u])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or_else(|| "1000".to_string());
+            std::process::Command::new("sudo")
+                .args([
+                    "-u",
+                    u,
+                    &format!("XDG_RUNTIME_DIR=/run/user/{uid_str}"),
+                    "journalctl",
+                    "--user",
+                    "-u",
+                    "nodedeck-host.service",
+                    "-n",
+                    "200",
+                    "--no-pager",
+                ])
+                .output()
+                .ok()
         } else {
             std::process::Command::new("journalctl")
                 .args(["--user", "-u", "nodedeck-host.service", "-n", "200", "--no-pager"])

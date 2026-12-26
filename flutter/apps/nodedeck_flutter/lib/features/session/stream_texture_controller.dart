@@ -50,7 +50,7 @@ abstract class StreamTextureChannelAdapter {
   Future<Map<String, dynamic>?> createSession();
   Future<bool> startNativeMoonlight(Map<String, dynamic> params) async => false;
   Future<bool> sendInput(Map<String, dynamic> event);
-  Future<void> destroySession();
+  Future<void> destroySession({int? textureId});
   Stream<dynamic> events();
 }
 
@@ -91,8 +91,11 @@ class MethodChannelStreamTextureAdapter implements StreamTextureChannelAdapter {
   }
 
   @override
-  Future<void> destroySession() async {
-    await _methodChannel.invokeMethod<dynamic>('destroySession');
+  Future<void> destroySession({int? textureId}) async {
+    await _methodChannel.invokeMethod<dynamic>(
+      'destroySession',
+      textureId != null ? <String, dynamic>{'textureId': textureId} : null,
+    );
   }
 
   @override
@@ -396,6 +399,7 @@ class StreamTextureController extends ChangeNotifier {
   /// Sends stop packet, closes loopback server, and unregisters native texture.
   Future<void> destroySession() async {
     final hadSession = _sessionCreated;
+    final tid = _textureId;
     _sessionCreated = false;
     _connected = false;
     _textureId = null;
@@ -410,7 +414,7 @@ class StreamTextureController extends ChangeNotifier {
 
     if (hadSession) {
       try {
-        await _adapter.destroySession();
+        await _adapter.destroySession(textureId: tid);
       } catch (_) {}
     }
     _notify();
@@ -429,8 +433,10 @@ class StreamTextureController extends ChangeNotifier {
     unawaited(_eventSub?.cancel());
     _eventSub = null;
     if (_sessionCreated) {
+      final tid = _textureId;
       _sessionCreated = false;
-      unawaited(_adapter.destroySession().catchError((Object _) {}));
+      _textureId = null;
+      unawaited(_adapter.destroySession(textureId: tid).catchError((Object _) {}));
     }
     super.dispose();
   }

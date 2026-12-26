@@ -141,6 +141,35 @@ class HttpEngineTransport implements EngineTransport {
     return c;
   }
 
+  Duration _timeoutFor(String normalizedPath) {
+    if (normalizedPath == '/api/local_host/activate_full') {
+      return const Duration(seconds: 180);
+    }
+    if (normalizedPath == '/api/hosts/pair-pin') {
+      return const Duration(seconds: 130);
+    }
+    if (normalizedPath.startsWith('/api/stream/') ||
+        normalizedPath == '/api/host/wake' ||
+        normalizedPath == '/api/mounts/mount' ||
+        normalizedPath == '/api/update/check' ||
+        normalizedPath == '/api/encoder/save' ||
+        normalizedPath.startsWith('/api/account/')) {
+      return const Duration(seconds: 90);
+    }
+    return requestTimeout;
+  }
+
+  void _emitTransportStatus(bool connected) {
+    if (_disposed || _eventController.isClosed) return;
+    _eventController.add(
+      EngineEvent(
+        type: 'transport_status',
+        data: <String, dynamic>{'connected': connected},
+        receivedAt: DateTime.now(),
+      ),
+    );
+  }
+
   @override
   Future<Map<String, dynamic>> call(
     String method,
@@ -157,9 +186,10 @@ class HttpEngineTransport implements EngineTransport {
 
     final normalizedPath = path.startsWith('/') ? path : '/$path';
     final uri = Uri.parse('$baseUrl$normalizedPath');
+    final timeout = _timeoutFor(normalizedPath);
 
     try {
-      final request = await _client.openUrl(method.toUpperCase(), uri).timeout(requestTimeout);
+      final request = await _client.openUrl(method.toUpperCase(), uri).timeout(timeout);
       request.headers.set('X-NodeDeck-UI-Token', uiToken);
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
 
@@ -174,8 +204,9 @@ class HttpEngineTransport implements EngineTransport {
         request.add(const <int>[0x7B, 0x7D]); // '{}'
       }
 
-      final response = await request.close().timeout(requestTimeout);
-      final rawText = await response.transform(utf8.decoder).join().timeout(requestTimeout);
+      final response = await request.close().timeout(timeout);
+      final rawText = await response.transform(utf8.decoder).join().timeout(timeout);
+      _emitTransportStatus(true);
 
       Map<String, dynamic> decoded = const <String, dynamic>{};
       if (rawText.trim().isNotEmpty) {
@@ -212,13 +243,14 @@ class HttpEngineTransport implements EngineTransport {
       throw EngineApiException(
         statusCode: 408,
         code: 'TIMEOUT',
-        message: 'Request to $normalizedPath timed out',
+        message: '操作超时（${timeout.inSeconds}s），请稍后重试',
       );
     } on SocketException catch (e) {
+      _emitTransportStatus(false);
       throw EngineApiException(
         statusCode: 0,
         code: 'ENGINE_UNREACHABLE',
-        message: 'Unable to reach NodeDeck engine: ${e.message}',
+        message: '本地服务连接中断：${e.message}',
       );
     } on FormatException catch (e) {
       throw EngineApiException(
@@ -271,6 +303,7 @@ class HttpEngineTransport implements EngineTransport {
         }
 
         _sseConnected = true;
+        _emitTransportStatus(true);
         attempt = 0;
 
         String currentEvent = 'message';
@@ -342,7 +375,11 @@ class HttpEngineTransport implements EngineTransport {
       } catch (_) {
         // Reconnect with exponential backoff; fallback timer handles polling in the meantime.
       } finally {
+        final wasConnected = _sseConnected;
         _sseConnected = false;
+        if (wasConnected) {
+          _emitTransportStatus(false);
+        }
         _activeSseRequest = null;
         await _activeSseSub?.cancel();
         _activeSseSub = null;

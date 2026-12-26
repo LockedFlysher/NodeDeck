@@ -127,7 +127,7 @@ import UIKit
     self.platformChannel = platChannel
   }
 
-  private func deliverDeepLink(_ rawURL: String) {
+  func deliverDeepLink(_ rawURL: String) {
     let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     pendingDeepLink = trimmed

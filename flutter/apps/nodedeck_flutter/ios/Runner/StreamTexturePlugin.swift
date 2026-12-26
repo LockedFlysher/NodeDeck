@@ -388,9 +388,10 @@ private final class NdIosMoonlightPipeline {
       return (false, 0, 0)
     }
 
-    let st2 = data.withUnsafeBytes { rawPtr in
-      CMBlockBufferReplaceDataBytes(
-        with: rawPtr.baseAddress!,
+    let st2: OSStatus = data.withUnsafeBytes { rawPtr in
+      guard let base = rawPtr.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+      return CMBlockBufferReplaceDataBytes(
+        with: base,
         blockBuffer: block,
         offsetIntoDestination: 0,
         dataLength: count
@@ -510,8 +511,12 @@ private final class NdIosMoonlightPipeline {
     )
     if let format = cachedFormat {
       engine.connect(player, to: engine.mainMixerNode, format: format)
-      try? engine.start()
-      player.play()
+      do {
+        try engine.start()
+        player.play()
+      } catch {
+        NSLog("[NodeDeckAudio] AVAudioEngine start failed: %@", error.localizedDescription)
+      }
     }
 
     audioLock.lock()
@@ -533,7 +538,12 @@ private final class NdIosMoonlightPipeline {
     autoreleasepool {
       guard let sampleData, length > 0 else { return }
       audioLock.lock()
-      guard let decoder = opusDecoder, let player = audioPlayerNode, let format = audioFormat else {
+      guard let decoder = opusDecoder,
+        let engine = audioEngine,
+        engine.isRunning,
+        let player = audioPlayerNode,
+        let format = audioFormat
+      else {
         audioLock.unlock()
         return
       }
@@ -568,14 +578,13 @@ private final class NdIosMoonlightPipeline {
         }
       }
       pendingAudioBuffers += 1
-      audioLock.unlock()
-
       player.scheduleBuffer(pcmBuffer) { [weak self] in
         guard let self else { return }
         self.audioLock.lock()
         self.pendingAudioBuffers = max(0, self.pendingAudioBuffers - 1)
         self.audioLock.unlock()
       }
+      audioLock.unlock()
     }
   }
 
@@ -678,13 +687,14 @@ private final class NdIosMoonlightPipeline {
   }
 
   private static func createH264FormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
+    guard !sps.isEmpty, !pps.isEmpty else { return nil }
     var desc: CMVideoFormatDescription?
-    let status = sps.withUnsafeBytes { spsPtr in
-      pps.withUnsafeBytes { ppsPtr in
-        let ptrs: [UnsafePointer<UInt8>] = [
-          spsPtr.bindMemory(to: UInt8.self).baseAddress!,
-          ppsPtr.bindMemory(to: UInt8.self).baseAddress!,
-        ]
+    let status = sps.withUnsafeBytes { spsPtr -> OSStatus in
+      pps.withUnsafeBytes { ppsPtr -> OSStatus in
+        guard let spsBase = spsPtr.bindMemory(to: UInt8.self).baseAddress,
+          let ppsBase = ppsPtr.bindMemory(to: UInt8.self).baseAddress
+        else { return kCMFormatDescriptionError_InvalidParameter }
+        let ptrs: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
         let sizes: [Int] = [sps.count, pps.count]
         return CMVideoFormatDescriptionCreateFromH264ParameterSets(
           allocator: kCFAllocatorDefault,
@@ -700,15 +710,16 @@ private final class NdIosMoonlightPipeline {
   }
 
   private static func createHEVCFormatDescription(vps: Data, sps: Data, pps: Data) -> CMVideoFormatDescription? {
+    guard !vps.isEmpty, !sps.isEmpty, !pps.isEmpty else { return nil }
     var desc: CMVideoFormatDescription?
-    let status = vps.withUnsafeBytes { vpsPtr in
-      sps.withUnsafeBytes { spsPtr in
-        pps.withUnsafeBytes { ppsPtr in
-          let ptrs: [UnsafePointer<UInt8>] = [
-            vpsPtr.bindMemory(to: UInt8.self).baseAddress!,
-            spsPtr.bindMemory(to: UInt8.self).baseAddress!,
-            ppsPtr.bindMemory(to: UInt8.self).baseAddress!,
-          ]
+    let status = vps.withUnsafeBytes { vpsPtr -> OSStatus in
+      sps.withUnsafeBytes { spsPtr -> OSStatus in
+        pps.withUnsafeBytes { ppsPtr -> OSStatus in
+          guard let vpsBase = vpsPtr.bindMemory(to: UInt8.self).baseAddress,
+            let spsBase = spsPtr.bindMemory(to: UInt8.self).baseAddress,
+            let ppsBase = ppsPtr.bindMemory(to: UInt8.self).baseAddress
+          else { return kCMFormatDescriptionError_InvalidParameter }
+          let ptrs: [UnsafePointer<UInt8>] = [vpsBase, spsBase, ppsBase]
           let sizes: [Int] = [vps.count, sps.count, pps.count]
           return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             allocator: kCFAllocatorDefault,
@@ -914,6 +925,17 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
       }
       result(handleNativeMoonlightInput(args))
     case "destroySession":
+      if let args = call.arguments as? [String: Any],
+        let reqTid = (args["textureId"] as? NSNumber)?.int64Value
+      {
+        stateLock.lock()
+        let curTid = textureId
+        stateLock.unlock()
+        if let curTid, curTid != reqTid {
+          result(true)
+          return
+        }
+      }
       teardownSessionInternal()
       result(true)
     default:
@@ -1039,9 +1061,9 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
     oldPipeline?.cleanupVideo()
     oldPipeline?.cleanupAudio()
 
-    let isMesh = address == "127.0.0.1" || address.hasPrefix("10.99.") || address.hasPrefix("10.100.")
+    let isMesh = address == "127.0.0.1" || address.hasPrefix("10.99.") || address.hasPrefix("10.100.") || address.hasPrefix("10.101.")
     let packetSize: Int32 = isMesh ? 1024 : 1392
-    let remoteFlag: Int32 = isMesh ? Int32(STREAM_CFG_REMOTE) : Int32(STREAM_CFG_LOCAL)
+    let remoteFlag: Int32 = isMesh ? Int32(STREAM_CFG_REMOTE) : Int32(STREAM_CFG_AUTO)
     let videoFormats: Int32 = enableHevc
       ? Int32(VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264)
       : Int32(VIDEO_FORMAT_H264)

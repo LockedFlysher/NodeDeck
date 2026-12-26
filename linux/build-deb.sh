@@ -444,7 +444,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: NodeDeck Contributors
-Depends: ${UI_DEPENDS}, libssl3t64 | libssl3, libdrm2, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
+Depends: ${UI_DEPENDS}, libssl3t64 | libssl3, libdrm2, libcap2-bin, libpulse0, openssh-client, openssl${EXTRA_CLIENT_DEPENDS}${HOST_DEPENDS}
 Description: NodeDeck v4.0 All-in-One SSH Manager, Remote Desktop Client & Built-in Host
  Zero-cloud SSH workstation manager with Flutter desktop UI, unified Rust engine
  (nodedeck-engine + nodedeck-ctl), live CPU/GPU telemetry, port forwarding,

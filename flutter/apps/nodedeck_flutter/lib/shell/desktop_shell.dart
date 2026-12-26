@@ -97,8 +97,33 @@ class _DesktopShellState extends State<DesktopShell> {
       }
       unawaited(_fetchInitialNativeDeepLink());
       unawaited(_pollPendingDeepLinks());
+      if (!kIsWeb && Platform.isAndroid) {
+        unawaited(_tryAutoStartAndroidMeshVpn());
+      }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _tryAutoStartAndroidMeshVpn() async {
+    try {
+      if (!widget.store.engineState.account.loggedIn) return;
+      const meshChannel = MethodChannel('com.nodedeck.app/mobile_mesh');
+      final status = await meshChannel.invokeMethod<dynamic>('getStatus');
+      if (status is Map && status['tunnelActive'] == true) return;
+      final cfg = await widget.store.fetchMeshRuntimeConfig();
+      if (cfg['configured'] != true) return;
+      await meshChannel.invokeMethod<dynamic>(
+        'startMesh',
+        <String, Object>{
+          'instanceName': (cfg['instance_name'] ?? 'nodedeck-mesh').toString(),
+          'ipv4': (cfg['ipv4'] ?? '').toString(),
+          'hostname': (cfg['hostname'] ?? '').toString(),
+          'toml': (cfg['toml'] ?? '').toString(),
+        },
+      );
+    } catch (_) {
+      // Best-effort auto-start on Android boot; users can always toggle in Settings -> Account & Mesh.
+    }
   }
 
   @override
@@ -438,7 +463,17 @@ class _DesktopShellState extends State<DesktopShell> {
         widget.toasts.ok(res.message);
       }
     } on EngineApiException catch (e) {
-      if (e.isHostAuthRequired || e.isHostStreamBusy || e.isLocalStreamActive) {
+      if (e.isHostAuthRequired) {
+        widget.store.setPendingAuthAction(
+          () => _fallbackExternalStream(
+            host,
+            secondaryDisplay: secondaryDisplay,
+            placement: placement,
+          ),
+        );
+        return;
+      }
+      if (e.isHostStreamBusy || e.isLocalStreamActive) {
         return;
       }
       widget.toasts.err(e.message);
@@ -553,7 +588,19 @@ class _DesktopShellState extends State<DesktopShell> {
         controller.dispose();
         controller = null;
       }
-      if (e.isHostAuthRequired || e.isHostStreamBusy || e.isLocalStreamActive) {
+      if (e.isHostAuthRequired) {
+        widget.store.setPendingAuthAction(
+          () => openEmbeddedStreamSession(
+            host,
+            forceTakeover: forceTakeover,
+            secondaryDisplay: secondaryDisplay,
+            placement: placement,
+            overrideDisplayMode: overrideDisplayMode,
+          ),
+        );
+        return;
+      }
+      if (e.isHostStreamBusy || e.isLocalStreamActive) {
         return;
       }
       if (e.statusCode == 404 ||
@@ -786,6 +833,16 @@ class _DesktopShellState extends State<DesktopShell> {
                         controller: _activeStreamController!,
                         initialDisplayMode: _activeStreamDisplayMode,
                         onDisconnect: _closeEmbeddedStreamSession,
+                        onReconnect: () async {
+                          final h = _activeStreamHost;
+                          if (h == null || !mounted) return;
+                          await openEmbeddedStreamSession(
+                            h,
+                            secondaryDisplay: false,
+                            forceTakeover: true,
+                            overrideDisplayMode: _activeStreamDisplayMode,
+                          );
+                        },
                         onReconnectAfterDisplaySwitch: (mode) async {
                           final h = _activeStreamHost;
                           if (h == null) return;
@@ -908,25 +965,33 @@ class _DesktopShellState extends State<DesktopShell> {
                       ],
                     );
 
-                    final iosTopInset = (!kIsWeb && Platform.isIOS)
-                        ? math.max(MediaQuery.paddingOf(context).top, 24.0) + 14.0
-                        : 0.0;
+                    final mediaPad = MediaQuery.paddingOf(context);
+                    final isIos = !kIsWeb && Platform.isIOS;
+                    final iosTopInset = isIos ? math.max(mediaPad.top, 24.0) + 14.0 : 0.0;
 
                     return NdSplitView(
-                      sidebar: iosTopInset > 0
+                      sidebar: isIos
                           ? ColoredBox(
                               color: p.sidebarBg,
                               child: Padding(
-                                padding: EdgeInsets.only(top: iosTopInset),
+                                padding: EdgeInsets.only(
+                                  top: iosTopInset,
+                                  left: mediaPad.left,
+                                  bottom: mediaPad.bottom,
+                                ),
                                 child: sidebar,
                               ),
                             )
                           : sidebar,
-                      detail: iosTopInset > 0
+                      detail: isIos
                           ? ColoredBox(
                               color: p.windowBg,
                               child: Padding(
-                                padding: EdgeInsets.only(top: iosTopInset),
+                                padding: EdgeInsets.only(
+                                  top: iosTopInset,
+                                  right: mediaPad.right,
+                                  bottom: mediaPad.bottom,
+                                ),
                                 child: detailWithOverlay,
                               ),
                             )

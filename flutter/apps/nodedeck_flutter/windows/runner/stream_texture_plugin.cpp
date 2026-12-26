@@ -264,6 +264,24 @@ void StreamTexturePlugin::HandleMethodCall(
     const bool ok = SendControlJson(json);
     result->Success(flutter::EncodableValue(ok));
   } else if (method == "destroySession") {
+    if (const auto* args = std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+      auto it = args->find(flutter::EncodableValue("textureId"));
+      if (it != args->end()) {
+        int64_t req_tid = -1;
+        if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+          req_tid = *v64;
+        } else if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+          req_tid = static_cast<int64_t>(*v32);
+        }
+        if (req_tid >= 0) {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          if (texture_id_ >= 0 && texture_id_ != req_tid) {
+            result->Success(flutter::EncodableValue(true));
+            return;
+          }
+        }
+      }
+    }
     TeardownSession(true);
     result->Success(flutter::EncodableValue(true));
   } else {

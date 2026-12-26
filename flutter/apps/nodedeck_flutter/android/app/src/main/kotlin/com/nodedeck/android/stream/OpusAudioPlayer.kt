@@ -132,8 +132,14 @@ class OpusAudioPlayer {
 
     private fun cleanupLocked() {
         running = false
-        outputThread?.interrupt()
+        val thread = outputThread
         outputThread = null
+        thread?.interrupt()
+        if (thread != null && thread !== Thread.currentThread()) {
+            try {
+                thread.join(300)
+            } catch (_: Throwable) {}
+        }
         val mc = codec
         codec = null
         val tr = audioTrack

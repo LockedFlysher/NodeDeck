@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.5';
+const String kNdAppVersion = '4.0.6';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -911,7 +911,7 @@ class AppSettings {
     this.theme = 'system',
     this.launchAtLogin = false,
     this.silentStart = false,
-    this.autoStartHost = false,
+    this.autoStartHost = true,
     this.autoLockOnDisconnect = false,
     this.acceptedTermsVersion = '',
   });
@@ -934,7 +934,7 @@ class AppSettings {
       theme: _asString(json['theme'], 'system'),
       launchAtLogin: _asBool(json['launch_at_login']),
       silentStart: _asBool(json['silent_start']),
-      autoStartHost: _asBool(json['auto_start_host']),
+      autoStartHost: _asBool(json['auto_start_host'], true),
       autoLockOnDisconnect: _asBool(json['auto_lock_on_disconnect']),
       acceptedTermsVersion: _asString(json['accepted_terms_version']),
     );
@@ -1249,14 +1249,14 @@ class DisplayPrivacyStatus {
 class LocalHostPermissions {
   const LocalHostPermissions({
     this.platform = '',
-    this.screenRecording = true,
-    this.accessibility = true,
-    this.inputMonitoring = true,
-    this.fullDiskAccess = true,
-    this.firewallAllowed = true,
+    this.screenRecording = false,
+    this.accessibility = false,
+    this.inputMonitoring = false,
+    this.fullDiskAccess = false,
+    this.firewallAllowed = false,
     this.sshRemoteLogin,
     this.virtualDisplaySupported = false,
-    this.allGranted = true,
+    this.allGranted = false,
     this.message = '',
     this.lastLogHint = '',
   });

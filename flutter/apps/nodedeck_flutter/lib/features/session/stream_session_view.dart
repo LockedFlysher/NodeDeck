@@ -32,6 +32,7 @@ class StreamSessionView extends StatefulWidget {
     required this.host,
     required this.controller,
     required this.onDisconnect,
+    this.onReconnect,
     this.onReconnectAfterDisplaySwitch,
     this.initialDisplayMode = 'primary',
     this.initialShowGameKeys = false,
@@ -43,6 +44,7 @@ class StreamSessionView extends StatefulWidget {
   final HostConfig host;
   final StreamTextureController controller;
   final VoidCallback onDisconnect;
+  final Future<void> Function()? onReconnect;
   final Future<void> Function(String displayMode)? onReconnectAfterDisplaySwitch;
   final String initialDisplayMode;
   final bool initialShowGameKeys;
@@ -635,7 +637,18 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    return AnnotatedRegion<SystemUiOverlayStyle>(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_toolbarCollapsed) {
+          setState(() => _toolbarCollapsed = false);
+          _scheduleAutoHide();
+        } else {
+          unawaited(_disconnect());
+        }
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: ColoredBox(
         key: const ValueKey<String>('stream_session_stage'),
@@ -784,6 +797,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                                   toasts: widget.toasts,
                                   host: widget.host,
                                   onDisconnect: _disconnect,
+                                  onReconnect: widget.onReconnect,
                                 ),
                               ),
                           ],
@@ -796,6 +810,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
             },
           ),
         ),
+      ),
       ),
     );
   }
@@ -1608,6 +1623,7 @@ class _StreamStallRecoveryOverlay extends StatefulWidget {
     required this.toasts,
     required this.host,
     required this.onDisconnect,
+    this.onReconnect,
   });
 
   final StreamStallAlert alert;
@@ -1615,6 +1631,7 @@ class _StreamStallRecoveryOverlay extends StatefulWidget {
   final NdToastController toasts;
   final HostConfig host;
   final Future<void> Function() onDisconnect;
+  final Future<void> Function()? onReconnect;
 
   @override
   State<_StreamStallRecoveryOverlay> createState() =>
@@ -1630,12 +1647,18 @@ class _StreamStallRecoveryOverlayState
     final l10n = widget.store.l10n;
     setState(() => _reconnecting = true);
     try {
-      final res = await widget.store.reconnectStream(
-        hostId: widget.alert.hostId.isNotEmpty ? widget.alert.hostId : widget.host.id,
-      );
-      widget.toasts.ok(
-        res.message.isNotEmpty ? res.message : l10n.streamReconnectStarted,
-      );
+      if (widget.onReconnect != null) {
+        widget.store.dismissStreamStall();
+        await widget.onReconnect!();
+        widget.toasts.ok(l10n.streamReconnectStarted);
+      } else {
+        final res = await widget.store.reconnectStream(
+          hostId: widget.alert.hostId.isNotEmpty ? widget.alert.hostId : widget.host.id,
+        );
+        widget.toasts.ok(
+          res.message.isNotEmpty ? res.message : l10n.streamReconnectStarted,
+        );
+      }
     } catch (e) {
       widget.toasts.err(e is EngineApiException ? e.message : e.toString());
     } finally {

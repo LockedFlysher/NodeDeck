@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -83,10 +85,16 @@ class _HostAuthDialogState extends State<_HostAuthDialog> {
     setState(() => _error = null);
     try {
       await widget.store.authorizeHost(widget.hostId, pwd, remember: _remember);
+      final willResume = widget.store.hasPendingAuthAction;
       widget.toasts.ok(
-        l10n.t('主机授权验证通过，请重试连接', 'Host authorized successfully'),
+        willResume
+            ? l10n.t('验证通过，正在继续连接…', 'Authorized — resuming connection…')
+            : l10n.t('主机授权验证通过，请重试连接', 'Host authorized successfully'),
       );
       if (mounted) Navigator.of(context).pop(true);
+      if (willResume) {
+        unawaited(widget.store.runPendingAuthAction());
+      }
     } catch (e) {
       final msg = e is EngineApiException ? e.message : e.toString();
       if (mounted) setState(() => _error = msg);
@@ -94,6 +102,7 @@ class _HostAuthDialogState extends State<_HostAuthDialog> {
   }
 
   void _cancel() {
+    widget.store.setPendingAuthAction(null);
     widget.store.clearPendingAuthHost();
     Navigator.of(context).pop(false);
   }

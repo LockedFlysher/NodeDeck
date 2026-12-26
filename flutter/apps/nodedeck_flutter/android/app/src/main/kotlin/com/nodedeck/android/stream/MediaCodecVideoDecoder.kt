@@ -227,8 +227,14 @@ class MediaCodecVideoDecoder(
         val mc = codec
         codec = null
         hasSubmittedIdr = false
-        outputThread?.interrupt()
+        val thread = outputThread
         outputThread = null
+        thread?.interrupt()
+        if (thread != null && thread !== Thread.currentThread()) {
+            try {
+                thread.join(300)
+            } catch (_: Throwable) {}
+        }
         if (mc != null) {
             runCatching { mc.stop() }
             runCatching { mc.release() }

@@ -79,8 +79,10 @@ class NdAppStore extends ChangeNotifier {
   final Set<String> _busyActions = <String>{};
 
   bool _isConnectingStream = false;
+  bool _engineConnected = true;
   StreamConflictInfo? _pendingStreamConflict;
   String? _pendingAuthHostId;
+  Future<void> Function()? _pendingAuthAction;
   String? _pendingRememberAuthHostId;
   String? _pendingJoinInvite;
   String? _pendingCollabCode;
@@ -101,6 +103,20 @@ class NdAppStore extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   EngineState get engineState => _engineState;
+  bool get engineConnected => _engineConnected;
+  bool get hasPendingAuthAction => _pendingAuthAction != null;
+
+  void setPendingAuthAction(Future<void> Function()? action) {
+    _pendingAuthAction = action;
+  }
+
+  Future<void> runPendingAuthAction() async {
+    final action = _pendingAuthAction;
+    _pendingAuthAction = null;
+    if (action != null) {
+      await action();
+    }
+  }
   CoopRoomsPayload get roomsPayload => _roomsPayload;
   List<TransferTask> get transferTasks => _transferTasks;
   DisplayPrivacyStatus? get displayPrivacy => _displayPrivacy;
@@ -254,7 +270,10 @@ class NdAppStore extends ChangeNotifier {
       unawaited(refreshLanPeers(silent: true));
     });
     await refreshState();
+    // Seed initial notice cursor so stale pre-boot stream notices never flash as phantom toasts.
+    _lastSeenNoticeId = _engineState.lastStreamNotice?.id ?? 0;
     unawaited(refreshLanPeers(silent: true));
+    unawaited(refreshRooms(silent: true).catchError((Object _) => _roomsPayload));
   }
 
   void _scheduleSilentStateRefresh() {
@@ -272,6 +291,12 @@ class NdAppStore extends ChangeNotifier {
         ? (event.data['type'] as String)
         : event.type;
     switch (eventType) {
+      case 'transport_status':
+        final nextConn = event.data['connected'] == true;
+        if (_engineConnected != nextConn) {
+          _engineConnected = nextConn;
+          _notify();
+        }
       case 'state':
       case 'state_changed':
         if (event.data.containsKey('hosts') || event.data.containsKey('state')) {
@@ -1321,7 +1346,18 @@ class NdAppStore extends ChangeNotifier {
   Future<void> logout() {
     return _runBusy('logout', () async {
       final res = await transport.call('POST', '/api/account/logout');
+      _roomsPayload = const CoopRoomsPayload();
+      _voiceState = const VoiceState();
+      _mounts = const <MountRule>[];
+      _vscodeWorkspaces = const <VsCodeWorkspace>[];
+      _transferTasks = const <TransferTask>[];
+      _pendingAuthHostId = null;
+      _pendingAuthAction = null;
+      _pendingRememberAuthHostId = null;
+      _activeStreamStall = null;
+      _remoteMicStatus = const RemoteMicStatus();
       _applyStateFromResponse(res);
+      _notify();
     });
   }
 

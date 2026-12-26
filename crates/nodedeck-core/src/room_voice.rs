@@ -29,31 +29,28 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const MAX_ULAW_FRAME_BYTES: usize = 320;
 const MAX_PCM16_FRAME_BYTES: usize = 960;
 
-/// Returns `true` strictly for IPs inside the isolated encrypted EasyTier Co-op Room mesh (`10.100.0.0/16`).
+/// Returns `true` strictly for IPs inside the isolated encrypted EasyTier Co-op Room mesh (`10.100.0.0/15`).
 pub fn is_room_mesh_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            a == 10 && b == 100
+            a == 10 && (b == 100 || b == 101)
         }
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
             .map(|v4| {
                 let [a, b, _, _] = v4.octets();
-                a == 10 && b == 100
+                a == 10 && (b == 100 || b == 101)
             })
             .unwrap_or(false),
     }
 }
 
-/// Verifies an incoming UDP voice packet originates strictly from the `10.100.0.0/16` room subnet
-/// AND matches the active room member IP allowlist (when populated).
+/// Verifies an incoming UDP voice packet originates strictly from the `10.100.0.0/15` room subnet
+/// AND matches the active room member IP allowlist (fail-closed when allowlist is empty).
 pub fn is_allowed_room_voice_source(ip: IpAddr, allowed_peers: &HashSet<IpAddr>) -> bool {
     if !is_room_mesh_ip(ip) {
         return false;
-    }
-    if allowed_peers.is_empty() {
-        return true;
     }
     allowed_peers.contains(&ip)
 }

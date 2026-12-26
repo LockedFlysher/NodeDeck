@@ -1554,21 +1554,25 @@ class _SidebarFooter extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10),
         child: Row(
           children: [
-            const NdStatusDot(
-              status: NdStatusKind.online,
+            NdStatusDot(
+              status: store.engineConnected
+                  ? NdStatusKind.online
+                  : NdStatusKind.warning,
               size: 6.5,
-              glow: true,
+              glow: store.engineConnected,
             ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                l10n.t('实时同步', 'Live Sync'),
+                store.engineConnected
+                    ? l10n.t('实时同步', 'Live Sync')
+                    : l10n.t('正在重连…', 'Reconnecting…'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: NdTextStyles.ui(
                   fontSize: 11,
                   fontWeight: FontWeight.w500,
-                  color: p.textSecondary,
+                  color: store.engineConnected ? p.textSecondary : p.warning,
                 ),
               ),
             ),

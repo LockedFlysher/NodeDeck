@@ -56,7 +56,7 @@ class _FakeTextureAdapter implements StreamTextureChannelAdapter {
   }
 
   @override
-  Future<void> destroySession() async {
+  Future<void> destroySession({int? textureId}) async {
     destroyCalls++;
   }
 

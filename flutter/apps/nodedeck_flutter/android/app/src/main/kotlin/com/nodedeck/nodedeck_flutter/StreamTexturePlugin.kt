@@ -100,6 +100,14 @@ class StreamTexturePlugin(
                 result.success(if (nativeMoonlightActive) handleNativeMoonlightInput(args) else false)
             }
             "destroySession" -> {
+                val reqTid = ((call.arguments as? Map<*, *>)?.get("textureId") as? Number)?.toLong()
+                if (reqTid != null) {
+                    val curTid = synchronized(stateLock) { surfaceEntry?.id() }
+                    if (curTid != null && curTid != reqTid) {
+                        result.success(true)
+                        return
+                    }
+                }
                 teardownSessionInternal()
                 result.success(true)
             }

@@ -202,6 +202,17 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       let sent = sendControlJson(args)
       result(sent)
     case "destroySession":
+      if let args = call.arguments as? [String: Any],
+        let reqTid = (args["textureId"] as? NSNumber)?.int64Value
+      {
+        stateLock.lock()
+        let curTid = textureId
+        stateLock.unlock()
+        if let curTid, curTid != reqTid {
+          result(true)
+          return
+        }
+      }
       teardownSessionInternal(sendStopPacket: true)
       result(true)
     default:

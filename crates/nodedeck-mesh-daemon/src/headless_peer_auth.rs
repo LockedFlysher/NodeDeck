@@ -1420,17 +1420,52 @@ fn headless_linux_set_virtual_display(
     };
 
     let run_xrandr_as_user = |args: &str| -> std::io::Result<std::process::Output> {
-        let u = owner_user.filter(|s| !s.is_empty() && *s != "root");
-        let cmd = if let Some(user) = u {
-            format!(
-                "UID_NUM=$(id -u {user} 2>/dev/null || echo 1000); \
-                 XAUTH=/run/user/$UID_NUM/gdm/Xauthority; [ -f \"$XAUTH\" ] || XAUTH=/home/{user}/.Xauthority; \
-                 sudo -u {user} DISPLAY=:0 XAUTHORITY=\"$XAUTH\" xrandr {args}"
-            )
-        } else {
-            format!("DISPLAY=${{DISPLAY:-:0}} xrandr {args}")
+        let valid_user = |s: &str| -> bool {
+            !s.is_empty()
+                && s != "root"
+                && s.len() <= 32
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         };
-        std::process::Command::new("sh").args(["-c", &cmd]).output()
+        let parsed_args: Vec<&str> = args
+            .split_whitespace()
+            .filter(|tok| {
+                !tok.is_empty()
+                    && tok
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+' | b'/' | b'x'))
+            })
+            .collect();
+        if let Some(user) = owner_user.filter(|s| valid_user(s)) {
+            let uid_str = std::process::Command::new("id")
+                .args(["-u", user])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or_else(|| "1000".to_string());
+            let gdm_xauth = format!("/run/user/{uid_str}/gdm/Xauthority");
+            let xauth = if std::path::Path::new(&gdm_xauth).is_file() {
+                gdm_xauth
+            } else {
+                format!("/home/{user}/.Xauthority")
+            };
+            let mut cmd = std::process::Command::new("sudo");
+            cmd.args(["-u", user, "DISPLAY=:0", &format!("XAUTHORITY={xauth}"), "xrandr"]);
+            cmd.args(&parsed_args);
+            cmd.output()
+        } else {
+            let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+            std::process::Command::new("xrandr")
+                .env("DISPLAY", disp)
+                .args(&parsed_args)
+                .output()
+        }
     };
 
     // Scans `xrandr --query` in exact XRRGetScreenResourcesCurrent order so `virt_idx` and

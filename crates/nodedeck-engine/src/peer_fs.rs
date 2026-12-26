@@ -159,19 +159,24 @@ pub fn default_sunshine_state_path(state_dir: &Path) -> PathBuf {
 }
 
 pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
-    let _ = state_dir;
+    let port = nodedeck_core::read_configured_port(state_dir);
+    let was_listening = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(120),
+    )
+    .is_ok();
     #[cfg(target_os = "linux")]
     {
-        if !nodedeck_core::platform::linux::has_active_stream_session(47989) {
+        if was_listening && !nodedeck_core::platform::linux::has_active_stream_session(port) {
             let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if !nodedeck_core::platform::windows::has_active_stream_session(47989) {
+        if was_listening && !nodedeck_core::platform::windows::has_active_stream_session(port) {
             if nodedeck_core::platform::windows::start_local_sunshine(state_dir, true) {
                 let _ = nodedeck_core::platform::windows::wait_until_listening(
-                    47989,
+                    port,
                     std::time::Duration::from_secs(5),
                 );
             }
@@ -179,10 +184,10 @@ pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        if !nodedeck_core::platform::macos::has_active_stream_session(47989) {
+        if was_listening && !nodedeck_core::platform::macos::has_active_stream_session(port) {
             if nodedeck_core::platform::macos::start_local_sunshine(state_dir, true) {
                 let _ = nodedeck_core::platform::macos::wait_until_listening(
-                    47989,
+                    port,
                     std::time::Duration::from_secs(5),
                 );
             }

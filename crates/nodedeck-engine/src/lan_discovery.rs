@@ -56,8 +56,8 @@ fn is_private_lan_or_loopback_v4(v4: Ipv4Addr) -> bool {
         return true;
     }
     if a == 10 {
-        // Reject cross-user co-op guest room subnet (10.100.0.0/16)
-        return b != 100;
+        // Reject cross-user co-op guest room subnets (10.100.0.0/16 and overflow 10.101.0.0/16)
+        return b != 100 && b != 101;
     }
     if a == 172 && (16..=31).contains(&b) {
         return true;

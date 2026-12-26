@@ -107,7 +107,11 @@ pub fn is_protected_security_path(path: &Path) -> bool {
         .replace('\\', "/")
         .to_ascii_lowercase();
     let trimmed = norm.trim_end_matches('/');
-    let file_name = trimmed.rsplit('/').next().unwrap_or("");
+    let file_name = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c| c == '.' || c == ' ');
 
     if trimmed.ends_with("/.ssh") || trimmed.contains("/.ssh/") {
         if trimmed.ends_with("/.ssh")
@@ -123,30 +127,42 @@ pub fn is_protected_security_path(path: &Path) -> bool {
 
     let in_nodedeck_store = trimmed.contains("/.config/nodedeck")
         || trimmed.contains("/appdata/roaming/nodedeck")
-        || trimmed.contains("/library/application support/nodedeck");
+        || trimmed.contains("/library/application support/nodedeck")
+        || trimmed.contains("/etc/nodedeck");
     if in_nodedeck_store {
         if trimmed.ends_with("/nodedeck") {
             return true;
         }
         const PROTECTED_FILES: &[&str] = &[
             "host_access.json",
+            "host_access.json.bak",
             "sunshine_api_auth.json",
             "account.json",
+            "hosts.json",
             "remembered_host_tokens.json",
+            "remembered_host_tokens.json.bak",
             "ui-token.txt",
+            "lan_peer_token.txt",
             "credentials.json",
             "host.key",
             "client.key",
             "client.p12",
             "host_state.json",
+            "sunshine_state.json",
+            "active_virtual_display.json",
             "easytier.toml",
             "easytier-runtime.toml",
             "room_easytier.toml",
+            "room-easytier.toml",
             "easytier-room.toml",
             "guest_session.json",
             "guest_room.json",
         ];
-        if PROTECTED_FILES.contains(&file_name) || file_name.ends_with(".key") || file_name.ends_with(".p12") {
+        if PROTECTED_FILES.contains(&file_name)
+            || file_name.ends_with(".key")
+            || file_name.ends_with(".p12")
+            || file_name.ends_with(".bak")
+        {
             return true;
         }
     }

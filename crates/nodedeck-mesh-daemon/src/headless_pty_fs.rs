@@ -166,28 +166,13 @@ pub fn expand_owner_path(owner_user: Option<&str>, raw: &str) -> PathBuf {
 }
 
 pub fn is_protected_security_path(path: &Path) -> bool {
-    let s = path.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
-    let blocked_names = [
-        "host_access.json",
-        "account.json",
-        "remembered_host_tokens.json",
-        "sunshine_api_auth.json",
-        "sunshine_state.json",
-        "lan_peer_token.txt",
-        "client.key",
-        "cakey.pem",
-        "credentials.json",
-        "/etc/shadow",
-        "/etc/gshadow",
-        "/etc/sudoers",
-    ];
-    if blocked_names.iter().any(|b| s.ends_with(b) || s == *b) {
+    if nodedeck_core::peer_protocol::is_protected_security_path(path) {
         return true;
     }
-    if s.contains("/.ssh/id_") && !s.ends_with(".pub") {
-        return true;
-    }
-    false
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    let blocked_prefixes = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh"];
+    blocked_prefixes.iter().any(|b| s == *b || s.starts_with(&format!("{b}/")))
 }
 
 #[cfg(unix)]
@@ -1151,7 +1136,11 @@ fn spawn_unix_pty_for_owner(
     let c_arg0 = CString::new(arg0_str).unwrap_or_else(|_| CString::new("-bash").unwrap());
     let c_cwd = CString::new(work_dir.to_string_lossy().as_bytes()).ok();
 
-    let drop_privs = unsafe { libc::geteuid() == 0 } && owner.is_some();
+    let is_root = unsafe { libc::geteuid() == 0 };
+    if is_root && owner.is_none() {
+        bail!("Refusing to spawn remote PTY shell as root without a resolved non-root desktop user");
+    }
+    let drop_privs = is_root && owner.is_some();
     let c_user = owner.and_then(|o| CString::new(o.username.as_str()).ok());
     let c_home = owner.and_then(|o| CString::new(o.home.to_string_lossy().as_bytes()).ok());
     let target_uid = owner.map(|o| o.uid).unwrap_or(0);
@@ -1188,10 +1177,13 @@ fn spawn_unix_pty_for_owner(
             }
             if drop_privs {
                 if let Some(ref cu) = c_user {
-                    let _ = libc::initgroups(cu.as_ptr(), target_gid as _);
+                    if libc::initgroups(cu.as_ptr(), target_gid as _) != 0 {
+                        libc::_exit(126);
+                    }
                 }
-                let _ = libc::setgid(target_gid);
-                let _ = libc::setuid(target_uid);
+                if libc::setgid(target_gid) != 0 || libc::setuid(target_uid) != 0 || libc::geteuid() == 0 {
+                    libc::_exit(126);
+                }
             }
             if let Some(ref cd) = c_cwd {
                 if libc::chdir(cd.as_ptr()) != 0 {

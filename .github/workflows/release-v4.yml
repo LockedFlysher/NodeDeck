@@ -229,6 +229,114 @@ jobs:
             Copy-Item -Force (Join-Path $targetRelease $exe) (Join-Path "dist-engine" $exe)
           }
 
+      - name: Build nodedeck-stream.exe (Windows hardware streamer + runtime DLLs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $deps = ".build/win-bundle-deps"
+          $sdlDir = "$deps/sdl2"
+          $ffDir = "$deps/ffmpeg"
+          $objDir = "$deps/stream-obj"
+          New-Item -ItemType Directory -Force -Path $deps, $sdlDir, $ffDir, $objDir, "dist-stream" | Out-Null
+
+          & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed `
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-openssl mingw-w64-x86_64-opus
+
+          # Download SDL2 2.30.11 MinGW x86_64 dev
+          $sdlTgz = "$deps/SDL2-devel-2.30.11-mingw.tar.gz"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-devel-2.30.11-mingw.tar.gz" -OutFile $sdlTgz
+          tar -xzf $sdlTgz --strip-components=1 -C $sdlDir
+          $sdlRoot = "$sdlDir/x86_64-w64-mingw32"
+
+          # Download FFmpeg 8.1 Win64 GPL shared (D3D11VA + DXVA2 + NVDEC + SW)
+          $ffZip = "$deps/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffDir -Force
+          $ffSub = Get-ChildItem -Path $ffDir -Directory | Select-Object -First 1
+          $ffRoot = if ($ffSub) { $ffSub.FullName } else { $ffDir }
+
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          $cc = "C:\msys64\mingw64\bin\gcc.exe"
+          $cxx = "C:\msys64\mingw64\bin\g++.exe"
+          $windres = "C:\msys64\mingw64\bin\windres.exe"
+
+          $cflags = @(
+            "-O2", "-Wall", "-Wno-unused-function", "-Wno-deprecated-declarations",
+            "-DWIN32", "-D_WIN32", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0A00",
+            "-D__USE_MINGW_ANSI_STDIO=1", "-DHAS_QOS_FLOWID", "-DHAS_PQOS_FLOWID",
+            "-ISources/CMoonlightCommon/include",
+            "-ISources/CMoonlightCommon/src",
+            "-ISources/CMoonlightCommon/enet/include",
+            "-ISources/CMoonlightCommon/nanors",
+            "-ISources/CMoonlightCommon/nanors/deps/obl",
+            "-Ilinux",
+            "-Iwindows",
+            "-I$sdlRoot/include",
+            "-I$ffRoot/include",
+            "-IC:/msys64/mingw64/include"
+          )
+
+          $srcs = @()
+          $srcs += (Get-ChildItem "Sources/CMoonlightCommon/src/*.c" | Where-Object { $_.Name -ne "SunshineCryptoBridge.c" }).FullName
+          $srcs += (Get-ChildItem "Sources/CMoonlightCommon/enet/*.c" | Where-Object { $_.Name -ne "unix.c" }).FullName
+          $srcs += @(
+            (Resolve-Path "Sources/CMoonlightCommon/nanors/rs.c").Path,
+            (Resolve-Path "Sources/CMoonlightCommon/nanors/deps/obl/oblas_common.c").Path,
+            (Resolve-Path "Sources/CMoonlightCommon/nanors/deps/obl/oblas_lite.c").Path,
+            (Resolve-Path "linux/nodedeck_stream.c").Path
+          )
+
+          $objs = @()
+          $idx = 0
+          foreach ($src in $srcs) {
+            $idx++
+            $obj = Join-Path $objDir ("tu_" + $idx + "_" + [System.IO.Path]::GetFileNameWithoutExtension($src) + ".o")
+            & $cc @cflags -c $src -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "Failed compiling $src" }
+            $objs += $obj
+          }
+
+          $hudObj = Join-Path $objDir "win_hud.o"
+          & $cxx -O2 -std=c++17 -fno-exceptions -fno-rtti -Wall -Wno-deprecated-declarations `
+            -DWIN32 -D_WIN32 -D_WIN32_WINNT=0x0A00 -Iwindows "-I$sdlRoot/include" `
+            -c windows/win_hud.cpp -o $hudObj
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling win_hud.cpp" }
+
+          $resObj = Join-Path $objDir "nodedeck_stream_res.o"
+          & $windres -Iwindows/assets -i windows/assets/nodedeck_stream.rc -O coff -o $resObj
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling nodedeck_stream.rc" }
+
+          $avcodecDll = (Get-ChildItem "$ffRoot/bin/avcodec-*.dll" | Select-Object -First 1).FullName
+          $avutilDll = (Get-ChildItem "$ffRoot/bin/avutil-*.dll" | Select-Object -First 1).FullName
+          $swscaleDll = (Get-ChildItem "$ffRoot/bin/swscale-*.dll" | Select-Object -First 1).FullName
+          $swresampleDll = (Get-ChildItem "$ffRoot/bin/swresample-*.dll" | Select-Object -First 1).FullName
+          foreach ($dll in @($avcodecDll, $avutilDll, $swscaleDll, $swresampleDll)) {
+            if (-not $dll) { throw "Missing required FFmpeg runtime DLL in $ffRoot/bin" }
+          }
+
+          $linkArgs = @("-O2", "-mwindows", "-Wl,--dynamicbase,--nxcompat,--high-entropy-va", "-o", "dist-stream/nodedeck-stream.exe")
+          $linkArgs += $objs
+          $linkArgs += @(
+            $hudObj, $resObj,
+            "$sdlRoot/lib/libSDL2.dll.a",
+            $avcodecDll, $avutilDll, $swscaleDll,
+            "C:/msys64/mingw64/lib/libopus.a",
+            "C:/msys64/mingw64/lib/libcrypto.a",
+            "-lgdiplus", "-lws2_32", "-liphlpapi", "-lwinmm", "-lcrypt32", "-lbcrypt",
+            "-lole32", "-luuid", "-lsetupapi", "-lversion", "-limm32", "-lgdi32",
+            "-luser32", "-lshell32", "-ladvapi32",
+            "-static-libgcc", "-static-libstdc++", "-lm"
+          )
+          & $cc @linkArgs
+          if ($LASTEXITCODE -ne 0) { throw "Failed linking nodedeck-stream.exe" }
+
+          Copy-Item -Force "$sdlRoot/bin/SDL2.dll" "dist-stream/SDL2.dll"
+          Copy-Item -Force $avcodecDll "dist-stream/"
+          Copy-Item -Force $avutilDll "dist-stream/"
+          Copy-Item -Force $swscaleDll "dist-stream/"
+          Copy-Item -Force $swresampleDll "dist-stream/"
+          Get-ChildItem "dist-stream"
+
       - name: Package NodeDeck-windows-x64-v${{ steps.ver.outputs.version }}.zip
         shell: pwsh
         env:
@@ -243,16 +351,22 @@ jobs:
             Move-Item -Force "$stage/nodedeck_flutter.exe" "$stage/NodeDeck.exe"
           }
           Copy-Item -Force "dist-engine/*.exe" $stage
+          Copy-Item -Force "dist-stream/*" $stage
 
-          # Bundle EasyTier v2.6.4 Windows x86_64 (easytier-core.exe + easytier-cli.exe + wintun.dll)
+          # Bundle EasyTier v2.6.4 Windows x86_64 (easytier-core.exe + easytier-cli.exe + wintun.dll + Packet.dll!)
+          # NOTE: easytier-core.exe statically imports Packet.dll — omitting it causes 0xC0000135 on fresh Windows PCs!
           $etZip = "$deps/easytier-windows-x86_64-v2.6.4.zip"
           $etDir = "$deps/easytier"
           Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip" -OutFile $etZip
           Expand-Archive -Path $etZip -DestinationPath $etDir -Force
-          foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll")) {
+          foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll")) {
             $found = Get-ChildItem -Path $etDir -Recurse -Filter $f | Select-Object -First 1
             if (-not $found) { throw "Missing $f in EasyTier Windows archive" }
             Copy-Item -Force $found.FullName (Join-Path $stage $f)
+          }
+          foreach ($opt in @("WinDivert.dll", "WinDivert64.sys")) {
+            $found = Get-ChildItem -Path $etDir -Recurse -Filter $opt | Select-Object -First 1
+            if ($found) { Copy-Item -Force $found.FullName (Join-Path $stage $opt) }
           }
 
           # Bundle Sunshine Windows AMD64 Lite portable host (host/sunshine.exe + assets)
@@ -264,12 +378,35 @@ jobs:
           if (-not $sunExe) { throw "Missing sunshine.exe in Sunshine Windows archive" }
           Copy-Item -Recurse -Force "$($sunExe.DirectoryName)/*" "$stage/host"
 
-          # Verify all critical Windows runtime binaries are present before zipping/MSI
-          foreach ($req in @("NodeDeck.exe", "nodedeck-engine.exe", "easytier-core.exe", "wintun.dll", "host/sunshine.exe")) {
+          # Verify all critical Windows runtime binaries & DLLs are present before zipping/MSI
+          foreach ($req in @(
+            "NodeDeck.exe", "nodedeck-engine.exe", "nodedeck-stream.exe",
+            "SDL2.dll", "easytier-core.exe", "wintun.dll", "Packet.dll", "host/sunshine.exe"
+          )) {
             if (-not (Test-Path (Join-Path $stage $req))) {
               throw "CRITICAL: Missing required Windows bundle asset: $req"
             }
           }
+          foreach ($glob in @("avcodec-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
+            if (-not (Get-ChildItem -Path $stage -Filter $glob)) {
+              throw "CRITICAL: Missing required FFmpeg DLL matching $glob"
+            }
+          }
+
+          # Clean-PATH smoke test: prove easytier-core.exe & nodedeck-stream.exe resolve ALL DLL imports
+          # purely from $stage + C:\Windows\System32 (catches 0xC0000135 STATUS_DLL_NOT_FOUND in CI!)
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            $p1 = Start-Process -FilePath (Resolve-Path "$stage/easytier-core.exe").Path -ArgumentList "--version" -WorkingDirectory (Resolve-Path $stage).Path -NoNewWindow -Wait -PassThru
+            if ($p1.ExitCode -ne 0) { throw "easytier-core.exe --version failed under clean PATH with exit code $($p1.ExitCode)" }
+            $p2 = Start-Process -FilePath (Resolve-Path "$stage/nodedeck-stream.exe").Path -ArgumentList "--help" -WorkingDirectory (Resolve-Path $stage).Path -NoNewWindow -Wait -PassThru
+            if ($p2.ExitCode -ne 0) { throw "nodedeck-stream.exe --help failed under clean PATH with exit code $($p2.ExitCode)" }
+            Write-Host "Clean-PATH DLL smoke test PASSED (easytier-core.exe & nodedeck-stream.exe)"
+          } finally {
+            $env:PATH = $savedPath
+          }
+
           Get-ChildItem $stage
           $zipPath = "release-artifacts/NodeDeck-windows-x64-v$($env:VERSION).zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force

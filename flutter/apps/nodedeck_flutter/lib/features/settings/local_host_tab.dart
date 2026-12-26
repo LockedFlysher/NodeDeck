@@ -25,6 +25,7 @@ class LocalHostTab extends StatefulWidget {
 class _LocalHostTabState extends State<LocalHostTab> {
   bool _revealPassword = false;
   bool _editingPassword = false;
+  bool _showAdvancedServices = false;
   final TextEditingController _pwdEditController = TextEditingController();
   final TextEditingController _portController = TextEditingController();
   String _selectedEncoder = 'auto';
@@ -190,8 +191,10 @@ class _LocalHostTabState extends State<LocalHostTab> {
         ],
         const SizedBox(height: NdSpacing.md),
         _buildSecurityPasswordCard(context, l10n, store.accessPassword),
-        const SizedBox(height: NdSpacing.md),
-        _buildEncoderPortCard(context, l10n, lh),
+        if (_showAdvancedServices) ...[
+          const SizedBox(height: NdSpacing.md),
+          _buildEncoderPortCard(context, l10n, lh),
+        ],
       ],
     );
   }
@@ -221,15 +224,15 @@ class _LocalHostTabState extends State<LocalHostTab> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       NdStatusDot(
-                        status: lh.running ? NdStatusKind.online : NdStatusKind.offline,
+                        status: lh.running ? NdStatusKind.online : NdStatusKind.warning,
                         size: 8,
                         glow: lh.running,
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        lh.fullReady
-                            ? l10n.t('本机被控已就绪', 'Local Host Ready')
-                            : l10n.t('本机被控服务', 'Local Host Service'),
+                        lh.running
+                            ? l10n.t('本机已就绪，可接受远程连接', 'Ready for Remote Connections')
+                            : l10n.t('正在等待远程服务启动', 'Remote Service Starting'),
                         style: NdTextStyles.ui(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
@@ -241,8 +244,8 @@ class _LocalHostTabState extends State<LocalHostTab> {
                   const SizedBox(height: 3),
                   Text(
                     l10n.t(
-                      '开启远程桌面与网络放行，使其他设备可以连接本机。',
-                      'Enable remote desktop host and network rules so your devices can connect.',
+                      '远程桌面、安全组网与防火墙放行已默认自动管理，无需手动配置。',
+                      'Remote desktop, private mesh, and firewall rules are managed automatically.',
                     ),
                     style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
                   ),
@@ -252,113 +255,152 @@ class _LocalHostTabState extends State<LocalHostTab> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  NdAsyncButton(
-                    icon: NdIconData.bolt,
-                    label: lh.fullReady
-                        ? l10n.t('重新同步服务', 'Re-sync')
-                        : l10n.t('开启被控服务', 'Enable Host'),
-                    busyLabel: l10n.t('配置中…', 'Applying…'),
-                    variant: NdButtonVariant.primary,
-                    onPressed: () async {
-                      try {
-                        final detail = await widget.store.activateFullHost(includeOpenssh: false);
-                        widget.toasts.ok(
-                          detail.isNotEmpty
-                              ? detail
-                              : l10n.t('本机被控服务已同步', 'Local host service synced'),
-                        );
-                      } catch (e) {
-                        widget.toasts.err(_friendlyError(e));
-                      }
-                    },
-                  ),
-                  if (isWin && (!lh.sshInstalled || !lh.sshRunning))
+                  if (!lh.running)
                     NdAsyncButton(
-                      icon: NdIconData.terminal,
-                      label: lh.sshInstalled
-                          ? l10n.t('启动 OpenSSH', 'Start OpenSSH')
-                          : l10n.t('静默安装 OpenSSH', 'Install OpenSSH'),
-                      busyLabel: lh.sshInstalled
-                          ? l10n.t('启动中…', 'Starting…')
-                          : l10n.t('静默安装中…', 'Installing silently…'),
-                      variant: NdButtonVariant.secondary,
+                      icon: NdIconData.bolt,
+                      label: l10n.t('立即修复并开启', 'Fix & Enable'),
+                      busyLabel: l10n.t('配置中…', 'Applying…'),
+                      variant: NdButtonVariant.primary,
                       onPressed: () async {
                         try {
-                          final msg = await widget.store.activateFullHost(includeOpenssh: true);
+                          final detail = await widget.store.activateFullHost(includeOpenssh: false);
                           widget.toasts.ok(
-                            msg.isNotEmpty
-                                ? msg
-                                : l10n.t('OpenSSH 服务已就绪', 'OpenSSH service ready'),
+                            detail.isNotEmpty
+                                ? detail
+                                : l10n.t('本机服务已就绪', 'Local services ready'),
                           );
                         } catch (e) {
                           widget.toasts.err(_friendlyError(e));
                         }
                       },
                     ),
-                  if (lh.running)
-                    NdAsyncButton(
-                      label: l10n.stopHost,
-                      variant: NdButtonVariant.danger,
-                      onPressed: () async {
-                        try {
-                          await widget.store.stopLocalHost();
-                          widget.toasts.info(l10n.t('本机被控服务已停止', 'Local host stopped'));
-                        } catch (e) {
-                          widget.toasts.err(_friendlyError(e));
-                        }
-                      },
-                    )
-                  else
-                    NdAsyncButton(
-                      label: l10n.startHost,
-                      variant: NdButtonVariant.secondary,
-                      onPressed: () async {
-                        try {
-                          await widget.store.startLocalHost();
-                          widget.toasts.ok(l10n.t('本机被控服务已启动', 'Local host started'));
-                        } catch (e) {
-                          widget.toasts.err(_friendlyError(e));
-                        }
-                      },
-                    ),
+                  NdButton(
+                    icon: _showAdvancedServices ? NdIconData.gear : NdIconData.chevronRight,
+                    label: _showAdvancedServices
+                        ? l10n.t('收起高级设置', 'Hide Advanced')
+                        : l10n.t('高级服务详情', 'Advanced Services'),
+                    variant: NdButtonVariant.ghost,
+                    size: NdButtonSize.small,
+                    onPressed: () => setState(() => _showAdvancedServices = !_showAdvancedServices),
+                  ),
                 ],
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Divider(height: 1, color: p.divider),
-          const SizedBox(height: 10),
-          _StatusRow(
-            label: l10n.t('远程桌面主机', 'Remote Desktop Host'),
-            badge: NdBadge(
-              label:
-                  '${lh.running ? l10n.running : l10n.stopped} · ${lh.pairedClientsCount} ${l10n.t('台已配对', 'paired')}',
-              tone: lh.running ? NdBadgeTone.online : NdBadgeTone.critical,
-              compact: true,
+          if (_showAdvancedServices) ...[
+            const SizedBox(height: 12),
+            Divider(height: 1, color: p.divider),
+            const SizedBox(height: 10),
+            _StatusRow(
+              label: l10n.t('远程桌面主机', 'Remote Desktop Host'),
+              badge: NdBadge(
+                label:
+                    '${lh.running ? l10n.running : l10n.stopped} · ${lh.pairedClientsCount} ${l10n.t('台已配对', 'paired')}',
+                tone: lh.running ? NdBadgeTone.online : NdBadgeTone.critical,
+                compact: true,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          _StatusRow(
-            label: l10n.t('虚拟组网服务', 'Mesh Service'),
-            badge: NdBadge(
-              label: lh.meshRunning ? l10n.running : l10n.stopped,
-              tone: lh.meshRunning ? NdBadgeTone.online : NdBadgeTone.warning,
-              compact: true,
+            const SizedBox(height: 8),
+            _StatusRow(
+              label: l10n.t('虚拟组网服务', 'Mesh Service'),
+              badge: NdBadge(
+                label: lh.meshRunning ? l10n.running : l10n.stopped,
+                tone: lh.meshRunning ? NdBadgeTone.online : NdBadgeTone.warning,
+                compact: true,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          _StatusRow(
-            label: 'OpenSSH',
-            badge: NdBadge(
-              label: lh.sshRunning
-                  ? l10n.running
-                  : (lh.sshInstalled
-                      ? l10n.stopped
-                      : l10n.t('未安装', 'Not Installed')),
-              tone: lh.sshRunning ? NdBadgeTone.online : NdBadgeTone.neutral,
-              compact: true,
+            const SizedBox(height: 8),
+            _StatusRow(
+              label: 'OpenSSH',
+              badge: NdBadge(
+                label: lh.sshRunning
+                    ? l10n.running
+                    : (lh.sshInstalled
+                        ? l10n.stopped
+                        : l10n.t('未安装', 'Not Installed')),
+                tone: lh.sshRunning ? NdBadgeTone.online : NdBadgeTone.neutral,
+                compact: true,
+              ),
             ),
-          ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                NdAsyncButton(
+                  icon: NdIconData.bolt,
+                  label: l10n.t('重新同步网络与防火墙', 'Re-sync Services & Firewall'),
+                  busyLabel: l10n.t('配置中…', 'Applying…'),
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: () async {
+                    try {
+                      final detail = await widget.store.activateFullHost(includeOpenssh: false);
+                      widget.toasts.ok(
+                        detail.isNotEmpty
+                            ? detail
+                            : l10n.t('本机被控服务已同步', 'Local host service synced'),
+                      );
+                    } catch (e) {
+                      widget.toasts.err(_friendlyError(e));
+                    }
+                  },
+                ),
+                if (isWin && (!lh.sshInstalled || !lh.sshRunning))
+                  NdAsyncButton(
+                    icon: NdIconData.terminal,
+                    label: lh.sshInstalled
+                        ? l10n.t('启动 OpenSSH', 'Start OpenSSH')
+                        : l10n.t('静默安装 OpenSSH', 'Install OpenSSH'),
+                    busyLabel: lh.sshInstalled
+                        ? l10n.t('启动中…', 'Starting…')
+                        : l10n.t('静默安装中…', 'Installing silently…'),
+                    variant: NdButtonVariant.secondary,
+                    size: NdButtonSize.small,
+                    onPressed: () async {
+                      try {
+                        final msg = await widget.store.activateFullHost(includeOpenssh: true);
+                        widget.toasts.ok(
+                          msg.isNotEmpty
+                              ? msg
+                              : l10n.t('OpenSSH 服务已就绪', 'OpenSSH service ready'),
+                        );
+                      } catch (e) {
+                        widget.toasts.err(_friendlyError(e));
+                      }
+                    },
+                  ),
+                if (lh.running)
+                  NdAsyncButton(
+                    label: l10n.stopHost,
+                    variant: NdButtonVariant.danger,
+                    size: NdButtonSize.small,
+                    onPressed: () async {
+                      try {
+                        await widget.store.stopLocalHost();
+                        widget.toasts.info(l10n.t('本机被控服务已停止', 'Local host stopped'));
+                      } catch (e) {
+                        widget.toasts.err(_friendlyError(e));
+                      }
+                    },
+                  )
+                else
+                  NdAsyncButton(
+                    label: l10n.startHost,
+                    variant: NdButtonVariant.secondary,
+                    size: NdButtonSize.small,
+                    onPressed: () async {
+                      try {
+                        await widget.store.startLocalHost();
+                        widget.toasts.ok(l10n.t('本机被控服务已启动', 'Local host started'));
+                      } catch (e) {
+                        widget.toasts.err(_friendlyError(e));
+                      }
+                    },
+                  ),
+              ],
+            ),
+          ],
         ],
       ),
     );

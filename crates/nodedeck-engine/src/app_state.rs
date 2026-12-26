@@ -568,6 +568,7 @@ pub struct AppState {
     pub probe_misses: Mutex<HashMap<String, HostMissCounters>>,
     pub pending_confirm_reprobes: Mutex<HashSet<String>>,
     pub probing_all: AtomicBool,
+    pub activating_full_host: AtomicBool,
     pub account: Mutex<Option<AccountSession>>,
     pub revoking_device_ids: Mutex<HashSet<String>>,
     pub mesh_peers: Mutex<Vec<MeshPeerTransport>>,
@@ -700,6 +701,7 @@ impl AppState {
             probe_misses: Mutex::new(HashMap::new()),
             pending_confirm_reprobes: Mutex::new(HashSet::new()),
             probing_all: AtomicBool::new(false),
+            activating_full_host: AtomicBool::new(false),
             account: Mutex::new(account),
             revoking_device_ids: Mutex::new(HashSet::new()),
             mesh_peers: Mutex::new(Vec::new()),
@@ -2232,30 +2234,45 @@ impl AppState {
     }
 
     /// 1-click Fast Offline Remote Desktop & Firewall Activation (ZERO Windows Update downloads!):
-    /// - When `include_openssh == false` (default): Immediately removes Defender Block rules, opens
-    ///   Windows Firewall for PeerFS (48025), Sunshine (47984/47989/48010 + 47998-48000), and
-    ///   EasyTier Mesh/Voice (28443-28445, 11010), and starts built-in Sunshine host in < 2 seconds!
-    /// - When `include_openssh == true` (optional): Also attempts to install/start OpenSSH Server
-    ///   AFTER firewall rules are already applied, so a slow/blocked Windows Update network can
-    ///   NEVER block remote desktop or file transfer!
-    pub async fn activate_full_windows_capabilities(&self, include_openssh: bool) -> Result<serde_json::Value> {
-        // 1. Ensure local Ed25519 SSH keypair & register with Control Plane if logged in
+    /// - Single-flight guarded so duplicate clicks never spawn overlapping UAC prompts.
+    /// - Uses fast `netsh advfirewall` (<1.5s) instead of slow WMI/CIM cmdlets (~15-25s).
+    /// - Offloads blocking host/mesh spawns to `spawn_blocking` and runs cloud sync asynchronously.
+    pub async fn activate_full_windows_capabilities(
+        self: &Arc<Self>,
+        include_openssh: bool,
+    ) -> Result<serde_json::Value> {
+        if self
+            .activating_full_host
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            bail!("正在配置本机被控服务，请等待当前操作完成");
+        }
+        struct ActivateGuard<'a>(&'a AtomicBool);
+        impl Drop for ActivateGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ActivateGuard(&self.activating_full_host);
+
+        // 1. Ensure local Ed25519 SSH keypair & register with Control Plane if OpenSSH requested
         let local_pub = if include_openssh { ensure_local_windows_ssh_key() } else { None };
         let acct_snap = self.account.lock().unwrap().clone();
         if let Some(acct) = acct_snap {
             if !acct.token.is_empty() {
                 if let Some(ref pub_key) = local_pub {
-                    let _ = self
-                        .cp
-                        .register_ssh_public_key(
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        self.cp.register_ssh_public_key(
                             &acct.server_url,
                             &acct.token,
                             &acct.device.device_name,
                             pub_key,
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
-                let _ = self.sync_account_now().await;
             }
         }
 
@@ -2295,30 +2312,39 @@ impl AppState {
                         }
                     }
                     if !existing.is_empty() {
-                        if let Err(e) = fs::write(&auth_file, existing.join("\n") + "\n") {
+                        if let Err(e) = nodedeck_core::platform::secure_write_file(
+                            &auth_file,
+                            (existing.join("\n") + "\n").as_bytes(),
+                        ) {
                             errors.push(format!("authorized_keys write failed: {e}"));
                         } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600));
-                            }
                             steps.push(format!("Synced {added} new SSH key(s) ({} total)", existing.len()));
                         }
                     }
                 }
             }
-            let mut host_err: Option<String> = None;
-            if !self.inspect_local_host().running {
-                if let Err(e) = self.start_local_host(false) {
-                    host_err = Some(e.to_string());
-                    errors.push(format!("Local host start: {e}"));
-                } else {
-                    steps.push("Started local nodedeck-host Remote Desktop service".into());
+            let st_clone = Arc::clone(self);
+            let host_err: Option<String> = tokio::task::spawn_blocking(move || {
+                let mut err = None;
+                if !st_clone.inspect_local_host().running {
+                    if let Err(e) = st_clone.start_local_host(false) {
+                        err = Some(e.to_string());
+                    }
                 }
+                st_clone.ensure_mesh_daemon_running();
+                err
+            })
+            .await
+            .unwrap_or_else(|e| Some(e.to_string()));
+            if let Some(ref he) = host_err {
+                errors.push(format!("Local host start: {he}"));
+            } else {
+                steps.push("Started local nodedeck-host Remote Desktop service".into());
             }
-            self.ensure_mesh_daemon_running();
-            let _ = self.sync_account_now().await;
+            let st_sync = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = st_sync.sync_account_now().await;
+            });
             let lh = self.inspect_local_host();
             if include_openssh && !lh.ssh_running {
                 if cfg!(target_os = "macos") {
@@ -2372,66 +2398,65 @@ impl AppState {
         fs::write(&keys_stage, key_lines.join("\n") + if key_lines.is_empty() { "" } else { "\n" })?;
 
         let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+            .unwrap_or_else(|| r"C:\Program Files\NodeDeck".to_string());
         let do_ssh_ps = if include_openssh { "$true" } else { "$false" };
         let ps_script = format!(
             r#"$ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $keysStage = '{keys_stage}'
 $userProfile = '{user_profile}'
+$installDir = '{install_dir}'
 $resPath = '{res_path}'
 $opensshMsi = '{openssh_msi}'
 $includeOpenSsh = {do_ssh_ps}
 $steps = @()
 $errors = @()
 
-# 1. FIRST (100% OFFLINE, < 2s): Open Windows Firewall rules & remove stale Defender Block rules!
-# Never let a slow/blocked Windows Update OpenSSH download block Remote Desktop or File Transfer.
-try {{
-    Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {{
-        $_.Program -like '*sunshine.exe' -or $_.Program -like '*nodedeck-host.exe' -or $_.Program -like '*NodeDeck.exe'
-    }} | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Action -eq 'Block' }} | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-}} catch {{}}
+# 1. FIRST (100% OFFLINE, < 1.5s via netsh — avoids 20s WMI/CIM NetSecurity cmdlet overhead!):
 $fwRules = @(
-    @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports=@('22') }},
-    @{{ Name='NodeDeck-PeerFile-TCP'; Proto='TCP'; Ports=@('48025') }},
-    @{{ Name='NodeDeck-LANDiscovery-UDP'; Proto='UDP'; Ports=@('48026') }},
-    @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports=@('47984','47989','48010') }},
-    @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports=@('47998-48000','48010') }},
-    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports=@('11010','28443-28445') }}
+    @{{ Name='NodeDeck-OpenSSH'; Proto='TCP'; Ports='22' }},
+    @{{ Name='NodeDeck-PeerFile-TCP'; Proto='TCP'; Ports='48025' }},
+    @{{ Name='NodeDeck-LANDiscovery-UDP'; Proto='UDP'; Ports='48026' }},
+    @{{ Name='NodeDeck-Sunshine-TCP'; Proto='TCP'; Ports='47984,47989,48010' }},
+    @{{ Name='NodeDeck-Sunshine-UDP'; Proto='UDP'; Ports='47998-48000,48002,48010' }},
+    @{{ Name='NodeDeck-EasyTier-UDP'; Proto='UDP'; Ports='11010,28443-28445' }}
 )
 foreach ($r in $fwRules) {{
-    try {{
-        Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Ports -Profile Any -ErrorAction Stop | Out-Null
-    }} catch {{
-        $errors += ("Firewall rule " + $r.Name + ": " + $_.Exception.Message)
-    }}
+    & netsh advfirewall firewall delete rule name="$($r.Name)" *>$null
+    & netsh advfirewall firewall add rule name="$($r.Name)" dir=in action=allow protocol=$($r.Proto) localport=$($r.Ports) profile=any *>$null
 }}
-$sunshineCandidates = @(
+$appCandidates = @(
+    (Join-Path $installDir 'host\sunshine.exe'),
+    (Join-Path $installDir 'NodeDeck.exe'),
+    (Join-Path $installDir 'nodedeck-engine.exe'),
+    (Join-Path $installDir 'nodedeck-mesh-daemon.exe'),
+    (Join-Path $installDir 'easytier-core.exe'),
+    (Join-Path $installDir 'nodedeck-stream.exe'),
     'C:\Program Files\NodeDeck\host\sunshine.exe',
     'C:\Program Files\NodeDeck\NodeDeck.exe',
     'C:\Program Files\NodeDeck\nodedeck-engine.exe',
     'C:\Program Files\NodeDeck\nodedeck-mesh-daemon.exe',
-    (Join-Path $PSScriptRoot 'host\sunshine.exe')
+    'C:\Program Files\NodeDeck\easytier-core.exe',
+    'C:\Program Files\NodeDeck\nodedeck-stream.exe'
 ) | Where-Object {{ Test-Path $_ }} | Select-Object -Unique
-foreach ($exe in $sunshineCandidates) {{
+foreach ($exe in $appCandidates) {{
+    # Remove any stale Windows Defender Block rule on this binary first
+    & netsh advfirewall firewall delete rule name=all program="$exe" dir=in action=block *>$null
     foreach ($proto in @('TCP', 'UDP')) {{
         $rname = "NodeDeck-App-" + ([System.IO.Path]::GetFileNameWithoutExtension($exe)) + "-$proto"
-        try {{
-            Get-NetFirewallRule -DisplayName $rname -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            New-NetFirewallRule -DisplayName $rname -Direction Inbound -Action Allow -Program $exe -Protocol $proto -Profile Any -ErrorAction Stop | Out-Null
-        }} catch {{
-            $errors += ("Firewall app rule " + $rname + ": " + $_.Exception.Message)
-        }}
+        & netsh advfirewall firewall delete rule name="$rname" *>$null
+        & netsh advfirewall firewall add rule name="$rname" dir=in action=allow program="$exe" protocol=$proto profile=any *>$null
     }}
 }}
-$steps += 'Configured Windows Firewall rules'
+$steps += 'Configured Windows Firewall rules via netsh'
 
 # 2. OPTIONAL: Silently install & start Windows OpenSSH Server if requested
 if ($includeOpenSsh) {{
     $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if (-not $sshdSvc) {{
-        # Fast path A: If Win32-OpenSSH files are already unpacked, register service silently
         foreach ($installScript in @('C:\Program Files\OpenSSH\install-sshd.ps1', 'C:\Program Files\OpenSSH-Win64\install-sshd.ps1')) {{
             if (-not $sshdSvc -and (Test-Path $installScript)) {{
                 try {{
@@ -2443,9 +2468,9 @@ if ($includeOpenSsh) {{
         }}
     }}
     if (-not $sshdSvc -and $opensshMsi -ne '' -and (Test-Path $opensshMsi)) {{
-        # Fast path B (China-friendly): Silent install of SHA-256 verified Microsoft Win32-OpenSSH MSI
         try {{
-            $mp = Start-Process -FilePath 'msiexec.exe' -WindowStyle Hidden -Wait -PassThru -ArgumentList @('/i', $opensshMsi, '/qn', '/norestart', 'ADDLOCAL=Server')
+            $msiArgs = '/i "' + $opensshMsi + '" /qn /norestart ADDLOCAL=Server'
+            $mp = Start-Process -FilePath 'msiexec.exe' -WindowStyle Hidden -Wait -PassThru -ArgumentList $msiArgs
             if ($mp -and ($mp.ExitCode -eq 0 -or $mp.ExitCode -eq 3010)) {{
                 $steps += 'Installed OpenSSH Server silently via verified MSI'
             }} else {{
@@ -2458,7 +2483,6 @@ if ($includeOpenSsh) {{
         $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     }}
     if (-not $sshdSvc) {{
-        # Fallback C: Windows Update FOD (for corporate intranets with local WSUS/FOD mirror)
         try {{
             Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
             $steps += 'Installed OpenSSH.Server capability'
@@ -2470,18 +2494,24 @@ if ($includeOpenSsh) {{
     if ($sshdSvc) {{
         try {{
             Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
-            $cfgPath = 'C:\ProgramData\ssh\sshd_config'
-            if (Test-Path $cfgPath) {{
-                $cfg = Get-Content -Raw $cfgPath
-                $cfg = $cfg -replace '(?m)^#\s*PubkeyAuthentication\s+.*', 'PubkeyAuthentication yes'
-                if ($cfg -notmatch '(?m)^PubkeyAuthentication\s+yes') {{
-                    $cfg += "`r`nPubkeyAuthentication yes`r`n"
-                }}
-                [System.IO.File]::WriteAllText($cfgPath, $cfg, (New-Object System.Text.UTF8Encoding($false)))
-            }}
+            # Start sshd first if never started so it generates C:\ProgramData\ssh\sshd_config
             if ($sshdSvc.Status -ne 'Running') {{
                 Start-Service -Name sshd -ErrorAction Stop
-            }} else {{
+            }}
+            $cfgPath = 'C:\ProgramData\ssh\sshd_config'
+            $cfgChanged = $false
+            if (Test-Path $cfgPath) {{
+                $cfg = Get-Content -Raw $cfgPath
+                $newCfg = $cfg -replace '(?m)^#\s*PubkeyAuthentication\s+.*', 'PubkeyAuthentication yes'
+                if ($newCfg -notmatch '(?m)^PubkeyAuthentication\s+yes') {{
+                    $newCfg += "`r`nPubkeyAuthentication yes`r`n"
+                }}
+                if ($newCfg -ne $cfg) {{
+                    [System.IO.File]::WriteAllText($cfgPath, $newCfg, (New-Object System.Text.UTF8Encoding($false)))
+                    $cfgChanged = $true
+                }}
+            }}
+            if ($cfgChanged) {{
                 Restart-Service -Name sshd -ErrorAction SilentlyContinue
             }}
             $steps += 'Started OpenSSH Server (sshd) on TCP 22'
@@ -2516,7 +2546,8 @@ if ($includeOpenSsh) {{
                     }}
                     [System.IO.File]::WriteAllText($t, (($merged -join "`n") + "`n"), $utf8NoBom)
                     if ($t -like '*administrators_authorized_keys') {{
-                        icacls $t /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+                        # Use locale-independent well-known SIDs (Administrators = S-1-5-32-544, SYSTEM = S-1-5-18)
+                        icacls $t /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
                     }}
                 }} catch {{
                     $errors += ("SSH key sync (" + $t + "): " + $_.Exception.Message)
@@ -2538,6 +2569,7 @@ $out = @{{
 "#,
             keys_stage = keys_stage.to_string_lossy().replace('\'', "''"),
             user_profile = user_profile.replace('\'', "''"),
+            install_dir = install_dir.replace('\'', "''"),
             res_path = res_path.to_string_lossy().replace('\'', "''"),
             openssh_msi = openssh_msi_path.replace('\'', "''"),
             do_ssh_ps = do_ssh_ps,
@@ -2545,7 +2577,6 @@ $out = @{{
         fs::write(&ps1_path, ps_script)?;
 
         // 3. (Windows) Run elevated PowerShell script 100% SILENTLY (SW_HIDE + -WindowStyle Hidden)
-        // so Windows users NEVER see a confusing blank blue PowerShell console window!
         let ps1_clone = ps1_path.clone();
         let elevated_ok = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(target_os = "windows")]
@@ -2599,15 +2630,26 @@ $out = @{{
         .await??;
         let _ = elevated_ok;
 
-        // 4. Start local built-in Sunshine Remote Desktop host & Mesh daemon
-        let mut host_err: Option<String> = None;
-        if !self.inspect_local_host().running {
-            if let Err(e) = self.start_local_host(false) {
-                host_err = Some(e.to_string());
+        // 4. Start local built-in Sunshine Remote Desktop host & Mesh daemon on blocking pool
+        let st_clone = Arc::clone(self);
+        let host_err: Option<String> = tokio::task::spawn_blocking(move || {
+            let mut err = None;
+            if !st_clone.inspect_local_host().running {
+                if let Err(e) = st_clone.start_local_host(false) {
+                    err = Some(e.to_string());
+                }
             }
-        }
-        self.ensure_mesh_daemon_running();
-        let _ = self.sync_account_now().await;
+            st_clone.ensure_mesh_daemon_running();
+            err
+        })
+        .await
+        .unwrap_or_else(|e| Some(e.to_string()));
+
+        // Sync account metadata asynchronously so slow control-plane responses never cause HTTP timeout
+        let st_sync = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = st_sync.sync_account_now().await;
+        });
 
         let script_json: serde_json::Value = fs::read_to_string(&res_path)
             .ok()
@@ -4111,11 +4153,15 @@ $out = @{{
                             break;
                         }
                         if let Ok(log_txt) = fs::read_to_string(&stream_log_path) {
-                            let zero_stats = log_txt
+                            let post_first = log_txt
+                                .rfind("FIRST_FRAME_DECODED")
+                                .map(|idx| &log_txt[idx..])
+                                .unwrap_or(&log_txt);
+                            let zero_stats = post_first
                                 .lines()
                                 .filter(|l| l.contains("STATS fps=0 ") && l.contains("frames=0"))
                                 .count();
-                            if zero_stats >= 2 || log_txt.contains("Stream terminated by remote/network") {
+                            if zero_stats >= 2 || post_first.contains("Stream terminated by remote/network") {
                                 takeover_stalled = true;
                                 break;
                             }
@@ -6189,18 +6235,7 @@ fn resolve_mesh_daemon_exe() -> Option<PathBuf> {
 fn resolve_local_host_exe() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        for cand in [
-            exe_dir.join("host").join("nodedeck-host.exe"),
-            exe_dir.join("host").join("sunshine.exe"),
-            exe_dir.join("sunshine.exe"),
-            PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
-        ] {
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-        None
+        nodedeck_core::platform::windows::resolve_host_executable()
     }
     #[cfg(target_os = "macos")]
     {

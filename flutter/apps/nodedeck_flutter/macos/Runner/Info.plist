@@ -44,6 +44,10 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>NodeDeck uses the local network to discover LAN peers, establish direct Mesh connections, and share files via PeerFS.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>NodeDeck uses the microphone for Co-op Room voice chat and Remote Microphone forwarding during streaming.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>NodeDeck needs Screen Recording permission to stream this Mac's desktop to your authorized devices.</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>

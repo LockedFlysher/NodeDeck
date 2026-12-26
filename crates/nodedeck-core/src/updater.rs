@@ -151,11 +151,6 @@ pub fn select_platform_asset<'a>(assets: &'a [GhAsset], platform: &str) -> Optio
                     n.starts_with("nodedeck-macos") && n.ends_with(".zip")
                 })
             })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
-            })
     } else if platform.eq_ignore_ascii_case("android") {
         assets
             .iter()
@@ -620,9 +615,12 @@ impl UpdateManager {
             }
             let digest = hasher.finalize();
             let candidate_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            if !info.expected_sha256.is_empty()
-                && !candidate_sha.eq_ignore_ascii_case(&info.expected_sha256)
-            {
+            if info.expected_sha256.is_empty() {
+                last_dl_err = "Refusing unverified update package: missing SHA256SUMS.txt checksum".to_string();
+                let _ = fs::remove_file(&pkg_path);
+                break;
+            }
+            if !candidate_sha.eq_ignore_ascii_case(&info.expected_sha256) {
                 last_dl_err = format!(
                     "SHA-256 verification failed (expected {}..., got {}...)",
                     &info.expected_sha256[..info.expected_sha256.len().min(12)],

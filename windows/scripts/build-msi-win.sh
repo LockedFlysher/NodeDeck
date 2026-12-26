@@ -151,13 +151,13 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
     <CustomAction
       Id="StopRunningNodeDeckImmediate"
       Property="TASKKILL_EXE"
-      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
+      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe /IM nodedeck-host.exe"
       Execute="immediate"
       Return="ignore" />
     <CustomAction
       Id="StopRunningNodeDeckDeferred"
-      Property="TASKKILL_EXE"
-      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe"
+      Directory="System64Folder"
+      ExeCommand="[System64Folder]taskkill.exe /F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe /IM nodedeck-host.exe"
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
@@ -188,7 +188,7 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
               WorkingDirectory="INSTALLDIR"
               Icon="NodeDeckIcon.ico" />
             <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
-            <RegistryValue Root="HKCU" Key="Software\\NodeDeck" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="Software\\NodeDeck" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
           </Component>
         </Directory>
       </Directory>
@@ -202,7 +202,7 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
             Target="[INSTALLDIR]NodeDeck.exe"
             WorkingDirectory="INSTALLDIR"
             Icon="NodeDeckIcon.ico" />
-          <RegistryValue Root="HKCU" Key="Software\\NodeDeck" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\\NodeDeck" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
         </Component>
       </Directory>
     </Directory>

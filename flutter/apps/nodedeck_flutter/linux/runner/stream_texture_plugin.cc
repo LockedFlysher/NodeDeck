@@ -710,7 +710,23 @@ static void method_call_cb(FlMethodChannel* /*channel*/,
       response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
     }
   } else if (strcmp(method, "destroySession") == 0) {
-    teardown_session(self, true);
+    bool skip_teardown = false;
+    FlValue* args = fl_method_call_get_args(method_call);
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* tid_val = fl_value_lookup_string(args, "textureId");
+      if (tid_val != nullptr && fl_value_get_type(tid_val) == FL_VALUE_TYPE_INT) {
+        const int64_t req_tid = fl_value_get_int(tid_val);
+        if (self->texture != nullptr) {
+          const int64_t cur_tid = fl_texture_get_id(FL_TEXTURE(self->texture));
+          if (cur_tid != req_tid) {
+            skip_teardown = true;
+          }
+        }
+      }
+    }
+    if (!skip_teardown) {
+      teardown_session(self, true);
+    }
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else {

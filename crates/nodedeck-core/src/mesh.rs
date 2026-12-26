@@ -342,6 +342,7 @@ fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
         || ip.starts_with("198.19.")
         || ip.starts_with("10.99.")
         || ip.starts_with("10.100.")
+        || ip.starts_with("10.101.")
         || ip.contains(':')
     {
         return false;
@@ -350,6 +351,20 @@ fn is_usable_lan_ip(ip: &str, mesh_prefix3: &str) -> bool {
         return false;
     }
     true
+}
+
+fn escape_toml_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Generates a uniform EasyTier runtime TOML parameterized by `MeshRoutingMode`.
@@ -368,9 +383,13 @@ pub fn build_easytier_runtime_toml_with_mode(
     } else {
         28443
     };
+    let clean_host = escape_toml_str(&session.device.device_name);
+    let clean_cidr = escape_toml_str(&session.device.virtual_cidr);
+    let clean_net = escape_toml_str(&session.mesh.network_name);
+    let clean_sec = escape_toml_str(&session.mesh.network_secret);
     let peer_blocks: Vec<String> = expand_seed_uris(&session.mesh.seed_uri)
         .into_iter()
-        .map(|uri| format!("[[peer]]\nuri = \"{uri}\""))
+        .map(|uri| format!("[[peer]]\nuri = \"{}\"", escape_toml_str(&uri)))
         .collect();
 
     let (disable_sym, disable_upnp) = match mode {
@@ -379,12 +398,14 @@ pub fn build_easytier_runtime_toml_with_mode(
     };
 
     let mut out = format!(
-        "hostname = \"{}\"\n\
-         ipv4 = \"{}\"\n\
-         listeners = [\"udp://0.0.0.0:{port}\"]\n\n\
+        "instance_name = \"nodedeck-mesh\"\n\
+         hostname = \"{clean_host}\"\n\
+         ipv4 = \"{clean_cidr}\"\n\
+         listeners = [\"udp://0.0.0.0:{port}\"]\n\
+         rpc_portal = \"127.0.0.1:15888\"\n\n\
          [network_identity]\n\
-         network_name = \"{}\"\n\
-         network_secret = \"{}\"\n\n\
+         network_name = \"{clean_net}\"\n\
+         network_secret = \"{clean_sec}\"\n\n\
          {}\n\n\
          [flags]\n\
          default_protocol = \"udp\"\n\
@@ -393,10 +414,6 @@ pub fn build_easytier_runtime_toml_with_mode(
          disable_tcp_hole_punching = true\n\
          disable_sym_hole_punching = {disable_sym}\n\
          disable_upnp = {disable_upnp}\n",
-        session.device.device_name,
-        session.device.virtual_cidr,
-        session.mesh.network_name,
-        session.mesh.network_secret,
         peer_blocks.join("\n\n"),
     );
     if let Some(dev) = dev_name {
@@ -442,32 +459,36 @@ pub fn build_room_easytier_runtime_toml(
     dev_name: Option<&str>,
     mode: MeshRoutingMode,
 ) -> String {
-    let port = if room.mesh.listen_port >= 1024 {
+    let port = if room.mesh.listen_port >= 1024 && room.mesh.listen_port != 28443 {
         room.mesh.listen_port
     } else {
         28444
     };
     let peer_blocks: Vec<String> = expand_seed_uris(&room.mesh.seed_uri)
         .into_iter()
-        .map(|uri| format!("[[peer]]\nuri = \"{uri}\""))
+        .map(|uri| format!("[[peer]]\nuri = \"{}\"", escape_toml_str(&uri)))
         .collect();
     // Co-op Rooms connect friends across heterogeneous home/campus/mobile ISPs where
     // Symmetric NAT is common. Always allow UDP symmetric hole-punching & UPnP so peers
     // achieve reliable P2P traversal while still falling back to UDP relay when needed.
     let _ = mode;
     let (disable_sym, disable_upnp) = (false, false);
-    let clean_host = device_name.replace('"', "");
+    let clean_host = escape_toml_str(device_name);
+    let clean_cidr = escape_toml_str(&room.my_virtual_cidr);
+    let clean_net = escape_toml_str(&room.mesh.network_name);
+    let clean_sec = escape_toml_str(&room.mesh.network_secret);
     let is_host = room.my_role.eq_ignore_ascii_case("host") || room.is_host;
     let role_tag = if is_host { "host" } else { "member" };
 
     let mut out = format!(
-        "hostname = \"{clean_host}\"\n\
-         ipv4 = \"{}\"\n\
+        "instance_name = \"nodedeck-room\"\n\
+         hostname = \"{clean_host}\"\n\
+         ipv4 = \"{clean_cidr}\"\n\
          listeners = [\"udp://0.0.0.0:{port}\"]\n\
          rpc_portal = \"{ROOM_EASYTIER_RPC_PORTAL}\"\n\n\
          [network_identity]\n\
-         network_name = \"{}\"\n\
-         network_secret = \"{}\"\n\n\
+         network_name = \"{clean_net}\"\n\
+         network_secret = \"{clean_sec}\"\n\n\
          {}\n\n\
          [flags]\n\
          default_protocol = \"udp\"\n\
@@ -476,9 +497,6 @@ pub fn build_room_easytier_runtime_toml(
          disable_tcp_hole_punching = true\n\
          disable_sym_hole_punching = {disable_sym}\n\
          disable_upnp = {disable_upnp}\n",
-        room.my_virtual_cidr,
-        room.mesh.network_name,
-        room.mesh.network_secret,
         peer_blocks.join("\n\n"),
     );
     if let Some(dev) = dev_name {
@@ -888,60 +906,6 @@ pub fn match_peer_transport<'a>(
 /// `easytier-cli`. Falls back to an empty list when no `easytier-core` is listening.
 pub fn fetch_live_peer_transports_direct(rpc_portal: Option<&str>) -> Vec<MeshPeerTransport> {
     crate::easytier_rpc::fetch_live_peer_transports_rpc(rpc_portal).unwrap_or_default()
-}
-
-pub fn fetch_live_peer_transports(cli_path: &Path) -> Vec<MeshPeerTransport> {
-    fetch_live_peer_transports_on_portal(cli_path, None)
-}
-
-pub fn fetch_live_peer_transports_on_portal(
-    cli_path: &Path,
-    rpc_portal: Option<&str>,
-) -> Vec<MeshPeerTransport> {
-    // Prefer direct in-process TCP RPC (zero CreateProcess overhead, no easytier-cli needed).
-    if let Some(peers) = crate::easytier_rpc::fetch_live_peer_transports_rpc(rpc_portal) {
-        return peers;
-    }
-    if !cli_path.is_file() {
-        return Vec::new();
-    }
-    let mut peer_cmd = Command::new(cli_path);
-    if let Some(portal) = rpc_portal {
-        if !portal.trim().is_empty() {
-            peer_cmd.args(["-p", portal.trim()]);
-        }
-    }
-    peer_cmd.args(["-o", "json", "peer"]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        peer_cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(peer_out) = peer_cmd.output() else {
-        return Vec::new();
-    };
-    if !peer_out.status.success() {
-        return Vec::new();
-    }
-    let peer_json = String::from_utf8_lossy(&peer_out.stdout);
-    let mut route_cmd = Command::new(cli_path);
-    if let Some(portal) = rpc_portal {
-        if !portal.trim().is_empty() {
-            route_cmd.args(["-p", portal.trim()]);
-        }
-    }
-    route_cmd.args(["-o", "json", "route"]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        route_cmd.creation_flags(0x0800_0000);
-    }
-    let route_json = route_cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    parse_easytier_transports(&peer_json, route_json.as_deref())
 }
 
 fn parse_relay_hops(cost: &str) -> Option<u8> {

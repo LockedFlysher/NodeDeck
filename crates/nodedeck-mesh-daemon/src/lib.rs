@@ -192,7 +192,11 @@ fn platform_dev_name() -> Option<&'static str> {
     {
         Some("et-nodedeck")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        Some("NodeDeck-Mesh")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -203,16 +207,17 @@ fn platform_room_dev_name() -> Option<&'static str> {
     {
         Some("et-ndroom")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        Some("NodeDeck-Room")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-type RoomTunnelKey = (
-    (String, String, String, String, String, i64, Vec<(u16, String)>),
-    MeshRoutingMode,
-);
+type RoomTunnelKey = (String, String, String, String, String, i64, Vec<(u16, String)>);
 
 struct RoomTunnelSupervisor {
     child: Option<tokio::process::Child>,
@@ -268,13 +273,16 @@ impl RoomTunnelSupervisor {
             }
             return;
         };
-        if !room.is_active_on_this_device || room.my_virtual_cidr.is_empty() {
+        if !room.is_active_on_this_device
+            || room.my_virtual_cidr.is_empty()
+            || (!room.status.is_empty() && room.status != "active")
+        {
             if self.child.is_some() || self.active_key.is_some() {
                 self.stop(state_dir).await;
             }
             return;
         }
-        let want_key: RoomTunnelKey = (room.tunnel_identity_key(), mode);
+        let want_key: RoomTunnelKey = room.tunnel_identity_key();
         let still_running = if let Some(ref mut c) = self.child {
             matches!(c.try_wait(), Ok(None))
         } else {
@@ -294,13 +302,8 @@ impl RoomTunnelSupervisor {
             platform_room_dev_name(),
             mode,
         );
-        if fs::create_dir_all(state_dir).is_err() || fs::write(&room_toml_path, &toml).is_err() {
+        if nodedeck_core::platform::secure_write_file(&room_toml_path, toml.as_bytes()).is_err() {
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&room_toml_path, fs::Permissions::from_mode(0o600));
         }
         preserve_dir_owner(&room_toml_path);
         println!(
@@ -313,6 +316,9 @@ impl RoomTunnelSupervisor {
             room.acl_revision
         );
         let mut cmd = Command::new(et_bin);
+        if let Some(et_dir) = et_bin.parent() {
+            cmd.current_dir(et_dir);
+        }
         cmd.args([
             "-c",
             &room_toml_path.to_string_lossy(),
@@ -954,8 +960,8 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     use std::os::windows::process::CommandExt;
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     let fw_rules: &[(&str, &str, &str)] = &[
-                        ("NodeDeck EasyTier Mesh UDP", "UDP", "28443-28445"),
-                        ("NodeDeck Remote Desktop TCP", "TCP", "47984,47989,47990,48010"),
+                        ("NodeDeck EasyTier Mesh UDP", "UDP", "11010,28443-28445,48026"),
+                        ("NodeDeck Remote Desktop TCP", "TCP", "47984,47989,48010"),
                         ("NodeDeck Remote Desktop UDP", "UDP", "47998-48000,48002,48010"),
                         ("NodeDeck PeerFS TCP", "TCP", "48025"),
                     ];
@@ -1177,6 +1183,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     sess.mesh.seed_uri
                 );
                 let mut et_cmd = Command::new(&et_bin);
+                if let Some(et_dir) = et_bin.parent() {
+                    et_cmd.current_dir(et_dir);
+                }
                 et_cmd.args(["-c", &toml_path.to_string_lossy()]);
                 #[cfg(target_os = "windows")]
                 {
@@ -1185,6 +1194,11 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 let mut child = et_cmd
                     .spawn()
                     .context("failed to spawn easytier-core")?;
+                // Stagger second WinTUN adapter creation slightly on Windows to avoid SetupAPI race.
+                #[cfg(target_os = "windows")]
+                if sess.active_room.is_some() || load_guest_room(&state_dir).is_some() {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
                 if sess.active_room.is_some() {
                     room_sup.reconcile(&et_bin, &state_dir, &sess, active_mode).await;
                 } else {
@@ -1274,6 +1288,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
                                     now_mode.as_str()
                                 );
                                 let _ = child.kill().await;
+                                let _ = child.wait().await;
                                 break;
                             }
                             // Instant (<2s) room tunnel reconciliation whenever the UI writes a newly
@@ -1289,16 +1304,26 @@ async fn run_cli(cli: Cli) -> Result<()> {
                             if !fast_collab_poll && hb_ticks % 2 != 0 {
                                 continue;
                             }
-                            let Some(disk_sess) = load_session(&state_dir) else {
-                                println!("[nodedeck-mesh-daemon] signed out, stopping easytier-core");
-                                let _ = child.kill().await;
-                                collab_guard.clear(&state_dir).await;
-                                room_sup.stop(&state_dir).await;
-                                run_shutdown_cleanup(&state_dir).await;
-                                break;
+                            let disk_sess = match load_session(&state_dir) {
+                                Some(d) => d,
+                                None => {
+                                    // Distinguish genuine sign-out (account.json deleted) from transient
+                                    // concurrent-write I/O glitches so we never spuriously tear down tunnels.
+                                    if session_file(&state_dir).exists() {
+                                        continue;
+                                    }
+                                    println!("[nodedeck-mesh-daemon] signed out, stopping easytier-core");
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    collab_guard.clear(&state_dir).await;
+                                    room_sup.stop(&state_dir).await;
+                                    run_shutdown_cleanup(&state_dir).await;
+                                    break;
+                                }
                             };
                             if disk_sess.token.is_empty() {
                                 let _ = child.kill().await;
+                                let _ = child.wait().await;
                                 collab_guard.clear(&state_dir).await;
                                 room_sup.stop(&state_dir).await;
                                 run_shutdown_cleanup(&state_dir).await;
@@ -1313,16 +1338,13 @@ async fn run_cli(cli: Cli) -> Result<()> {
                                     sess.user.username, disk_sess.user.username
                                 );
                                 let _ = child.kill().await;
+                                let _ = child.wait().await;
                                 collab_guard.clear(&state_dir).await;
                                 room_sup.stop(&state_dir).await;
                                 break;
                             }
                             let now_ips = discover_lan_ips(&sess.device.virtual_cidr);
-                            if now_ips != active_ips {
-                                println!("[nodedeck-mesh-daemon] LAN IPs changed -> reloading easytier-core");
-                                let _ = child.kill().await;
-                                break;
-                            }
+                            let _ = &active_ips;
                             let (sun_on, sun_http, sun_https) = detect_local_sunshine(&state_dir);
                             // Unconditional local stale-session + virtual-display safety watchdog (~4s cadence,
                             // runs even if control plane is unreachable or offline!):
@@ -1508,7 +1530,7 @@ fn is_interactive_gui_running() -> bool {
                     let arg0_str = String::from_utf8_lossy(arg0);
                     if Path::new(arg0_str.as_ref())
                         .file_name()
-                        .map(|n| n == "nodedeck-desktop")
+                        .map(|n| n == "nodedeck_flutter" || n == "nodedeck-engine" || n == "nodedeck-desktop")
                         .unwrap_or(false)
                     {
                         return true;

@@ -23,7 +23,11 @@ case "$TARGET" in
     (cd "$ROOT" && swift build -c release --product nodedeck-stream)
 
     echo "=== [3/4] Building Flutter macOS Release App ==="
-    (cd "$APP_DIR" && flutter pub get && flutter build macos --release)
+    APP_VER="$(awk '/^version:/ {print $2; exit}' "$APP_DIR/pubspec.yaml" | cut -d+ -f1)"
+    APP_BUILD="$(awk '/^version:/ {print $2; exit}' "$APP_DIR/pubspec.yaml" | cut -d+ -f2)"
+    APP_VER="${APP_VER:-4.0.6}"
+    APP_BUILD="${APP_BUILD:-7}"
+    (cd "$APP_DIR" && flutter pub get && flutter build macos --release --build-name="$APP_VER" --build-number="$APP_BUILD")
 
     echo "=== [4/4] Assembling self-contained NodeDeck-Flutter.app ==="
     BUILT_APP="$APP_DIR/build/macos/Build/Products/Release/NodeDeck.app"

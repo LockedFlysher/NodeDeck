@@ -672,7 +672,11 @@ def build_share_metadata(
 
 
 def allocate_room_subnet(conn: sqlite3.Connection) -> str:
-    rows = conn.execute("SELECT mesh_subnet FROM rooms").fetchall()
+    now = int(time.time())
+    rows = conn.execute(
+        "SELECT mesh_subnet FROM rooms WHERE status = 'active' AND (expires_at = 0 OR expires_at > ?)",
+        (now,),
+    ).fetchall()
     used = {r["mesh_subnet"] for r in rows}
     for bucket in range(1, 251):
         cand = f"10.100.{bucket}.0/24"
@@ -2057,22 +2061,32 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     _record_auth_failure(client_ip)
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Room not found"})
                     return
+                now = int(time.time())
+                if (room["room_type"] or "game") != "game":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Collaboration invites must use /api/v1/collab/accept"})
+                    return
+                if room["status"] != "active" or (int(room["expires_at"] or 0) > 0 and now >= int(room["expires_at"])):
+                    self._send_json(HTTPStatus.GONE, {"error": "Room has ended or expired"})
+                    return
                 if room["password_hash"]:
                     if not password or not verify_password(password, room["password_salt"], room["password_hash"]):
                         _record_auth_failure(client_ip)
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid room password"})
                         return
-                now = int(time.time())
                 existing = conn.execute(
                     "SELECT * FROM room_members WHERE room_id = ? AND user_id = ? AND device_id = ?",
                     (room["id"], user["id"], dev["device_id"]),
                 ).fetchone()
                 if existing is None:
-                    cnt = conn.execute(
+                    cnt_m = int(conn.execute(
                         "SELECT COUNT(*) AS c FROM room_members WHERE room_id = ?",
                         (room["id"],),
-                    ).fetchone()["c"]
-                    if int(cnt) >= int(room["max_members"]):
+                    ).fetchone()["c"])
+                    cnt_g = int(conn.execute(
+                        "SELECT COUNT(*) AS c FROM room_guests WHERE room_id = ? AND expires_at > ?",
+                        (room["id"], now),
+                    ).fetchone()["c"])
+                    if cnt_m + cnt_g >= int(room["max_members"]):
                         self._send_json(HTTPStatus.CONFLICT, {"error": "Room is full"})
                         return
                     if activate:
@@ -2126,6 +2140,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Not a member of this room"})
                     return
                 now = int(time.time())
+                room_row = conn.execute("SELECT status, expires_at FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if room_row is None or room_row["status"] != "active" or (int(room_row["expires_at"] or 0) > 0 and now >= int(room_row["expires_at"])):
+                    self._send_json(HTTPStatus.GONE, {"error": "Room has ended or expired"})
+                    return
                 conn.execute(
                     "UPDATE room_members SET active = 0 WHERE user_id = ? AND device_id = ?",
                     (user["id"], dev["device_id"]),

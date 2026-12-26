@@ -278,56 +278,8 @@ static int route_poll_thread(void *userdata) {
         }
         return 0;
     }
-#ifdef _WIN32
+    /* Live route badges are supplied via --route-file by nodedeck-engine (in-process EasyTier RPC). */
     return 0;
-#else
-    const char *py_probe =
-        "python3 -c '"
-        "import json,os,re,shutil,subprocess,sys;"
-        "addr=sys.argv[1].lower(); alias=sys.argv[2].lower();"
-        "cli=next((p for p in [\"/opt/nodedeck/easytier/easytier-cli\",\"/usr/local/bin/easytier-cli\",shutil.which(\"easytier-cli\") or \"\"] if p and os.access(p,os.X_OK)),\"\");"
-        "sys.exit(0) if not cli else None;"
-        "pr=subprocess.run([cli,\"-o\",\"json\",\"peer\"],capture_output=True,text=True,timeout=1.5);"
-        "peers=json.loads(pr.stdout) if pr.returncode==0 and pr.stdout.strip() else [];"
-        "p_map={str(x.get(\"hostname\",\"\")).strip().lower():str(x.get(\"tunnel_proto\",\"\")).strip().lower() for x in peers if isinstance(x,dict)};"
-        "rr=subprocess.run([cli,\"-o\",\"json\",\"route\"],capture_output=True,text=True,timeout=1.5);"
-        "routes=json.loads(rr.stdout) if rr.returncode==0 and rr.stdout.strip() else [];"
-        "nh_ip={str(r.get(\"ipv4\",\"\")).split(\"/\")[0].strip().lower():str(r.get(\"next_hop_hostname\",\"\")).strip().lower() for r in routes if isinstance(r,dict)};"
-        "nh_h={str(r.get(\"hostname\",\"\")).strip().lower():str(r.get(\"next_hop_hostname\",\"\")).strip().lower() for r in routes if isinstance(r,dict)};"
-        "m=next((x for x in peers if isinstance(x,dict) and ((addr and str(x.get(\"ipv4\",\"\")).split(\"/\")[0].strip().lower()==addr) or (alias and str(x.get(\"hostname\",\"\")).strip().lower()==alias))),None);"
-        "sys.exit(0) if not m else None;"
-        "cost=str(m.get(\"cost\",\"\")).strip().lower();"
-        "proto=str(m.get(\"tunnel_proto\",\"\")).strip().lower();"
-        "proto=\"\" if proto==\"-\" else proto;"
-        "if cost==\"p2p\": b=(\"P2P UDP\" if \"udp\" in proto else (\"P2P TCP\" if \"tcp\" in proto else \"P2P\"));"
-        "else:"
-        " nh=nh_ip.get(addr) or nh_h.get(alias) or \"\";"
-        " hp=proto or p_map.get(nh,\"\") or next((v for k,v in p_map.items() if \"seed\" in k or \"public\" in k),\"\");"
-        " b=(\"UDP Relay\" if \"udp\" in hp else (\"TCP Relay\" if \"tcp\" in hp else \"Relay\"));"
-        "print(b)' ";
-    while (g_running) {
-        char cmd[2048];
-        snprintf(cmd, sizeof(cmd), "%s '%s' '%s' 2>/dev/null", py_probe, g_target_host, g_target_alias);
-        FILE *fp = popen(cmd, "r");
-        if (fp) {
-            char line[128] = {0};
-            if (fgets(line, sizeof(line), fp)) {
-                size_t l = strlen(line);
-                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) {
-                    line[--l] = '\0';
-                }
-                if (l > 0) {
-                    set_live_route(line, classify_route_kind(line));
-                }
-            }
-            pclose(fp);
-        }
-        for (int i = 0; i < 30 && g_running; i++) {
-            SDL_Delay(100);
-        }
-    }
-    return 0;
-#endif
 }
 
 static SDL_Color route_accent_color(RouteKind kind) {

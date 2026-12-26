@@ -812,7 +812,11 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 }
                 let state_file = crate::peer_fs::default_sunshine_state_path(&state.state_dir);
                 if let Ok(true) = nodedeck_core::sunshine::revoke_client_certs_from_state(&state_file, None) {
-                    crate::peer_fs::reload_local_sunshine_if_idle(&state.state_dir);
+                    let sd = state.state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::peer_fs::reload_local_sunshine_if_idle(&sd);
+                    })
+                    .await;
                 }
             };
             match action {
@@ -1537,11 +1541,9 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 if let Some(ref mut a) = *acct {
                     a.user.display_name = display_name.to_string();
                     a.user.avatar = avatar.to_string();
-                    if let Ok(json_str) = serde_json::to_string_pretty(a) {
-                        let _ = std::fs::write(state.state_dir.join("account.json"), json_str);
-                    }
                 }
             }
+            state.save_account();
             Ok(json!({ "ok": true, "profile": res, "state": state.snapshot() }))
         }
 
@@ -1634,19 +1636,6 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             }
             state.emit_state_changed();
             Ok(json!({ "ok": true, "state": state.snapshot() }))
-        }
-
-        ("POST", "/api/window/show") => {
-            state.trigger_window_show();
-            Ok(json!({ "ok": true }))
-        }
-
-        ("GET", "/api/window/poll") => {
-            Ok(json!({
-                "ok": true,
-                "show": state.take_window_show(),
-                "quit": state.is_app_quit(),
-            }))
         }
 
         ("POST", "/api/app/quit") => {
@@ -2274,18 +2263,18 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             if pin.is_empty() {
                 anyhow::bail!("PIN 不能为空");
             }
-            let (addr, http_port) = {
+            let (fallback_addr, http_port) = {
                 let hs = state.hosts.lock().unwrap();
                 let h = hs
                     .iter()
                     .find(|x| x.id == host_id)
                     .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
                 let port = if h.http_port > 0 { h.http_port } else { 47989 };
-                let resolved = state
-                    .resolved_peer_address(host_id)
-                    .unwrap_or_else(|| h.primary_address());
-                (resolved, port)
+                (h.primary_address(), port)
             };
+            let addr = state
+                .resolved_peer_address(host_id)
+                .unwrap_or(fallback_addr);
             if addr.is_empty() {
                 anyhow::bail!("目标主机地址为空");
             }
@@ -2428,21 +2417,22 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 .into_iter()
                 .find(|c| c.id == id)
                 .ok_or_else(|| anyhow::anyhow!("Mount config not found: {id}"))?;
-            let (ssh_host, ssh_user, ssh_port, identity_file) = {
+            let (matched_host_id, fallback_addr, ssh_user, ssh_port, identity_file) = {
                 let hs = state.hosts.lock().unwrap();
                 if let Some(h) = hs.iter().find(|h| {
                     (!cfg.host_id.is_empty() && h.id == cfg.host_id)
                         || h.alias.eq_ignore_ascii_case(&cfg.host_alias)
                         || h.id == cfg.host_alias
                 }) {
-                    let addr = state
-                        .resolved_peer_address(&h.id)
-                        .unwrap_or_else(|| h.primary_address());
-                    (addr, h.ssh_user.clone(), h.ssh_port, h.identity_file.clone())
+                    (Some(h.id.clone()), h.primary_address(), h.ssh_user.clone(), h.ssh_port, h.identity_file.clone())
                 } else {
-                    (cfg.host_alias.clone(), String::new(), 22, String::new())
+                    (None, cfg.host_alias.clone(), String::new(), 22, String::new())
                 }
             };
+            let ssh_host = matched_host_id
+                .as_deref()
+                .and_then(|hid| state.resolved_peer_address(hid))
+                .unwrap_or(fallback_addr);
             let (msg, items) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<mounts::MountStatusItem>)> {
                 let msg = mounts::mount_folder(&cfg, &ssh_host, &ssh_user, ssh_port, &identity_file)?;
                 let all = mounts::load_mount_configs(&state_dir);
