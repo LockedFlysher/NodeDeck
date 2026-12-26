@@ -652,13 +652,196 @@ mod imp {
         }
     }
 
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid_low: u32,
+        adapter_luid_high: i32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DxgiQueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    fn is_virtual_or_software_gpu_name(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        low.contains("microsoft basic")
+            || low.contains("virtual")
+            || low.contains("parsec")
+            || low.contains("sudomaker")
+            || low.contains("iddsample")
+            || low.contains("remote desktop")
+            || low.contains("remote display")
+            || low.contains("mttvdd")
+            || low.contains("luminoncore")
+    }
+
+    /// Queries ONLY currently present, driver-active hardware GPUs via Win32 DXGI
+    /// (`CreateDXGIFactory1` -> `EnumAdapters1` -> `GetDesc1` + `IDXGIAdapter3::QueryVideoMemoryInfo`).
+    /// Unlike enumerating `Control\Class\{4d36e968-...}\000*` in Registry, DXGI never returns
+    /// unplugged / previously-installed ghost GPUs (e.g. an old RX 9060 XT after upgrading to RX 9070 XT)
+    /// and also reports accurate 64-bit VRAM capacity & live local VRAM usage on AMD/Intel GPUs.
+    fn query_dxgi_gpus() -> Option<Vec<LocalGpuMetric>> {
+        const IID_IDXGI_FACTORY1: Guid = Guid {
+            data1: 0x770a_ae78,
+            data2: 0xf26f,
+            data3: 0x4dba,
+            data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+        };
+        const IID_IDXGI_ADAPTER3: Guid = Guid {
+            data1: 0x6459_67a4,
+            data2: 0x1392,
+            data3: 0x4310,
+            data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+        };
+        const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
+        const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+        type CreateDxgiFactory1Fn =
+            unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        type QueryInterfaceFn =
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type EnumAdapters1Fn =
+            unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1Fn =
+            unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+        type QueryVideoMemoryInfoFn =
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32;
+
+        static CREATE_FACTORY_FN: OnceLock<usize> = OnceLock::new();
+        let fn_addr = *CREATE_FACTORY_FN.get_or_init(|| unsafe {
+            let hmod = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+            if hmod.is_null() {
+                return 0;
+            }
+            GetProcAddress(hmod, b"CreateDXGIFactory1\0".as_ptr()) as usize
+        });
+        if fn_addr == 0 {
+            return None;
+        }
+
+        unsafe {
+            let create_factory: CreateDxgiFactory1Fn = std::mem::transmute(fn_addr);
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            if create_factory(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+
+            let factory_vtbl = *(factory as *const *const *const c_void);
+            let factory_release: ReleaseFn = std::mem::transmute(*factory_vtbl.add(2));
+            let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*factory_vtbl.add(12));
+
+            let mut out = Vec::new();
+            let mut seen_luids: Vec<(u32, i32)> = Vec::new();
+            let mut idx = 0i32;
+
+            for adapter_i in 0..16u32 {
+                let mut adapter: *mut c_void = std::ptr::null_mut();
+                let hr = enum_adapters1(factory, adapter_i, &mut adapter);
+                if hr < 0 || adapter.is_null() {
+                    break;
+                }
+                let adapter_vtbl = *(adapter as *const *const *const c_void);
+                let adapter_qi: QueryInterfaceFn = std::mem::transmute(*adapter_vtbl.add(0));
+                let adapter_release: ReleaseFn = std::mem::transmute(*adapter_vtbl.add(2));
+                let get_desc1: GetDesc1Fn = std::mem::transmute(*adapter_vtbl.add(10));
+
+                let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+                if get_desc1(adapter, &mut desc) >= 0 {
+                    let is_sw_or_remote =
+                        (desc.flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)) != 0;
+                    let luid = (desc.adapter_luid_low, desc.adapter_luid_high);
+                    if !is_sw_or_remote && !seen_luids.contains(&luid) {
+                        let nul_pos = desc
+                            .description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.description.len());
+                        let name = String::from_utf16_lossy(&desc.description[..nul_pos])
+                            .trim()
+                            .to_string();
+                        if !name.is_empty() && !is_virtual_or_software_gpu_name(&name) {
+                            seen_luids.push(luid);
+                            let mem_total_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+                            let mut mem_used_mb = 0u64;
+
+                            let mut adapter3: *mut c_void = std::ptr::null_mut();
+                            if adapter_qi(adapter, &IID_IDXGI_ADAPTER3, &mut adapter3) >= 0
+                                && !adapter3.is_null()
+                            {
+                                let a3_vtbl = *(adapter3 as *const *const *const c_void);
+                                let a3_release: ReleaseFn = std::mem::transmute(*a3_vtbl.add(2));
+                                let query_vmem: QueryVideoMemoryInfoFn =
+                                    std::mem::transmute(*a3_vtbl.add(14));
+                                let mut vmi: DxgiQueryVideoMemoryInfo = std::mem::zeroed();
+                                // Segment group 0 = DXGI_MEMORY_SEGMENT_GROUP_LOCAL (dedicated VRAM)
+                                if query_vmem(adapter3, 0, 0, &mut vmi) >= 0 {
+                                    mem_used_mb = vmi.current_usage / (1024 * 1024);
+                                }
+                                a3_release(adapter3);
+                            }
+
+                            out.push(LocalGpuMetric {
+                                index: idx,
+                                name,
+                                util_percent: 0.0,
+                                mem_used_mb,
+                                mem_total_mb,
+                                temp_c: None,
+                            });
+                            idx += 1;
+                        }
+                    }
+                }
+                adapter_release(adapter);
+            }
+
+            factory_release(factory);
+            Some(out)
+        }
+    }
+
     pub fn collect_gpus_blocking() -> Vec<LocalGpuMetric> {
         let nv = query_nvidia_smi();
         if !nv.is_empty() {
             return nv;
         }
-        // Lightweight Win32 registry fallback (instant, zero PowerShell/WMI):
-        // Enumerate real hardware display adapters under Display class GUID.
+        // Primary (instant, <1ms, zero PowerShell/WMI, live hardware ONLY):
+        // DXGI enumerates only currently installed & active GPUs, never stale Registry history!
+        if let Some(dxgi_gpus) = query_dxgi_gpus() {
+            return dxgi_gpus;
+        }
+        // Last-resort headless fallback when dxgi.dll is unavailable
         let mut out = Vec::new();
         let mut idx = 0i32;
         for slot in 0..8 {
@@ -668,16 +851,7 @@ mod imp {
             let Some(name) = reg_read_string(&subkey, "DriverDesc") else {
                 continue;
             };
-            let low = name.to_ascii_lowercase();
-            if low.contains("microsoft basic")
-                || low.contains("virtual")
-                || low.contains("parsec")
-                || low.contains("sudomaker")
-                || low.contains("iddsample")
-                || low.contains("remote desktop")
-                || low.contains("remote display")
-                || low.contains("mttvdd")
-            {
+            if is_virtual_or_software_gpu_name(&name) {
                 continue;
             }
             let vram_bytes = reg_read_u64(&subkey, "HardwareInformation.qwMemorySize")
