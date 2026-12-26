@@ -402,7 +402,10 @@ EOF
 chmod 0755 "$STAGE/usr/local/bin/nodedeck"
 
 if [[ "$USING_FLUTTER" == "1" ]]; then
-  DESKTOP_WM_CLASS="nodedeck_flutter"
+  # Must match APPLICATION_ID in flutter/apps/nodedeck_flutter/linux/CMakeLists.txt
+  # and g_set_prgname(APPLICATION_ID) in my_application.cc so GNOME/KDE docks bind
+  # running X11/Wayland windows to this single .desktop entry (no duplicate orange gear).
+  DESKTOP_WM_CLASS="com.nodedeck.nodedeck_flutter"
 else
   DESKTOP_WM_CLASS="nodedeck"
 fi
@@ -495,6 +498,37 @@ fi
 gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
 update-desktop-database /usr/share/applications 2>/dev/null || true
 
+# Clean up obsolete pre-v4 legacy scripts, backups, and shadowing ~/.local shims
+# (e.g. legacy nodedeck_linux.py / nodedeck-desktop) that otherwise spawn duplicate
+# orange-gear dock icons or shadow /usr/local/bin/nodedeck in $PATH.
+# NEVER touches /etc/nodedeck or any user config/certs under ~/.config/nodedeck.
+pkill -f "nodedeck_linux\.py|nodedeck_linux_shell\.py" 2>/dev/null || true
+rm -f /opt/nodedeck/nodedeck-desktop \
+      /opt/nodedeck/nodedeck_linux_shell.py \
+      /opt/nodedeck/nodedeck-mesh-daemon.bak.* \
+      /usr/local/bin/nodedeck.bak.* 2>/dev/null || true
+
+for uhome in /home/* /root; do
+  [ -d "$uhome" ] || continue
+  if [ -f "$uhome/.local/bin/nodedeck" ] && grep -qE "nodedeck_linux\.py|nodedeck_linux_shell\.py" "$uhome/.local/bin/nodedeck" 2>/dev/null; then
+    rm -f "$uhome/.local/bin/nodedeck" 2>/dev/null || true
+  fi
+  rm -f "$uhome/.local/bin/nodedeck-desktop" \
+        "$uhome/.local/bin/nodedeck-mesh-daemon" \
+        "$uhome/.local/share/nodedeck/nodedeck_linux.py" \
+        "$uhome/.local/share/nodedeck/nodedeck_mesh_agent.py" \
+        "$uhome/.local/share/nodedeck/nodedeck-stream" \
+        "$uhome/.local/share/nodedeck/nodedeck-mesh.service" 2>/dev/null || true
+  rmdir "$uhome/.local/share/nodedeck" 2>/dev/null || true
+  if [ -f "$uhome/.config/systemd/user/nodedeck-mesh.service" ] && grep -q "\.local/bin/nodedeck-mesh-daemon" "$uhome/.config/systemd/user/nodedeck-mesh.service" 2>/dev/null; then
+    rm -f "$uhome/.config/systemd/user/nodedeck-mesh.service" \
+          "$uhome/.config/systemd/user/default.target.wants/nodedeck-mesh.service" 2>/dev/null || true
+  fi
+  if [ -f "$uhome/.local/share/applications/nodedeck.desktop" ] && grep -qE "nodedeck_linux\.py|nodedeck_linux_shell\.py|StartupWMClass=nodedeck_flutter" "$uhome/.local/share/applications/nodedeck.desktop" 2>/dev/null; then
+    rm -f "$uhome/.local/share/applications/nodedeck.desktop" 2>/dev/null || true
+  fi
+done
+
 # Auto-reload & restart active system or user-space services on GUI/dpkg upgrade
 # so users NEVER need to run terminal commands after installing a .deb update.
 # Preserves /etc/nodedeck and all user state under ~/.config/nodedeck untouched.
@@ -531,7 +565,7 @@ fi
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
 
-dpkg-deb -Zxz --build "$STAGE" "$DEB_PATH"
+dpkg-deb --root-owner-group -Zxz --build "$STAGE" "$DEB_PATH"
 echo "Built self-contained NodeDeck v4.0 package: $DEB_PATH"
 ls -lh "$DEB_PATH"
 dpkg-deb -I "$DEB_PATH" | grep -E 'Package:|Version:|Architecture:|Depends:'
@@ -560,6 +594,15 @@ if [[ "${SKIP_E2E_TEST:-0}" != "1" ]]; then
         exit 1
       }
     done
+    grep -q '^StartupWMClass=com\.nodedeck\.nodedeck_flutter$' "$AUDIT_TMP/usr/share/applications/nodedeck.desktop" || {
+      echo "FAIL: nodedeck.desktop StartupWMClass does not match com.nodedeck.nodedeck_flutter!" >&2
+      exit 1
+    }
+    if dpkg-deb -c "$DEB_PATH" | awk '{print $2}' | grep -qv '^root/root$'; then
+      echo "FAIL: .deb contains non-root file ownership!" >&2
+      dpkg-deb -c "$DEB_PATH" | head -n 10 >&2
+      exit 1
+    fi
     grep -q "MimeType=x-scheme-handler/nodedeck;" "$AUDIT_TMP/usr/share/applications/nodedeck.desktop" || {
       echo "FAIL: nodedeck.desktop missing x-scheme-handler/nodedeck MIME handler" >&2
       exit 1

@@ -110,5 +110,7 @@ jobs:
             test -f /usr/lib/systemd/user/nodedeck-mesh.service
             grep -q "MimeType=x-scheme-handler/nodedeck;" /usr/share/applications/nodedeck.desktop
             grep -q "Icon=nodedeck" /usr/share/applications/nodedeck.desktop
+            grep -q "^StartupWMClass=com\.nodedeck\.nodedeck_flutter$" /usr/share/applications/nodedeck.desktop
+            test "$(stat -c %u:%g /opt/nodedeck/nodedeck_flutter)" = "0:0"
             echo "OK: clean v4.0 install & runtime audit passed on ${{ matrix.image }}"
           '

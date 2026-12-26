@@ -262,11 +262,15 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                   ],
                 ),
               ],
-              if (info.message.isNotEmpty && info.state == 'error') ...[
+              if (info.message.isNotEmpty &&
+                  (info.state == 'error' || info.state == 'ready_to_install')) ...[
                 const SizedBox(height: 10),
                 Text(
                   info.message,
-                  style: NdTextStyles.ui(fontSize: 12, color: p.critical),
+                  style: NdTextStyles.ui(
+                    fontSize: 12,
+                    color: info.state == 'error' ? p.critical : p.online,
+                  ),
                 ),
               ],
               if (info.releaseNotes.isNotEmpty) ...[

@@ -1,14 +1,20 @@
 #include "my_application.h"
 
+#include <cstring>
 #include <flutter_linux/flutter_linux.h>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "stream_texture_plugin.h"
 
+static constexpr const char* kDeepLinkChannelName = "com.nodedeck.app/deeplink";
+
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   GtkWindow* main_window;
+  FlMethodChannel* deeplink_channel;
+  gchar* pending_deep_link;
+  gboolean deeplink_ready;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   GtkStatusIcon* tray_icon;
@@ -18,6 +24,44 @@ struct _MyApplication {
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void deliver_deep_link(MyApplication* self, const gchar* uri) {
+  if (uri == nullptr || uri[0] == '\0') {
+    return;
+  }
+  if (self->deeplink_ready && self->deeplink_channel != nullptr) {
+    g_autoptr(FlValue) arg = fl_value_new_string(uri);
+    fl_method_channel_invoke_method(self->deeplink_channel, "onDeepLink", arg,
+                                    nullptr, nullptr, nullptr);
+  } else {
+    g_free(self->pending_deep_link);
+    self->pending_deep_link = g_strdup(uri);
+  }
+}
+
+static void deeplink_method_call_cb(FlMethodChannel* /*channel*/,
+                                    FlMethodCall* method_call,
+                                    gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* method = fl_method_call_get_name(method_call);
+  g_autoptr(FlMethodResponse) response = nullptr;
+
+  if (std::strcmp(method, "getInitialDeepLink") == 0) {
+    self->deeplink_ready = TRUE;
+    if (self->pending_deep_link != nullptr) {
+      g_autoptr(FlValue) result = fl_value_new_string(self->pending_deep_link);
+      g_clear_pointer(&self->pending_deep_link, g_free);
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    } else {
+      g_autoptr(FlValue) result = fl_value_new_null();
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    }
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+
+  fl_method_call_respond(method_call, response, nullptr);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -172,6 +216,7 @@ static void my_application_activate(GApplication* application) {
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
   gtk_window_set_title(window, "NodeDeck");
+  gtk_window_set_icon_name(window, "nodedeck");
   {
     g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
     if (exe_path != nullptr) {
@@ -217,37 +262,54 @@ static void my_application_activate(GApplication* application) {
     stream_texture_plugin_register_with_registrar(stream_texture_registrar);
   }
 
+  g_clear_object(&self->deeplink_channel);
+  self->deeplink_ready = FALSE;
+  FlEngine* engine = fl_view_get_engine(view);
+  if (engine != nullptr) {
+    FlBinaryMessenger* messenger = fl_engine_get_binary_messenger(engine);
+    g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+    self->deeplink_channel = fl_method_channel_new(
+        messenger, kDeepLinkChannelName, FL_METHOD_CODEC(codec));
+    fl_method_channel_set_method_call_handler(
+        self->deeplink_channel, deeplink_method_call_cb, self, nullptr);
+  }
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
-// Implements GApplication::local_command_line.
-static gboolean my_application_local_command_line(GApplication* application,
-                                                  gchar*** arguments,
-                                                  int* exit_status) {
+// Implements GApplication::command_line (single-instance primary + remote handoff).
+static int my_application_command_line(GApplication* application,
+                                       GApplicationCommandLine* command_line) {
   MyApplication* self = MY_APPLICATION(application);
-  // Strip out the first argument as it is the binary name.
-  self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+  int argc = 0;
+  gchar** argv = g_application_command_line_get_arguments(command_line, &argc);
 
-  g_autoptr(GError) error = nullptr;
-  if (!g_application_register(application, nullptr, &error)) {
-    g_warning("Failed to register: %s", error->message);
-    *exit_status = 1;
-    return TRUE;
+  g_autofree gchar* deep_link = nullptr;
+  if (argv != nullptr) {
+    if (self->main_window == nullptr && self->dart_entrypoint_arguments == nullptr) {
+      self->dart_entrypoint_arguments = g_strdupv(argv + 1);
+    }
+    for (int i = 1; i < argc; ++i) {
+      if (argv[i] != nullptr &&
+          g_ascii_strncasecmp(argv[i], "nodedeck://", 11) == 0) {
+        g_free(deep_link);
+        deep_link = g_strdup(argv[i]);
+      }
+    }
+    g_strfreev(argv);
   }
 
   g_application_activate(application);
-  *exit_status = 0;
-
-  return TRUE;
+  if (deep_link != nullptr) {
+    deliver_deep_link(self, deep_link);
+  }
+  return 0;
 }
 
 // Implements GApplication::startup.
 static void my_application_startup(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application startup.
-
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
+  gtk_window_set_default_icon_name("nodedeck");
 }
 
 // Implements GApplication::shutdown.
@@ -273,6 +335,9 @@ static void my_application_dispose(GObject* object) {
     gtk_widget_destroy(self->tray_menu);
     g_clear_object(&self->tray_menu);
   }
+  g_clear_object(&self->deeplink_channel);
+  g_clear_pointer(&self->pending_deep_link, g_free);
+  self->deeplink_ready = FALSE;
   self->main_window = nullptr;
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
@@ -280,8 +345,7 @@ static void my_application_dispose(GObject* object) {
 
 static void my_application_class_init(MyApplicationClass* klass) {
   G_APPLICATION_CLASS(klass)->activate = my_application_activate;
-  G_APPLICATION_CLASS(klass)->local_command_line =
-      my_application_local_command_line;
+  G_APPLICATION_CLASS(klass)->command_line = my_application_command_line;
   G_APPLICATION_CLASS(klass)->startup = my_application_startup;
   G_APPLICATION_CLASS(klass)->shutdown = my_application_shutdown;
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
@@ -290,13 +354,13 @@ static void my_application_class_init(MyApplicationClass* klass) {
 static void my_application_init(MyApplication* self) {}
 
 MyApplication* my_application_new() {
-  // Set the program name to the application ID, which helps various systems
-  // like GTK and desktop environments map this running application to its
-  // corresponding .desktop file. This ensures better integration by allowing
-  // the application to be recognized beyond its binary name.
+  // Set the program name to the application ID so X11 WM_CLASS and Wayland
+  // app_id both match StartupWMClass=com.nodedeck.nodedeck_flutter in
+  // nodedeck.desktop and GNOME/KDE docks bind the window to a single icon.
   g_set_prgname(APPLICATION_ID);
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     G_APPLICATION_HANDLES_COMMAND_LINE,
+                                     nullptr));
 }
