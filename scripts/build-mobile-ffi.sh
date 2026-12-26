@@ -26,7 +26,7 @@ if [[ "$BUILD_IOS" == "1" ]]; then
     echo "==> [iOS] Ensuring OpenSSL libcrypto.a (aarch64-apple-ios)..."
     IOS_OPENSSL_PREFIX="$ROOT/.build/ios-deps/arm64"
     if [[ ! -f "$IOS_OPENSSL_PREFIX/lib/libcrypto.a" ]]; then
-        "$ROOT/ios/scripts/build-deps-ios.sh"
+        "$ROOT/scripts/build-ios-deps.sh"
     fi
 
     SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -164,8 +164,8 @@ if [[ "$BUILD_ANDROID" == "1" ]]; then
           "$FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so"
     "$NDK_BIN/llvm-strip" --strip-unneeded "$FLUTTER_ANDROID_JNILIBS/libnodedeck_mobile_ffi.so" 2>/dev/null || true
 
-    if [[ -f "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" ]]; then
-        cp -f "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" \
+    if [[ -f "$ROOT/third_party/easytier/android/arm64-v8a/libeasytier_android_jni.so" ]]; then
+        cp -f "$ROOT/third_party/easytier/android/arm64-v8a/libeasytier_android_jni.so" \
               "$FLUTTER_ANDROID_JNILIBS/libeasytier_android_jni.so"
     fi
 

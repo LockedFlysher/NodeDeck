@@ -2067,7 +2067,7 @@ mod macos_impl {
     type CGError = i32;
 
     extern "C" {
-        // NodeDeckDisplay.m (Sources/CNodeDeckDisplay)
+        // NodeDeckDisplay.m (crates/nodedeck-engine/native/macos_display)
         pub fn nd_vdisplay_create(
             name: *const c_char,
             width: u32,

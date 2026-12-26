@@ -46,10 +46,10 @@ jobs:
           print(f"PASS: Release {tag} has all required desktop assets ({len(assets)} total).")
           PY
 
-      - name: Run macOS NodeDeckCore unit tests
+      - name: Run macOS NodeDeckStreamCLI unit tests
         run: |
           brew install openssl@3 opus
-          swift test --filter NodeDeckCoreTests
+          swift test --filter NodeDeckStreamCLITests
 
   windows-and-linux-rust-gate:
     name: Windows & Linux Desktop Engine Cargo Gate
@@ -64,14 +64,13 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64 pkg-config libssl-dev
           rustup target add x86_64-pc-windows-gnu
 
-      - name: Run nodedeck-core, Linux desktop engine & server isolation tests
+      - name: Run nodedeck-core, nodedeck-engine & server isolation tests
         run: |
-          cargo test --manifest-path crates/nodedeck-core/Cargo.toml
-          cargo check --manifest-path crates/nodedeck-win/Cargo.toml
+          cargo test -p nodedeck-core -p nodedeck-engine
           python3 server/test_isolation.py
 
       - name: Cross-check Windows x86_64 desktop engine
         run: |
           mkdir -p .build/win-deps/x86_64/include
           ln -sfn /usr/include/openssl .build/win-deps/x86_64/include/openssl
-          cargo check --manifest-path crates/nodedeck-win/Cargo.toml --target x86_64-pc-windows-gnu
+          cargo check -p nodedeck-engine --target x86_64-pc-windows-gnu

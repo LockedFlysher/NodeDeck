@@ -139,11 +139,6 @@ bundle_so() {
 bundle_so "libva.so.2" "$STAGE/opt/nodedeck/lib"
 bundle_so "libva-drm.so.2" "$STAGE/opt/nodedeck/lib"
 
-# Keep legacy shell script available if present (used only as fallback when Flutter is absent)
-if [[ -f "$ROOT/linux/nodedeck_linux_shell.py" ]]; then
-  install -m 0755 "$ROOT/linux/nodedeck_linux_shell.py" "$STAGE/opt/nodedeck/nodedeck_linux_shell.py"
-fi
-
 # Build & bundle NodeDeck v4.0 unified Rust workspace binaries:
 # nodedeck-engine, nodedeck-ctl, and nodedeck-mesh-daemon
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -228,17 +223,8 @@ exec /opt/nodedeck/nodedeck_flutter "$@"
 EOF
   chmod 0755 "$STAGE/opt/nodedeck/nodedeck-ui"
 else
-  echo "=== [3/5] Flutter SDK/bundle not found; falling back to legacy WebKit2 desktop shell ==="
-  if [[ -f "$ROOT/crates/nodedeck-win/Cargo.toml" ]]; then
-    (cd "$ROOT/crates/nodedeck-win" && cargo build --release)
-    install -m 0755 "$ROOT/crates/nodedeck-win/target/release/NodeDeck" "$STAGE/opt/nodedeck/nodedeck-desktop"
-    strip --strip-unneeded "$STAGE/opt/nodedeck/nodedeck-desktop" 2>/dev/null || true
-  fi
-  cat > "$STAGE/opt/nodedeck/nodedeck-ui" <<'EOF'
-#!/usr/bin/env bash
-exec python3 /opt/nodedeck/nodedeck_linux_shell.py "$@"
-EOF
-  chmod 0755 "$STAGE/opt/nodedeck/nodedeck-ui"
+  echo "ERROR: Flutter SDK or pre-built Linux bundle is required to package NodeDeck v4.0 .deb" >&2
+  exit 1
 fi
 
 cat > "$STAGE/usr/lib/systemd/user/nodedeck-mesh.service" <<EOF
@@ -582,11 +568,5 @@ if [[ "${SKIP_E2E_TEST:-0}" != "1" ]]; then
     "$AUDIT_TMP/opt/nodedeck/nodedeck-ctl" --help >/dev/null
     "$AUDIT_TMP/opt/nodedeck/nodedeck-mesh-daemon" --help >/dev/null
     echo "PASS: v4.0 .deb structure, MIME handler, and Rust binary smoke checks passed."
-  elif [[ -x "$ROOT/linux/scripts/test-linux-deb.sh" ]]; then
-    if [[ "${RUN_LIVE_E2E:-0}" == "1" ]]; then
-      bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH" --live
-    else
-      bash "$ROOT/linux/scripts/test-linux-deb.sh" "$DEB_PATH"
-    fi
   fi
 fi

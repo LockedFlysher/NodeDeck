@@ -8,17 +8,17 @@ fn main() {
     println!("cargo:rerun-if-changed=src/win_crypto.c");
     println!("cargo:rerun-if-changed=src/macos_runloop.m");
     println!("cargo:rerun-if-changed=src/macos_mic.m");
-    println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.c");
-    println!("cargo:rerun-if-changed=../../ios/NativeBridge/SunshinePairingCrypto.h");
-    println!("cargo:rerun-if-changed=../../Sources/CNodeDeckDisplay/NodeDeckDisplay.m");
-    println!("cargo:rerun-if-changed=../../Sources/CNodeDeckDisplay/include/NodeDeckDisplay.h");
+    println!("cargo:rerun-if-changed=native/SunshinePairingCrypto.c");
+    println!("cargo:rerun-if-changed=native/SunshinePairingCrypto.h");
+    println!("cargo:rerun-if-changed=native/macos_display/NodeDeckDisplay.m");
+    println!("cargo:rerun-if-changed=native/macos_display/include/NodeDeckDisplay.h");
 
     // 1. Compile OpenSSL-backed Sunshine pairing + client cert generator C helper
     let mut crypto_build = cc::Build::new();
     crypto_build
         .file("src/win_crypto.c")
-        .file(root.join("ios/NativeBridge/SunshinePairingCrypto.c"))
-        .include(root.join("ios/NativeBridge"))
+        .file("native/SunshinePairingCrypto.c")
+        .include("native")
         .opt_level(2);
 
     if target_os == "windows" {
@@ -57,10 +57,10 @@ fn main() {
         // 2. Compile native macOS Display Privacy / CGVirtualDisplay / AppKit runloop / AudioToolbox Mic ObjC helpers
         let mut mac_build = cc::Build::new();
         mac_build
-            .file(root.join("Sources/CNodeDeckDisplay/NodeDeckDisplay.m"))
+            .file("native/macos_display/NodeDeckDisplay.m")
             .file("src/macos_runloop.m")
             .file("src/macos_mic.m")
-            .include(root.join("Sources/CNodeDeckDisplay/include"))
+            .include("native/macos_display/include")
             .flag("-fobjc-arc")
             .opt_level(2);
         mac_build.compile("nd_macos_display");
