@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -89,9 +90,14 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     _showGameKeys = widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    if (!kIsWeb && Platform.isAndroid) {
       _dockEdge = _HudDockEdge.top;
       _edgeFraction = 0.5;
+    } else if (!kIsWeb && Platform.isIOS) {
+      // Keep iOS 27 / iPadOS 27 top windowing & status zone clear by docking
+      // the floating HUD on the right edge by default.
+      _dockEdge = _HudDockEdge.right;
+      _edgeFraction = 0.45;
     }
     final hostPlatform = widget.host.platform.toLowerCase();
     final hostIsMac = hostPlatform.contains('mac') || hostPlatform.contains('darwin');
@@ -178,11 +184,22 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     }
   }
 
+  double _hudMinTop(BuildContext context) {
+    if (!kIsWeb && Platform.isIOS) {
+      return math.max(MediaQuery.paddingOf(context).top, 24.0) + 28.0;
+    }
+    if (!kIsWeb && Platform.isAndroid) {
+      return math.max(MediaQuery.paddingOf(context).top, 12.0) + 8.0;
+    }
+    return 44.0;
+  }
+
   Offset _currentAnchorPx(Size stage) {
+    final minTop = _hudMinTop(context);
     if (_dragOffset != null) {
       return Offset(
         _dragOffset!.dx.clamp(24.0, (stage.width - 24.0).clamp(24.0, double.infinity)),
-        _dragOffset!.dy.clamp(44.0, (stage.height - 24.0).clamp(44.0, double.infinity)),
+        _dragOffset!.dy.clamp(minTop + 22.0, (stage.height - 24.0).clamp(minTop + 22.0, double.infinity)),
       );
     }
     switch (_dockEdge) {
@@ -193,7 +210,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       case _HudDockEdge.bottom:
         return Offset(stage.width * _edgeFraction, stage.height - 22.0);
       case _HudDockEdge.top:
-        return Offset(stage.width * _edgeFraction, 44.0);
+        return Offset(stage.width * _edgeFraction, minTop + 22.0);
     }
   }
 
@@ -741,9 +758,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
           ),
         );
       }
+      final minTop = _hudMinTop(context);
       return Positioned(
-        top: 42,
-        left: 78, // Always clear of macOS traffic lights
+        top: minTop,
+        left: 78, // Always clear of macOS traffic lights & iOS 27 window controls
         right: 78,
         child: Align(
           alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.75, 0.75), -1.0),
@@ -754,12 +772,13 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
     // Expanded toolbar: opens gracefully adjacent to the docked edge (or bottom-center
     // when docked at bottom) without blocking the remote top forehead ("上额头").
+    final minTop = _hudMinTop(context);
     final expanded = _buildExpandedToolbar(p, l10n, tel, micActive, stage);
     if (_dragOffset != null) {
       return Positioned(
         left: 12,
         right: 12,
-        top: (anchor.dy - 22).clamp(40.0, (stage.height - 62).clamp(40.0, double.infinity)),
+        top: (anchor.dy - 22).clamp(minTop, (stage.height - 62).clamp(minTop, double.infinity)),
         child: Align(
           alignment: Alignment(
             ((anchor.dx / stage.width) * 2 - 1).clamp(-1.0, 1.0),
@@ -775,14 +794,14 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         return Positioned(
           right: 12,
           left: 12,
-          top: (anchor.dy - 22).clamp(44.0, (stage.height - 64).clamp(44.0, double.infinity)),
+          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64).clamp(minTop, double.infinity)),
           child: Align(alignment: Alignment.centerRight, child: expanded),
         );
       case _HudDockEdge.left:
         return Positioned(
           left: 12,
           right: 12,
-          top: (anchor.dy - 22).clamp(44.0, (stage.height - 64).clamp(44.0, double.infinity)),
+          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64).clamp(minTop, double.infinity)),
           child: Align(alignment: Alignment.centerLeft, child: expanded),
         );
       case _HudDockEdge.bottom:
@@ -797,13 +816,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         );
       case _HudDockEdge.top:
         return Positioned(
-          top: (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ? 8 : 38,
+          top: minTop,
           left: 12,
           right: 12,
-          child: SafeArea(
-            bottom: false,
-            child: Align(alignment: Alignment.topCenter, child: expanded),
-          ),
+          child: Align(alignment: Alignment.topCenter, child: expanded),
         );
     }
   }

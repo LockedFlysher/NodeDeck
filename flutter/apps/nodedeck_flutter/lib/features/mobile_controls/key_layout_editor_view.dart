@@ -311,9 +311,11 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
     final l10n = widget.l10n;
     final selected = _selectedKey;
 
+    final isIos = !kIsWeb && Platform.isIOS;
     return Scaffold(
       backgroundColor: p.windowBg,
       body: SafeArea(
+        top: !isIos,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -332,9 +334,12 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
 
   Widget _buildTopToolbar(BuildContext context, NdPalette p, NdL10n l10n) {
     final macLeadingInset = (!kIsWeb && Platform.isMacOS) ? 76.0 : 0.0;
+    final iosTopInset = (!kIsWeb && Platform.isIOS)
+        ? math.max(MediaQuery.paddingOf(context).top, 24.0) + 16.0
+        : 10.0;
     return Container(
       color: p.sidebarBg,
-      padding: EdgeInsets.fromLTRB(12 + macLeadingInset, 10, 12, 10),
+      padding: EdgeInsets.fromLTRB(12 + macLeadingInset, iosTopInset, 12, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,

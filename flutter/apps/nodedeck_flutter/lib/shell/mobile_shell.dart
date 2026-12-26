@@ -1,3 +1,7 @@
+import 'dart:io' show Platform;
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -163,6 +167,11 @@ class _MobileShellState extends State<MobileShell> {
       }
     }
 
+    final isIos = !kIsWeb && Platform.isIOS;
+    final iosTopClearance = isIos
+        ? math.max(MediaQuery.paddingOf(context).top, 24.0) + 14.0
+        : 0.0;
+
     // Full-screen File Transfer overlay on mobile
     if (widget.fileTransferHost != null) {
       return PopScope(
@@ -173,11 +182,15 @@ class _MobileShellState extends State<MobileShell> {
         child: ColoredBox(
           color: p.modalBg,
           child: SafeArea(
-            child: FileTransferOverlay(
-              store: store,
-              toasts: widget.toasts,
-              host: widget.fileTransferHost!,
-              onClose: widget.onCloseFileTransfer,
+            top: !isIos,
+            child: Padding(
+              padding: EdgeInsets.only(top: iosTopClearance),
+              child: FileTransferOverlay(
+                store: store,
+                toasts: widget.toasts,
+                host: widget.fileTransferHost!,
+                onClose: widget.onCloseFileTransfer,
+              ),
             ),
           ),
         ),
@@ -194,11 +207,15 @@ class _MobileShellState extends State<MobileShell> {
         child: ColoredBox(
           color: p.cardBg,
           child: SafeArea(
-            child: PtyTerminalView(
-              store: store,
-              toasts: widget.toasts,
-              host: widget.ptyTerminalHost!,
-              onClose: widget.onClosePtyTerminal,
+            top: !isIos,
+            child: Padding(
+              padding: EdgeInsets.only(top: iosTopClearance),
+              child: PtyTerminalView(
+                store: store,
+                toasts: widget.toasts,
+                host: widget.ptyTerminalHost!,
+                onClose: widget.onClosePtyTerminal,
+              ),
             ),
           ),
         ),
@@ -223,11 +240,12 @@ class _MobileShellState extends State<MobileShell> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (iosTopClearance > 0) SizedBox(height: iosTopClearance),
             if (widget.stallBanner != null)
-              SafeArea(bottom: false, child: widget.stallBanner!),
+              SafeArea(top: !isIos, bottom: false, child: widget.stallBanner!),
             Expanded(
               child: SafeArea(
-                top: widget.stallBanner == null,
+                top: !isIos && widget.stallBanner == null,
                 bottom: false,
                 child: switch (activeTab) {
                   _MobileTab.devices => inHostDetail

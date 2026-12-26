@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -893,9 +896,29 @@ class _DesktopShellState extends State<DesktopShell> {
                       ],
                     );
 
+                    final iosTopInset = (!kIsWeb && Platform.isIOS)
+                        ? math.max(MediaQuery.paddingOf(context).top, 24.0) + 14.0
+                        : 0.0;
+
                     return NdSplitView(
-                      sidebar: sidebar,
-                      detail: detailWithOverlay,
+                      sidebar: iosTopInset > 0
+                          ? ColoredBox(
+                              color: p.sidebarBg,
+                              child: Padding(
+                                padding: EdgeInsets.only(top: iosTopInset),
+                                child: sidebar,
+                              ),
+                            )
+                          : sidebar,
+                      detail: iosTopInset > 0
+                          ? ColoredBox(
+                              color: p.windowBg,
+                              child: Padding(
+                                padding: EdgeInsets.only(top: iosTopInset),
+                                child: detailWithOverlay,
+                              ),
+                            )
+                          : detailWithOverlay,
                       initialSidebarWidth: 296.0,
                       compactSidebarOpen: _compactSidebarOpen,
                       onCompactSidebarOpenChanged: (open) {

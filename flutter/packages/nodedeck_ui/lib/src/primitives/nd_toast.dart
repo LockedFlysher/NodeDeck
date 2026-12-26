@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io' show Platform;
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
@@ -126,13 +129,16 @@ class NdToastHost extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final topInset = MediaQuery.paddingOf(context).top;
+    final effectiveTop = (!kIsWeb && Platform.isIOS)
+        ? math.max(topInset, 24.0) + topOffset + 14.0
+        : topInset + topOffset;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final effectiveMaxWidth = (screenWidth - rightOffset * 2).clamp(160.0, maxToastWidth);
     return Stack(
       children: [
         child,
         Positioned(
-          top: topInset + topOffset,
+          top: effectiveTop,
           right: rightOffset,
           child: ListenableBuilder(
             listenable: controller,
