@@ -192,9 +192,12 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
   }
 
   Future<void> _regenerateCode(CoopRoom? currentCollab, NdL10n l10n) async {
+    if (_togglingHost) return;
+    setState(() => _togglingHost = true);
     try {
       if (currentCollab != null) {
         await widget.store.endCollab(roomId: currentCollab.id);
+        if (mounted) setState(() => _lastHostedSession = null);
       }
       final session = await widget.store.createCollab(
         title: _localDeviceName(widget.store),
@@ -207,6 +210,8 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
       widget.toasts.ok(l10n.t('已重新生成临时协助码', 'Generated a new temporary code'));
     } catch (e) {
       widget.toasts.err(_friendlyError(e, l10n));
+    } finally {
+      if (mounted) setState(() => _togglingHost = false);
     }
   }
 

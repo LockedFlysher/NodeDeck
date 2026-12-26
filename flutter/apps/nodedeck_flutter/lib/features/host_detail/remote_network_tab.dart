@@ -153,8 +153,12 @@ class _StreamSettingsCard extends StatelessWidget {
           if (!host.privacyScreen) {
             await store.updateHostPrefs(host.id, privacyScreen: true);
           }
+          final freshPrivacyHost = store.engineState.hosts
+                  .where((h) => h.id == host.id)
+                  .firstOrNull ??
+              host.copyWith(privacyScreen: true);
           if (onStartStream != null) {
-            await onStartStream!(host);
+            await onStartStream!(freshPrivacyHost);
           } else {
             final res = await store.startStream(host.id);
             if (res.message.isNotEmpty) toasts.ok(res.message);
@@ -163,8 +167,12 @@ class _StreamSettingsCard extends StatelessWidget {
           if (!host.virtualDisplay) {
             await store.updateHostPrefs(host.id, virtualDisplay: true);
           }
+          final freshVdHost = store.engineState.hosts
+                  .where((h) => h.id == host.id)
+                  .firstOrNull ??
+              host.copyWith(virtualDisplay: true);
           if (onStartStream != null) {
-            await onStartStream!(host);
+            await onStartStream!(freshVdHost);
           } else {
             final res = await store.startStream(host.id);
             if (res.message.isNotEmpty) toasts.ok(res.message);
@@ -202,7 +210,9 @@ class _StreamSettingsCard extends StatelessWidget {
           toasts.err(l10n.t('设备地址为空', 'Host address is empty'));
           return;
         }
-        final targetUrl = 'https://$addr:${host.httpsPort}';
+        // Sunshine Web UI listens on httpPort + 1 (e.g. 47990), whereas httpsPort (47984) is the Moonlight mTLS API.
+        final webUiPort = (host.httpPort + 1).clamp(1, 65535);
+        final targetUrl = 'https://$addr:$webUiPort';
         try {
           if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
             const ch = MethodChannel('com.nodedeck.app/platform');

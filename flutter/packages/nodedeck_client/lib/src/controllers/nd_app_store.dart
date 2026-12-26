@@ -793,6 +793,7 @@ class NdAppStore extends ChangeNotifier {
     bool forceTakeover = false,
     bool secondaryDisplay = false,
     String? placement,
+    String? displayMode,
     required int texturePort,
     required String textureToken,
   }) async {
@@ -805,6 +806,7 @@ class NdAppStore extends ChangeNotifier {
         'force_takeover': forceTakeover,
         'secondary_display': secondaryDisplay,
         if (placement != null) 'placement': placement,
+        if (displayMode != null && displayMode.isNotEmpty) 'display_mode': displayMode,
         'texture_port': texturePort,
         'texture_token': textureToken,
       });

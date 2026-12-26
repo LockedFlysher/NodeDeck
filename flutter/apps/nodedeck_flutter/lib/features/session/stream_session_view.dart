@@ -406,6 +406,52 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       return;
     }
     _forwardPointerPosition(event.localPosition, videoSize);
+    // Sync simultaneous mouse buttons on desktop (pressing a 2nd button while another is held
+    // arrives as PointerMoveEvent with updated event.buttons).
+    if (event.kind != PointerDeviceKind.touch && event.buttons != _activeMouseButtons) {
+      final nextButtons = event.buttons;
+      final pressed = nextButtons & ~_activeMouseButtons;
+      final released = _activeMouseButtons & ~nextButtons;
+      _activeMouseButtons = nextButtons;
+      if ((pressed & kPrimaryMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 1, down: true));
+      }
+      if ((pressed & kSecondaryMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 3, down: true));
+      }
+      if ((pressed & kMiddleMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 2, down: true));
+      }
+      if ((released & kPrimaryMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 1, down: false));
+      }
+      if ((released & kSecondaryMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 3, down: false));
+      }
+      if ((released & kMiddleMouseButton) != 0) {
+        unawaited(widget.controller.sendMouseButton(button: 2, down: false));
+      }
+    }
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (_trackpadPointerId == event.pointer) {
+      _trackpadPointerId = null;
+      _trackpadLastPos = null;
+      _trackpadMoved = false;
+      _trackpadDownAt = null;
+    }
+    final active = _activeMouseButtons;
+    _activeMouseButtons = 0;
+    if ((active & kPrimaryMouseButton) != 0) {
+      unawaited(widget.controller.sendMouseButton(button: 1, down: false));
+    }
+    if ((active & kSecondaryMouseButton) != 0) {
+      unawaited(widget.controller.sendMouseButton(button: 3, down: false));
+    }
+    if ((active & kMiddleMouseButton) != 0) {
+      unawaited(widget.controller.sendMouseButton(button: 2, down: false));
+    }
   }
 
   void _handlePointerHover(PointerHoverEvent event, Size videoSize) {
@@ -693,6 +739,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                                   behavior: HitTestBehavior.opaque,
                                   onPointerDown: (e) => _handlePointerDown(e, videoSize),
                                   onPointerUp: (e) => _handlePointerUp(e, videoSize),
+                                  onPointerCancel: _handlePointerCancel,
                                   onPointerMove: (e) => _handlePointerMove(e, videoSize),
                                   onPointerHover: (e) => _handlePointerHover(e, videoSize),
                                   onPointerSignal: _handlePointerSignal,
@@ -738,13 +785,27 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                         final tel = widget.controller.telemetry;
                         final textureId = widget.controller.textureId;
                         final stall = widget.store.activeStreamStall;
+                        final controllerErr = widget.controller.error;
+                        final controllerDisc = widget.controller.disconnectReason;
+                        final effectiveStall = stall ??
+                            ((!widget.controller.connected &&
+                                    ((controllerErr != null && controllerErr.isNotEmpty) ||
+                                        (controllerDisc != null && controllerDisc.isNotEmpty)))
+                                ? StreamStallAlert(
+                                    hostId: widget.host.id,
+                                    hostAlias: widget.host.alias,
+                                    reason: (controllerErr != null && controllerErr.isNotEmpty)
+                                        ? controllerErr
+                                        : controllerDisc!,
+                                  )
+                                : null);
                         final micActive = widget.store.remoteMicStatus.active;
                         return Stack(
                           fit: StackFit.expand,
                           children: [
                             if (textureId != null &&
                                 !widget.controller.connected &&
-                                stall == null)
+                                effectiveStall == null)
                               Positioned(
                                 bottom: 18,
                                 left: 0,
@@ -788,11 +849,11 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                             // Draggable Edge-Docked Floating HUD
                             _buildPositionedHud(p, l10n, tel, micActive, stageSize),
 
-                            // Integrated Stream Stall Recovery Overlay
-                            if (stall != null)
+                            // Integrated Stream Stall / Mobile Disconnect Recovery Overlay
+                            if (effectiveStall != null)
                               Positioned.fill(
                                 child: _StreamStallRecoveryOverlay(
-                                  alert: stall,
+                                  alert: effectiveStall,
                                   store: widget.store,
                                   toasts: widget.toasts,
                                   host: widget.host,

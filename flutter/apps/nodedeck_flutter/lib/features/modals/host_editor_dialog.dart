@@ -47,6 +47,7 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
   late final TextEditingController _identityCtrl;
   late final TextEditingController _httpPortCtrl;
   late String _platform;
+  String _preservedNonDesktopPlatform = '';
   bool _writeSshConfig = true;
   String? _error;
 
@@ -71,6 +72,7 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
     _httpPortCtrl = TextEditingController(text: '${ex?.httpPort ?? 47989}');
     final plat = (ex?.platform ?? '').toLowerCase();
     _platform = (plat == 'linux' || plat == 'macos' || plat == 'windows') ? plat : '';
+    _preservedNonDesktopPlatform = (plat == 'android' || plat == 'ios') ? plat : '';
   }
 
   @override
@@ -111,6 +113,8 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
           alias: alias,
           source: 'manual',
         );
+    final effectivePlatform = _platform.isNotEmpty ? _platform : _preservedNonDesktopPlatform;
+    final httpsPort = (httpPort - 5).clamp(1, 65535);
     final updated = base.copyWith(
       alias: alias,
       hostname: hostname,
@@ -118,8 +122,9 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
       sshPort: sshPort,
       identityFile: _identityCtrl.text.trim(),
       httpPort: httpPort,
+      httpsPort: httpsPort,
       hasCustomPort: httpPort != 47989,
-      platform: _platform,
+      platform: effectivePlatform,
     );
 
     try {

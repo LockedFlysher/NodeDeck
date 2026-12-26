@@ -261,47 +261,49 @@ class GeneralAboutTab extends StatelessWidget {
                   ),
                 ],
               ),
-              Divider(height: 18, color: p.divider),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.quitApp,
-                          style: NdTextStyles.ui(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: p.textPrimary,
+              if (kIsWeb || !Platform.isIOS) ...[
+                Divider(height: 18, color: p.divider),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            l10n.quitApp,
+                            style: NdTextStyles.ui(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: p.textPrimary,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          l10n.t(
-                            '完全退出客户端及后台托管服务',
-                            'Shut down NodeDeck and owned background services cleanly',
+                          const SizedBox(height: 2),
+                          Text(
+                            l10n.t(
+                              '完全退出客户端及后台托管服务',
+                              'Shut down NodeDeck and owned background services cleanly',
+                            ),
+                            style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
                           ),
-                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                  NdAsyncButton(
-                    icon: NdIconData.logOut,
-                    label: l10n.quitApp,
-                    variant: NdButtonVariant.danger,
-                    onPressed: () async {
-                      try {
-                        await store.quitApp();
-                      } catch (_) {
-                        // Engine may terminate immediately before replying.
-                      }
-                      onQuitRequested?.call();
-                    },
-                  ),
-                ],
-              ),
+                    NdAsyncButton(
+                      icon: NdIconData.logOut,
+                      label: l10n.quitApp,
+                      variant: NdButtonVariant.danger,
+                      onPressed: () async {
+                        try {
+                          await store.quitApp();
+                        } catch (_) {
+                          // Engine may terminate immediately before replying.
+                        }
+                        onQuitRequested?.call();
+                      },
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),

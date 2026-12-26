@@ -124,7 +124,6 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
             'id': id,
             'host_id': widget.host.id,
             'host_alias': widget.host.alias,
-            'name': label,
             'label': label,
             'remote_path': remotePath,
             'local_path': localPath,

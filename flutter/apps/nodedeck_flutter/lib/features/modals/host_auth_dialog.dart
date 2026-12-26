@@ -33,12 +33,15 @@ Future<bool?> showRememberAuthDialog(
 }) {
   return showDialog<bool>(
     context: context,
+    barrierDismissible: false,
     builder: (ctx) => _RememberAuthDialog(
       store: store,
       toasts: toasts,
       hostId: hostId,
     ),
-  );
+  ).whenComplete(() {
+    store.clearPendingRememberAuth();
+  });
 }
 
 class _HostAuthDialog extends StatefulWidget {
@@ -60,6 +63,7 @@ class _HostAuthDialogState extends State<_HostAuthDialog> {
   final TextEditingController _pwdCtrl = TextEditingController();
   bool _obscure = true;
   bool _remember = true;
+  bool _submitting = false;
   String? _error;
 
   @override
@@ -76,13 +80,17 @@ class _HostAuthDialogState extends State<_HostAuthDialog> {
   }
 
   Future<void> _submit() async {
+    if (_submitting) return;
     final l10n = widget.store.l10n;
     final pwd = _pwdCtrl.text.trim();
     if (pwd.isEmpty) {
       setState(() => _error = l10n.t('请输入访问密码', 'Please enter the access password'));
       return;
     }
-    setState(() => _error = null);
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
     try {
       await widget.store.authorizeHost(widget.hostId, pwd, remember: _remember);
       final willResume = widget.store.hasPendingAuthAction;
@@ -98,6 +106,8 @@ class _HostAuthDialogState extends State<_HostAuthDialog> {
     } catch (e) {
       final msg = e is EngineApiException ? e.message : e.toString();
       if (mounted) setState(() => _error = msg);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
     }
   }
 

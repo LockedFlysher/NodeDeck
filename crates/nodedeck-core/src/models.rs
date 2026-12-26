@@ -353,11 +353,15 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
         return None;
     }
 
-    // 1. Custom URL scheme: nodedeck://lan-pair?..., nodedeck://collab[?code=|/CODE], nodedeck://join|room[?code=|/CODE]
-    if let Some(rest) = trimmed
-        .strip_prefix("nodedeck://")
-        .or_else(|| trimmed.strip_prefix("NODEDECK://"))
-    {
+    // 1. Custom URL scheme anywhere in input: nodedeck://lan-pair?..., nodedeck://collab[?code=|/CODE], nodedeck://join|room[?code=|/CODE]
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    if let Some(scheme_idx) = lower_trimmed.find("nodedeck://") {
+        let rest_raw = &trimmed[scheme_idx + "nodedeck://".len()..];
+        let rest = rest_raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';' | '）' | '。' | '，'));
         let (host_and_path, query_part) = rest.split_once('?').unwrap_or((rest, ""));
         let (host_seg, path_seg) = host_and_path
             .split_once('/')
@@ -379,7 +383,7 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
             if !ip.is_empty() {
                 return Some(ParsedInviteLink {
                     kind: "lan-pair".to_string(),
-                    code: trimmed.to_string(),
+                    code: format!("nodedeck://{rest}"),
                     inviter: name,
                     server_url: String::new(),
                 });
@@ -403,9 +407,9 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
             let Some((k, v)) = pair.split_once('=') else { continue };
             let decoded = url_decode_simple(v);
             match k {
-                "code" => code = decoded.trim().to_ascii_uppercase(),
+                "code" | "room_code" => code = decoded.trim().to_ascii_uppercase(),
                 "inviter" => inviter = decoded.trim().to_string(),
-                "server" => server_url = decoded.trim().trim_end_matches('/').to_string(),
+                "server" | "server_url" => server_url = decoded.trim().trim_end_matches('/').to_string(),
                 _ => {}
             }
         }
@@ -428,7 +432,7 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
     let mut inviter = String::new();
     let mut code = String::new();
     let mut server_url = String::new();
-    if let Some(pos) = trimmed.to_ascii_lowercase().find("[nodedeck]") {
+    if let Some(pos) = lower_trimmed.find("[nodedeck]") {
         let mut segs: Vec<&str> = Vec::new();
         let mut s = &trimmed[pos..];
         while let Some(open) = s.find('[') {
@@ -442,49 +446,63 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
         }
         if segs.len() >= 4 {
             inviter = segs[1].to_string();
-            code = segs[3].to_ascii_uppercase();
+            code = segs[3].replace(' ', "").to_ascii_uppercase();
         }
     }
 
-    // 3. Extract http(s) landing URL if present (for custom server_url or code)
-    for tok in trimmed.split_whitespace() {
-        if tok.starts_with("https://") || tok.starts_with("http://") {
-            let clean = tok.trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';'));
-            if let Some((base, c)) = clean.rsplit_once("/collab/") {
-                if server_url.is_empty() { server_url = base.to_string(); }
-                if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
-            } else if let Some((base, c)) = clean.rsplit_once("/room/") {
-                if server_url.is_empty() { server_url = base.to_string(); }
-                if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
-            }
+    // 3. Extract http(s) landing URL anywhere in text (even right after Chinese punctuation like `：https://...`)
+    let mut scan = trimmed;
+    while let Some(url_start) = scan.find("https://").or_else(|| scan.find("http://")) {
+        let tail = &scan[url_start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | '）' | '。' | '，' | '"' | '\''))
+            .unwrap_or(tail.len());
+        let clean = tail[..end].trim_end_matches('.');
+        if let Some((base, c)) = clean.rsplit_once("/collab/") {
+            if server_url.is_empty() { server_url = base.to_string(); }
+            if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
+        } else if let Some((base, c)) = clean.rsplit_once("/room/") {
+            if server_url.is_empty() { server_url = base.to_string(); }
+            if code.is_empty() { code = c.split('?').next().unwrap_or("").trim().to_ascii_uppercase(); }
         }
+        scan = &tail[end..];
     }
 
-    // 3b. Extract code from friendly Chinese/English labels like "协作口令：C-XXXXXXXX" or "房间码：K7M9P2"
+    // 3b. Extract code from friendly Chinese/English labels (supporting `C-XXXX XXXX` spaced format)
     if code.is_empty() {
-        for marker in ["协作口令：", "协作口令:", "房间码：", "房间码:", "Code:", "code:"] {
+        for marker in [
+            "协作口令：", "协作口令:", "邀请码：", "邀请码:", "邀请码 ",
+            "房间码：", "房间码:", "Code:", "code:", "code ", "Code ",
+        ] {
             if let Some(pos) = trimmed.find(marker) {
                 let after = trimmed[pos + marker.len()..].trim();
-                let cand: String = after
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .collect();
+                let cand = extract_invite_code_token(after);
                 if cand.len() >= 4 && cand.len() <= 24 {
-                    code = cand.to_ascii_uppercase();
+                    code = cand;
                     break;
                 }
             }
         }
     }
 
-    // 4. Bare invite/room code fallback
+    // 4. Bare invite/room code fallback (also accepts spaced collab code like `C-8K4M 9P2X`)
     if code.is_empty() {
-        let bare = trimmed.to_ascii_uppercase();
-        if bare.len() >= 5
-            && bare.len() <= 24
-            && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            code = bare;
+        let compact = trimmed.replace(' ', "").to_ascii_uppercase();
+        let is_spaced_collab = compact.starts_with("C-")
+            && trimmed.split_whitespace().count() <= 2
+            && compact.len() >= 6
+            && compact.len() <= 24
+            && compact.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if is_spaced_collab {
+            code = compact;
+        } else {
+            let bare = trimmed.to_ascii_uppercase();
+            if bare.len() >= 5
+                && bare.len() <= 24
+                && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                code = bare;
+            }
         }
     }
 
@@ -502,6 +520,26 @@ pub fn parse_nodedeck_invite(raw: &str) -> Option<ParsedInviteLink> {
             server_url
         },
     })
+}
+
+fn extract_invite_code_token(after: &str) -> String {
+    let first: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let first_upper = first.to_ascii_uppercase();
+    // Handle UI-formatted spaced collab code `C-XXXX XXXX` (e.g. `C-8K4M 9P2X`).
+    if first_upper.starts_with("C-") && first_upper.len() == 6 {
+        let rest = after[first.len()..].trim_start();
+        let second: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if second.len() == 4 {
+            return format!("{first_upper}{}", second.to_ascii_uppercase());
+        }
+    }
+    first_upper
 }
 
 fn url_decode_simple(s: &str) -> String {

@@ -242,16 +242,17 @@ class _UserAgreementDialog extends StatelessWidget {
           },
         ),
         if (requireAcceptance) ...[
-          NdAsyncButton(
-            label: l10n.t('不同意并退出', 'Decline & Quit'),
-            variant: NdButtonVariant.danger,
-            onPressed: () async {
-              try {
-                await store.quitApp();
-              } catch (_) {}
-              onDeclineQuit?.call();
-            },
-          ),
+          if (kIsWeb || !Platform.isIOS)
+            NdAsyncButton(
+              label: l10n.t('不同意并退出', 'Decline & Quit'),
+              variant: NdButtonVariant.danger,
+              onPressed: () async {
+                try {
+                  await store.quitApp();
+                } catch (_) {}
+                onDeclineQuit?.call();
+              },
+            ),
           NdAsyncButton(
             icon: NdIconData.check,
             label: l10n.termsAccept,

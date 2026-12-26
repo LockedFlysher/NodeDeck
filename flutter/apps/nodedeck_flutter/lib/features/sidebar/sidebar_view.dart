@@ -1140,19 +1140,23 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
                                       ),
                                       if (caps.isSelf) ...[
                                         const SizedBox(width: 4),
-                                        NdBadge(
-                                          label: l10n.thisDevice,
-                                          tone: NdBadgeTone.accent,
-                                          compact: true,
+                                        Flexible(
+                                          child: NdBadge(
+                                            label: l10n.thisDevice,
+                                            tone: NdBadgeTone.accent,
+                                            compact: true,
+                                          ),
                                         ),
                                       ],
                                       if (probe?.sunshineBusy ?? false) ...[
                                         const SizedBox(width: 4),
-                                        NdBadge(
-                                          label: l10n.inUse,
-                                          tone: NdBadgeTone.warning,
-                                          compact: true,
-                                          tooltip: l10n.inUseTooltip,
+                                        Flexible(
+                                          child: NdBadge(
+                                            label: l10n.inUse,
+                                            tone: NdBadgeTone.warning,
+                                            compact: true,
+                                            tooltip: l10n.inUseTooltip,
+                                          ),
                                         ),
                                       ],
                                       const SizedBox(width: 5),
@@ -1168,24 +1172,25 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
                                   // Line 2: source capsule + route badge + mono endpoint
                                   Row(
                                     children: [
-                                      NdBadge(
-                                        label: host.isLan
-                                            ? l10n.lanBadge
-                                            : (host.isCloud
-                                                ? l10n.cloudBadge
-                                                : l10n.sshBadge),
-                                        tone: host.isLan
-                                            ? NdBadgeTone.accent
-                                            : (host.isCloud
-                                                ? NdBadgeTone.cloud
-                                                : NdBadgeTone.ssh),
-                                        compact: true,
+                                      Flexible(
+                                        child: NdBadge(
+                                          label: host.isLan
+                                              ? l10n.lanBadge
+                                              : (host.isCloud
+                                                  ? l10n.cloudBadge
+                                                  : l10n.sshBadge),
+                                          tone: host.isLan
+                                              ? NdBadgeTone.accent
+                                              : (host.isCloud
+                                                  ? NdBadgeTone.cloud
+                                                  : NdBadgeTone.ssh),
+                                          compact: true,
+                                        ),
                                       ),
                                       if (isOnline &&
                                           routeBadge.isNotEmpty) ...[
                                         const SizedBox(width: 4),
                                         Flexible(
-                                          flex: 0,
                                           child: NdBadge(
                                             label: routeBadge.startsWith('P2P')
                                                 ? 'P2P'

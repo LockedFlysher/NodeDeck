@@ -48,7 +48,29 @@ pub fn lock_local_screen() -> Result<&'static str> {
 
     #[cfg(target_os = "macos")]
     {
+        use std::ffi::{c_char, c_void};
         use std::process::Command;
+
+        extern "C" {
+            fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        const RTLD_LAZY: i32 = 0x1;
+        // Prefer Apple's native login.framework `SACLockScreenImmediate` (same API used by
+        // macOS Control+Cmd+Q Lock Screen; CGSession was removed in modern macOS).
+        let login_path = b"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login\0";
+        let sym_name = b"SACLockScreenImmediate\0";
+        unsafe {
+            let handle = dlopen(login_path.as_ptr() as *const c_char, RTLD_LAZY);
+            if !handle.is_null() {
+                let sym = dlsym(handle, sym_name.as_ptr() as *const c_char);
+                if !sym.is_null() {
+                    let lock_fn: extern "C" fn() = std::mem::transmute(sym);
+                    lock_fn();
+                    return Ok("macos_sac_lock_screen");
+                }
+            }
+        }
         const CGSESSION: &str =
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
         if Path::new(CGSESSION).is_file() {
@@ -65,7 +87,7 @@ pub fn lock_local_screen() -> Result<&'static str> {
         if status.success() {
             return Ok("macos_pmset");
         }
-        bail!("Failed to lock macOS screen via CGSession and pmset displaysleepnow");
+        bail!("Failed to lock macOS screen via SACLockScreenImmediate, CGSession, and pmset");
     }
 
     #[cfg(target_os = "linux")]

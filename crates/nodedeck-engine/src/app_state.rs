@@ -2050,31 +2050,29 @@ impl AppState {
             .find(|h| h.id == host_id)
             .cloned()
             .ok_or_else(|| anyhow!("Host not found"))?;
-        let acct = self
-            .account
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow!("Sign in to your account to wake remote hosts."))?;
+        let acct_opt = self.account.lock().unwrap().clone();
 
         // 1. Collect all candidate LAN IPs & MAC addresses (Control Plane + cached host + live OS ARP cache)
-        //    and immediately broadcast Wake-on-LAN magic packets to wake S3/Modern-Standby hosts on the same LAN.
+        //    and immediately broadcast Wake-on-LAN magic packets to wake S3/Modern-Standby hosts on the same LAN,
+        //    even when the user is offline or not signed into a cloud account.
         let mut target_lan_ips: Vec<String> = host.lan_ips.clone();
         if !host.lan_ip.is_empty() && !target_lan_ips.contains(&host.lan_ip) {
             target_lan_ips.push(host.lan_ip.clone());
         }
         let mut raw_macs: Vec<String> = host.mac_addresses.clone();
-        if let Some(dev) = acct.devices.iter().find(|d| {
-            (!host.device_id.is_empty() && d.device_id == host.device_id)
-                || (!host.virtual_ip.is_empty() && d.virtual_ip == host.virtual_ip)
-                || d.device_name.eq_ignore_ascii_case(&host.alias)
-        }) {
-            for ip in &dev.lan_ips {
-                if !ip.is_empty() && !target_lan_ips.contains(ip) {
-                    target_lan_ips.push(ip.clone());
+        if let Some(ref acct) = acct_opt {
+            if let Some(dev) = acct.devices.iter().find(|d| {
+                (!host.device_id.is_empty() && d.device_id == host.device_id)
+                    || (!host.virtual_ip.is_empty() && d.virtual_ip == host.virtual_ip)
+                    || d.device_name.eq_ignore_ascii_case(&host.alias)
+            }) {
+                for ip in &dev.lan_ips {
+                    if !ip.is_empty() && !target_lan_ips.contains(ip) {
+                        target_lan_ips.push(ip.clone());
+                    }
                 }
+                raw_macs.extend(dev.mac_addresses.iter().cloned());
             }
-            raw_macs.extend(dev.mac_addresses.iter().cloned());
         }
         if !target_lan_ips.is_empty() {
             let ips_for_arp = target_lan_ips.clone();
@@ -2094,12 +2092,16 @@ impl AppState {
             0
         };
 
-        if host.device_id.is_empty() {
+        if host.device_id.is_empty() || acct_opt.is_none() {
             if wol_sent > 0 {
                 return Ok(format!("Wake-on-LAN magic packet broadcast to {wol_sent} MAC(s)."));
             }
+            if acct_opt.is_none() {
+                bail!("Sign in to your account to wake remote hosts without cached LAN MAC addresses.");
+            }
             bail!("Host is not linked to a Control Plane device.");
         }
+        let acct = acct_opt.unwrap();
 
         // 2. Dispatch Control Plane `activate_host` so once the host is awake (or if merely display-off),
         //    it wakes its display, starts/verifies the streaming host on port 47989, and ACKs.
@@ -3424,6 +3426,7 @@ $out = @{{
             placement_override,
             None,
             None,
+            None,
         ))
         .await?;
         Ok(prepared.message)
@@ -3443,6 +3446,7 @@ $out = @{{
         force_takeover: bool,
         secondary_display: bool,
         placement_override: Option<&str>,
+        display_mode_override: Option<&str>,
         texture_port: Option<u16>,
         texture_token: Option<&str>,
     ) -> Result<PreparedStreamSession> {
@@ -3452,6 +3456,7 @@ $out = @{{
             force_takeover,
             secondary_display,
             placement_override,
+            display_mode_override,
             texture_port,
             texture_token,
         ))
@@ -3466,6 +3471,7 @@ $out = @{{
         force_takeover: bool,
         secondary_display: bool,
         placement_override: Option<&str>,
+        display_mode_override: Option<&str>,
         texture_port: Option<u16>,
         texture_token: Option<&str>,
     ) -> Result<PreparedStreamSession> {
@@ -3800,7 +3806,11 @@ $out = @{{
         // - Auto-Match Client Aspect Ratio on macOS (`match_client` Mirror-Master mode with client's exact
         //   16:9 / monitor aspect resolution so 16:9 Windows/Linux clients get ALL Mac windows full-screen
         //   with ZERO black bars!)
-        let want_virtual_display = secondary_display || host.virtual_display || auto_match_mac_vdisplay;
+        let force_primary_display = display_mode_override
+            .map(|m| m.trim().eq_ignore_ascii_case("primary"))
+            .unwrap_or(false);
+        let want_virtual_display = !force_primary_display
+            && (secondary_display || host.virtual_display || auto_match_mac_vdisplay);
         let mut enabled_remote_virtual_display = false;
         let mut launch_warnings: Vec<String> = Vec::new();
         let mut pre_launch_err: Option<String> = None;

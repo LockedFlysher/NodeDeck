@@ -1,7 +1,7 @@
 name: nodedeck_flutter
 description: "NodeDeck Unified Desktop Client (macOS, Windows, Linux)"
 publish_to: 'none'
-version: 4.0.7+8
+version: 4.0.8+9
 
 environment:
   sdk: ">=3.5.0 <4.0.0"

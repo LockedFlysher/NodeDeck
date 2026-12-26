@@ -10,6 +10,7 @@ enum _SortColumn { name, size, modified }
 
 class _PaneState {
   String cwd = '~';
+  String lastRequestedPath = '~';
   String home = '~';
   String transport = '';
   bool loading = false;
@@ -127,6 +128,8 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     final pane = isRemote ? _remote : _local;
     final ctrl = isRemote ? _remotePathCtrl : _localPathCtrl;
     final previousCwd = pane.cwd;
+    final reqPath = path.trim().isEmpty ? '~' : path.trim();
+    pane.lastRequestedPath = reqPath;
 
     setState(() {
       pane.loading = true;
@@ -138,7 +141,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     try {
       final result = await widget.store.listFs(
         hostId: isRemote ? widget.host.id : null,
-        path: path.trim().isEmpty ? '~' : path.trim(),
+        path: reqPath,
       );
       if (!mounted) return;
 
@@ -265,7 +268,10 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       cleaned = cleaned.substring(0, cleaned.length - 1);
     }
     if (usesBackslash && cleaned.length <= 3 && cleaned.contains(':')) {
-      return cleaned.endsWith('\\') ? cleaned : '$cleaned\\';
+      return '__DRIVES__';
+    }
+    if (trimmed == '__DRIVES__') {
+      return '__DRIVES__';
     }
     final idx = cleaned.lastIndexOf(sep);
     if (idx < 0) return trimmed;
@@ -453,7 +459,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       if (!mounted) return;
       _hadEphemeralAuth = true;
       _authPasswordCtrl.clear();
-      await _loadPane(isRemote: true, path: _remote.cwd, pushHistory: false);
+      await _loadPane(isRemote: true, path: _remote.lastRequestedPath, pushHistory: false);
     } catch (e) {
       widget.toasts.err(_friendlyError(e, l10n));
     }
@@ -955,7 +961,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                 loading: pane.loading,
                 tooltip: l10n.refresh,
                 onPressed: () => unawaited(
-                  _loadPane(isRemote: isRemote, path: pane.cwd, pushHistory: false),
+                  _loadPane(isRemote: isRemote, path: pane.lastRequestedPath, pushHistory: false),
                 ),
               ),
               NdButton(
@@ -1165,7 +1171,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                       variant: NdButtonVariant.primary,
                       size: NdButtonSize.small,
                       onPressed: () => unawaited(
-                        _loadPane(isRemote: isRemote, path: pane.cwd, pushHistory: false),
+                        _loadPane(isRemote: isRemote, path: pane.lastRequestedPath, pushHistory: false),
                       ),
                     ),
                   ],
@@ -1265,7 +1271,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                 variant: NdButtonVariant.secondary,
                 size: NdButtonSize.small,
                 onPressed: () => unawaited(
-                  _loadPane(isRemote: isRemote, path: pane.cwd, pushHistory: false),
+                  _loadPane(isRemote: isRemote, path: pane.lastRequestedPath, pushHistory: false),
                 ),
               ),
             ],

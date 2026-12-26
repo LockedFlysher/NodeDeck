@@ -3,16 +3,23 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
-  private var statusItem: NSStatusItem?
+  private var menuBarController: MenuBarPopoverController?
   private var deepLinkChannel: FlutterMethodChannel?
   private var pendingDeepLink: String?
   private var isQuitting = false
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
-    super.applicationDidFinishLaunching(notification)
+    // Note: FlutterAppDelegate does NOT implement applicationDidFinishLaunching:,
+    // so calling super.applicationDidFinishLaunching(notification) throws an
+    // unrecognized-selector NSException inside AppKit and silently aborts setup.
     setupStatusItem()
     configureMainWindow()
     setupDeepLinkChannel()
+    if shouldStartSilently() {
+      DispatchQueue.main.async { [weak self] in
+        self?.mainFlutterWindow?.orderOut(nil)
+      }
+    }
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -35,7 +42,11 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     _ sender: NSApplication
   ) -> NSApplication.TerminateReply {
     isQuitting = true
-    return .terminateNow
+    MainActor.assumeIsolated {
+      menuBarController?.shutdown()
+      menuBarController = nil
+    }
+    return super.applicationShouldTerminate(sender)
   }
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
@@ -94,44 +105,33 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     }
   }
 
-  private func setupStatusItem() {
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    if let button = item.button {
-      if let symbolImage = NSImage(
-        systemSymbolName: "terminal.fill",
-        accessibilityDescription: "NodeDeck"
-      ) {
-        symbolImage.isTemplate = true
-        button.image = symbolImage
-      } else {
-        button.title = "ND"
-      }
-      button.toolTip = "NodeDeck"
+  private func shouldStartSilently() -> Bool {
+    let args = ProcessInfo.processInfo.arguments
+    if args.contains("--silent") || args.contains("--background") {
+      return true
     }
+    let settingsPath = resolveStateDir().appendingPathComponent("settings.json")
+    guard
+      let data = try? Data(contentsOf: settingsPath),
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else {
+      return false
+    }
+    return (obj["silent_start"] as? Bool) == true
+  }
 
-    let isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
-    let menu = NSMenu()
-
-    let showItem = NSMenuItem(
-      title: isChinese ? "打开 NodeDeck" : "Show NodeDeck",
-      action: #selector(showMainWindow),
-      keyEquivalent: ""
-    )
-    showItem.target = self
-    menu.addItem(showItem)
-
-    menu.addItem(.separator())
-
-    let quitItem = NSMenuItem(
-      title: isChinese ? "退出 NodeDeck" : "Quit NodeDeck",
-      action: #selector(quitApp),
-      keyEquivalent: ""
-    )
-    quitItem.target = self
-    menu.addItem(quitItem)
-
-    item.menu = menu
-    statusItem = item
+  private func setupStatusItem() {
+    MainActor.assumeIsolated {
+      let controller = MenuBarPopoverController(
+        onOpenDashboard: { [weak self] in
+          self?.showMainWindow()
+        },
+        onQuit: { [weak self] in
+          self?.quitApp()
+        }
+      )
+      self.menuBarController = controller
+    }
   }
 
   @objc private func showMainWindow() {
@@ -148,7 +148,11 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
 
   @objc private func quitApp() {
     isQuitting = true
-    NSApp.terminate(nil)
+    Task { @MainActor [weak self] in
+      self?.menuBarController?.shutdown()
+      self?.menuBarController = nil
+      NSApp.terminate(nil)
+    }
   }
 
   // MARK: - Deep-Link Forwarding

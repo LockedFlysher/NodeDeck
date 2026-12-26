@@ -112,8 +112,56 @@ pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime:
             }
         });
 
+        // Best-effort auto-mount on boot for folders with `auto_mount = true` (non-blocking)
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let mnt_bg = Arc::clone(&bg);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                if mnt_bg.is_shutting_down() {
+                    return;
+                }
+                let state_dir = mnt_bg.state_dir.clone();
+                let to_mount: Vec<mounts::FolderMountConfig> = tokio::task::spawn_blocking(move || {
+                    let cfgs = mounts::load_mount_configs(&state_dir);
+                    let statuses = mounts::build_mount_statuses(&cfgs);
+                    cfgs.into_iter()
+                        .zip(statuses.into_iter())
+                        .filter(|(c, st)| c.auto_mount && !st.mounted)
+                        .map(|(c, _)| c)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                for cfg in to_mount {
+                    if mnt_bg.is_shutting_down() {
+                        break;
+                    }
+                    let target_key = if !cfg.host_id.trim().is_empty() {
+                        cfg.host_id.as_str()
+                    } else {
+                        cfg.host_alias.as_str()
+                    };
+                    if let Ok(target) = mnt_bg.resolved_ssh_target(target_key) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mounts::mount_folder(
+                                &cfg,
+                                &target.host,
+                                &target.user,
+                                target.port,
+                                &target.identity_file,
+                            )
+                        })
+                        .await;
+                    }
+                }
+                mnt_bg.emit_state_changed();
+            });
+        }
+
         let mut tick: u64 = 0;
         let mut stale_reaper = nodedeck_core::StaleSessionReaper::new();
+        let mut prev_local_busy = false;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             if bg.is_shutting_down() {
@@ -141,6 +189,23 @@ pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime:
             })
             .await
             .unwrap_or((false, 47989));
+
+            // Lock local screen when a remote stream cleanly transitions busy -> idle
+            // and the user enabled `auto_lock_on_disconnect`.
+            let clean_disconnect = prev_local_busy && !local_busy;
+            prev_local_busy = local_busy;
+            if clean_disconnect {
+                let auto_lock = bg.settings.lock().unwrap().auto_lock_on_disconnect;
+                if auto_lock {
+                    let bg_lock = Arc::clone(&bg);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        display_privacy::restore_all_on_exit(&bg_lock.state_dir);
+                        let _ = diagnostics::lock_local_screen();
+                    })
+                    .await;
+                    bg.emit_state_changed();
+                }
+            }
 
             if stale_reaper
                 .tick(&bg.state_dir, local_port, None, local_busy)

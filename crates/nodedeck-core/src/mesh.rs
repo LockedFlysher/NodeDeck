@@ -433,10 +433,14 @@ pub fn build_easytier_mobile_toml(
 ) -> String {
     let base = build_easytier_runtime_toml_with_mode(session, &[], None, mode);
     let clean_inst = instance_name.replace('"', "");
-    format!(
-        "instance_name = \"{clean_inst}\"\n\
-         {base}"
-    )
+    // Strip the default `instance_name = "..."` header emitted by
+    // `build_easytier_runtime_toml_with_mode` so EasyTierJNI never sees a duplicate key.
+    let body: String = base
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("instance_name"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("instance_name = \"{clean_inst}\"\n{body}\n")
 }
 
 pub const ROOM_EASYTIER_RPC_PORTAL: &str = "127.0.0.1:15889";
@@ -599,7 +603,7 @@ pub fn build_room_easytier_runtime_toml(
                 let proto_lc = p.protocol.trim().to_ascii_lowercase();
                 let protos: &[(&str, u8)] = match proto_lc.as_str() {
                     "udp" => &[("udp", 2)],
-                    "both" => &[("tcp", 1), ("udp", 2)],
+                    "both" | "tcp+udp" | "udp+tcp" => &[("tcp", 1), ("udp", 2)],
                     _ => &[("tcp", 1)],
                 };
                 for (tag, proto_num) in protos {
@@ -647,7 +651,10 @@ pub fn build_room_easytier_runtime_toml(
             .filter(|p| {
                 p.port != 0
                     && !FORBIDDEN_ROOM_PORTS.contains(&p.port)
-                    && matches!(p.protocol.trim().to_ascii_lowercase().as_str(), "udp" | "both")
+                    && matches!(
+                        p.protocol.trim().to_ascii_lowercase().as_str(),
+                        "udp" | "both" | "tcp+udp" | "udp+tcp"
+                    )
             })
             .map(|p| format!("\"{}\"", p.port))
             .collect();
@@ -1161,6 +1168,43 @@ mod tests {
         assert_eq!(p2.code, "C-ABCD1234");
         assert_eq!(p2.inviter, "sunnypea");
         assert_eq!(p2.server_url, "https://lockedflysher.duckdns.org:8443/nodedeck-api");
+
+        // Regression: spaced assist code `C-XXXX XXXX` & Chinese share text without space before https://
+        let p3 = parse_nodedeck_invite("C-8K4M 9P2X").unwrap();
+        assert_eq!(p3.kind, "collab");
+        assert_eq!(p3.code, "C-8K4M9P2X");
+
+        let p4 = parse_nodedeck_invite(
+            "我邀请你通过 NodeDeck 远程协助「MyMac」，打开链接或输入邀请码 C-8K4M 9P2X 即可临时连接（断开即收回权限）：https://example.com/nodedeck-api/collab/C-8K4M9P2X"
+        ).unwrap();
+        assert_eq!(p4.kind, "collab");
+        assert_eq!(p4.code, "C-8K4M9P2X");
+        assert_eq!(p4.server_url, "https://example.com/nodedeck-api");
+
+        let p5 = parse_nodedeck_invite(
+            "alice 邀请你一起玩「Project Zomboid」，房间「PZ」已就绪：\nhttps://lockedflysher.duckdns.org:8443/nodedeck-api/room/MDC7ER\n房间码：MDC7ER"
+        ).unwrap();
+        assert_eq!(p5.kind, "room");
+        assert_eq!(p5.code, "MDC7ER");
+        assert_eq!(p5.server_url, "https://lockedflysher.duckdns.org:8443/nodedeck-api");
+    }
+
+    #[test]
+    fn build_mobile_toml_has_single_instance_name_and_valid_toml() {
+        let json = r#"{
+            "server_url": "https://example.com/nodedeck-api",
+            "token": "tok",
+            "user": {"email": "a@b.c", "username": "alice"},
+            "device": {"id": "android-1", "device_name": "Pixel", "platform": "android", "virtual_ip": "10.99.0.9", "virtual_cidr": "10.99.0.9/24"},
+            "mesh": {"network_name": "nd-net", "network_secret": "nd-sec", "seed_uri": "udp://seed.example.com:25565", "listen_port": 28443}
+        }"#;
+        let session = AccountSession::parse_compat_json(json).unwrap();
+        let toml = build_easytier_mobile_toml(&session, MeshRoutingMode::Latency, "nodedeck-mesh");
+        assert_eq!(
+            toml.lines().filter(|l| l.trim_start().starts_with("instance_name")).count(),
+            1,
+            "mobile TOML must contain exactly one instance_name line:\n{toml}"
+        );
     }
 
     #[test]

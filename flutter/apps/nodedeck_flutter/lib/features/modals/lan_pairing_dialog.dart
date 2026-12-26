@@ -1057,6 +1057,14 @@ class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
     } catch (e) {
       if (!mounted) return;
       final msg = e is EngineApiException ? e.message : e.toString();
+      // If the request already expired or disappeared on the engine and the user
+      // clicked Decline (or the countdown hit 0), dismiss cleanly instead of trapping the UI.
+      if (!approve || _remainingSec == 0 || msg.toLowerCase().contains('expired')) {
+        unawaited(widget.store.refreshLanPeers(silent: true));
+        widget.toasts.info(l10n.t('配对请求已过期或已关闭', 'Pairing request expired or dismissed'));
+        Navigator.of(context).pop(false);
+        return;
+      }
       setState(() => _error = msg);
     }
   }
@@ -1163,19 +1171,29 @@ class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
         ],
       ),
       actions: [
-        NdAsyncButton(
-          label: l10n.lanRejectPair,
-          icon: NdIconData.close,
-          variant: NdButtonVariant.danger,
-          onPressed: () => _respond(false),
-        ),
-        NdAsyncButton(
-          label: l10n.lanApprovePair,
-          icon: NdIconData.check,
-          variant: NdButtonVariant.primary,
-          enabled: _remainingSec > 0,
-          onPressed: () => _respond(true),
-        ),
+        if (_remainingSec == 0)
+          NdButton(
+            label: l10n.close,
+            variant: NdButtonVariant.secondary,
+            onPressed: () {
+              unawaited(widget.store.refreshLanPeers(silent: true));
+              Navigator.of(context).pop(false);
+            },
+          )
+        else ...[
+          NdAsyncButton(
+            label: l10n.lanRejectPair,
+            icon: NdIconData.close,
+            variant: NdButtonVariant.danger,
+            onPressed: () => _respond(false),
+          ),
+          NdAsyncButton(
+            label: l10n.lanApprovePair,
+            icon: NdIconData.check,
+            variant: NdButtonVariant.primary,
+            onPressed: () => _respond(true),
+          ),
+        ],
       ],
     );
   }

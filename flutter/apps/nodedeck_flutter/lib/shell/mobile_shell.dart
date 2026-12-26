@@ -798,12 +798,16 @@ class _MobileHostCard extends StatelessWidget {
                                   ),
                                   if (isOnline && routeBadge.isNotEmpty) ...[
                                     const SizedBox(width: 5),
-                                    NdBadge(
-                                      label: routeBadge,
-                                      tone: (probe?.isP2p ?? false)
-                                          ? NdBadgeTone.online
-                                          : NdBadgeTone.neutral,
-                                      compact: true,
+                                    Flexible(
+                                      child: NdBadge(
+                                        label: routeBadge.startsWith('P2P')
+                                            ? 'P2P'
+                                            : routeBadge,
+                                        tone: (probe?.isP2p ?? false)
+                                            ? NdBadgeTone.online
+                                            : NdBadgeTone.neutral,
+                                        compact: true,
+                                      ),
                                     ),
                                   ],
                                   if (address.isNotEmpty) ...[

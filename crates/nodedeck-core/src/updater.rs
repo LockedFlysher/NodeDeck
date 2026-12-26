@@ -851,17 +851,26 @@ fn launch_platform_installer(
            sleep 0.5\n\
            nohup /usr/local/bin/nodedeck >/dev/null 2>&1 &\n\
          fi\n\
-         rm -f '{self_script}'\n",
+         rm -f '{self_script}'\n\
+         exit \"$RC\"\n",
         deb = deb_escaped,
         self_script = self_escaped
     );
     fs::write(&script_path, script).context("write Linux update script")?;
     let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
 
-    std::process::Command::new("sh")
-        .args(["-c", &format!("nohup '{}' >/dev/null 2>&1 &", self_escaped)])
-        .spawn()
+    let status = std::process::Command::new("sh")
+        .arg(&script_path)
+        .status()
         .context("launch Linux pkexec deb updater")?;
+
+    if !status.success() {
+        let _ = fs::remove_file(&script_path);
+        anyhow::bail!(
+            "Update installation was cancelled or failed (exit {:?})",
+            status.code()
+        );
+    }
 
     let _ = on_request_quit;
     Ok(())

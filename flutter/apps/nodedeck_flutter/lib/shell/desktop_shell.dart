@@ -422,6 +422,10 @@ class _DesktopShellState extends State<DesktopShell> {
   }
 
   void _openFileTransfer(HostConfig host) {
+    if (widget.store.activeDestination != NdDestination.hosts ||
+        widget.store.selectedHostId != host.id) {
+      widget.store.selectHost(host.id);
+    }
     setState(() {
       _fileTransferHost = host;
       _ptyTerminalHost = null;
@@ -435,6 +439,10 @@ class _DesktopShellState extends State<DesktopShell> {
   }
 
   void _openPtyTerminal(HostConfig host) {
+    if (widget.store.activeDestination != NdDestination.hosts ||
+        widget.store.selectedHostId != host.id) {
+      widget.store.selectHost(host.id);
+    }
     setState(() {
       _ptyTerminalHost = host;
       _fileTransferHost = null;
@@ -535,6 +543,7 @@ class _DesktopShellState extends State<DesktopShell> {
         forceTakeover: forceTakeover,
         secondaryDisplay: secondaryDisplay,
         placement: placement ?? (secondaryDisplay ? host.extendPlacement : null),
+        displayMode: overrideDisplayMode,
         texturePort: session.port,
         textureToken: session.token,
       );
@@ -542,15 +551,22 @@ class _DesktopShellState extends State<DesktopShell> {
       if (!mounted) {
         await controller.destroySession();
         controller.dispose();
+        unawaited(widget.store.teardownStream(hostId: host.id).catchError((_) {}));
         return;
       }
 
       if (prep.isEmbeddedTexture || prep.isNativeMobileTexture) {
         if (prep.isNativeMobileTexture) {
-          await controller.startNativeMoonlight(prep.nativeLaunch!);
+          try {
+            await controller.startNativeMoonlight(prep.nativeLaunch!);
+          } catch (_) {
+            unawaited(widget.store.teardownStream(hostId: host.id).catchError((_) {}));
+            rethrow;
+          }
           if (!mounted) {
             await controller.destroySession();
             controller.dispose();
+            unawaited(widget.store.teardownStream(hostId: host.id).catchError((_) {}));
             return;
           }
         }
@@ -967,15 +983,18 @@ class _DesktopShellState extends State<DesktopShell> {
 
                     final mediaPad = MediaQuery.paddingOf(context);
                     final isIos = !kIsWeb && Platform.isIOS;
-                    final iosTopInset = isIos ? math.max(mediaPad.top, 24.0) + 14.0 : 0.0;
+                    final isMobileOs = !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+                    final topSafeInset = isIos
+                        ? math.max(mediaPad.top, 24.0) + 14.0
+                        : (isMobileOs ? mediaPad.top : 0.0);
 
                     return NdSplitView(
-                      sidebar: isIos
+                      sidebar: isMobileOs
                           ? ColoredBox(
                               color: p.sidebarBg,
                               child: Padding(
                                 padding: EdgeInsets.only(
-                                  top: iosTopInset,
+                                  top: topSafeInset,
                                   left: mediaPad.left,
                                   bottom: mediaPad.bottom,
                                 ),
@@ -983,12 +1002,12 @@ class _DesktopShellState extends State<DesktopShell> {
                               ),
                             )
                           : sidebar,
-                      detail: isIos
+                      detail: isMobileOs
                           ? ColoredBox(
                               color: p.windowBg,
                               child: Padding(
                                 padding: EdgeInsets.only(
-                                  top: iosTopInset,
+                                  top: topSafeInset,
                                   right: mediaPad.right,
                                   bottom: mediaPad.bottom,
                                 ),

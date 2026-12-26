@@ -276,8 +276,10 @@ pub fn mount_folder(
         bail!("Local mount path cannot be empty");
     }
 
-    let prefer_smb = !cfg.strategy.eq_ignore_ascii_case("sftpOnly")
-        && (!cfg.smb_endpoints.is_empty() || cfg.smb_share.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+    let is_smb_only = cfg.strategy.eq_ignore_ascii_case("smbOnly");
+    let has_smb_meta = !cfg.smb_endpoints.is_empty()
+        || cfg.smb_share.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let prefer_smb = is_smb_only || (!cfg.strategy.eq_ignore_ascii_case("sftpOnly") && has_smb_meta);
 
     #[cfg(target_os = "macos")]
     {
@@ -294,6 +296,14 @@ pub fn mount_folder(
                 .as_deref()
                 .map(|s| s.trim().trim_matches('/'))
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    cfg.remote_path
+                        .trim()
+                        .trim_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("share");
             let user = cfg
                 .smb_user
@@ -313,7 +323,7 @@ pub fn mount_folder(
             if out.status.success() {
                 return Ok(format!("Mounted SMB {url} at {local_path}"));
             }
-            if cfg.strategy.eq_ignore_ascii_case("smbOnly") {
+            if is_smb_only {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 bail!("mount_smbfs failed: {err}");
             }
@@ -366,10 +376,14 @@ pub fn mount_folder(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("share");
             let uri = format!("smb://{host}/{share}");
-            if let Ok(o) = Command::new("gio").args(["mount", &uri]).output() {
-                if o.status.success() {
-                    return Ok(format!("Mounted {uri} via gio"));
+            match Command::new("gio").args(["mount", &uri]).output() {
+                Ok(o) if o.status.success() => return Ok(format!("Mounted {uri} via gio")),
+                Ok(o) if is_smb_only => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    bail!("gio mount {uri} failed: {err}");
                 }
+                Err(e) if is_smb_only => bail!("gio mount {uri} failed: {e}"),
+                _ => {}
             }
         }
         let rclone = find_rclone_executable()

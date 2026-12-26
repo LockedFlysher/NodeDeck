@@ -2069,8 +2069,16 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
         }
         // Yield briefly to keep UI responsive if poll returns immediately (e.g. mock transport).
         await Future<void>.delayed(const Duration(milliseconds: 20));
-      } catch (_) {
+      } catch (e) {
         if (!mounted || generation != _pollGeneration) return;
+        final errStr = e.toString().toLowerCase();
+        if (errStr.contains('not found') || errStr.contains('404')) {
+          setState(() {
+            _alive = false;
+            _error = e is EngineApiException ? e.message : e.toString();
+          });
+          break;
+        }
         await Future<void>.delayed(const Duration(milliseconds: 600));
       }
     }
@@ -2259,90 +2267,103 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Top Toolbar
+          // Top Toolbar (responsive on narrow/mobile screens)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
               color: theme.barBg,
               border: Border(bottom: BorderSide(color: theme.border, width: 1)),
             ),
-            child: Row(
-              children: [
-                Tooltip(
-                  message: l10n.ptyKeepAliveHint,
-                  child: _TermToolbarButton(
-                    theme: theme,
-                    icon: NdIconData.arrowLeft,
-                    label: l10n.ptyBack,
-                    onPressed: widget.onClose,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                NdIcon(NdIconData.terminal, size: 15, color: theme.accent),
-                const SizedBox(width: 7),
-                Flexible(
-                  child: Text(
-                    widget.host.alias,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: NdTextStyles.ui(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: theme.fg,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 620;
+                return Row(
+                  children: [
+                    Tooltip(
+                      message: l10n.ptyKeepAliveHint,
+                      child: _TermToolbarButton(
+                        theme: theme,
+                        icon: NdIconData.arrowLeft,
+                        label: narrow ? '' : l10n.ptyBack,
+                        onPressed: widget.onClose,
+                      ),
                     ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                _TermPill(
-                  theme: theme,
-                  label: caps.isSelf
-                      ? l10n.ptyLocalBadge
-                      : ((_activeSessionId?.startsWith('ssh-') ?? false)
-                          ? 'SSH PTY'
-                          : l10n.ptyZeroSshBadge),
-                  accent: true,
-                ),
-                const SizedBox(width: 6),
-                _TermPill(
-                  theme: theme,
-                  label: '${_cols}x$_rows',
-                  mono: true,
-                ),
-                if (_activeSessionId != null) ...[
-                  const SizedBox(width: 6),
-                  _TermPill(
-                    theme: theme,
-                    label: _alive ? l10n.ptySessionAlive : l10n.ptySessionExited(_exitCode),
-                    dotColor: _alive ? theme.onlineDot : theme.muted,
-                  ),
-                ],
-                const Spacer(),
-                _TermToolbarButton(
-                  theme: theme,
-                  icon: NdIconData.copy,
-                  label: l10n.ptyCopyAll,
-                  onPressed: () => unawaited(_copyAll()),
-                ),
-                const SizedBox(width: 6),
-                _TermToolbarButton(
-                  theme: theme,
-                  icon: NdIconData.trash,
-                  label: l10n.ptyClearScreen,
-                  onPressed: () {
-                    setState(() => _buffer.clear());
-                    _focusCanvas();
-                  },
-                ),
-                if (showSystemSsh) ...[
-                  const SizedBox(width: 6),
-                  _TermToolbarButton(
-                    theme: theme,
-                    icon: NdIconData.externalLink,
-                    label: l10n.ptySystemSsh,
-                    onPressed: () => unawaited(_openSystemSsh()),
-                  ),
-                ],
-              ],
+                    const SizedBox(width: 8),
+                    NdIcon(NdIconData.terminal, size: 15, color: theme.accent),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              widget.host.alias,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: NdTextStyles.ui(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: theme.fg,
+                              ),
+                            ),
+                          ),
+                          if (!narrow) ...[
+                            const SizedBox(width: 8),
+                            _TermPill(
+                              theme: theme,
+                              label: caps.isSelf
+                                  ? l10n.ptyLocalBadge
+                                  : ((_activeSessionId?.startsWith('ssh-') ?? false)
+                                      ? 'SSH PTY'
+                                      : l10n.ptyZeroSshBadge),
+                              accent: true,
+                            ),
+                            const SizedBox(width: 6),
+                            _TermPill(
+                              theme: theme,
+                              label: '${_cols}x$_rows',
+                              mono: true,
+                            ),
+                          ],
+                          if (_activeSessionId != null) ...[
+                            const SizedBox(width: 6),
+                            _TermPill(
+                              theme: theme,
+                              label: _alive ? l10n.ptySessionAlive : l10n.ptySessionExited(_exitCode),
+                              dotColor: _alive ? theme.onlineDot : theme.muted,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _TermToolbarButton(
+                      theme: theme,
+                      icon: NdIconData.copy,
+                      label: narrow ? '' : l10n.ptyCopyAll,
+                      onPressed: () => unawaited(_copyAll()),
+                    ),
+                    const SizedBox(width: 6),
+                    _TermToolbarButton(
+                      theme: theme,
+                      icon: NdIconData.trash,
+                      label: narrow ? '' : l10n.ptyClearScreen,
+                      onPressed: () {
+                        setState(() => _buffer.clear());
+                        _focusCanvas();
+                      },
+                    ),
+                    if (showSystemSsh && !narrow) ...[
+                      const SizedBox(width: 6),
+                      _TermToolbarButton(
+                        theme: theme,
+                        icon: NdIconData.externalLink,
+                        label: l10n.ptySystemSsh,
+                        onPressed: () => unawaited(_openSystemSsh()),
+                      ),
+                    ],
+                  ],
+                );
+              },
             ),
           ),
 

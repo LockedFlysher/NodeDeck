@@ -473,7 +473,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
       if (colonParts.length >= 2) {
         final firstLower = colonParts[0].trim().toLowerCase();
         if (firstLower == 'tcp' || firstLower == 'udp' || firstLower == 'tcp+udp' || firstLower == 'both') {
-          proto = firstLower == 'both' ? 'tcp+udp' : firstLower;
+          proto = (firstLower == 'tcp+udp' || firstLower == 'both') ? 'both' : firstLower;
           portPart = colonParts[1].trim();
           if (colonParts.length >= 3) {
             label = colonParts.sublist(2).join(':').trim();
@@ -488,8 +488,10 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
         final slashParts = portPart.split('/');
         portPart = slashParts[0].trim();
         final pLower = slashParts[1].trim().toLowerCase();
-        if (pLower == 'tcp' || pLower == 'udp' || pLower == 'tcp+udp') {
+        if (pLower == 'tcp' || pLower == 'udp') {
           proto = pLower;
+        } else if (pLower == 'tcp+udp' || pLower == 'both') {
+          proto = 'both';
         }
       }
 
@@ -579,6 +581,24 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
           if (pathCode.isNotEmpty) return (pathCode.toUpperCase(), s);
         }
       }
+    }
+
+    // 2. HTTPS landing URL like https://host/nodedeck-api/room/<CODE>
+    final httpsMatch = RegExp(
+      r'(https?://[^\s\)\],;）」，。]+)/room/([A-Za-z0-9]{4,16})',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (httpsMatch != null) {
+      return (httpsMatch.group(2)!.toUpperCase(), httpsMatch.group(1)!.trim());
+    }
+
+    // 3. Explicit labeled room code like "房间码：MDC7ER" or "Code: MDC7ER"
+    final labelMatch = RegExp(
+      r'(?:房间码|邀请码|Room\s*Code|Code)\s*[:：]\s*([A-Za-z0-9]{4,16})',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (labelMatch != null) {
+      return (labelMatch.group(1)!.toUpperCase(), '');
     }
 
     final codeMatch = RegExp(r'\b([A-Za-z0-9]{6,10})\b').firstMatch(trimmed);
@@ -1451,6 +1471,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
           ),
           const SizedBox(height: 14),
           if (room.isActiveOnThisDevice &&
+              !room.isGuestViewer &&
               roomPeers.isEmpty &&
               !kIsWeb &&
               !Platform.isAndroid &&
@@ -1674,7 +1695,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                       items: const <DropdownMenuItem<String>>[
                         DropdownMenuItem<String>(value: 'tcp', child: Text('TCP')),
                         DropdownMenuItem<String>(value: 'udp', child: Text('UDP')),
-                        DropdownMenuItem<String>(value: 'tcp+udp', child: Text('TCP+UDP')),
+                        DropdownMenuItem<String>(value: 'both', child: Text('TCP+UDP')),
                       ],
                       onChanged: (v) {
                         if (v != null) {

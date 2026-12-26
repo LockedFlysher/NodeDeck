@@ -638,6 +638,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
         _HostOverflowMenuButton(
           host: host,
           canLockRemote: isOnline && !caps.isSelf && !caps.isMobile,
+          canDelete: !caps.isSelf,
           l10n: l10n,
           onTogglePin: () async {
             try {
@@ -657,6 +658,43 @@ class _HeroLaunchpadHeader extends StatelessWidget {
               toasts.err(e is EngineApiException ? e.message : e.toString());
             }
           },
+          onDelete: () async {
+            final confirmed = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => NdDialog(
+                icon: NdIconData.trash,
+                title: l10n.t('删除设备', 'Delete Device'),
+                subtitle: host.alias,
+                maxWidth: 400,
+                body: Text(
+                  l10n.t(
+                    '确定要移除「${host.alias}」吗？',
+                    'Remove "${host.alias}" from your device list?',
+                  ),
+                  style: NdTextStyles.ui(fontSize: 13, color: ctx.nd.textSecondary),
+                ),
+                actions: [
+                  NdButton(
+                    label: l10n.cancel,
+                    variant: NdButtonVariant.secondary,
+                    onPressed: () => Navigator.of(ctx).pop(false),
+                  ),
+                  NdButton(
+                    label: l10n.delete,
+                    variant: NdButtonVariant.danger,
+                    onPressed: () => Navigator.of(ctx).pop(true),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed != true) return;
+            try {
+              await store.deleteHost(host.id);
+              toasts.ok(l10n.t('已删除设备「${host.alias}」', 'Deleted "${host.alias}"'));
+            } catch (e) {
+              toasts.err(e is EngineApiException ? e.message : e.toString());
+            }
+          },
         ),
       ],
     );
@@ -667,18 +705,22 @@ class _HostOverflowMenuButton extends StatefulWidget {
   const _HostOverflowMenuButton({
     required this.host,
     required this.canLockRemote,
+    required this.canDelete,
     required this.l10n,
     required this.onTogglePin,
     required this.onEdit,
     required this.onLockRemoteScreen,
+    required this.onDelete,
   });
 
   final HostConfig host;
   final bool canLockRemote;
+  final bool canDelete;
   final NdL10n l10n;
   final Future<void> Function() onTogglePin;
   final VoidCallback onEdit;
   final Future<void> Function() onLockRemoteScreen;
+  final Future<void> Function() onDelete;
 
   @override
   State<_HostOverflowMenuButton> createState() =>
@@ -734,6 +776,8 @@ class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
             widget.onEdit();
           case 'lock_remote':
             widget.onLockRemoteScreen();
+          case 'delete':
+            widget.onDelete();
         }
       },
       itemBuilder: (_) => <PopupMenuEntry<String>>[
@@ -746,6 +790,10 @@ class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
         if (widget.canLockRemote) ...[
           const PopupMenuDivider(height: 6),
           entry('lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
+        ],
+        if (widget.canDelete) ...[
+          const PopupMenuDivider(height: 6),
+          entry('delete', NdIconData.trash, l10n.delete),
         ],
       ],
       child: MouseRegion(

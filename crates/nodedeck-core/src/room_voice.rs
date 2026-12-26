@@ -210,7 +210,8 @@ impl RoomVoiceEngine {
             }
         }
         if !self.inner.running.load(Ordering::SeqCst) {
-            let _ = self.start();
+            // Do not auto-restart voice from an in-flight TX poll after explicit stop().
+            return (Vec::new(), self.status());
         }
         let sock_opt = self.inner.socket.lock().unwrap().clone();
         if let Some(sock) = sock_opt {

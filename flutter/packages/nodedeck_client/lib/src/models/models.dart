@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.7';
+const String kNdAppVersion = '4.0.8';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -680,7 +680,9 @@ class HostCapabilities {
     }
 
     final isMobile = platform == 'ios' || platform == 'android';
-    final sshReachable = (probe?.sshReachable ?? false) || (probe?.metrics != null);
+    // Only mark SSH reachable when the probe explicitly confirms OpenSSH is listening;
+    // Windows PeerFS hosts populate `probe.metrics` over PeerFS without OpenSSH.
+    final sshReachable = probe?.sshReachable ?? false;
     final fileAgentReachable = probe?.fileAgentReachable ?? false;
     final supportsRemoteDesktop = !isSelf && !isMobile;
     final supportsSsh = !isSelf && !isMobile && (platform != 'windows' || sshReachable);
@@ -2673,11 +2675,14 @@ class StreamTelemetry {
   }
 
   factory StreamTelemetry.fromJson(Map<String, dynamic> json) {
+    final mbpsRaw = _asDouble(json['bitrate_mbps'] ?? json['bitrateMbps']);
+    final kbpsRaw = _asDouble(json['bitrate_kbps'] ?? json['bitrateKbps']);
+    final bitrateMbps = mbpsRaw > 0 ? mbpsRaw : (kbpsRaw > 0 ? kbpsRaw / 1000.0 : 0.0);
     return StreamTelemetry(
       fps: _asDouble(json['fps']),
       rttMs: _asDouble(json['rtt_ms'] ?? json['rttMs']),
       decodeMs: _asDouble(json['decode_ms'] ?? json['decodeMs']),
-      bitrateMbps: _asDouble(json['bitrate_mbps'] ?? json['bitrateMbps']),
+      bitrateMbps: bitrateMbps,
       codec: _asString(json['codec']),
       width: _asInt(json['width']),
       height: _asInt(json['height']),

@@ -649,7 +649,16 @@ elif shutil.which('journalctl'):
         pass
 
 render_nodes = sorted(glob.glob('/dev/dri/renderD*'))
-virtual_mode = os.path.exists(os.path.join(home, '.config/nodedeck/virtual_desktop_enabled'))
+vd_flag_path = os.path.join(home, '.config/nodedeck/virtual_desktop_enabled')
+vd_disp_path = os.path.join(home, '.config/nodedeck/virtual_display')
+virtual_mode = os.path.exists(vd_flag_path)
+saved_display = ''
+if os.path.isfile(vd_disp_path):
+    try:
+        saved_display = open(vd_disp_path).read().strip()
+    except Exception:
+        pass
+resolved_display = 'main' if sys_name == 'Darwin' else (saved_display or (':99' if virtual_mode else ':0'))
 
 print(json.dumps({
     'conf_path': conf_path,
@@ -662,7 +671,7 @@ print(json.dumps({
     'encoder_warning': enc_warn,
     'render_nodes': render_nodes,
     'virtual_mode': virtual_mode,
-    'display': 'main' if sys_name == 'Darwin' else (':99' if virtual_mode else ':0')
+    'display': resolved_display
 }))
 "#;
     let b64 = base64::engine::general_purpose::STANDARD.encode(py.as_bytes());
@@ -762,6 +771,25 @@ with open(conf_path + '.tmp', 'w') as f:
     for k in sorted(cfg.keys()):
         f.write(f'{{k}} = {{cfg[k]}}\n')
 os.replace(conf_path + '.tmp', conf_path)
+
+nd_cfg_dir = os.path.join(home, '.config/nodedeck')
+os.makedirs(nd_cfg_dir, exist_ok=True)
+vd_flag_path = os.path.join(nd_cfg_dir, 'virtual_desktop_enabled')
+vd_disp_path = os.path.join(nd_cfg_dir, 'virtual_display')
+want_vm = bool(req.get('virtual_mode', False))
+want_disp = str(req.get('display') or (':99' if want_vm else ':0')).strip()
+if want_vm:
+    with open(vd_flag_path, 'w') as f:
+        f.write('1\n')
+    with open(vd_disp_path, 'w') as f:
+        f.write(want_disp + '\n')
+else:
+    for p in (vd_flag_path, vd_disp_path):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
 
 if shutil.which('systemctl'):
     for svc in ['nodedeck-host.service', 'sunshine.service']:
@@ -1169,7 +1197,7 @@ print(json.dumps({{'cwd': target, 'entries': items}}, ensure_ascii=False))
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
          $req = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{p_b64}'))\n\
          if ([string]::IsNullOrWhiteSpace($req) -or $req -eq '~') {{ $target = $HOME }} else {{ $target = $req }}\n\
-         $resolved = (Resolve-Path -LiteralPath $target).Path\n\
+         $resolved = (Resolve-Path -LiteralPath $target -ErrorAction Stop).Path\n\
          $items = @()\n\
          Get-ChildItem -LiteralPath $resolved -Force -ErrorAction SilentlyContinue | ForEach-Object {{\n\
            $isDir = $_.PSIsContainer\n\
@@ -1700,36 +1728,76 @@ pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
     }
 }
 
-pub fn open_url_in_browser(url: &str) {
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        bail!("URL cannot be empty");
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("cmd.exe");
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.args(["/C", "start", "", url]).spawn();
+        cmd.args(["/C", "start", "", trimmed])
+            .spawn()
+            .context("open URL in browser")?;
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .status()
+            .context("open URL on macOS")?;
+        if !status.success() {
+            bail!("No system handler registered for URL: {trimmed}");
+        }
+        return Ok(());
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .context("open URL via xdg-open")?;
+        Ok(())
     }
 }
 
-pub fn open_explorer_path(path: &str) {
+pub fn open_explorer_path(path: &str) -> Result<()> {
+    let expanded = expand_tilde(path.trim());
+    if expanded.is_empty() {
+        bail!("Folder path cannot be empty");
+    }
+    if !std::path::Path::new(&expanded).exists() {
+        bail!("Path does not exist: {expanded}");
+    }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        std::process::Command::new("explorer.exe")
+            .arg(&expanded)
+            .spawn()
+            .context("open path in Windows Explorer")?;
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&expanded)
+            .status()
+            .context("open path in Finder")?;
+        if !status.success() {
+            bail!("Failed to open path in Finder: {expanded}");
+        }
+        return Ok(());
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(&expanded)
+            .spawn()
+            .context("open path via xdg-open")?;
+        Ok(())
     }
 }
 
@@ -1840,7 +1908,7 @@ impl PortForwardSupervisor {
         let rhost = if rule.remote_host.is_empty() { "127.0.0.1" } else { &rule.remote_host };
         match rule.direction.as_str() {
             "remote" => {
-                cmd.args(["-R", &format!("{}:{rhost}:{}", rule.remote_port, rule.local_port)]);
+                cmd.args(["-R", &format!("{rhost}:{}:127.0.0.1:{}", rule.remote_port, rule.local_port)]);
             }
             "socks" => {
                 cmd.args(["-D", &format!("127.0.0.1:{}", rule.local_port)]);

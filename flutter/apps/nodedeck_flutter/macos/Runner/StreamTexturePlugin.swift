@@ -134,7 +134,8 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
 
   private let textureRegistry: FlutterTextureRegistry
   private let acceptQueue = DispatchQueue(label: "com.nodedeck.stream_texture.accept", qos: .userInteractive)
-  private let readerQueue = DispatchQueue(label: "com.nodedeck.stream_texture.reader", qos: .userInteractive)
+  private let readerQueue = DispatchQueue(label: "com.nodedeck.stream_texture.reader", qos: .userInteractive, attributes: .concurrent)
+  private let writeQueue = DispatchQueue(label: "com.nodedeck.stream_texture.write", qos: .userInteractive)
   private let stateLock = NSLock()
   private let writeLock = NSLock()
 
@@ -199,8 +200,8 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         result(FlutterError(code: "INVALID_ARGS", message: "sendInput expects a map argument", details: nil))
         return
       }
-      let sent = sendControlJson(args)
-      result(sent)
+      sendControlJsonAsync(args)
+      result(true)
     case "destroySession":
       if let args = call.arguments as? [String: Any],
         let reqTid = (args["textureId"] as? NSNumber)?.int64Value
@@ -259,6 +260,7 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       acceptSource = source
       source.resume()
     } else {
+      source.resume()
       source.cancel()
     }
     stateLock.unlock()
@@ -400,6 +402,10 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     expectedGeneration: UInt64,
     expectedToken: String
   ) {
+    // Bound auth handshake read to 5s so a stalled local connection can never hang indefinitely.
+    var authTv = timeval(tv_sec: 5, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &authTv, socklen_t(MemoryLayout<timeval>.size))
+
     guard let authLine = readLine(fd: fd, maxBytes: 256) else {
       Darwin.close(fd)
       return
@@ -411,27 +417,36 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       return
     }
 
+    // Clear receive timeout for long-lived video stream; bound send timeout to 250ms.
+    var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
+    var sendTv = timeval(tv_sec: 0, tv_usec: 250_000)
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTv, socklen_t(MemoryLayout<timeval>.size))
+
     guard writeAll(fd: fd, bytes: Array("OK\n".utf8)) else {
       Darwin.close(fd)
       return
     }
 
+    writeLock.lock()
     stateLock.lock()
     if sessionGeneration != expectedGeneration {
       stateLock.unlock()
+      writeLock.unlock()
       Darwin.close(fd)
       return
     }
     let previousClient = clientFd
     clientFd = fd
     stateLock.unlock()
+    writeLock.unlock()
 
     if previousClient >= 0 {
       // Unblock the previous reader thread via shutdown only; its own exit path closes previousClient once.
       _ = Darwin.shutdown(previousClient, SHUT_RDWR)
     }
 
-    emitEvent(["type": "connected"])
+    emitEvent(["type": "connected"], expectedGeneration: expectedGeneration)
 
     var header = [UInt8](repeating: 0, count: 9)
     var payloadBuffer = [UInt8]()
@@ -492,25 +507,30 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           let width = Int(readUInt32LE(payloadBuffer, offset: 0))
           let height = Int(readUInt32LE(payloadBuffer, offset: 4))
           let stride = Int(readUInt32LE(payloadBuffer, offset: 8))
-          let required = 12 + height * stride
-          if width > 0 && width <= 16384 && height > 0 && height <= 16384 && stride >= width * 4 && payloadLen >= required {
-            let updated = payloadBuffer.withUnsafeBytes { raw -> Bool in
-              guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-              return texture.updateBGRA(
-                width: width,
-                height: height,
-                stride: stride,
-                pixels: base.advanced(by: 12)
-              )
-            }
-            if updated {
-              DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.stateLock.lock()
-                let valid = (self.sessionGeneration == expectedGeneration && self.textureId == tid)
-                self.stateLock.unlock()
-                if valid {
-                  self.textureRegistry.textureFrameAvailable(tid)
+          if width > 0 && width <= 16384 && height > 0 && height <= 16384
+            && stride >= width * 4 && stride <= 16384 * 8
+          {
+            let (pixelBytes, mulOverflow) = height.multipliedReportingOverflow(by: stride)
+            let (required, addOverflow) = pixelBytes.addingReportingOverflow(12)
+            if !mulOverflow && !addOverflow && payloadLen >= required {
+              let updated = payloadBuffer.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                return texture.updateBGRA(
+                  width: width,
+                  height: height,
+                  stride: stride,
+                  pixels: base.advanced(by: 12)
+                )
+              }
+              if updated {
+                DispatchQueue.main.async { [weak self] in
+                  guard let self = self else { return }
+                  self.stateLock.lock()
+                  let valid = (self.sessionGeneration == expectedGeneration && self.textureId == tid)
+                  self.stateLock.unlock()
+                  if valid {
+                    self.textureRegistry.textureFrameAvailable(tid)
+                  }
                 }
               }
             }
@@ -528,40 +548,53 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
              let dict = parsed as? [String: Any] {
             eventPayload["data"] = dict
           }
-          emitEvent(eventPayload)
+          emitEvent(eventPayload, expectedGeneration: expectedGeneration)
         }
       }
     }
 
     var shouldEmitDisconnect = false
+    // Acquire writeLock before closing fd so no concurrent sendControlJson can write to a closed/reused FD.
+    writeLock.lock()
     stateLock.lock()
     if clientFd == fd {
       clientFd = -1
       shouldEmitDisconnect = (sessionGeneration == expectedGeneration)
     }
     stateLock.unlock()
-
     Darwin.close(fd)
+    writeLock.unlock()
 
     if shouldEmitDisconnect {
       emitEvent([
         "type": "disconnected",
         "reason": disconnectReason,
-      ])
+      ], expectedGeneration: expectedGeneration)
     }
   }
 
+  private func sendControlJsonAsync(_ payload: [String: Any]) {
+    guard JSONSerialization.isValidJSONObject(payload),
+          let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+      return
+    }
+    let packet = Self.buildControlPacket(jsonData: jsonData)
+    writeQueue.async { [weak self] in
+      self?.sendControlPacketSync(packet)
+    }
+  }
+
+  @discardableResult
   private func sendControlJson(_ payload: [String: Any]) -> Bool {
     guard JSONSerialization.isValidJSONObject(payload),
           let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
       return false
     }
+    let packet = Self.buildControlPacket(jsonData: jsonData)
+    return sendControlPacketSync(packet)
+  }
 
-    stateLock.lock()
-    let fd = clientFd
-    stateLock.unlock()
-    guard fd >= 0 else { return false }
-
+  private static func buildControlPacket(jsonData: Data) -> [UInt8] {
     let bodyLen = UInt32(jsonData.count)
     var packet = [UInt8]()
     packet.reserveCapacity(9 + jsonData.count)
@@ -575,17 +608,26 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     packet.append(UInt8((bodyLen >> 16) & 0xFF))
     packet.append(UInt8((bodyLen >> 24) & 0xFF))
     packet.append(contentsOf: jsonData)
+    return packet
+  }
 
+  @discardableResult
+  private func sendControlPacketSync(_ packet: [UInt8]) -> Bool {
     writeLock.lock()
     defer { writeLock.unlock() }
+    stateLock.lock()
+    let fd = clientFd
+    stateLock.unlock()
+    guard fd >= 0 else { return false }
     return writeAll(fd: fd, bytes: packet)
   }
 
-  private func emitEvent(_ event: [String: Any]) {
+  private func emitEvent(_ event: [String: Any], expectedGeneration: UInt64) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.stateLock.lock()
-      let sink = self.eventSink
+      let valid = (self.sessionGeneration == expectedGeneration)
+      let sink = valid ? self.eventSink : nil
       self.stateLock.unlock()
       sink?(event)
     }

@@ -42,6 +42,8 @@
 	</dict>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>NodeDeck uses Automation to open SSH terminal sessions in macOS Terminal when requested by the user.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>NodeDeck uses the local network to discover LAN peers, establish direct Mesh connections, and share files via PeerFS.</string>
 	<key>NSMicrophoneUsageDescription</key>

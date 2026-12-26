@@ -61,23 +61,25 @@ class NdBadge extends StatelessWidget {
             NdIcon(icon!, size: compact ? 10 : 12, color: fg, strokeWidth: 1.8),
             SizedBox(width: compact ? 3 : 4),
           ],
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: mono
-                ? NdTextStyles.mono(
-                    fontSize: compact ? 10 : 11,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
-                    height: 1.1,
-                  )
-                : NdTextStyles.ui(
-                    fontSize: compact ? 10 : 11,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
-                    height: 1.1,
-                  ),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: mono
+                  ? NdTextStyles.mono(
+                      fontSize: compact ? 10 : 11,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                      height: 1.1,
+                    )
+                  : NdTextStyles.ui(
+                      fontSize: compact ? 10 : 11,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                      height: 1.1,
+                    ),
+            ),
           ),
         ],
       ),

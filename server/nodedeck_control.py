@@ -731,6 +731,8 @@ def normalize_exposed_ports(raw: Any, game_name: str = "") -> list[dict[str, Any
                 f"Port {port} is a protected system/remote-control port and cannot be exposed in a co-op room"
             )
         proto = str(item.get("protocol") or "tcp").strip().lower()
+        if proto in ("tcp+udp", "udp+tcp"):
+            proto = "both"
         if proto not in ("tcp", "udp", "both"):
             raise ValueError(f"Unsupported protocol '{proto}'; use tcp, udp, or both")
         label = str(item.get("label") or "").strip()[:32]

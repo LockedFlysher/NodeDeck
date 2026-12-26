@@ -458,6 +458,7 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
             let force_takeover = body["force_takeover"].as_bool().unwrap_or(false);
             let secondary_display = body["secondary_display"].as_bool().unwrap_or(false);
             let placement = body["placement"].as_str();
+            let display_mode = body["display_mode"].as_str();
             let texture_port = body["texture_port"]
                 .as_u64()
                 .and_then(|p| u16::try_from(p).ok())
@@ -472,6 +473,7 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
                 force_takeover,
                 secondary_display,
                 placement,
+                display_mode,
                 texture_port,
                 texture_token,
             ))
@@ -753,12 +755,18 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         }
 
         ("POST", "/api/hosts/pin") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let found = {
                 let mut hs = state.hosts.lock().unwrap();
                 if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
                     h.pinned = !h.pinned;
+                    true
+                } else {
+                    false
                 }
+            };
+            if !found {
+                anyhow::bail!("Host not found");
             }
             state.save_hosts();
             state.emit_state_changed();
@@ -766,22 +774,28 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         }
 
         ("POST", "/api/hosts/prefs") => {
-            let host_id = body["host_id"].as_str().unwrap_or("");
-            {
+            let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            let found = {
                 let mut hs = state.hosts.lock().unwrap();
                 if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
                     if let Some(v) = body["resolution"].as_str() { h.resolution = v.into(); }
-                    if let Some(v) = body["fps"].as_u64() { h.fps = v as u32; }
+                    if let Some(v) = body["fps"].as_u64() { h.fps = (v as u32).clamp(30, 240); }
                     if let Some(v) = body["codec"].as_str() { h.codec = v.into(); }
                     if let Some(v) = body["hwaccel"].as_str() { h.hwaccel = v.into(); }
                     if let Some(v) = body["auto_bitrate"].as_bool() { h.auto_bitrate = v; }
-                    if let Some(v) = body["custom_bitrate_kbps"].as_u64() { h.custom_bitrate_kbps = v as u32; }
+                    if let Some(v) = body["custom_bitrate_kbps"].as_u64() { h.custom_bitrate_kbps = (v as u32).clamp(2_000, 150_000); }
                     if let Some(v) = body["clipboard_sync"].as_bool() { h.clipboard_sync = v; }
                     if let Some(v) = body["privacy_screen"].as_bool() { h.privacy_screen = v; }
                     if let Some(v) = body["virtual_display"].as_bool() { h.virtual_display = v; }
                     if let Some(v) = body["match_client_aspect"].as_bool() { h.match_client_aspect = v; }
                     if let Some(v) = body["extend_placement"].as_str() { h.extend_placement = v.into(); }
+                    true
+                } else {
+                    false
                 }
+            };
+            if !found {
+                anyhow::bail!("Host not found");
             }
             state.save_hosts();
             state.emit_state_changed();
@@ -885,7 +899,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let peer_ip = state
                 .resolved_peer_address(host_id)
                 .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
             let (client_id, device_name) = {
                 let acct = state.account.lock().unwrap();
                 if let Some(ref a) = *acct {
@@ -932,7 +946,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         ("POST", "/api/hosts/remember-auth") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
             let client_tok = state.client_token_for_host(host_id, &peer_ip);
             if client_tok.is_empty() {
                 anyhow::bail!("当前没有可记住的已验证会话");
@@ -954,7 +968,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 return Ok(json!({ "ok": true, "deferred": true }));
             }
             let peer_ip = state.resolved_peer_address(host_id).unwrap_or_default();
-            let peer_tok = state.current_peer_auth_token();
+            let peer_tok = state.peer_auth_token_for_host(host_id, &peer_ip);
             let keys = state.host_auth_keys(host_id, &peer_ip);
             let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
             if state.remembered_auth.is_ephemeral_only(&refs) {
@@ -1108,7 +1122,12 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/rooms/join") => {
             let (server_url, token) = require_account_creds(state, "请先登录 NodeDeck 账号后再加入联机房间")?;
-            let room_code = body["room_code"].as_str().unwrap_or("").trim();
+            let raw_input = body["room_code"].as_str().unwrap_or("").trim();
+            let parsed = nodedeck_core::parse_nodedeck_invite(raw_input);
+            let room_code = parsed
+                .as_ref()
+                .map(|p| p.code.as_str())
+                .unwrap_or(raw_input);
             let password = body["password"].as_str().unwrap_or("");
             let res = state.cp.join_room(&server_url, &token, room_code, password).await?;
             let _ = state.sync_account_now().await;
@@ -1141,11 +1160,12 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let ports: Vec<nodedeck_core::RoomPortRule> = serde_json::from_value(
                 body.get("exposed_ports").cloned().unwrap_or_else(|| json!([])),
             )
-            .unwrap_or_default();
+            .map_err(|e| anyhow::anyhow!("Invalid exposed_ports payload: {e}"))?;
             let res = state
                 .cp
                 .update_room_ports(&server_url, &token, room_id, game_name, &ports)
                 .await?;
+            let _ = state.sync_account_now().await;
             Ok(json!({ "ok": true, "room": res.room }))
         }
 
@@ -1511,13 +1531,24 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         }
 
         ("POST", "/api/local_host/config") => {
-            let encoder = body["encoder"].as_str().unwrap_or("auto").to_string();
-            let port = body["port"].as_u64().unwrap_or(47989) as u16;
+            let encoder = body["encoder"].as_str().unwrap_or("auto").trim().to_string();
+            if encoder.is_empty()
+                || encoder.len() > 64
+                || !encoder.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                anyhow::bail!("Invalid encoder value");
+            }
+            let port_raw = body["port"].as_u64().unwrap_or(47989);
+            if !(1024..=65500).contains(&port_raw) {
+                anyhow::bail!("Host port must be between 1024 and 65500");
+            }
+            let port = port_raw as u16;
             let st_arc = Arc::clone(state);
             let st = tokio::task::spawn_blocking(move || {
                 st_arc.save_local_host_config(&encoder, port, true)
             })
             .await??;
+            state.emit_state_changed();
             Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
         }
 
@@ -1671,16 +1702,14 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
         }
 
         ("POST", "/api/ops/open_url") => {
-            if let Some(url) = body["url"].as_str() {
-                ssh_ops::open_url_in_browser(url);
-            }
+            let url = body["url"].as_str().unwrap_or("").trim();
+            ssh_ops::open_url_in_browser(url)?;
             Ok(json!({ "ok": true }))
         }
 
         ("POST", "/api/ops/explorer") => {
-            if let Some(p) = body["path"].as_str() {
-                ssh_ops::open_explorer_path(p);
-            }
+            let p = body["path"].as_str().unwrap_or("").trim();
+            ssh_ops::open_explorer_path(p)?;
             Ok(json!({ "ok": true }))
         }
 
@@ -1846,6 +1875,19 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                                     "error": rest
                                 }));
                             }
+                            // Only fall back to SSH if PeerFS itself was unreachable/unauthorized,
+                            // NOT when the peer agent answered with an actual filesystem error
+                            // (e.g. path not found / permission denied).
+                            let lower = msg.to_ascii_lowercase();
+                            let is_transport_err = lower.contains("connect")
+                                || lower.contains("timeout")
+                                || lower.contains("refused")
+                                || lower.contains("401")
+                                || lower.contains("unauthorized")
+                                || lower.contains("eof");
+                            if !is_transport_err {
+                                anyhow::bail!("{msg}");
+                            }
                         }
                     }
                 }
@@ -1984,12 +2026,15 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/hosts/lock-screen") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
+            if host_id.is_empty() {
+                anyhow::bail!("host_id is required");
+            }
             if is_self_pty_target(state, host_id) {
                 let method = tokio::task::spawn_blocking(crate::diagnostics::lock_local_screen).await??;
                 return Ok(json!({
                     "ok": true,
                     "local": true,
-                    "host_id": if host_id.is_empty() { "self" } else { host_id },
+                    "host_id": host_id,
                     "method": method,
                     "message": format!("已锁屏 ({method})"),
                 }));
@@ -2101,7 +2146,19 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 }
             }
             let st = crate::peer_fs::peer_set_privacy_screen(&peer_ip, &peer_tok, &client_tok, enabled).await?;
-            Ok(serde_json::to_value(st)?)
+            {
+                let mut hs = state.hosts.lock().unwrap();
+                if let Some(h) = hs.iter_mut().find(|x| x.id == host_id) {
+                    h.privacy_screen = st.privacy_active;
+                }
+            }
+            state.save_hosts();
+            state.emit_state_changed();
+            let mut val = serde_json::to_value(&st)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("state".to_string(), serde_json::to_value(state.snapshot())?);
+            }
+            Ok(val)
         }
 
         ("POST", "/api/hosts/clipboard") => {
@@ -2224,18 +2281,18 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                     match permission.as_str() {
                         "screen_recording" | "screen" => {
                             let _ = unsafe { crate::macos_native::nd_macos_request_screen_recording() };
-                            ssh_ops::open_url_in_browser(
+                            let _ = ssh_ops::open_url_in_browser(
                                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
                             );
                         }
                         "accessibility" | "ax" => {
                             unsafe { crate::macos_native::nd_macos_request_accessibility() };
-                            ssh_ops::open_url_in_browser(
+                            let _ = ssh_ops::open_url_in_browser(
                                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                             );
                         }
                         "ssh" | "remote_login" => {
-                            ssh_ops::open_url_in_browser(
+                            let _ = ssh_ops::open_url_in_browser(
                                 "x-apple.systempreferences:com.apple.Sharing-Settings.extension",
                             );
                         }
@@ -2366,6 +2423,19 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             let items = tokio::task::spawn_blocking(move || -> Result<Vec<mounts::MountStatusItem>> {
                 let mut cfgs = mounts::load_mount_configs(&state_dir);
                 if let Some(ex) = cfgs.iter_mut().find(|c| c.id == cfg.id) {
+                    // Preserve existing SMB metadata when an editor omits optional SMB fields.
+                    if cfg.smb_endpoints.is_empty() && !ex.smb_endpoints.is_empty() {
+                        cfg.smb_endpoints = ex.smb_endpoints.clone();
+                    }
+                    if cfg.smb_share.is_none() {
+                        cfg.smb_share = ex.smb_share.clone();
+                    }
+                    if cfg.smb_user.is_none() {
+                        cfg.smb_user = ex.smb_user.clone();
+                    }
+                    if cfg.rclone_fallback_alias.is_none() {
+                        cfg.rclone_fallback_alias = ex.rclone_fallback_alias.clone();
+                    }
                     *ex = cfg;
                 } else {
                     cfgs.push(cfg);
