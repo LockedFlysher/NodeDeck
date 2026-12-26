@@ -373,7 +373,7 @@ pub fn mount_folder(
             }
         }
         let rclone = find_rclone_executable()
-            .ok_or_else(|| anyhow!("rclone not found. Install rclone to mount remote folders."))?;
+            .ok_or_else(|| anyhow::anyhow!("rclone not found. Install rclone to mount remote folders."))?;
         let remote_spec = format!(":sftp:{}", cfg.remote_path.trim());
         let mut cmd = Command::new(&rclone);
         cmd.args([
