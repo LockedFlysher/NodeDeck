@@ -86,7 +86,5 @@ else
     echo "==> Reusing existing $PREFIX/lib/libcrypto.a"
 fi
 
-echo "==> iOS static deps ready in $PREFIX"
-
 echo "==> iOS arm64 static dependencies ready in $PREFIX"
-ls -lh "$PREFIX/lib/libcrypto.a" "$PREFIX/lib/libopus.a" "$PREFIX/lib/libssh2.a"
+ls -lh "$PREFIX/lib/libcrypto.a" "$PREFIX/lib/libopus.a"
