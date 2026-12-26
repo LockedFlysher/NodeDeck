@@ -1797,7 +1797,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   int _pollGeneration = 0;
   Timer? _resizeDebounce;
   Timer? _cursorBlinkTimer;
-  bool _cursorBlinkOn = true;
+  final ValueNotifier<bool> _cursorBlinkNotifier = ValueNotifier<bool>(true);
   bool _autoScroll = true;
   bool _canvasFocused = false;
   bool _showInputBar = true;
@@ -1841,28 +1841,29 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     _canvasFocus.dispose();
     _inputCtrl.dispose();
     _inputFocus.dispose();
+    _cursorBlinkNotifier.dispose();
     super.dispose();
   }
 
   void _startCursorBlink() {
     _cursorBlinkTimer?.cancel();
-    _cursorBlinkOn = true;
+    _cursorBlinkNotifier.value = true;
     _cursorBlinkTimer = Timer.periodic(const Duration(milliseconds: 530), (_) {
       if (!mounted) return;
       if (!_alive || !_canvasFocused || _activeSessionId == null) {
-        if (!_cursorBlinkOn) {
-          setState(() => _cursorBlinkOn = true);
+        if (!_cursorBlinkNotifier.value) {
+          _cursorBlinkNotifier.value = true;
         }
         return;
       }
-      setState(() => _cursorBlinkOn = !_cursorBlinkOn);
+      _cursorBlinkNotifier.value = !_cursorBlinkNotifier.value;
     });
   }
 
   void _resetCursorBlink() {
     if (!mounted) return;
-    if (!_cursorBlinkOn) {
-      setState(() => _cursorBlinkOn = true);
+    if (!_cursorBlinkNotifier.value) {
+      _cursorBlinkNotifier.value = true;
     }
     _startCursorBlink();
   }
@@ -1890,9 +1891,9 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     if (!mounted) return;
     final has = _canvasFocus.hasFocus;
     if (_canvasFocused != has) {
+      _cursorBlinkNotifier.value = true;
       setState(() {
         _canvasFocused = has;
-        _cursorBlinkOn = true;
       });
       if (has) {
         _startCursorBlink();
@@ -1988,7 +1989,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
         _loading = false;
         _error = null;
         _autoScroll = true;
-        _cursorBlinkOn = true;
+        _cursorBlinkNotifier.value = true;
       });
       _scrollToBottom();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2035,8 +2036,8 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
         _exitCode = poll.exitCode;
 
         if (changed) {
+          _cursorBlinkNotifier.value = true;
           setState(() {
-            _cursorBlinkOn = true;
             if (!_alive) {
               _sessions = _sessions
                   .map(
@@ -2501,13 +2502,33 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                             padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
                             itemCount: _buffer.lineCount,
                             itemBuilder: (context, index) {
+                              if (_alive && index == _buffer.activeCursorLineIndex) {
+                                return ValueListenableBuilder<bool>(
+                                  valueListenable: _cursorBlinkNotifier,
+                                  builder: (context, blinkOn, _) {
+                                    return Text.rich(
+                                      _buffer.lineSpanAt(
+                                        index,
+                                        fontSize: 13.0,
+                                        showCursor: _alive,
+                                        cursorFocused: _canvasFocused,
+                                        cursorBlinkOn: blinkOn,
+                                        isDark: p.isDark,
+                                        palette: p,
+                                      ),
+                                      softWrap: false,
+                                      overflow: TextOverflow.clip,
+                                    );
+                                  },
+                                );
+                              }
                               return Text.rich(
                                 _buffer.lineSpanAt(
                                   index,
                                   fontSize: 13.0,
-                                  showCursor: _alive,
+                                  showCursor: false,
                                   cursorFocused: _canvasFocused,
-                                  cursorBlinkOn: _cursorBlinkOn,
+                                  cursorBlinkOn: true,
                                   isDark: p.isDark,
                                   palette: p,
                                 ),

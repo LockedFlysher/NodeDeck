@@ -90,7 +90,7 @@ if [[ "$BUILD_IOS" == "1" ]]; then
         -Wno-shorten-64-to-32
     )
     MOON_OBJS=()
-    for cfile in $(find "$ROOT/Sources/CMoonlightCommon" -name "*.c" ! -name "win32.c" | sort); do
+    for cfile in $(find "$ROOT/Sources/CMoonlightCommon" -name "*.c" ! -name "win32.c" ! -name "SunshinePairingCrypto.c" | sort); do
         base="$(echo "${cfile#$ROOT/Sources/CMoonlightCommon/}" | tr '/' '_')"
         obj="$MOON_OBJ_DIR/${base%.c}.o"
         "$CC_BIN" "${MOON_CFLAGS[@]}" -c "$cfile" -o "$obj"

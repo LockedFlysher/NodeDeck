@@ -9,14 +9,10 @@ import UIKit
 import VideoToolbox
 
 /// Thread-safe pixel buffer provider for Flutter's native iOS `FlutterTexture`
-/// Metal compositor. Supports both zero-copy hardware VideoToolbox `CVPixelBuffer`
-/// handoff (`updatePixelBuffer`) and loopback BGRA byte copies (`updateBGRA`).
+/// Metal compositor using zero-copy hardware VideoToolbox `CVPixelBuffer` handoff.
 private final class NdStreamVideoTexture: NSObject, FlutterTexture {
   private let lock = NSLock()
   private var latestBuffer: CVPixelBuffer?
-  private var pixelBufferPool: CVPixelBufferPool?
-  private var poolWidth: Int = 0
-  private var poolHeight: Int = 0
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
     lock.lock()
@@ -35,110 +31,10 @@ private final class NdStreamVideoTexture: NSObject, FlutterTexture {
     lock.unlock()
   }
 
-  func updateBGRA(width: Int, height: Int, stride: Int, pixels: UnsafePointer<UInt8>) -> Bool {
-    guard width > 0, height > 0, stride >= width * 4 else {
-      return false
-    }
-
-    guard let targetBuffer = acquirePixelBuffer(width: width, height: height) else {
-      return false
-    }
-
-    let lockStatus = CVPixelBufferLockBaseAddress(targetBuffer, [])
-    guard lockStatus == kCVReturnSuccess else {
-      return false
-    }
-    defer { CVPixelBufferUnlockBaseAddress(targetBuffer, []) }
-
-    guard let baseAddress = CVPixelBufferGetBaseAddress(targetBuffer) else {
-      return false
-    }
-
-    let dstStride = CVPixelBufferGetBytesPerRow(targetBuffer)
-    let copyRowBytes = min(stride, dstStride)
-
-    if dstStride == stride {
-      memcpy(baseAddress, pixels, height * stride)
-    } else {
-      let dstPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
-      for row in 0..<height {
-        memcpy(
-          dstPtr.advanced(by: row * dstStride),
-          pixels.advanced(by: row * stride),
-          copyRowBytes
-        )
-      }
-    }
-
-    lock.lock()
-    latestBuffer = targetBuffer
-    lock.unlock()
-    return true
-  }
-
   func reset() {
     lock.lock()
     latestBuffer = nil
-    pixelBufferPool = nil
-    poolWidth = 0
-    poolHeight = 0
     lock.unlock()
-  }
-
-  private func acquirePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-    lock.lock()
-    if pixelBufferPool == nil || poolWidth != width || poolHeight != height {
-      var pool: CVPixelBufferPool?
-      let poolAttrs: [String: Any] = [
-        kCVPixelBufferPoolMinimumBufferCountKey as String: 3,
-      ]
-      let bufferAttrs: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-        kCVPixelBufferWidthKey as String: width,
-        kCVPixelBufferHeightKey as String: height,
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
-        kCVPixelBufferBytesPerRowAlignmentKey as String: 16,
-      ]
-      let status = CVPixelBufferPoolCreate(
-        kCFAllocatorDefault,
-        poolAttrs as CFDictionary,
-        bufferAttrs as CFDictionary,
-        &pool
-      )
-      if status == kCVReturnSuccess {
-        pixelBufferPool = pool
-        poolWidth = width
-        poolHeight = height
-      } else {
-        pixelBufferPool = nil
-      }
-    }
-    let activePool = pixelBufferPool
-    lock.unlock()
-
-    if let pool = activePool {
-      var buffer: CVPixelBuffer?
-      let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
-      if status == kCVReturnSuccess, let pb = buffer {
-        return pb
-      }
-    }
-
-    var fallbackBuffer: CVPixelBuffer?
-    let attrs: [String: Any] = [
-      kCVPixelBufferMetalCompatibilityKey as String: true,
-      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
-    ]
-    let status = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      width,
-      height,
-      kCVPixelFormatType_32BGRA,
-      attrs as CFDictionary,
-      &fallbackBuffer
-    )
-    return status == kCVReturnSuccess ? fallbackBuffer : nil
   }
 }
 
@@ -154,6 +50,7 @@ private final class ActiveFlutterMoonlightBridge {
 
 private final class NdIosMoonlightPipeline {
   private let renderLock = NSLock()
+  private let audioLock = NSLock()
   private let videoTexture: NdStreamVideoTexture
   private let onFrameAvailable: () -> Void
   private let onTelemetry: ([String: Any]) -> Void
@@ -170,6 +67,9 @@ private final class NdIosMoonlightPipeline {
   private var spsData: Data?
   private var ppsData: Data?
   private var hasSubmittedKeyframe = false
+  // Reusable per-frame scratch buffers (accessed under renderLock / video decode thread).
+  private var rawPicScratch = Data()
+  private var avccScratch = Data()
 
   private var frameCounter: Int = 0
   private var totalDecodedFrames: UInt64 = 0
@@ -179,10 +79,11 @@ private final class NdIosMoonlightPipeline {
   private var decodeLatencyCount: Int = 0
   private var lastStatsTime: CFTimeInterval = CACurrentMediaTime()
 
-  // Audio (libopus + AVAudioEngine)
+  // Audio (libopus + AVAudioEngine) — guarded exclusively by audioLock so 200Hz audio never contends with video.
   private var opusDecoder: NDOpusDecoder?
   private var audioEngine: AVAudioEngine?
   private var audioPlayerNode: AVAudioPlayerNode?
+  private var audioFormat: AVAudioFormat?
   private var audioChannels: Int = 2
   private var audioSampleRate: Int = 48000
   private var audioSamplesPerFrame: Int = 240
@@ -265,27 +166,32 @@ private final class NdIosMoonlightPipeline {
     var gotVPS: Data?
     var gotSPS: Data?
     var gotPPS: Data?
-    var rawPicData = Data(capacity: Int(du.fullLength) + 64)
 
+    renderLock.lock()
     let isHEVC = (videoFormat & Int32(VIDEO_FORMAT_MASK_H265)) != 0
+    rawPicScratch.removeAll(keepingCapacity: true)
+    rawPicScratch.reserveCapacity(Int(du.fullLength) + 64)
+
     var entry = du.bufferList
     while let node = entry?.pointee {
       if let rawPtr = node.data, node.length > 0 {
-        let chunk = Data(bytes: rawPtr, count: Int(node.length))
+        let len = Int(node.length)
         switch node.bufferType {
         case BUFFER_TYPE_VPS:
-          gotVPS = Self.stripAnnexBStartCode(chunk)
+          gotVPS = Self.stripAnnexBStartCode(Data(bytes: rawPtr, count: len))
           isIDR = true
         case BUFFER_TYPE_SPS:
-          gotSPS = Self.stripAnnexBStartCode(chunk)
+          gotSPS = Self.stripAnnexBStartCode(Data(bytes: rawPtr, count: len))
           isIDR = true
         case BUFFER_TYPE_PPS:
-          gotPPS = Self.stripAnnexBStartCode(chunk)
+          gotPPS = Self.stripAnnexBStartCode(Data(bytes: rawPtr, count: len))
           isIDR = true
         case BUFFER_TYPE_PICDATA:
           // Moonlight splits a single Annex-B NALU across multiple ~1376-byte RTP chunks.
-          // Concatenate all PICDATA chunks BEFORE scanning for Annex-B start codes!
-          rawPicData.append(chunk)
+          // Append directly into reusable rawPicScratch without per-chunk Data allocations!
+          rawPtr.withMemoryRebound(to: UInt8.self, capacity: len) { u8Ptr in
+            rawPicScratch.append(u8Ptr, count: len)
+          }
         default:
           break
         }
@@ -293,19 +199,20 @@ private final class NdIosMoonlightPipeline {
       entry = node.next
     }
 
-    var avccData = Data(capacity: rawPicData.count + 64)
-    if !rawPicData.isEmpty {
+    avccScratch.removeAll(keepingCapacity: true)
+    avccScratch.reserveCapacity(rawPicScratch.count + 64)
+    if !rawPicScratch.isEmpty {
       Self.appendAnnexBAsAVCC(
-        rawPicData,
+        rawPicScratch,
         isHEVC: isHEVC,
-        to: &avccData,
+        to: &avccScratch,
         extractedVPS: &gotVPS,
         extractedSPS: &gotSPS,
         extractedPPS: &gotPPS
       )
     }
 
-    renderLock.lock()
+    let avccData = avccScratch
     submittedUnitCount &+= 1
 
     var paramsChanged = false
@@ -595,27 +502,29 @@ private final class NdIosMoonlightPipeline {
     let engine = AVAudioEngine()
     let player = AVAudioPlayerNode()
     engine.attach(player)
-    if let format = AVAudioFormat(
+    let cachedFormat = AVAudioFormat(
       commonFormat: .pcmFormatFloat32,
       sampleRate: Double(sampleRate),
       channels: AVAudioChannelCount(channels),
       interleaved: false
-    ) {
+    )
+    if let format = cachedFormat {
       engine.connect(player, to: engine.mainMixerNode, format: format)
       try? engine.start()
       player.play()
     }
 
-    renderLock.lock()
+    audioLock.lock()
     self.opusDecoder = decoder
     self.audioEngine = engine
     self.audioPlayerNode = player
+    self.audioFormat = cachedFormat
     self.audioChannels = channels
     self.audioSampleRate = sampleRate
     self.audioSamplesPerFrame = samplesPerFrame
     self.pcmScratch = [Float](repeating: 0, count: max(1, samplesPerFrame * channels * 2))
     self.pendingAudioBuffers = 0
-    renderLock.unlock()
+    audioLock.unlock()
 
     return 0
   }
@@ -623,17 +532,16 @@ private final class NdIosMoonlightPipeline {
   func handleAudioDecodeAndPlay(_ sampleData: UnsafeMutablePointer<CChar>?, length: Int32) {
     autoreleasepool {
       guard let sampleData, length > 0 else { return }
-      renderLock.lock()
-      guard let decoder = opusDecoder, let player = audioPlayerNode else {
-        renderLock.unlock()
+      audioLock.lock()
+      guard let decoder = opusDecoder, let player = audioPlayerNode, let format = audioFormat else {
+        audioLock.unlock()
         return
       }
       if pendingAudioBuffers >= 4 {
-        renderLock.unlock()
+        audioLock.unlock()
         return
       }
       let channels = audioChannels
-      let sampleRate = audioSampleRate
       let maxFrames = audioSamplesPerFrame
       let decodedFrames: Int32 = pcmScratch.withUnsafeMutableBufferPointer { outPtr in
         sampleData.withMemoryRebound(to: UInt8.self, capacity: Int(length)) { inPtr in
@@ -641,18 +549,12 @@ private final class NdIosMoonlightPipeline {
         }
       }
       guard decodedFrames > 0,
-        let format = AVAudioFormat(
-          commonFormat: .pcmFormatFloat32,
-          sampleRate: Double(sampleRate),
-          channels: AVAudioChannelCount(channels),
-          interleaved: false
-        ),
         let pcmBuffer = AVAudioPCMBuffer(
           pcmFormat: format,
           frameCapacity: AVAudioFrameCount(decodedFrames)
         )
       else {
-        renderLock.unlock()
+        audioLock.unlock()
         return
       }
 
@@ -666,27 +568,28 @@ private final class NdIosMoonlightPipeline {
         }
       }
       pendingAudioBuffers += 1
-      renderLock.unlock()
+      audioLock.unlock()
 
       player.scheduleBuffer(pcmBuffer) { [weak self] in
         guard let self else { return }
-        self.renderLock.lock()
+        self.audioLock.lock()
         self.pendingAudioBuffers = max(0, self.pendingAudioBuffers - 1)
-        self.renderLock.unlock()
+        self.audioLock.unlock()
       }
     }
   }
 
   func cleanupAudio() {
-    renderLock.lock()
+    audioLock.lock()
     let dec = opusDecoder
     let eng = audioEngine
     let ply = audioPlayerNode
     opusDecoder = nil
     audioEngine = nil
     audioPlayerNode = nil
+    audioFormat = nil
     pendingAudioBuffers = 0
-    renderLock.unlock()
+    audioLock.unlock()
 
     ply?.stop()
     eng?.stop()
@@ -715,59 +618,62 @@ private final class NdIosMoonlightPipeline {
     extractedSPS: inout Data?,
     extractedPPS: inout Data?
   ) {
-    let bytes = [UInt8](data)
-    let n = bytes.count
-    var i = 0
-    var naluStart = -1
+    data.withUnsafeBytes { rawBuf in
+      let bytes = rawBuf.bindMemory(to: UInt8.self)
+      guard let base = bytes.baseAddress else { return }
+      let n = bytes.count
+      var i = 0
+      var naluStart = -1
 
-    func emitNALU(start: Int, end: Int) {
-      let length = end - start
-      guard length > 0 else { return }
-      let hdr = bytes[start]
-      if isHEVC {
-        let nalType = (hdr >> 1) & 0x3F
-        if nalType == 32 {
-          extractedVPS = Data(bytes[start..<end])
-          return
-        } else if nalType == 33 {
-          extractedSPS = Data(bytes[start..<end])
-          return
-        } else if nalType == 34 {
-          extractedPPS = Data(bytes[start..<end])
-          return
+      func emitNALU(start: Int, end: Int) {
+        let length = end - start
+        guard length > 0 else { return }
+        let hdr = bytes[start]
+        if isHEVC {
+          let nalType = (hdr >> 1) & 0x3F
+          if nalType == 32 {
+            extractedVPS = Data(bytes: base.advanced(by: start), count: length)
+            return
+          } else if nalType == 33 {
+            extractedSPS = Data(bytes: base.advanced(by: start), count: length)
+            return
+          } else if nalType == 34 {
+            extractedPPS = Data(bytes: base.advanced(by: start), count: length)
+            return
+          }
+        } else {
+          let nalType = hdr & 0x1F
+          if nalType == 7 {
+            extractedSPS = Data(bytes: base.advanced(by: start), count: length)
+            return
+          } else if nalType == 8 {
+            extractedPPS = Data(bytes: base.advanced(by: start), count: length)
+            return
+          }
         }
-      } else {
-        let nalType = hdr & 0x1F
-        if nalType == 7 {
-          extractedSPS = Data(bytes[start..<end])
-          return
-        } else if nalType == 8 {
-          extractedPPS = Data(bytes[start..<end])
-          return
+        var bigLen = UInt32(length).bigEndian
+        withUnsafeBytes(of: &bigLen) { output.append(contentsOf: $0) }
+        output.append(base.advanced(by: start), count: length)
+      }
+
+      while i < n {
+        if i + 3 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+          if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
+          i += 4
+          naluStart = i
+        } else if i + 2 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+          if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
+          i += 3
+          naluStart = i
+        } else {
+          i += 1
         }
       }
-      var bigLen = UInt32(length).bigEndian
-      withUnsafeBytes(of: &bigLen) { output.append(contentsOf: $0) }
-      output.append(contentsOf: bytes[start..<end])
-    }
-
-    while i < n {
-      if i + 3 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-        if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
-        i += 4
-        naluStart = i
-      } else if i + 2 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
-        if naluStart >= 0 { emitNALU(start: naluStart, end: i) }
-        i += 3
-        naluStart = i
-      } else {
-        i += 1
+      if naluStart >= 0 && naluStart < n {
+        emitNALU(start: naluStart, end: n)
+      } else if naluStart == -1 && n > 0 {
+        emitNALU(start: 0, end: n)
       }
-    }
-    if naluStart >= 0 && naluStart < n {
-      emitNALU(start: naluStart, end: n)
-    } else if naluStart == -1 && n > 0 {
-      emitNALU(start: 0, end: n)
     }
   }
 
@@ -907,38 +813,23 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
 
 // MARK: - StreamTexturePlugin
 
-/// Native iOS/iPadOS `FlutterTexture` bridge supporting BOTH:
-/// 1. Native in-process Moonlight (`CMoonlightCommon`) + Hardware VideoToolbox
-///    zero-copy BGRA decoding + `libopus` (`AVAudioEngine`) audio (`startNativeMoonlight`), and
-/// 2. Loopback binary texture pipe (`NDFR` framing + `AUTH <token>\n` handshake).
+/// Native iOS/iPadOS `FlutterTexture` bridge running in-process Moonlight
+/// (`CMoonlightCommon`) + Hardware VideoToolbox zero-copy BGRA decoding +
+/// `libopus` (`AVAudioEngine`) audio directly into Flutter's Metal compositor.
 @objc final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private static let methodChannelName = "com.nodedeck.app/stream_texture"
   private static let eventChannelName = "com.nodedeck.app/stream_texture/events"
-  private static let maxPayloadBytes: Int = 128 * 1024 * 1024
 
   private let textureRegistry: FlutterTextureRegistry
-  private let acceptQueue = DispatchQueue(
-    label: "com.nodedeck.ios.stream_texture.accept",
-    qos: .userInteractive
-  )
-  private let readerQueue = DispatchQueue(
-    label: "com.nodedeck.ios.stream_texture.reader",
-    qos: .userInteractive
-  )
   private let moonlightQueue = DispatchQueue(
     label: "com.nodedeck.ios.stream_texture.moonlight",
     qos: .userInitiated
   )
   private let stateLock = NSLock()
-  private let writeLock = NSLock()
 
   private var eventSink: FlutterEventSink?
   private var videoTexture: NdStreamVideoTexture?
   private var textureId: Int64?
-  private var authToken: String = ""
-  private var serverFd: Int32 = -1
-  private var clientFd: Int32 = -1
-  private var acceptSource: DispatchSourceRead?
   private var sessionGeneration: UInt64 = 0
 
   // Native Moonlight state
@@ -954,7 +845,7 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
   }
 
   deinit {
-    teardownSessionInternal(sendStopPacket: false)
+    teardownSessionInternal()
   }
 
   @objc static func register(with registrar: FlutterPluginRegistrar) {
@@ -1021,16 +912,9 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
         )
         return
       }
-      stateLock.lock()
-      let isNative = nativeMoonlightActive
-      stateLock.unlock()
-      if isNative {
-        result(handleNativeMoonlightInput(args))
-      } else {
-        result(sendControlJson(args))
-      }
+      result(handleNativeMoonlightInput(args))
     case "destroySession":
-      teardownSessionInternal(sendStopPacket: true)
+      teardownSessionInternal()
       result(true)
     default:
       result(FlutterMethodNotImplemented)
@@ -1038,65 +922,23 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
   }
 
   private func handleCreateSession(result: @escaping FlutterResult) {
-    teardownSessionInternal(sendStopPacket: false)
-
-    guard let token = generateRandomHexToken(byteCount: 16) else {
-      result(
-        FlutterError(
-          code: "RNG_FAILED",
-          message: "Failed to generate session token",
-          details: nil
-        )
-      )
-      return
-    }
-
-    guard let (listenFd, boundPort) = startLoopbackServer() else {
-      result(
-        FlutterError(
-          code: "SOCKET_FAILED",
-          message: "Failed to bind loopback texture socket",
-          details: nil
-        )
-      )
-      return
-    }
+    teardownSessionInternal()
 
     let texture = NdStreamVideoTexture()
     let registeredId = textureRegistry.register(texture)
 
     stateLock.lock()
     sessionGeneration &+= 1
-    let currentGen = sessionGeneration
     videoTexture = texture
     textureId = registeredId
-    authToken = token
-    serverFd = listenFd
-    clientFd = -1
     nativeMoonlightActive = false
-    stateLock.unlock()
-
-    let source = DispatchSource.makeReadSource(fileDescriptor: listenFd, queue: acceptQueue)
-    source.setEventHandler { [weak self] in
-      self?.acceptIncomingConnection(expectedGeneration: currentGen, listenFd: listenFd)
-    }
-    source.setCancelHandler {
-      Darwin.close(listenFd)
-    }
-
-    stateLock.lock()
-    if sessionGeneration == currentGen {
-      acceptSource = source
-      source.resume()
-    } else {
-      source.cancel()
-    }
     stateLock.unlock()
 
     result([
       "textureId": registeredId,
-      "port": Int(boundPort),
-      "token": token,
+      "port": 0,
+      "token": "",
+      "mode": "native",
       "supported": true,
     ])
   }
@@ -1465,7 +1307,7 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
       return true
 
     case "stop":
-      teardownSessionInternal(sendStopPacket: false)
+      teardownSessionInternal()
       return true
 
     default:
@@ -1473,28 +1315,13 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
     }
   }
 
-  private func teardownSessionInternal(sendStopPacket: Bool) {
-    stateLock.lock()
-    let wasNative = nativeMoonlightActive || nativeHasLiConnection
-    stateLock.unlock()
-
-    if sendStopPacket && !wasNative {
-      _ = sendControlJson(["op": "stop"])
-    }
-
+  private func teardownSessionInternal() {
     stateLock.lock()
     sessionGeneration &+= 1
-    let oldSource = acceptSource
-    acceptSource = nil
-    let oldServerFd = serverFd
-    serverFd = -1
-    let oldClientFd = clientFd
-    clientFd = -1
     let oldTextureId = textureId
     textureId = nil
     let oldTexture = videoTexture
     videoTexture = nil
-    authToken = ""
     let oldPipeline = nativePipeline
     nativePipeline = nil
     nativeMoonlightActive = false
@@ -1520,18 +1347,6 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
 
     oldPipeline?.cleanupAudio()
     oldPipeline?.cleanupVideo()
-
-    if oldClientFd >= 0 {
-      _ = Darwin.shutdown(oldClientFd, SHUT_RDWR)
-      Darwin.close(oldClientFd)
-    }
-
-    if let source = oldSource {
-      source.cancel()
-    } else if oldServerFd >= 0 {
-      Darwin.close(oldServerFd)
-    }
-
     oldTexture?.reset()
 
     if let tid = oldTextureId {
@@ -1545,275 +1360,6 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
     }
   }
 
-  // MARK: - Loopback TCP Server & Binary Protocol
-
-  private func startLoopbackServer() -> (Int32, UInt16)? {
-    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-    guard fd >= 0 else { return nil }
-
-    var yes: Int32 = 1
-    _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = 0
-    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-    let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-        Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-      }
-    }
-    guard bindResult == 0 else {
-      Darwin.close(fd)
-      return nil
-    }
-
-    guard Darwin.listen(fd, 4) == 0 else {
-      Darwin.close(fd)
-      return nil
-    }
-
-    var boundAddr = sockaddr_in()
-    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let nameResult = withUnsafeMutablePointer(to: &boundAddr) { ptr -> Int32 in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-        Darwin.getsockname(fd, sockPtr, &boundLen)
-      }
-    }
-    guard nameResult == 0 else {
-      Darwin.close(fd)
-      return nil
-    }
-
-    let port = UInt16(bigEndian: boundAddr.sin_port)
-    return (fd, port)
-  }
-
-  private func acceptIncomingConnection(expectedGeneration: UInt64, listenFd: Int32) {
-    var peerAddr = sockaddr_in()
-    var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let acceptedFd = withUnsafeMutablePointer(to: &peerAddr) { ptr -> Int32 in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-        Darwin.accept(listenFd, sockPtr, &peerLen)
-      }
-    }
-    guard acceptedFd >= 0 else { return }
-
-    var yes: Int32 = 1
-    _ = setsockopt(acceptedFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-    _ = setsockopt(acceptedFd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-    stateLock.lock()
-    let isCurrent = (sessionGeneration == expectedGeneration)
-    let expectedToken = authToken
-    stateLock.unlock()
-
-    guard isCurrent, !expectedToken.isEmpty else {
-      Darwin.close(acceptedFd)
-      return
-    }
-
-    readerQueue.async { [weak self] in
-      self?.handleClientConnection(
-        fd: acceptedFd,
-        expectedGeneration: expectedGeneration,
-        expectedToken: expectedToken
-      )
-    }
-  }
-
-  private func handleClientConnection(
-    fd: Int32,
-    expectedGeneration: UInt64,
-    expectedToken: String
-  ) {
-    guard let authLine = readLine(fd: fd, maxBytes: 256) else {
-      Darwin.close(fd)
-      return
-    }
-
-    let expectedLine = "AUTH \(expectedToken)"
-    guard constantTimeEquals(authLine, expectedLine) else {
-      Darwin.close(fd)
-      return
-    }
-
-    guard writeAll(fd: fd, bytes: Array("OK\n".utf8)) else {
-      Darwin.close(fd)
-      return
-    }
-
-    stateLock.lock()
-    if sessionGeneration != expectedGeneration {
-      stateLock.unlock()
-      Darwin.close(fd)
-      return
-    }
-    let previousClient = clientFd
-    clientFd = fd
-    stateLock.unlock()
-
-    if previousClient >= 0 {
-      _ = Darwin.shutdown(previousClient, SHUT_RDWR)
-      Darwin.close(previousClient)
-    }
-
-    emitEvent(["type": "connected"])
-
-    var header = [UInt8](repeating: 0, count: 9)
-    var payloadBuffer = [UInt8]()
-    var disconnectReason = "eof"
-
-    while true {
-      let headerOk = header.withUnsafeMutableBytes { raw -> Bool in
-        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-        return readExact(fd: fd, into: base, count: 9)
-      }
-      if !headerOk {
-        disconnectReason = "closed"
-        break
-      }
-
-      if header[0] != 0x4E || header[1] != 0x44 || header[2] != 0x46 || header[3] != 0x52 {
-        disconnectReason = "invalid_magic"
-        break
-      }
-
-      let kind = header[4]
-      let payloadLen = Int(readUInt32LE(header, offset: 5))
-      if payloadLen < 0 || payloadLen > Self.maxPayloadBytes {
-        disconnectReason = "invalid_payload_length"
-        break
-      }
-
-      if payloadBuffer.count < payloadLen {
-        payloadBuffer = [UInt8](repeating: 0, count: payloadLen)
-      }
-
-      if payloadLen > 0 {
-        let bodyOk = payloadBuffer.withUnsafeMutableBytes { raw -> Bool in
-          guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-          return readExact(fd: fd, into: base, count: payloadLen)
-        }
-        if !bodyOk {
-          disconnectReason = "truncated_payload"
-          break
-        }
-      }
-
-      stateLock.lock()
-      let stillActive = (sessionGeneration == expectedGeneration)
-      let currentTexture = videoTexture
-      let currentTextureId = textureId
-      stateLock.unlock()
-
-      if !stillActive {
-        disconnectReason = "session_closed"
-        break
-      }
-
-      if kind == 1 {
-        if payloadLen >= 12, let texture = currentTexture, let tid = currentTextureId {
-          let width = Int(readUInt32LE(payloadBuffer, offset: 0))
-          let height = Int(readUInt32LE(payloadBuffer, offset: 4))
-          let stride = Int(readUInt32LE(payloadBuffer, offset: 8))
-          let required = 12 + height * stride
-          if width > 0 && width <= 16384 && height > 0 && height <= 16384 && stride >= width * 4
-            && payloadLen >= required
-          {
-            let updated = payloadBuffer.withUnsafeBytes { raw -> Bool in
-              guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return false
-              }
-              return texture.updateBGRA(
-                width: width,
-                height: height,
-                stride: stride,
-                pixels: base.advanced(by: 12)
-              )
-            }
-            if updated {
-              DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.stateLock.lock()
-                let valid = (self.sessionGeneration == expectedGeneration && self.textureId == tid)
-                self.stateLock.unlock()
-                if valid {
-                  self.textureRegistry.textureFrameAvailable(tid)
-                }
-              }
-            }
-          }
-        }
-      } else if kind == 2 {
-        let jsonData = Data(payloadBuffer[0..<payloadLen])
-        if let jsonString = String(data: jsonData, encoding: .utf8) {
-          var eventPayload: [String: Any] = [
-            "type": "telemetry",
-            "json": jsonString,
-          ]
-          if let parsed = try? JSONSerialization.jsonObject(with: jsonData, options: []),
-            let dict = parsed as? [String: Any]
-          {
-            eventPayload["data"] = dict
-          }
-          emitEvent(eventPayload)
-        }
-      }
-    }
-
-    var shouldEmitDisconnect = false
-    stateLock.lock()
-    if clientFd == fd {
-      clientFd = -1
-      shouldEmitDisconnect = (sessionGeneration == expectedGeneration)
-    }
-    stateLock.unlock()
-
-    Darwin.close(fd)
-
-    if shouldEmitDisconnect {
-      emitEvent([
-        "type": "disconnected",
-        "reason": disconnectReason,
-      ])
-    }
-  }
-
-  private func sendControlJson(_ payload: [String: Any]) -> Bool {
-    guard JSONSerialization.isValidJSONObject(payload),
-      let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [])
-    else {
-      return false
-    }
-
-    stateLock.lock()
-    let fd = clientFd
-    stateLock.unlock()
-    guard fd >= 0 else { return false }
-
-    let bodyLen = UInt32(jsonData.count)
-    var packet = [UInt8]()
-    packet.reserveCapacity(9 + jsonData.count)
-    packet.append(0x4E)
-    packet.append(0x44)
-    packet.append(0x46)
-    packet.append(0x52)
-    packet.append(0x03)
-    packet.append(UInt8(bodyLen & 0xFF))
-    packet.append(UInt8((bodyLen >> 8) & 0xFF))
-    packet.append(UInt8((bodyLen >> 16) & 0xFF))
-    packet.append(UInt8((bodyLen >> 24) & 0xFF))
-    packet.append(contentsOf: jsonData)
-
-    writeLock.lock()
-    defer { writeLock.unlock() }
-    return writeAll(fd: fd, bytes: packet)
-  }
-
   private func emitEvent(_ event: [String: Any]) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
@@ -1823,8 +1369,6 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
       sink?(event)
     }
   }
-
-  // MARK: - Socket & Crypto Helpers
 
   private func decodeHexBytes(_ hex: String) -> [UInt8] {
     let chars = Array(hex.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1838,87 +1382,5 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
       i += 2
     }
     return out
-  }
-
-  private func generateRandomHexToken(byteCount: Int) -> String? {
-    var bytes = [UInt8](repeating: 0, count: byteCount)
-    let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
-    guard status == errSecSuccess else { return nil }
-    return bytes.map { String(format: "%02x", $0) }.joined()
-  }
-
-  private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
-    let aBytes = Array(a.utf8)
-    let bBytes = Array(b.utf8)
-    if aBytes.count != bBytes.count {
-      return false
-    }
-    var diff: UInt8 = 0
-    for i in 0..<aBytes.count {
-      diff |= aBytes[i] ^ bBytes[i]
-    }
-    return diff == 0
-  }
-
-  private func readLine(fd: Int32, maxBytes: Int) -> String? {
-    var buffer = [UInt8]()
-    buffer.reserveCapacity(64)
-    var ch: UInt8 = 0
-    while buffer.count < maxBytes {
-      let n = Darwin.recv(fd, &ch, 1, 0)
-      if n == 0 {
-        return nil
-      }
-      if n < 0 {
-        if errno == EINTR { continue }
-        return nil
-      }
-      if ch == 0x0A {
-        break
-      }
-      if ch != 0x0D {
-        buffer.append(ch)
-      }
-    }
-    return String(bytes: buffer, encoding: .utf8)
-  }
-
-  private func readExact(fd: Int32, into dst: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
-    var offset = 0
-    while offset < count {
-      let n = Darwin.recv(fd, dst.advanced(by: offset), count - offset, 0)
-      if n == 0 {
-        return false
-      }
-      if n < 0 {
-        if errno == EINTR { continue }
-        return false
-      }
-      offset += n
-    }
-    return true
-  }
-
-  private func writeAll(fd: Int32, bytes: [UInt8]) -> Bool {
-    return bytes.withUnsafeBytes { raw -> Bool in
-      guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-      var offset = 0
-      while offset < bytes.count {
-        let n = Darwin.send(fd, base.advanced(by: offset), bytes.count - offset, 0)
-        if n <= 0 {
-          if n < 0 && errno == EINTR { continue }
-          return false
-        }
-        offset += n
-      }
-      return true
-    }
-  }
-
-  private func readUInt32LE(_ bytes: [UInt8], offset: Int) -> UInt32 {
-    return UInt32(bytes[offset])
-      | (UInt32(bytes[offset + 1]) << 8)
-      | (UInt32(bytes[offset + 2]) << 16)
-      | (UInt32(bytes[offset + 3]) << 24)
   }
 }

@@ -3,7 +3,7 @@
 //! Persists mount configurations in `<state_dir>/mounts.json` using a schema compatible
 //! with existing macOS `FolderMountConfig` files (camelCase keys with snake_case aliases).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,9 +13,11 @@ use std::process::Command;
 #[serde(rename_all = "camelCase")]
 pub struct FolderMountConfig {
     pub id: String,
-    #[serde(alias = "host_alias")]
+    #[serde(default, alias = "host_id")]
+    pub host_id: String,
+    #[serde(default, alias = "host_alias")]
     pub host_alias: String,
-    #[serde(default)]
+    #[serde(default, alias = "name")]
     pub label: String,
     #[serde(alias = "remote_path")]
     pub remote_path: String,
@@ -318,7 +320,7 @@ pub fn mount_folder(
         }
 
         let rclone = find_rclone_executable()
-            .ok_or_else(|| anyhow!("rclone not found. Install via `brew install rclone`."))?;
+            .ok_or_else(|| anyhow::anyhow!("rclone not found. Install via `brew install rclone`."))?;
         let remote_spec = format!(":sftp:{}", cfg.remote_path.trim());
         let mut cmd = Command::new(&rclone);
         cmd.args([
@@ -576,6 +578,7 @@ localhost:/ on /Users/alice/Mounts/ml (nfs, nodev, nosuid, synchronous)
         let _ = fs::remove_dir_all(&dir);
         let cfg = FolderMountConfig {
             id: "m1".into(),
+            host_id: "host-gpu-1".into(),
             host_alias: "gpu-box".into(),
             label: "Projects".into(),
             remote_path: "/home/dev/projects".into(),
@@ -591,17 +594,20 @@ localhost:/ on /Users/alice/Mounts/ml (nfs, nodev, nosuid, synchronous)
         let loaded = load_mount_configs(&dir);
         assert_eq!(loaded, vec![cfg]);
 
-        // Also accepts snake_case payloads from REST clients
+        // Also accepts snake_case payloads from REST/Flutter clients (including `host_id` and `name`)
         let snake_json = r#"{
             "id": "m2",
+            "host_id": "host-mac-2",
             "host_alias": "mac-mini",
-            "label": "Data",
+            "name": "Data",
             "remote_path": "/Volumes/Data",
             "local_path": "/tmp/data",
             "auto_mount": false
         }"#;
         let parsed: FolderMountConfig = serde_json::from_str(snake_json).unwrap();
+        assert_eq!(parsed.host_id, "host-mac-2");
         assert_eq!(parsed.host_alias, "mac-mini");
+        assert_eq!(parsed.label, "Data");
         assert!(!parsed.auto_mount);
 
         let _ = fs::remove_dir_all(&dir);

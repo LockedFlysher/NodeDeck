@@ -89,12 +89,15 @@ class OpusAudioPlayer {
             try {
                 val idx = mc.dequeueInputBuffer(5_000)
                 if (idx >= 0) {
-                    val buf = mc.getInputBuffer(idx) ?: return
-                    buf.clear()
-                    if (buf.capacity() >= packet.size) {
+                    val buf = mc.getInputBuffer(idx)
+                    if (buf != null && buf.capacity() >= packet.size) {
+                        buf.clear()
                         buf.put(packet)
                         mc.queueInputBuffer(idx, 0, packet.size, ptsUs, 0)
                         ptsUs += 5_000L
+                    } else {
+                        // Return the dequeued input slot so MediaCodec never leaks input buffers.
+                        mc.queueInputBuffer(idx, 0, 0, ptsUs, 0)
                     }
                 }
             } catch (_: Throwable) {
@@ -105,7 +108,6 @@ class OpusAudioPlayer {
 
     private fun drainAudioLoop(mc: MediaCodec, track: AudioTrack) {
         val info = MediaCodec.BufferInfo()
-        val scratch = ByteArray(16384)
         while (running) {
             try {
                 val outIdx = mc.dequeueOutputBuffer(info, 10_000)
@@ -113,13 +115,8 @@ class OpusAudioPlayer {
                     val outBuf = mc.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset)
-                        var remaining = info.size
-                        while (remaining > 0 && running) {
-                            val chunk = minOf(remaining, scratch.size)
-                            outBuf.get(scratch, 0, chunk)
-                            track.write(scratch, 0, chunk)
-                            remaining -= chunk
-                        }
+                        outBuf.limit(info.offset + info.size)
+                        track.write(outBuf, info.size, AudioTrack.WRITE_BLOCKING)
                     }
                     mc.releaseOutputBuffer(outIdx, false)
                 }

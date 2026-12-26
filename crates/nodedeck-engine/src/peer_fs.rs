@@ -159,9 +159,9 @@ pub fn default_sunshine_state_path(state_dir: &Path) -> PathBuf {
 }
 
 pub fn reload_local_sunshine_if_idle(state_dir: &Path) {
+    let _ = state_dir;
     #[cfg(target_os = "linux")]
     {
-        let _ = state_dir;
         if !nodedeck_core::platform::linux::has_active_stream_session(47989) {
             let _ = nodedeck_core::platform::linux::reload_user_sunshine(false);
         }

@@ -376,7 +376,19 @@ class NodeDeckMeshVpnService : VpnService() {
 
     override fun onDestroy() {
         Log.w(TAG, "onDestroy() called on NodeDeckMeshVpnService")
-        stopMeshLocked()
+        isRunning = false
+        peersCount = 0
+        activeTomlHash = 0
+        activeIpv4 = ""
+        pollFuture?.cancel(false)
+        pollFuture = null
+        runCatching { EasyTierJNI.stopAllInstances() }
+        runCatching { vpnInterface?.close() }
+        vpnInterface = null
+        // Offload loopback HTTP status push off the Android main thread (avoids NetworkOnMainThreadException).
+        Thread({
+            runCatching { pushMobileMeshStatusToEngine(false, JSONArray()) }
+        }, "nd-vpn-destroy-notify").apply { isDaemon = true }.start()
         pollScheduler.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()

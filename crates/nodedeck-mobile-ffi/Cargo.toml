@@ -11,7 +11,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 nodedeck-engine = { path = "../nodedeck-engine" }
-anyhow.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 

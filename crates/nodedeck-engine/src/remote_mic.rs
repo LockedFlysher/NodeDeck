@@ -1513,6 +1513,28 @@ impl RemoteMicManager {
         #[cfg(all(target_os = "linux", not(test)))]
         let linux_cap_pid = capture.child_pid();
 
+        // Mark sender active BEFORE spawning capture/uploader tasks so the uploader never
+        // observes `g.active == false` on the first frame and exits prematurely.
+        {
+            let mut g = self.sender.lock().unwrap();
+            g.active = true;
+            g.host_id = target.host_id.clone();
+            g.target = Some(target.clone());
+            g.level = 0.0;
+            g.packets_tx = 0;
+            g.seq = 0;
+            g.sink_name = sink_name;
+            g.sample_rate = target.sample_rate;
+            g.channels = target.channels;
+            g.error.clear();
+            g.stop_flag = Arc::clone(&stop_flag);
+            g.task_abort = None;
+            #[cfg(all(target_os = "linux", not(test)))]
+            {
+                g.capture_pid = linux_cap_pid;
+            }
+        }
+
         #[cfg(not(test))]
         let join_handle = {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
@@ -1520,7 +1542,7 @@ impl RemoteMicManager {
             let sender_cap = Arc::clone(&self.sender);
 
             // Dedicated real-time blocking hardware microphone reader thread.
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("nd-mic-capture".to_string())
                 .spawn(move || {
                     let mut frame_buf = vec![0u8; frame_bytes];
@@ -1557,7 +1579,14 @@ impl RemoteMicManager {
                     }
                     drop(capture);
                 })
-                .map_err(|e| anyhow::anyhow!("Failed to spawn microphone capture thread: {e}"))?;
+            {
+                stop_flag.store(true, Ordering::SeqCst);
+                let mut g = self.sender.lock().unwrap();
+                g.active = false;
+                g.target = None;
+                g.error = format!("Failed to spawn microphone capture thread: {e}");
+                return Err(anyhow::anyhow!("Failed to spawn microphone capture thread: {e}"));
+            }
 
             // Async PeerFS audio frame uploader computing real PCM16LE RMS level.
             tokio::spawn(async move {
@@ -1646,22 +1675,7 @@ impl RemoteMicManager {
 
         let status = {
             let mut g = self.sender.lock().unwrap();
-            g.active = true;
-            g.host_id = target.host_id.clone();
-            g.target = Some(target.clone());
-            g.level = 0.0;
-            g.packets_tx = 0;
-            g.seq = 0;
-            g.sink_name = sink_name;
-            g.sample_rate = target.sample_rate;
-            g.channels = target.channels;
-            g.error.clear();
-            g.stop_flag = stop_flag;
             g.task_abort = Some(join_handle.abort_handle());
-            #[cfg(all(target_os = "linux", not(test)))]
-            {
-                g.capture_pid = linux_cap_pid;
-            }
             g.status()
         };
         Ok(status)

@@ -972,5 +972,115 @@ void main() {
       expect(monitor.snapshot.totalFrames, 0);
       expect(monitor.snapshot.slowFrames, 0);
     });
+
+    test('Engine <-> Flutter contract alignment: camelCase MountRule, SSE transfer_progress, stream_stall, switch-display, LAN & mic', () async {
+      final transport = MockEngineTransport();
+      final store = NdAppStore(transport);
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+      await store.initialize();
+
+      // 1. MountRule.fromJson parses Rust engine camelCase MountStatusItem and matches by hostId OR hostAlias
+      final camelMount = MountRule.fromJson(const <String, dynamic>{
+        'id': 'mnt-1',
+        'hostId': 'h-online-b',
+        'hostAlias': 'Bravo-GPU',
+        'label': 'Workspace',
+        'remotePath': '/home/dev/work',
+        'localPath': '~/Mounts/work',
+        'autoMount': true,
+        'mounted': true,
+      });
+      expect(camelMount.hostId, 'h-online-b');
+      expect(camelMount.hostAlias, 'Bravo-GPU');
+      expect(camelMount.name, 'Workspace');
+      expect(camelMount.remotePath, '/home/dev/work');
+      expect(camelMount.localPath, '~/Mounts/work');
+      expect(camelMount.autoMount, isTrue);
+      expect(camelMount.mounted, isTrue);
+
+      // 2. StreamStallAlert.fromJson parses Rust engine's host_name + stall_sec + ts
+      final stall = StreamStallAlert.fromJson(const <String, dynamic>{
+        'type': 'stream_stall',
+        'host_id': 'h-online-b',
+        'host_name': 'Bravo-GPU',
+        'reason': 'decoder_timeout',
+        'stall_sec': 5,
+        'ts': 1735000000000,
+      });
+      expect(stall.hostAlias, 'Bravo-GPU');
+      expect(stall.stallMs, 5000);
+      expect(stall.detectedAtEpoch, 1735000000000);
+      expect(stall.message, 'decoder_timeout');
+
+      // 3. DisplayPrivacyStatus.fromJson parses switch-display's active/mode/width/height/fps
+      final dp = DisplayPrivacyStatus.fromJson(const <String, dynamic>{
+        'ok': true,
+        'mode': 'virtual_isolated',
+        'active': true,
+        'width': 2560,
+        'height': 1440,
+        'fps': 120,
+      });
+      expect(dp.virtualDisplayActive, isTrue);
+      expect(dp.virtualDisplayMode, 'virtual_isolated');
+      expect(dp.virtualDisplayWidth, 2560);
+      expect(dp.virtualDisplayHeight, 1440);
+      expect(dp.virtualDisplayFps, 120);
+
+      // 4. LanPeersPayload.fromJson reads peer_fs_port; VsCodeWorkspace handles null host_alias & last_opened_at
+      final lan = LanPeersPayload.fromJson(const <String, dynamic>{
+        'local_ip': '192.168.1.10',
+        'local_name': 'Mac',
+        'peer_fs_port': 48123,
+        'peers': <dynamic>[],
+      });
+      expect(lan.localPeerFsPort, 48123);
+
+      final ws = VsCodeWorkspace.fromJson(const <String, dynamic>{
+        'host_alias': null,
+        'authority_host': 'dev-box',
+        'remote_path': '/srv/app',
+        'last_opened_at': 1735000123,
+      });
+      expect(ws.hostAlias, 'dev-box');
+      expect(ws.lastOpenedEpoch, 1735000123);
+
+      // 5. RemoteMicStatus.fromJson reads sink_name, level, packets_tx
+      final mic = RemoteMicStatus.fromJson(const <String, dynamic>{
+        'ok': true,
+        'active': true,
+        'host_id': 'h-online-b',
+        'sink_name': 'VB-Audio Cable',
+        'level': 0.42,
+        'packets_tx': 128,
+      });
+      expect(mic.deviceName, 'VB-Audio Cable');
+      expect(mic.level, closeTo(0.42, 0.001));
+      expect(mic.packetsTx, 128);
+
+      // 6. SSE transfer_progress event upserts live task progress without needing a full refresh
+      transport.eventController.add(
+        const EngineEvent(
+          type: 'transfer_progress',
+          data: <String, dynamic>{
+            'type': 'transfer_progress',
+            'data': <String, dynamic>{
+              'id': 'tx-live-1',
+              'host_id': 'h-online-b',
+              'direction': 'upload',
+              'file_name': 'model.bin',
+              'status': 'running',
+              'bytes_transferred': 512,
+              'total_bytes': 1024,
+            },
+          },
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.transferTasks.any((t) => t.id == 'tx-live-1' && t.bytesTransferred == 512), isTrue);
+    });
   });
 }

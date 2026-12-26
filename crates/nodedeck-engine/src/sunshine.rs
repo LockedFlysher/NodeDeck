@@ -3,6 +3,7 @@ use rand::RngCore;
 use reqwest::{Client, Identity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::crypto::{self, ClientIdentity};
@@ -40,11 +41,16 @@ pub struct LaunchResult {
     pub app_title: String,
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<Client> {
-    Ok(Client::builder()
+fn shared_http_client() -> Result<&'static Client> {
+    static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(HTTP_CLIENT.get_or_init(|| built))
 }
 
 fn build_mtls_client(identity: &ClientIdentity, timeout_secs: u64) -> Result<Client> {
@@ -155,7 +161,8 @@ pub async fn fetch_server_info(
     timeout_secs: u64,
     check_pair_status: bool,
 ) -> Result<SunshineServerStatus> {
-    let http_client = build_http_client(timeout_secs)?;
+    let http_client = shared_http_client()?;
+    let http_timeout = Duration::from_secs(timeout_secs);
     let https_guess = http_port.saturating_sub(5).max(1);
 
     // Official moonlight-qt paved path: query HTTPS mTLS /serverinfo first when pair status is needed
@@ -190,7 +197,7 @@ pub async fn fetch_server_info(
             identity.unique_id,
             random_uuid_hex()
         );
-        if let Ok(resp) = http_client.get(&http_url).send().await {
+        if let Ok(resp) = http_client.get(&http_url).timeout(http_timeout).send().await {
             if let Ok(text) = resp.text().await {
                 if text.contains("<root") {
                     http_xml = Some(text);
@@ -462,7 +469,8 @@ pub async fn pair_with_pin(
     pin: &str,
 ) -> Result<String> {
     let info = fetch_server_info(identity, address, http_port, 8, false).await?;
-    let http = build_http_client(120)?;
+    let http = shared_http_client()?;
+    let pair_timeout = Duration::from_secs(120);
     let mtls = build_mtls_client(identity, 20)?;
 
     let mut salt = [0u8; 16];
@@ -476,7 +484,7 @@ pub async fn pair_with_pin(
         identity.unique_id,
         random_uuid_hex()
     );
-    let xml1 = http.get(&url1).send().await?.text().await?;
+    let xml1 = http.get(&url1).timeout(pair_timeout).send().await?.text().await?;
     if xml_tag(&xml1, "paired").as_deref() != Some("1") {
         let msg = xml_root_attr(&xml1, "status_message").unwrap_or_else(|| "PIN pairing rejected in step 1.".into());
         bail!("{msg}");
@@ -502,7 +510,7 @@ pub async fn pair_with_pin(
         random_uuid_hex(),
         hex::encode(&enc_challenge)
     );
-    let xml2 = http.get(&url2).send().await?.text().await?;
+    let xml2 = http.get(&url2).timeout(pair_timeout).send().await?.text().await?;
     let chall_resp_hex = xml_tag(&xml2, "challengeresponse")
         .ok_or_else(|| anyhow!("Missing challengeresponse in step 2"))?;
     let chall_resp_dec = crypto::aes128_ecb_crypt(aes_key, &hex::decode(chall_resp_hex)?, false)?;
@@ -527,7 +535,7 @@ pub async fn pair_with_pin(
         random_uuid_hex(),
         hex::encode(&enc_resp_hash)
     );
-    let xml3 = http.get(&url3).send().await?.text().await?;
+    let xml3 = http.get(&url3).timeout(pair_timeout).send().await?.text().await?;
     if xml_tag(&xml3, "paired").as_deref() != Some("1") {
         bail!("Pairing failed at step 3 (wrong PIN?)");
     }
@@ -544,7 +552,7 @@ pub async fn pair_with_pin(
         random_uuid_hex(),
         hex::encode(&secret_payload)
     );
-    let xml4 = http.get(&url4).send().await?.text().await?;
+    let xml4 = http.get(&url4).timeout(pair_timeout).send().await?.text().await?;
     if xml_tag(&xml4, "paired").as_deref() != Some("1") {
         bail!("Pairing failed at step 4");
     }

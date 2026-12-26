@@ -281,8 +281,8 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     stateLock.unlock()
 
     if oldClientFd >= 0 {
+      // Unblock reader thread via shutdown only; handleClientConnection owns the single Darwin.close(fd).
       _ = Darwin.shutdown(oldClientFd, SHUT_RDWR)
-      Darwin.close(oldClientFd)
     }
 
     if let source = oldSource {
@@ -416,8 +416,8 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     stateLock.unlock()
 
     if previousClient >= 0 {
+      // Unblock the previous reader thread via shutdown only; its own exit path closes previousClient once.
       _ = Darwin.shutdown(previousClient, SHUT_RDWR)
-      Darwin.close(previousClient)
     }
 
     emitEvent(["type": "connected"])

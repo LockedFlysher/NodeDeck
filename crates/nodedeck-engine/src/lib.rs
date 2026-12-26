@@ -123,8 +123,10 @@ pub fn start_background_loops(state: &Arc<AppState>, rt_handle: &tokio::runtime:
             let bg_mesh = Arc::clone(&bg);
             let (local_busy, local_port) = tokio::task::spawn_blocking(move || {
                 bg_mesh.refresh_mesh_peers();
-                bg_mesh.refresh_local_status_cache();
-                let lh_port = bg_mesh.inspect_local_host().port;
+                let lh_port = bg_mesh
+                    .refresh_local_status_cache()
+                    .map(|lh| lh.port)
+                    .unwrap_or(47989);
                 let port = if lh_port >= 1024 { lh_port } else { 47989 };
                 #[cfg(target_os = "windows")]
                 let busy = nodedeck_core::platform::windows::has_active_stream_session(port);

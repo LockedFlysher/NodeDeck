@@ -232,7 +232,7 @@ class _UserAgreementDialog extends StatelessWidget {
           label: l10n.t('查看开源许可', 'View Licenses'),
           variant: NdButtonVariant.secondary,
           onPressed: () {
-            if (!kIsWeb && Platform.isAndroid) {
+            if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
               const MethodChannel('com.nodedeck.app/platform')
                   .invokeMethod<void>('openUrl', <String, Object>{'url': _licensesUrl})
                   .catchError((_) {});

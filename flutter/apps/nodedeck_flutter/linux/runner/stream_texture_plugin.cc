@@ -466,8 +466,8 @@ static void teardown_session(NdStreamTexturePlugin* self,
   }
 
   if (old_client >= 0) {
+    // Unblock worker_thread via shutdown only; handle_client_socket closes sock once before returning.
     shutdown(old_client, SHUT_RDWR);
-    close(old_client);
   }
   if (old_listen >= 0) {
     shutdown(old_listen, SHUT_RDWR);

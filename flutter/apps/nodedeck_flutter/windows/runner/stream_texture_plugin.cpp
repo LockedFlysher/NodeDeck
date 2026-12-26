@@ -391,8 +391,8 @@ void StreamTexturePlugin::TeardownSession(bool send_stop_packet) {
   }
 
   if (old_client != kInvalidSocketVal) {
+    // Unblock worker_thread_ via shutdown only; HandleClientSocket closes sock once before returning.
     shutdown(ToSocket(old_client), SD_BOTH);
-    closesocket(ToSocket(old_client));
   }
   if (old_listen != kInvalidSocketVal) {
     closesocket(ToSocket(old_listen));

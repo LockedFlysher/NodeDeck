@@ -36,8 +36,6 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
 
   late final TextEditingController _partnerInputCtrl;
   late final TextEditingController _guestNameCtrl;
-  late final TextEditingController _passwordCtrl;
-  bool _passwordObscured = true;
   CollabInspectResult? _inspected;
   String _inspectedRawInput = '';
 
@@ -46,7 +44,6 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
     super.initState();
     _partnerInputCtrl = TextEditingController();
     _guestNameCtrl = TextEditingController();
-    _passwordCtrl = TextEditingController();
 
     _consumePendingCollabCode(fromInitState: true);
     widget.store.addListener(_onStoreChanged);
@@ -104,7 +101,6 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
     _pollTimer?.cancel();
     _partnerInputCtrl.dispose();
     _guestNameCtrl.dispose();
-    _passwordCtrl.dispose();
     super.dispose();
   }
 
@@ -250,7 +246,6 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
         _inspected = null;
         _inspectedRawInput = '';
         _partnerInputCtrl.clear();
-        _passwordCtrl.clear();
       });
       widget.toasts.ok(
         msg.isNotEmpty
@@ -1004,65 +999,23 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
                 ),
             ],
           ),
-          if (!account.loggedIn || info.hasPassword) ...[
+          if (!account.loggedIn) ...[
             const SizedBox(height: 12),
-            Row(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (!account.loggedIn)
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.t('你的昵称（可选，无需登录）', 'Your Name (Optional, No Account Needed)'),
-                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                        ),
-                        const SizedBox(height: 5),
-                        TextField(
-                          controller: _guestNameCtrl,
-                          style: NdTextStyles.ui(fontSize: 12.5, color: p.textPrimary),
-                          decoration: InputDecoration(
-                            hintText: l10n.t('例如：技术支持 / 协作者', 'e.g. Support / Helper'),
-                          ),
-                        ),
-                      ],
-                    ),
+                Text(
+                  l10n.t('你的昵称（可选，无需登录）', 'Your Name (Optional, No Account Needed)'),
+                  style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
+                ),
+                const SizedBox(height: 5),
+                TextField(
+                  controller: _guestNameCtrl,
+                  style: NdTextStyles.ui(fontSize: 12.5, color: p.textPrimary),
+                  decoration: InputDecoration(
+                    hintText: l10n.t('例如：技术支持 / 协作者', 'e.g. Support / Helper'),
                   ),
-                if (!account.loggedIn && info.hasPassword) const SizedBox(width: 12),
-                if (info.hasPassword)
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.t('访问密码', 'Password'),
-                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                        ),
-                        const SizedBox(height: 5),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: _passwordCtrl,
-                                obscureText: _passwordObscured,
-                                style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                                decoration: InputDecoration(
-                                  hintText: l10n.t('输入协助密码', 'Enter password'),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            NdButton(
-                              icon: _passwordObscured ? NdIconData.eye : NdIconData.eyeOff,
-                              variant: NdButtonVariant.iconOnly,
-                              size: NdButtonSize.small,
-                              onPressed: () => setState(() => _passwordObscured = !_passwordObscured),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
+                ),
               ],
             ),
           ],
@@ -1076,7 +1029,6 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
                 onPressed: () => setState(() {
                   _inspected = null;
                   _inspectedRawInput = '';
-                  _passwordCtrl.clear();
                 }),
               ),
               const SizedBox(width: 8),

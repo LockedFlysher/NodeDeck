@@ -22,6 +22,7 @@ class SidebarView extends StatelessWidget {
     required this.onOpenLanPairing,
     required this.onPairPin,
     required this.onOpenEncoderSettings,
+    this.onStartStream,
   });
 
   final NdAppStore store;
@@ -33,6 +34,11 @@ class SidebarView extends StatelessWidget {
   final VoidCallback onOpenLanPairing;
   final void Function(HostConfig host) onPairPin;
   final void Function(HostConfig host) onOpenEncoderSettings;
+  final Future<void> Function(
+    HostConfig host, {
+    bool secondaryDisplay,
+    String? placement,
+  })? onStartStream;
 
   @override
   Widget build(BuildContext context) {
@@ -503,6 +509,15 @@ class SidebarView extends StatelessWidget {
     HostConfig host, {
     bool secondaryDisplay = false,
   }) async {
+    final startStream = onStartStream;
+    if (startStream != null) {
+      await startStream(
+        host,
+        secondaryDisplay: secondaryDisplay,
+        placement: secondaryDisplay ? host.extendPlacement : null,
+      );
+      return;
+    }
     try {
       final res = secondaryDisplay
           ? await store.startSecondaryDisplay(

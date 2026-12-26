@@ -12,13 +12,17 @@ class StreamTextureSessionInfo {
     required this.textureId,
     required this.port,
     required this.token,
+    this.mode = 'loopback',
     this.supported = true,
   });
 
   final int textureId;
   final int port;
   final String token;
+  final String mode;
   final bool supported;
+
+  bool get isNativeDirect => mode == 'native';
 
   factory StreamTextureSessionInfo.fromMap(Map<dynamic, dynamic> map) {
     int parseInt(Object? raw, [int fallback = 0]) {
@@ -32,6 +36,7 @@ class StreamTextureSessionInfo {
       textureId: parseInt(map['textureId'], -1),
       port: parseInt(map['port'], 0),
       token: (map['token'] ?? '').toString(),
+      mode: (map['mode'] ?? 'loopback').toString(),
       supported: map['supported'] != false,
     );
   }
@@ -152,7 +157,8 @@ class StreamTextureController extends ChangeNotifier {
     }
 
     final info = StreamTextureSessionInfo.fromMap(map);
-    if (!info.supported || info.textureId < 0 || info.port <= 0 || info.token.isEmpty) {
+    final validTransport = info.isNativeDirect || (info.port > 0 && info.token.isNotEmpty);
+    if (!info.supported || info.textureId < 0 || !validTransport) {
       _supported = false;
       _notify();
       return null;
@@ -278,6 +284,18 @@ class StreamTextureController extends ChangeNotifier {
     });
   }
 
+  Future<void> sendMouseRel({
+    required int dx,
+    required int dy,
+  }) async {
+    if (dx == 0 && dy == 0) return;
+    await sendInput(<String, dynamic>{
+      'op': 'mouse_rel',
+      'dx': dx,
+      'dy': dy,
+    });
+  }
+
   Future<void> sendMouseButton({
     required int button,
     required bool down,
@@ -317,13 +335,6 @@ class StreamTextureController extends ChangeNotifier {
     if (text.isEmpty) return;
     await sendInput(<String, dynamic>{
       'op': 'text',
-      'text': text,
-    });
-  }
-
-  Future<void> sendClipboard(String text) async {
-    await sendInput(<String, dynamic>{
-      'op': 'clipboard',
       'text': text,
     });
   }

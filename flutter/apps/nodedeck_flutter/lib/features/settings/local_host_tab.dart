@@ -163,14 +163,20 @@ class _LocalHostTabState extends State<LocalHostTab> {
     final lh = store.engineState.localHost;
     _syncFromLocalHost(lh);
 
+    final hostPlat = store.engineState.hostPlatform.toLowerCase();
+    final permPlat = (store.localPermissions?.platform ?? '').toLowerCase();
+    final isMacHost = hostPlat == 'macos' || hostPlat == 'darwin' || permPlat == 'macos';
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildServiceStatusCard(context, l10n, lh),
         const SizedBox(height: NdSpacing.md),
         _buildDisplayPrivacyCard(context, l10n, store.displayPrivacy),
-        const SizedBox(height: NdSpacing.md),
-        _buildPermissionsCard(context, l10n, store.localPermissions, lh),
+        if (isMacHost) ...[
+          const SizedBox(height: NdSpacing.md),
+          _buildPermissionsCard(context, l10n, store.localPermissions, lh),
+        ],
         const SizedBox(height: NdSpacing.md),
         _buildSecurityPasswordCard(context, l10n, store.accessPassword),
         const SizedBox(height: NdSpacing.md),

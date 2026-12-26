@@ -82,11 +82,31 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   String _displayMode = 'primary';
   int _activeMouseButtons = 0;
 
+  // Touch-to-trackpad state when `_keyLayout.inputMode == VirtualInputMode.trackpad`.
+  int? _trackpadPointerId;
+  Offset? _trackpadLastPos;
+  bool _trackpadMoved = false;
+  DateTime? _trackpadDownAt;
+
+  // Decouples the live Texture + InteractiveViewer from 1Hz HUD telemetry ticks.
+  late final ValueNotifier<(int?, double)> _videoSurfaceNotifier;
+
   late VirtualKeyLayout _keyLayout;
+
+  void _syncVideoSurface() {
+    final next = (widget.controller.textureId, widget.controller.telemetry.aspectRatio);
+    if (_videoSurfaceNotifier.value != next) {
+      _videoSurfaceNotifier.value = next;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _videoSurfaceNotifier = ValueNotifier<(int?, double)>(
+      (widget.controller.textureId, widget.controller.telemetry.aspectRatio),
+    );
+    widget.controller.addListener(_syncVideoSurface);
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     _showGameKeys = widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
@@ -114,6 +134,11 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   @override
   void didUpdateWidget(covariant StreamSessionView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncVideoSurface);
+      widget.controller.addListener(_syncVideoSurface);
+      _syncVideoSurface();
+    }
     if (oldWidget.initialDisplayMode != widget.initialDisplayMode) {
       _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
     }
@@ -121,6 +146,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_syncVideoSurface);
+    _videoSurfaceNotifier.dispose();
     _autoHideTimer?.cancel();
     _keyboardFocusNode.dispose();
     _transformController.dispose();
@@ -289,9 +316,20 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     );
   }
 
+  bool _isTrackpadTouch(PointerEvent event) =>
+      event.kind == PointerDeviceKind.touch &&
+      _keyLayout.inputMode == VirtualInputMode.trackpad;
+
   void _handlePointerDown(PointerDownEvent event, Size videoSize) {
     if (!_keyboardFocusNode.hasFocus) {
       _keyboardFocusNode.requestFocus();
+    }
+    if (_isTrackpadTouch(event)) {
+      _trackpadPointerId = event.pointer;
+      _trackpadLastPos = event.localPosition;
+      _trackpadMoved = false;
+      _trackpadDownAt = DateTime.now();
+      return;
     }
     _forwardPointerPosition(event.localPosition, videoSize);
 
@@ -311,6 +349,23 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   void _handlePointerUp(PointerUpEvent event, Size videoSize) {
+    if (_trackpadPointerId == event.pointer) {
+      final wasMoved = _trackpadMoved;
+      final downAt = _trackpadDownAt;
+      _trackpadPointerId = null;
+      _trackpadLastPos = null;
+      _trackpadMoved = false;
+      _trackpadDownAt = null;
+      final isQuickTap = !wasMoved &&
+          (downAt == null || DateTime.now().difference(downAt).inMilliseconds < 320);
+      if (isQuickTap) {
+        unawaited(() async {
+          await widget.controller.sendMouseButton(button: 1, down: true);
+          await widget.controller.sendMouseButton(button: 1, down: false);
+        }());
+      }
+      return;
+    }
     _forwardPointerPosition(event.localPosition, videoSize);
 
     final nextButtons = event.buttons;
@@ -332,6 +387,22 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   void _handlePointerMove(PointerMoveEvent event, Size videoSize) {
+    if (_trackpadPointerId == event.pointer) {
+      final prev = _trackpadLastPos;
+      _trackpadLastPos = event.localPosition;
+      if (prev != null) {
+        final delta = event.localPosition - prev;
+        if (delta.distance > 1.5) {
+          _trackpadMoved = true;
+        }
+        final dx = (delta.dx * 1.8).round();
+        final dy = (delta.dy * 1.8).round();
+        if (dx != 0 || dy != 0) {
+          unawaited(widget.controller.sendMouseRel(dx: dx, dy: dy));
+        }
+      }
+      return;
+    }
     _forwardPointerPosition(event.localPosition, videoSize);
   }
 
@@ -556,156 +627,168 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    return ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[widget.store, widget.controller]),
-      builder: (context, _) {
-        final l10n = widget.store.l10n;
-        final tel = widget.controller.telemetry;
-        final textureId = widget.controller.textureId;
-        final stall = widget.store.activeStreamStall;
-        final micActive = widget.store.remoteMicStatus.active;
-
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: SystemUiOverlayStyle.light,
-          child: ColoredBox(
-            key: const ValueKey<String>('stream_session_stage'),
-            color: _stageBg,
-            child: KeyboardListener(
-            focusNode: _keyboardFocusNode,
-            autofocus: true,
-            onKeyEvent: _handleKeyEvent,
-            child: LayoutBuilder(
-              builder: (context, stageConstraints) {
-                final stageSize = Size(
-                  stageConstraints.maxWidth,
-                  stageConstraints.maxHeight,
-                );
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // 1. Video Texture Surface (AspectRatio + InteractiveViewer + Pointer Listener)
-                    Center(
-                      child: AspectRatio(
-                        aspectRatio: tel.aspectRatio,
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final videoSize = Size(
-                              constraints.maxWidth,
-                              constraints.maxHeight,
-                            );
-                            return InteractiveViewer(
-                              transformationController: _transformController,
-                              minScale: 1.0,
-                              maxScale: 3.0,
-                              panEnabled: false,
-                              scaleEnabled: true,
-                              child: Listener(
-                                key: const ValueKey<String>('stream_video_input_surface'),
-                                behavior: HitTestBehavior.opaque,
-                                onPointerDown: (e) => _handlePointerDown(e, videoSize),
-                                onPointerUp: (e) => _handlePointerUp(e, videoSize),
-                                onPointerMove: (e) => _handlePointerMove(e, videoSize),
-                                onPointerHover: (e) => _handlePointerHover(e, videoSize),
-                                onPointerSignal: _handlePointerSignal,
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    if (textureId != null)
-                                      Texture(
-                                        key: ValueKey<String>('stream_video_texture_$textureId'),
-                                        textureId: textureId,
-                                        filterQuality: FilterQuality.medium,
-                                      )
-                                    else
-                                      _WaitingPlaceholder(
-                                        label: l10n.streamSessionConnecting,
-                                      ),
-                                    if (textureId != null &&
-                                        !widget.controller.connected &&
-                                        stall == null)
-                                      Positioned(
-                                        bottom: 18,
-                                        left: 0,
-                                        right: 0,
-                                        child: Center(
-                                          child: _FrostedSurface(
-                                            palette: p,
-                                            borderRadius: BorderRadius.circular(999),
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 6,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                SizedBox(
-                                                  width: 12,
-                                                  height: 12,
-                                                  child: CircularProgressIndicator(
-                                                    strokeWidth: 1.8,
-                                                    color: p.accent,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  l10n.streamSessionWaitingFrame,
-                                                  style: NdTextStyles.ui(
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w500,
-                                                    color: p.textPrimary,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: ColoredBox(
+        key: const ValueKey<String>('stream_session_stage'),
+        color: _stageBg,
+        child: KeyboardListener(
+          focusNode: _keyboardFocusNode,
+          autofocus: true,
+          onKeyEvent: _handleKeyEvent,
+          child: LayoutBuilder(
+            builder: (context, stageConstraints) {
+              final stageSize = Size(
+                stageConstraints.maxWidth,
+                stageConstraints.maxHeight,
+              );
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  // 1. Video Texture Surface — isolated from 1Hz HUD telemetry ticks
+                  // so InteractiveViewer + Texture never rebuild unless textureId or aspectRatio changes.
+                  ValueListenableBuilder<(int?, double)>(
+                    valueListenable: _videoSurfaceNotifier,
+                    builder: (context, surface, _) {
+                      final textureId = surface.$1;
+                      final aspectRatio = surface.$2;
+                      return Center(
+                        child: AspectRatio(
+                          aspectRatio: aspectRatio,
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final videoSize = Size(
+                                constraints.maxWidth,
+                                constraints.maxHeight,
+                              );
+                              return InteractiveViewer(
+                                transformationController: _transformController,
+                                minScale: 1.0,
+                                maxScale: 3.0,
+                                panEnabled: false,
+                                scaleEnabled: true,
+                                child: Listener(
+                                  key: const ValueKey<String>('stream_video_input_surface'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onPointerDown: (e) => _handlePointerDown(e, videoSize),
+                                  onPointerUp: (e) => _handlePointerUp(e, videoSize),
+                                  onPointerMove: (e) => _handlePointerMove(e, videoSize),
+                                  onPointerHover: (e) => _handlePointerHover(e, videoSize),
+                                  onPointerSignal: _handlePointerSignal,
+                                  child: textureId != null
+                                      ? Texture(
+                                          key: ValueKey<String>('stream_video_texture_$textureId'),
+                                          textureId: textureId,
+                                          filterQuality: FilterQuality.medium,
+                                        )
+                                      : _WaitingPlaceholder(
+                                          label: widget.store.l10n.streamSessionConnecting,
                                         ),
-                                      ),
-                                  ],
                                 ),
-                              ),
-                            );
-                          },
+                              );
+                            },
+                          ),
                         ),
+                      );
+                    },
+                  ),
+
+                  // 2. Virtual Game Keys Overlay directly over the video texture
+                  if (_showGameKeys)
+                    Positioned.fill(
+                      child: VirtualKeyOverlay(
+                        key: const ValueKey<String>('stream_virtual_key_overlay'),
+                        layout: _keyLayout,
+                        onKeyDown: (code) =>
+                            unawaited(widget.controller.sendVirtualKey(code, down: true)),
+                        onKeyUp: (code) =>
+                            unawaited(widget.controller.sendVirtualKey(code, down: false)),
+                        onMouseClick: (code) =>
+                            unawaited(widget.controller.sendVirtualMouseClick(code)),
                       ),
                     ),
 
-                    // 2. Virtual Game Keys Overlay directly over the video texture
-                    if (_showGameKeys)
-                      Positioned.fill(
-                        child: VirtualKeyOverlay(
-                          key: const ValueKey<String>('stream_virtual_key_overlay'),
-                          layout: _keyLayout,
-                          onKeyDown: (code) =>
-                              unawaited(widget.controller.sendVirtualKey(code, down: true)),
-                          onKeyUp: (code) =>
-                              unawaited(widget.controller.sendVirtualKey(code, down: false)),
-                          onMouseClick: (code) =>
-                              unawaited(widget.controller.sendVirtualMouseClick(code)),
-                        ),
-                      ),
+                  // 3. Reactive overlays (waiting pill, floating HUD, stall recovery)
+                  Positioned.fill(
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge(<Listenable>[widget.store, widget.controller]),
+                      builder: (context, _) {
+                        final l10n = widget.store.l10n;
+                        final tel = widget.controller.telemetry;
+                        final textureId = widget.controller.textureId;
+                        final stall = widget.store.activeStreamStall;
+                        final micActive = widget.store.remoteMicStatus.active;
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (textureId != null &&
+                                !widget.controller.connected &&
+                                stall == null)
+                              Positioned(
+                                bottom: 18,
+                                left: 0,
+                                right: 0,
+                                child: IgnorePointer(
+                                  child: Center(
+                                    child: _FrostedSurface(
+                                      palette: p,
+                                      borderRadius: BorderRadius.circular(999),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 6,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          SizedBox(
+                                            width: 12,
+                                            height: 12,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 1.8,
+                                              color: p.accent,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            l10n.streamSessionWaitingFrame,
+                                            style: NdTextStyles.ui(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                              color: p.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
 
-                    // 3. Draggable Edge-Docked Floating HUD (NdPalette unified, never blocks top bar)
-                    _buildPositionedHud(p, l10n, tel, micActive, stageSize),
+                            // Draggable Edge-Docked Floating HUD
+                            _buildPositionedHud(p, l10n, tel, micActive, stageSize),
 
-                    // 4. Integrated Stream Stall Recovery Overlay
-                    if (stall != null)
-                      Positioned.fill(
-                        child: _StreamStallRecoveryOverlay(
-                          alert: stall,
-                          store: widget.store,
-                          toasts: widget.toasts,
-                          host: widget.host,
-                          onDisconnect: _disconnect,
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ),
+                            // Integrated Stream Stall Recovery Overlay
+                            if (stall != null)
+                              Positioned.fill(
+                                child: _StreamStallRecoveryOverlay(
+                                  alert: stall,
+                                  store: widget.store,
+                                  toasts: widget.toasts,
+                                  host: widget.host,
+                                  onDisconnect: _disconnect,
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 

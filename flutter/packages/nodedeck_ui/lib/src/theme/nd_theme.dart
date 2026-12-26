@@ -100,9 +100,12 @@ abstract final class NdTextStyles {
 
 /// NodeDeck v4.0 [ThemeData] factory for Light and Dark modes.
 abstract final class NdTheme {
-  static ThemeData light() => _build(NdPalette.light);
+  static final ThemeData _lightTheme = _build(NdPalette.light);
+  static final ThemeData _darkTheme = _build(NdPalette.dark);
 
-  static ThemeData dark() => _build(NdPalette.dark);
+  static ThemeData light() => _lightTheme;
+
+  static ThemeData dark() => _darkTheme;
 
   static ThemeData _build(NdPalette p) {
     final isDark = p.isDark;

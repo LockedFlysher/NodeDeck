@@ -7,7 +7,6 @@ description = "Unified cross-platform NodeDeck local engine (macOS + Windows + L
 
 [features]
 default = []
-embed-legacy-webui = []
 
 [lib]
 name = "nodedeck_engine"

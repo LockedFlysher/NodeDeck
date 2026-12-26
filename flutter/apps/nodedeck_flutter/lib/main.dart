@@ -65,6 +65,14 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
   String? _bootError;
   bool _booting = true;
   bool _shuttingDown = false;
+  final ValueNotifier<ThemeMode> _themeModeNotifier = ValueNotifier<ThemeMode>(ThemeMode.system);
+
+  void _syncThemeModeFromStore() {
+    final next = _resolveThemeMode(_store);
+    if (_themeModeNotifier.value != next) {
+      _themeModeNotifier.value = next;
+    }
+  }
 
   @override
   void initState() {
@@ -77,7 +85,9 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _store?.removeListener(_syncThemeModeFromStore);
     _store?.dispose();
+    _themeModeNotifier.dispose();
     _toasts.dispose();
     unawaited(_cleanupEngine());
     super.dispose();
@@ -138,6 +148,9 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
         store.dispose();
         return;
       }
+      _store?.removeListener(_syncThemeModeFromStore);
+      store.addListener(_syncThemeModeFromStore);
+      _themeModeNotifier.value = _resolveThemeMode(store);
       setState(() {
         _store = store;
         _booting = false;
@@ -211,22 +224,23 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
       );
     }
 
-    return ListenableBuilder(
-      listenable: store,
-      builder: (context, _) {
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _themeModeNotifier,
+      child: DesktopShell(
+        store: store,
+        toasts: _toasts,
+        onQuitRequested: _handleQuit,
+        initialDeepLink: widget.initialDeepLink,
+      ),
+      builder: (context, themeMode, home) {
         return MaterialApp(
           title: 'NodeDeck',
           debugShowCheckedModeBanner: false,
           theme: NdTheme.light(),
           darkTheme: NdTheme.dark(),
-          themeMode: _resolveThemeMode(store),
+          themeMode: themeMode,
           builder: _wrapSystemUiOverlay,
-          home: DesktopShell(
-            store: store,
-            toasts: _toasts,
-            onQuitRequested: _handleQuit,
-            initialDeepLink: widget.initialDeepLink,
-          ),
+          home: home,
         );
       },
     );

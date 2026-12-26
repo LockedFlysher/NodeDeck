@@ -1,16 +1,13 @@
-import CoreMedia
 import Darwin
 import Flutter
 import Security
 import UIKit
-import VideoToolbox
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let engineQueue = DispatchQueue(label: "com.nodedeck.app.engine", qos: .userInitiated)
   private var engineChannel: FlutterMethodChannel?
   private var deepLinkChannel: FlutterMethodChannel?
-  private var mobileMeshChannel: FlutterMethodChannel?
   private var platformChannel: FlutterMethodChannel?
   private var pendingDeepLink: String?
 
@@ -105,31 +102,6 @@ import VideoToolbox
       deliverDeepLink(queued)
     }
 
-    let meshChannel = FlutterMethodChannel(
-      name: "com.nodedeck.app/mobile_mesh",
-      binaryMessenger: messenger
-    )
-    meshChannel.setMethodCallHandler { [weak self] call, result in
-      guard let self = self else {
-        result(FlutterError(code: "UNAVAILABLE", message: "AppDelegate released", details: nil))
-        return
-      }
-      switch call.method {
-      case "getCapabilities":
-        result(self.buildMobileCapabilities())
-      case "getStatus":
-        result([
-          "platform": "ios",
-          "networkExtensionConfigured": false,
-          "tunnelActive": false,
-          "easytierEmbedded": true,
-        ])
-      default:
-        result(FlutterMethodNotImplemented)
-      }
-    }
-    self.mobileMeshChannel = meshChannel
-
     let platChannel = FlutterMethodChannel(
       name: "com.nodedeck.app/platform",
       binaryMessenger: messenger
@@ -167,28 +139,6 @@ import VideoToolbox
         }
       }
     }
-  }
-
-  private func buildMobileCapabilities() -> [String: Any] {
-    var hwCodecs: [String] = []
-    if VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) {
-      hwCodecs.append("h264")
-    }
-    if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) {
-      hwCodecs.append("hevc")
-    }
-    return [
-      "platform": "ios",
-      "networkExtensionSupported": true,
-      "vpnTunnelSupported": true,
-      "easytierEmbedded": true,
-      "videoToolboxAvailable": !hwCodecs.isEmpty,
-      "hardwareDecodeCodecs": hwCodecs,
-      "nativeTextureSupported": true,
-      "deepLinkSupported": true,
-      "osVersion": UIDevice.current.systemVersion,
-      "deviceModel": UIDevice.current.model,
-    ]
   }
 
   private func startEmbeddedEngine() -> Result<[String: Any], NSError> {

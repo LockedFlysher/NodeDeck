@@ -768,16 +768,21 @@ impl AppState {
         let payload = serde_json::json!({
             "host_id": host_id,
             "host_name": host_name,
+            "host_alias": host_name,
             "reason": reason,
             "stall_sec": stall_sec,
+            "stall_ms": stall_sec.saturating_mul(1000),
             "recoverable": recoverable,
+            "ts": ts,
         });
         let _ = self.events_tx.send(serde_json::json!({
             "type": "stream_stall",
             "host_id": host_id,
             "host_name": host_name,
+            "host_alias": host_name,
             "reason": reason,
             "stall_sec": stall_sec,
+            "stall_ms": stall_sec.saturating_mul(1000),
             "recoverable": recoverable,
             "data": payload,
             "ts": ts,
@@ -1262,9 +1267,9 @@ impl AppState {
 
     /// Refreshes cached `daemon_running` and `LocalHostStatus` off the Tokio async worker pool
     /// (called from background `spawn_blocking` and after explicit local-host start/stop/config mutations).
-    pub fn refresh_local_status_cache(&self) {
+    pub fn refresh_local_status_cache(&self) -> Option<LocalHostStatus> {
         if self.is_shutting_down() {
-            return;
+            return None;
         }
         let has_peers = !self.mesh_peers.lock().unwrap().is_empty();
         let daemon_running = if has_peers {
@@ -1274,7 +1279,8 @@ impl AppState {
         };
         self.cached_daemon_running.store(daemon_running, Ordering::Relaxed);
         let lh = self.inspect_local_host_with_mesh(daemon_running);
-        *self.cached_local_host.lock().unwrap() = Some(lh);
+        *self.cached_local_host.lock().unwrap() = Some(lh.clone());
+        Some(lh)
     }
 
     /// Pure in-memory state snapshot (< 0.2ms, ZERO subprocess spawns, ZERO blocking TCP connects, ZERO disk reads).
@@ -1486,6 +1492,7 @@ impl AppState {
         let pid_from_file = self.read_mesh_daemon_pid_file();
         let tracked_pid = *self.mesh_daemon_pid.lock().unwrap();
         let candidate_pid = pid_from_file.or_else(|| tracked_pid.filter(|&p| p != u32::MAX && p != std::process::id()));
+        #[allow(unused_variables)]
         if let Some(pid) = candidate_pid {
             #[cfg(target_os = "linux")]
             {
@@ -4739,13 +4746,21 @@ $out = @{{
                         }
                     }
                 }
+                let eff_w = if st.virtual_display_width > 0 { st.virtual_display_width } else { width };
+                let eff_h = if st.virtual_display_height > 0 { st.virtual_display_height } else { height };
+                let eff_fps = if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps };
                 return Ok(serde_json::json!({
                     "ok": false,
                     "mode": normalized_mode,
                     "active": st.virtual_display_active,
-                    "width": if st.virtual_display_width > 0 { st.virtual_display_width } else { width },
-                    "height": if st.virtual_display_height > 0 { st.virtual_display_height } else { height },
-                    "fps": if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps },
+                    "width": eff_w,
+                    "height": eff_h,
+                    "fps": eff_fps,
+                    "virtual_display_active": st.virtual_display_active,
+                    "virtual_display_mode": normalized_mode,
+                    "virtual_display_width": eff_w,
+                    "virtual_display_height": eff_h,
+                    "virtual_display_fps": eff_fps,
                     "message": st.message,
                 }));
             }
@@ -4793,13 +4808,21 @@ $out = @{{
         }
         self.emit_state_changed();
 
+        let eff_w = if st.virtual_display_width > 0 { st.virtual_display_width } else { width };
+        let eff_h = if st.virtual_display_height > 0 { st.virtual_display_height } else { height };
+        let eff_fps = if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps };
         Ok(serde_json::json!({
             "ok": st.ok,
             "mode": normalized_mode,
             "active": st.virtual_display_active,
-            "width": if st.virtual_display_width > 0 { st.virtual_display_width } else { width },
-            "height": if st.virtual_display_height > 0 { st.virtual_display_height } else { height },
-            "fps": if st.virtual_display_fps > 0 { st.virtual_display_fps } else { fps },
+            "width": eff_w,
+            "height": eff_h,
+            "fps": eff_fps,
+            "virtual_display_active": st.virtual_display_active,
+            "virtual_display_mode": normalized_mode,
+            "virtual_display_width": eff_w,
+            "virtual_display_height": eff_h,
+            "virtual_display_fps": eff_fps,
             "message": st.message,
         }))
     }

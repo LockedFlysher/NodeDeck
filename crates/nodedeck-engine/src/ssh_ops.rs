@@ -2172,6 +2172,7 @@ pub fn get_windows_clipboard_text() -> Option<String> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_local_clipboard_text_checked(text: &str) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::io::Write;
     #[cfg(target_os = "macos")]
     {

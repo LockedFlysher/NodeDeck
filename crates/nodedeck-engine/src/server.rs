@@ -605,6 +605,7 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
             }))
         }
 
+        #[cfg(any(test, debug_assertions))]
         ("POST", "/api/stream/mic/push-test") => {
             use base64::Engine;
             let sample_rate = crate::remote_mic::clamp_sample_rate(
@@ -1472,19 +1473,25 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/local_host/start") => {
             let restart = body["restart"].as_bool().unwrap_or(false);
-            let st = state.start_local_host(restart)?;
+            let st_arc = Arc::clone(state);
+            let st = tokio::task::spawn_blocking(move || st_arc.start_local_host(restart)).await??;
             Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
         }
 
         ("POST", "/api/local_host/stop") => {
-            let st = state.stop_local_host();
+            let st_arc = Arc::clone(state);
+            let st = tokio::task::spawn_blocking(move || st_arc.stop_local_host()).await?;
             Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
         }
 
         ("POST", "/api/local_host/config") => {
-            let encoder = body["encoder"].as_str().unwrap_or("auto");
+            let encoder = body["encoder"].as_str().unwrap_or("auto").to_string();
             let port = body["port"].as_u64().unwrap_or(47989) as u16;
-            let st = state.save_local_host_config(encoder, port, true)?;
+            let st_arc = Arc::clone(state);
+            let st = tokio::task::spawn_blocking(move || {
+                st_arc.save_local_host_config(&encoder, port, true)
+            })
+            .await??;
             Ok(json!({ "ok": true, "local_host": st, "state": state.snapshot() }))
         }
 
@@ -1589,6 +1596,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 if let Some(v) = body["mesh_routing_mode"].as_str() { s.mesh_routing_mode = v.into(); }
                 if let Some(v) = body["accepted_terms_version"].as_str() { s.accepted_terms_version = v.into(); }
                 if let Some(v) = body["auto_lock_on_disconnect"].as_bool() { s.auto_lock_on_disconnect = v; }
+                if let Some(v) = body["auto_start_host"].as_bool() { s.auto_start_host = v; }
                 if let Some(v) = body["theme"].as_str() {
                     if matches!(v, "system" | "light" | "dark") {
                         s.theme = v.into();
@@ -1955,7 +1963,12 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/local-host/lock-screen") => {
             let method = tokio::task::spawn_blocking(crate::diagnostics::lock_local_screen).await??;
-            Ok(json!({ "ok": true, "local": true, "method": method }))
+            Ok(json!({
+                "ok": true,
+                "local": true,
+                "method": method,
+                "message": format!("已锁屏 ({method})"),
+            }))
         }
 
         ("POST", "/api/hosts/lock-screen") => {
@@ -1967,6 +1980,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                     "local": true,
                     "host_id": if host_id.is_empty() { "self" } else { host_id },
                     "method": method,
+                    "message": format!("已锁屏 ({method})"),
                 }));
             }
             let peer_ip = state
@@ -1985,6 +1999,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 "local": false,
                 "host_id": host_id,
                 "method": method,
+                "message": format!("远程锁屏成功 ({method})"),
             }))
         }
 
@@ -2231,7 +2246,7 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         // ---- Sunshine 4-Digit PIN Pairing ----
 
-        ("POST", "/api/hosts/pair-pin" | "/api/stream/pair") => {
+        ("POST", "/api/hosts/pair-pin") => {
             let host_id = body["host_id"].as_str().unwrap_or("").trim();
             let pin = body["pin"].as_str().unwrap_or("").trim();
             if pin.is_empty() {
@@ -2319,6 +2334,22 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             if cfg.id.trim().is_empty() {
                 cfg.id = format!("mnt-{}", rand::random::<u64>());
             }
+            // Backfill host_id / host_alias from known hosts so both ID-keyed and alias-keyed clients match cleanly.
+            {
+                let hs = state.hosts.lock().unwrap();
+                if cfg.host_id.trim().is_empty() && !cfg.host_alias.trim().is_empty() {
+                    if let Some(h) = hs
+                        .iter()
+                        .find(|h| h.alias.eq_ignore_ascii_case(&cfg.host_alias) || h.id == cfg.host_alias)
+                    {
+                        cfg.host_id = h.id.clone();
+                    }
+                } else if cfg.host_alias.trim().is_empty() && !cfg.host_id.trim().is_empty() {
+                    if let Some(h) = hs.iter().find(|h| h.id == cfg.host_id) {
+                        cfg.host_alias = h.alias.clone();
+                    }
+                }
+            }
             let state_dir = state.state_dir.clone();
             let saved = cfg.clone();
             let items = tokio::task::spawn_blocking(move || -> Result<Vec<mounts::MountStatusItem>> {
@@ -2377,7 +2408,11 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 .ok_or_else(|| anyhow::anyhow!("Mount config not found: {id}"))?;
             let (ssh_host, ssh_user, ssh_port, identity_file) = {
                 let hs = state.hosts.lock().unwrap();
-                if let Some(h) = hs.iter().find(|h| h.alias.eq_ignore_ascii_case(&cfg.host_alias) || h.id == cfg.host_alias) {
+                if let Some(h) = hs.iter().find(|h| {
+                    (!cfg.host_id.is_empty() && h.id == cfg.host_id)
+                        || h.alias.eq_ignore_ascii_case(&cfg.host_alias)
+                        || h.id == cfg.host_alias
+                }) {
                     let addr = state
                         .resolved_peer_address(&h.id)
                         .unwrap_or_else(|| h.primary_address());
@@ -2433,10 +2468,14 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 async fn dispatch_lan_api(method: &str, path: &str, body: Value, state: &Arc<AppState>) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/lan/peers") => {
-            let local_ip = nodedeck_core::mesh::discover_lan_ips("")
-                .into_iter()
-                .next()
-                .unwrap_or_default();
+            let local_ip = tokio::task::spawn_blocking(|| {
+                nodedeck_core::mesh::discover_lan_ips("")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             Ok(json!({
                 "ok": true,
                 "local_ip": local_ip,
@@ -3806,6 +3845,68 @@ mod local_api_security_tests {
         .expect("POST /api/mesh/mobile-status stop");
         assert_eq!(stop["running"], json!(false));
         assert!(!state.is_mesh_daemon_running());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn settings_auto_start_host_and_mounts_host_id_contract_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nodedeck-contract-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = Arc::new(AppState::new_with_state_dir(Some(tmp.clone())).expect("state"));
+
+        // 1. POST /api/settings persists auto_start_host cleanly
+        let s1 = dispatch_api(
+            "POST",
+            "/api/settings",
+            "",
+            json!({ "auto_start_host": true }),
+            &state,
+        )
+        .await
+        .expect("POST /api/settings true");
+        assert_eq!(s1["state"]["settings"]["auto_start_host"], json!(true));
+        let s2 = dispatch_api(
+            "POST",
+            "/api/settings",
+            "",
+            json!({ "auto_start_host": false }),
+            &state,
+        )
+        .await
+        .expect("POST /api/settings false");
+        assert_eq!(s2["state"]["settings"]["auto_start_host"], json!(false));
+
+        // 2. POST /api/mounts/upsert preserves host_id and accepts Flutter snake_case `name`
+        let up = dispatch_api(
+            "POST",
+            "/api/mounts/upsert",
+            "",
+            json!({
+                "id": "mnt-audit-1",
+                "host_id": "host-win-42",
+                "host_alias": "DA48",
+                "name": "Projects",
+                "remote_path": "C:/Projects",
+                "local_path": "~/Mounts/DA48",
+                "auto_mount": true
+            }),
+            &state,
+        )
+        .await
+        .expect("POST /api/mounts/upsert");
+        assert_eq!(up["mount"]["hostId"], json!("host-win-42"));
+        assert_eq!(up["mount"]["hostAlias"], json!("DA48"));
+        assert_eq!(up["mount"]["label"], json!("Projects"));
+
+        let listed = dispatch_api("GET", "/api/mounts", "", json!({}), &state)
+            .await
+            .expect("GET /api/mounts");
+        let arr = listed["mounts"].as_array().expect("mounts array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["hostId"], json!("host-win-42"));
+        assert_eq!(arr[0]["label"], json!("Projects"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

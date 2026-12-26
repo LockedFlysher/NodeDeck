@@ -867,7 +867,6 @@ dependencies = [
 name = "nodedeck-mobile-ffi"
 version = "4.0.3"
 dependencies = [
- "anyhow",
  "nodedeck-engine",
  "reqwest",
  "serde_json",

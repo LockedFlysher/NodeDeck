@@ -204,7 +204,7 @@ class _StreamSettingsCard extends StatelessWidget {
         }
         final targetUrl = 'https://$addr:${host.httpsPort}';
         try {
-          if (!kIsWeb && Platform.isAndroid) {
+          if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
             const ch = MethodChannel('com.nodedeck.app/platform');
             await ch.invokeMethod<void>('openUrl', <String, Object>{'url': targetUrl});
           } else {

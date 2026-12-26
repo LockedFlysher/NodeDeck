@@ -172,7 +172,6 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
 
   // Voice bar local state
   bool _voiceMuted = false;
-  String _selectedMicInput = 'system_default';
   VoiceState? _polledVoiceState;
 
   // Create room form state
@@ -1164,9 +1163,10 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                   ),
                   Text(
                     voice.active
-                        ? (_voiceMuted
-                            ? l10n.t('麦克风已静音（仍可收听队友）', 'Microphone muted (listening)')
-                            : l10n.t('P2P 低延迟房间语音已连接', 'P2P room voice connected'))
+                        ? l10n.t(
+                            'P2P 语音信令已连接（当前仅监听模式，本地麦克风采集待接入）',
+                            'P2P voice channel joined (listen-only; local mic capture pending)',
+                          )
                         : l10n.t('点对点 UDP 16kHz 加密语音通道', 'Direct UDP 16kHz voice channel'),
                     style: NdTextStyles.ui(
                       fontSize: 11,
@@ -1176,37 +1176,6 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                 ],
               ),
             ],
-          ),
-          // Mic selector pill
-          Container(
-            height: 26,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            decoration: BoxDecoration(
-              color: p.segmentedBg,
-              borderRadius: NdRadii.buttonBorder,
-              border: Border.all(color: p.border),
-            ),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<String>(
-                value: _selectedMicInput,
-                isDense: true,
-                dropdownColor: p.modalBg,
-                style: NdTextStyles.ui(fontSize: 11.5, color: p.textPrimary),
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem<String>(
-                    value: 'system_default',
-                    child: Text(l10n.t('系统默认麦克风', 'Default Microphone')),
-                  ),
-                  DropdownMenuItem<String>(
-                    value: 'headset',
-                    child: Text(l10n.t('耳麦输入设备', 'Headset Input')),
-                  ),
-                ],
-                onChanged: (v) {
-                  if (v != null) setState(() => _selectedMicInput = v);
-                },
-              ),
-            ),
           ),
           if (voice.active) ...[
             Container(
@@ -1220,8 +1189,8 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   SpeakingWaveBars(
-                    active: speakingNames.isNotEmpty || !_voiceMuted,
-                    level: speakingNames.isNotEmpty ? 0.9 : 0.45,
+                    active: speakingNames.isNotEmpty,
+                    level: speakingNames.isNotEmpty ? 0.9 : 0.0,
                     height: 12,
                     barWidth: 2,
                     gap: 1.5,
@@ -1233,7 +1202,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                             '正在发言：${speakingNames.join(', ')}',
                             'Speaking: ${speakingNames.join(', ')}',
                           )
-                        : l10n.t('语音频道就绪', 'Voice Ready'),
+                        : l10n.t('监听就绪', 'Listen Ready'),
                     style: NdTextStyles.ui(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -1242,15 +1211,6 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                   ),
                 ],
               ),
-            ),
-            NdButton(
-              label: _voiceMuted
-                  ? l10n.t('已静音', 'Muted')
-                  : l10n.t('麦克风开启', 'Live Mic'),
-              icon: _voiceMuted ? NdIconData.micOff : NdIconData.mic,
-              variant: _voiceMuted ? NdButtonVariant.danger : NdButtonVariant.secondary,
-              size: NdButtonSize.small,
-              onPressed: () => setState(() => _voiceMuted = !_voiceMuted),
             ),
             NdAsyncButton(
               label: l10n.t('离开语音', 'Leave'),

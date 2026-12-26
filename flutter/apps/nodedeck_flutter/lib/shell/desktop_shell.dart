@@ -81,11 +81,13 @@ class _DesktopShellState extends State<DesktopShell> {
         }
       },
     );
-    _deepLinkPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (mounted) {
-        unawaited(_pollPendingDeepLinks());
-      }
-    });
+    if (kIsWeb || (!Platform.isIOS && !Platform.isAndroid)) {
+      _deepLinkPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        if (mounted) {
+          unawaited(_pollPendingDeepLinks());
+        }
+      });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _checkReactiveDialogs();
@@ -713,6 +715,7 @@ class _DesktopShellState extends State<DesktopShell> {
                 onOpenLanPairing: _openLanPairing,
                 onPairPin: _openPairPin,
                 onOpenEncoderSettings: _openEncoderSettings,
+                onStartStream: openEmbeddedStreamSession,
               );
 
               final destination = switch (store.activeDestination) {

@@ -234,7 +234,9 @@ pub fn discover_lan_ips(virtual_cidr: &str) -> Vec<String> {
 }
 
 fn enumerate_os_lan_ips() -> Vec<String> {
+    #[allow(unused_mut)]
     let mut preferred = Vec::new();
+    #[allow(unused_mut)]
     let mut fallback = Vec::new();
     #[cfg(target_os = "macos")]
     {

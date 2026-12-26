@@ -1224,15 +1224,15 @@ class DisplayPrivacyStatus {
       os: _asString(target['os']),
       privacyActive: _asBool(target['privacy_active']),
       privacyMethod: _asString(target['privacy_method']),
-      virtualDisplayActive: _asBool(target['virtual_display_active']),
+      virtualDisplayActive: _asBool(target['virtual_display_active'] ?? target['active']),
       virtualDisplaySupported: _asBool(target['virtual_display_supported']),
       virtualDisplayId: _asString(target['virtual_display_id']),
       virtualDisplayName: _asString(target['virtual_display_name']),
-      virtualDisplayMode: _asString(target['virtual_display_mode']),
+      virtualDisplayMode: _asString(target['virtual_display_mode'] ?? target['mode']),
       virtualDisplayPlacement: _asString(target['virtual_display_placement'], 'right'),
-      virtualDisplayWidth: _asInt(target['virtual_display_width']),
-      virtualDisplayHeight: _asInt(target['virtual_display_height']),
-      virtualDisplayFps: _asInt(target['virtual_display_fps'], 60),
+      virtualDisplayWidth: _asInt(target['virtual_display_width'] ?? target['width']),
+      virtualDisplayHeight: _asInt(target['virtual_display_height'] ?? target['height']),
+      virtualDisplayFps: _asInt(target['virtual_display_fps'] ?? target['fps'], 60),
       virtualDisplayHidpi: _asBool(target['virtual_display_hidpi']),
       virtualDisplayBackend: _asString(target['virtual_display_backend']),
       displays: _asModelList(target['displays'], HostDisplayInfo.fromJson),
@@ -1481,14 +1481,15 @@ class VsCodeWorkspace {
   }
 
   factory VsCodeWorkspace.fromJson(Map<String, dynamic> json) {
+    final rawAlias = _asString(json['host_alias']);
     return VsCodeWorkspace(
-      hostAlias: _asString(json['host_alias'].toString().isNotEmpty ? json['host_alias'] : json['authority_host']),
+      hostAlias: rawAlias.isNotEmpty ? rawAlias : _asString(json['authority_host']),
       remotePath: _asString(json['remote_path']),
       displayName: _asString(json['display_name']),
       kind: _asString(json['kind'], 'folder'),
       isOpen: _asBool(json['is_open'] ?? json['is_open_in_window']),
       isLastActive: _asBool(json['is_last_active']),
-      lastOpenedEpoch: _asInt(json['last_opened_epoch']),
+      lastOpenedEpoch: _asInt(json['last_opened_epoch'] ?? json['last_opened_at']),
     );
   }
 }
@@ -1522,14 +1523,14 @@ class MountRule {
   factory MountRule.fromJson(Map<String, dynamic> json) {
     return MountRule(
       id: _asString(json['id']),
-      hostId: _asString(json['host_id']),
-      hostAlias: _asString(json['host_alias']),
-      name: _asString(json['name']),
-      remotePath: _asString(json['remote_path']),
-      localPath: _asString(json['local_path']),
+      hostId: _asString(json['host_id'] ?? json['hostId']),
+      hostAlias: _asString(json['host_alias'] ?? json['hostAlias']),
+      name: _asString(json['name'] ?? json['label']),
+      remotePath: _asString(json['remote_path'] ?? json['remotePath']),
+      localPath: _asString(json['local_path'] ?? json['localPath']),
       mounted: _asBool(json['mounted']),
-      autoMount: _asBool(json['auto_mount']),
-      readOnly: _asBool(json['read_only']),
+      autoMount: _asBool(json['auto_mount'] ?? json['autoMount']),
+      readOnly: _asBool(json['read_only'] ?? json['readOnly']),
       error: _asString(json['error']),
     );
   }
@@ -2257,7 +2258,7 @@ class LanPeersPayload {
       pendingIncoming: _asModelList(json['pending_incoming'], IncomingLanPairRequest.fromJson),
       localIp: _asString(json['local_ip']),
       localName: _asString(json['local_name']),
-      localPeerFsPort: _asInt(json['local_peer_fs_port'], 48025),
+      localPeerFsPort: _asInt(json['local_peer_fs_port'] ?? json['peer_fs_port'], 48025),
     );
   }
 }
@@ -2491,15 +2492,27 @@ class StreamStallAlert {
     final nested = json['alert'] is Map
         ? _asMap(json['alert'])
         : (json['data'] is Map ? _asMap(json['data']) : json);
+    final rawStallMs = _asNullableInt(nested['stall_ms'] ?? json['stall_ms']);
+    final rawStallSec = _asNullableInt(nested['stall_sec'] ?? json['stall_sec']);
     return StreamStallAlert(
       hostId: _asString(nested['host_id'], _asString(json['host_id'])),
-      hostAlias: _asString(nested['host_alias'], _asString(json['host_alias'])),
-      reason: _asString(nested['reason'], _asString(json['reason'])),
-      stallMs: _asNullableInt(nested['stall_ms'] ?? json['stall_ms']),
-      detectedAtEpoch: _asInt(
-        nested['detected_at_epoch'] ?? nested['timestamp'] ?? json['detected_at_epoch'],
+      hostAlias: _asString(
+        nested['host_alias'] ?? nested['host_name'],
+        _asString(json['host_alias'] ?? json['host_name']),
       ),
-      message: _asString(nested['message'], _asString(json['message'])),
+      reason: _asString(nested['reason'], _asString(json['reason'])),
+      stallMs: rawStallMs ?? (rawStallSec != null ? rawStallSec * 1000 : null),
+      detectedAtEpoch: _asInt(
+        nested['detected_at_epoch'] ??
+            nested['timestamp'] ??
+            nested['ts'] ??
+            json['detected_at_epoch'] ??
+            json['ts'],
+      ),
+      message: _asString(
+        nested['message'],
+        _asString(json['message'], _asString(nested['reason'], _asString(json['reason']))),
+      ),
     );
   }
 }
@@ -2518,10 +2531,20 @@ class DiagnosticsExportResult {
 
   factory DiagnosticsExportResult.fromJson(Map<String, dynamic> json) {
     final src = json['result'] is Map ? _asMap(json['result']) : json;
+    var msg = _asString(src['message'], _asString(json['message']));
+    if (msg.isEmpty && src['summary'] is String) {
+      msg = src['summary'] as String;
+    } else if (msg.isEmpty && src['summary'] is Map) {
+      final sum = _asMap(src['summary']);
+      final count = _asInt(sum['files_count'] ?? sum['file_count']);
+      if (count > 0) {
+        msg = 'Exported $count files';
+      }
+    }
     return DiagnosticsExportResult(
       path: _asString(src['path'], _asString(src['file_path'])),
       bytes: _asInt(src['bytes'] ?? src['size_bytes'] ?? src['size']),
-      message: _asString(src['message'], _asString(json['message'])),
+      message: msg,
     );
   }
 }
@@ -2784,6 +2807,8 @@ class RemoteMicStatus {
     this.channels = 1,
     this.codec = 'opus',
     this.deviceName = '',
+    this.level = 0.0,
+    this.packetsTx = 0,
     this.message = '',
     this.error = '',
   });
@@ -2796,6 +2821,8 @@ class RemoteMicStatus {
   final int channels;
   final String codec;
   final String deviceName;
+  final double level;
+  final int packetsTx;
   final String message;
   final String error;
 
@@ -2808,8 +2835,10 @@ class RemoteMicStatus {
       hostAlias: _asString(src['host_alias']),
       sampleRate: _asInt(src['sample_rate'], 48000),
       channels: _asInt(src['channels'], 1),
-      codec: _asString(src['codec'], 'opus'),
-      deviceName: _asString(src['device_name']),
+      codec: _asString(src['codec'], 'pcm16'),
+      deviceName: _asString(src['device_name'] ?? src['sink_name']),
+      level: _asDouble(src['level']),
+      packetsTx: _asInt(src['packets_tx']),
       message: _asString(src['message'], _asString(json['message'])),
       error: _asString(src['error'], _asString(json['error'])),
     );

@@ -177,7 +177,7 @@ class NdAppStore extends ChangeNotifier {
 
       if (query.isNotEmpty) {
         final hay = '${h.alias} ${h.hostname} ${h.virtualIp} ${h.lanIp}'.toLowerCase();
-        if (!hay.includesSubstring(query)) return false;
+        if (!hay.contains(query)) return false;
       }
       return true;
     }).toList();
@@ -210,8 +210,25 @@ class NdAppStore extends ChangeNotifier {
 
   bool isForwardActive(String ruleId) => _engineState.activeForwardIds.contains(ruleId);
 
-  List<MountRule> mountsForHost(String hostId) =>
-      _mounts.where((m) => m.hostId == hostId).toList(growable: false);
+  List<MountRule> mountsForHost(String hostId) {
+    String? hostAlias;
+    for (final h in _engineState.hosts) {
+      if (h.id == hostId) {
+        hostAlias = h.alias.toLowerCase();
+        break;
+      }
+    }
+    return _mounts.where((m) {
+      if (m.hostId.isNotEmpty && m.hostId == hostId) return true;
+      if (hostAlias != null &&
+          hostAlias.isNotEmpty &&
+          m.hostAlias.isNotEmpty &&
+          m.hostAlias.toLowerCase() == hostAlias) {
+        return true;
+      }
+      return false;
+    }).toList(growable: false);
+  }
 
   /// Returns a newly observed [StreamExitNotice] once and advances the cursor.
   StreamExitNotice? consumeStreamExitNotice() {
@@ -270,6 +287,27 @@ class NdAppStore extends ChangeNotifier {
         if (_activeStreamStall != null) {
           _activeStreamStall = null;
           _notify();
+        }
+      case 'stream_notice':
+        _scheduleSilentStateRefresh();
+      case 'transfer_progress':
+        final rawSnap = event.data['data'] is Map
+            ? (event.data['data'] as Map<dynamic, dynamic>)
+                .map((k, v) => MapEntry(k.toString(), v))
+            : event.data;
+        if (rawSnap.containsKey('id')) {
+          final updated = TransferTask.fromJson(rawSnap);
+          final next = List<TransferTask>.from(_transferTasks);
+          final idx = next.indexWhere((t) => t.id == updated.id);
+          if (idx >= 0) {
+            next[idx] = updated;
+          } else {
+            next.insert(0, updated);
+          }
+          _transferTasks = next;
+          _notify();
+        } else {
+          unawaited(refreshTransfers());
         }
       case 'transfers':
       case 'transfer':
@@ -863,7 +901,10 @@ class NdAppStore extends ChangeNotifier {
   Future<String> lockLocalScreen() {
     return _runBusy('lockLocalScreen', () async {
       final res = await transport.call('POST', '/api/local-host/lock-screen');
-      return (res['message'] ?? '').toString();
+      final msg = (res['message'] ?? '').toString();
+      if (msg.isNotEmpty) return msg;
+      final method = (res['method'] ?? '').toString();
+      return method.isNotEmpty ? method : '';
     });
   }
 
@@ -872,7 +913,10 @@ class NdAppStore extends ChangeNotifier {
       final res = await transport.call('POST', '/api/hosts/lock-screen', <String, dynamic>{
         'host_id': hostId,
       });
-      return (res['message'] ?? '').toString();
+      final msg = (res['message'] ?? '').toString();
+      if (msg.isNotEmpty) return msg;
+      final method = (res['method'] ?? '').toString();
+      return method.isNotEmpty ? method : '';
     });
   }
 
@@ -1958,8 +2002,4 @@ class NdAppStore extends ChangeNotifier {
     _eventSub = null;
     super.dispose();
   }
-}
-
-extension _StringContainsFast on String {
-  bool includesSubstring(String needle) => contains(needle);
 }
