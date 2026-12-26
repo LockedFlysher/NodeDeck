@@ -512,7 +512,7 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          sudo apt-get update && sudo apt-get install -y msitools unzip
+          sudo apt-get update && sudo apt-get install -y wixl msitools unzip
           rm -rf .build/win-stage && mkdir -p .build/win-stage
           unzip -q "dist/NodeDeck-windows-x64-v${VERSION}.zip" -d .build/win-stage
           bash windows/scripts/build-msi-win.sh .build/win-stage "${VERSION}" "dist/NodeDeck-windows-x86_64-v${VERSION}.msi"
