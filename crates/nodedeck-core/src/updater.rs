@@ -742,7 +742,7 @@ fn launch_platform_installer(
          RC=$?\n\
          if [ \"$RC\" -eq 0 ]; then\n\
            systemctl --user try-restart nodedeck-host.service >/dev/null 2>&1 || true\n\
-           pkill -x nodedeck_flutter >/dev/null 2>&1 || true\n\
+           pkill -f '/opt/nodedeck/nodedeck_flutter' >/dev/null 2>&1 || true\n\
            sleep 0.3\n\
            nohup /usr/local/bin/nodedeck >/dev/null 2>&1 &\n\
          fi\n\
