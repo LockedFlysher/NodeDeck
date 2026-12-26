@@ -736,6 +736,18 @@ impl AppState {
             events_tx,
         });
         state.save_hosts();
+        #[cfg(target_os = "windows")]
+        {
+            // Publish active user state_dir for the MSI-installed SYSTEM MeshDaemon task
+            // so Windows users never see a UAC prompt when launching NodeDeck.
+            let prog_data = Path::new(r"C:\ProgramData\NodeDeck");
+            if prog_data.is_dir() {
+                let _ = fs::write(
+                    prog_data.join("active-state-dir.txt"),
+                    state.state_dir.to_string_lossy().as_bytes(),
+                );
+            }
+        }
         Ok(state)
     }
 
@@ -1398,6 +1410,13 @@ impl AppState {
 
         #[cfg(target_os = "windows")]
         {
+            let prog_data = Path::new(r"C:\ProgramData\NodeDeck");
+            if prog_data.is_dir() {
+                let _ = fs::write(
+                    prog_data.join("active-state-dir.txt"),
+                    self.state_dir.to_string_lossy().as_bytes(),
+                );
+            }
             if !is_process_elevated() {
                 // Request UAC elevation once for background mesh daemon so Wintun virtual NIC can be created.
                 let state_arg = self.state_dir.to_string_lossy();
@@ -1428,13 +1447,22 @@ impl AppState {
     }
 
     fn read_mesh_daemon_pid_file(&self) -> Option<u32> {
-        let raw = fs::read_to_string(self.state_dir.join("mesh-daemon.pid")).ok()?;
-        let pid = raw.trim().parse::<u32>().ok()?;
-        if pid > 0 && pid != std::process::id() {
-            Some(pid)
-        } else {
-            None
+        #[allow(unused_mut)]
+        let mut candidates = vec![self.state_dir.join("mesh-daemon.pid")];
+        #[cfg(target_os = "windows")]
+        {
+            candidates.push(PathBuf::from(r"C:\ProgramData\NodeDeck\mesh-daemon.pid"));
         }
+        for path in candidates {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    if pid > 0 && pid != std::process::id() {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Called by Android/iOS native Mesh VPN service (polling `EasyTierJNI.collectNetworkInfos`)

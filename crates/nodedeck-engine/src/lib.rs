@@ -219,20 +219,26 @@ pub fn run_headless(opts: EngineOptions) -> Result<()> {
         let _ = stdout.flush();
     }
 
-    // Run potentially blocking startup tasks (such as Windows UAC elevation for
-    // nodedeck-mesh-daemon.exe or host startup) on background threads AFTER the
-    // UI HTTP/SSE server is already bound and announced to Flutter.
+    // Run potentially blocking startup tasks on SEPARATE background threads AFTER the
+    // UI HTTP/SSE server is already bound and announced to Flutter, so local Sunshine host
+    // NEVER waits behind mesh daemon or Windows UAC elevation.
     {
-        let bg_boot = Arc::clone(&state);
+        let bg_mesh = Arc::clone(&state);
         std::thread::spawn(move || {
-            bg_boot.ensure_mesh_daemon_running();
-            display_privacy::cleanup_orphaned_virtual_output_on_boot(&bg_boot.state_dir);
-            if bg_boot.settings.lock().unwrap().auto_start_host {
-                if !bg_boot.inspect_local_host().running {
-                    let _ = bg_boot.start_local_host(false);
+            bg_mesh.ensure_mesh_daemon_running();
+            bg_mesh.emit_state_changed();
+        });
+    }
+    {
+        let bg_host = Arc::clone(&state);
+        std::thread::spawn(move || {
+            display_privacy::cleanup_orphaned_virtual_output_on_boot(&bg_host.state_dir);
+            if bg_host.settings.lock().unwrap().auto_start_host {
+                if !bg_host.inspect_local_host().running {
+                    let _ = bg_host.start_local_host(false);
                 }
             }
-            bg_boot.emit_state_changed();
+            bg_host.emit_state_changed();
         });
     }
 

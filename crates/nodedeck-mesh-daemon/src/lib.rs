@@ -95,6 +95,11 @@ struct Cli {
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
+    /// Optional pointer file containing the active interactive user's state_dir path
+    /// (used by Windows MSI SYSTEM scheduled task so users never see UAC prompts on launch).
+    #[arg(long)]
+    state_dir_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -843,9 +848,43 @@ where
     rt.block_on(run_cli(cli))
 }
 
+#[cfg(target_os = "windows")]
+fn discover_windows_user_state_dir(pointer_file: &Path) -> Option<PathBuf> {
+    if let Ok(raw) = fs::read_to_string(pointer_file) {
+        let p = PathBuf::from(raw.trim());
+        if !p.as_os_str().is_empty() && p.is_dir() {
+            return Some(p);
+        }
+    }
+    let users_root = Path::new(r"C:\Users");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = fs::read_dir(users_root) {
+        for entry in entries.flatten() {
+            let cand = entry.path().join(r"AppData\Roaming\NodeDeck");
+            if !cand.is_dir() {
+                continue;
+            }
+            let marker = ["account.json", "settings.json", "hosts.json"]
+                .iter()
+                .map(|name| cand.join(name))
+                .find(|f| f.is_file());
+            if let Some(m) = marker {
+                let mtime = fs::metadata(&m)
+                    .and_then(|md| md.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 async fn run_cli(cli: Cli) -> Result<()> {
     let paths = default_platform_paths();
-    let state_dir = cli.state_dir.unwrap_or_else(|| paths.state_dir.clone());
+    let mut state_dir = cli.state_dir.unwrap_or_else(|| paths.state_dir.clone());
+    let state_dir_file = cli.state_dir_file;
     let cp = ControlPlaneClient::new();
 
     match cli.command {
@@ -998,6 +1037,39 @@ async fn run_cli(cli: Cli) -> Result<()> {
             }
 
             let boot_exe_fp = current_exe_fingerprint();
+
+            // When launched via MSI SYSTEM Scheduled Task (`--state-dir-file`), publish our
+            // system PID file immediately so non-elevated NodeDeck.exe sees the daemon is live
+            // and never pops a UAC prompt, then resolve (or wait for) the active user's state_dir.
+            let _sys_pid_guard = if let Some(ref ptr_file) = state_dir_file {
+                let guard = ptr_file.parent().map(|dir| {
+                    let _ = fs::create_dir_all(dir);
+                    let sys_pid = dir.join("mesh-daemon.pid");
+                    let _ = fs::write(&sys_pid, std::process::id().to_string());
+                    PidFileGuard(sys_pid)
+                });
+                loop {
+                    if is_shutdown_requested() {
+                        return Ok(());
+                    }
+                    #[cfg(target_os = "windows")]
+                    let resolved = discover_windows_user_state_dir(ptr_file);
+                    #[cfg(not(target_os = "windows"))]
+                    let resolved = fs::read_to_string(ptr_file)
+                        .ok()
+                        .map(|s| PathBuf::from(s.trim()))
+                        .filter(|p| p.is_dir());
+                    if let Some(dir) = resolved {
+                        state_dir = dir;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                guard
+            } else {
+                None
+            };
+
             let _ = fs::create_dir_all(&state_dir);
             let pid_file = state_dir.join("mesh-daemon.pid");
             let _ = fs::write(&pid_file, std::process::id().to_string());

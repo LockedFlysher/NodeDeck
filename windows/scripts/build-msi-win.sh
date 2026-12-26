@@ -33,6 +33,7 @@ mkdir -p "$WORK_DIR" "$(dirname "$OUT_MSI")"
 WXS_FILE="$WORK_DIR/nodedeck.wxs"
 
 python3 - "$STAGE_DIR" "$MSI_VERSION" "$ICON_PATH" "$WXS_FILE" << 'PYEOF'
+import base64
 import hashlib
 import os
 import sys
@@ -103,6 +104,26 @@ if not nodedeck_file_id:
 
 comp_refs_xml = "\n".join(f'      <ComponentRef Id="{cid}" />' for cid in component_ids)
 
+setup_mesh_ps = r"""
+$d = 'C:\ProgramData\NodeDeck'
+New-Item -ItemType Directory -Force -Path $d | Out-Null
+icacls $d /grant '*S-1-5-32-545:(OI)(CI)M' /grant '*S-1-5-18:(OI)(CI)F' | Out-Null
+$exe = 'C:\Program Files\NodeDeck\nodedeck-engine.exe'
+$act = New-ScheduledTaskAction -Execute $exe -Argument 'mesh --state-dir-file C:\ProgramData\NodeDeck\active-state-dir.txt daemon'
+$trg = New-ScheduledTaskTrigger -AtStartup
+$prn = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'NodeDeckMeshDaemon' -Action $act -Trigger $trg -Principal $prn -Settings $set -Force | Out-Null
+Start-ScheduledTask -TaskName 'NodeDeckMeshDaemon'
+""".strip()
+setup_mesh_b64 = base64.b64encode(setup_mesh_ps.encode("utf-16le")).decode("ascii")
+
+remove_mesh_ps = r"""
+Stop-ScheduledTask -TaskName 'NodeDeckMeshDaemon' -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName 'NodeDeckMeshDaemon' -Confirm:$false -ErrorAction SilentlyContinue
+""".strip()
+remove_mesh_b64 = base64.b64encode(remove_mesh_ps.encode("utf-16le")).decode("ascii")
+
 wxs = f'''<?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product
@@ -149,6 +170,10 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
       Property="TASKKILL_EXE"
       Value="[System64Folder]taskkill.exe" />
     <CustomAction
+      Id="SetPowershellExe"
+      Property="POWERSHELL_EXE"
+      Value="[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe" />
+    <CustomAction
       Id="StopRunningNodeDeckImmediate"
       Property="TASKKILL_EXE"
       ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe /IM nodedeck-host.exe"
@@ -156,16 +181,34 @@ wxs = f'''<?xml version="1.0" encoding="utf-8"?>
       Return="ignore" />
     <CustomAction
       Id="StopRunningNodeDeckDeferred"
-      Directory="System64Folder"
-      ExeCommand="[System64Folder]taskkill.exe /F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe /IM nodedeck-host.exe"
+      Property="TASKKILL_EXE"
+      ExeCommand="/F /IM NodeDeck.exe /IM nodedeck-engine.exe /IM nodedeck-stream.exe /IM nodedeck-mesh-daemon.exe /IM easytier-core.exe /IM sunshine.exe /IM nodedeck-host.exe"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+    <!-- Register & immediately start SYSTEM MeshDaemon task during MSI install so users NEVER see UAC prompts on app launch -->
+    <CustomAction
+      Id="SetupWindowsMeshDaemon"
+      Property="POWERSHELL_EXE"
+      ExeCommand="-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {setup_mesh_b64}"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+    <CustomAction
+      Id="RemoveWindowsMeshDaemon"
+      Property="POWERSHELL_EXE"
+      ExeCommand="-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {remove_mesh_b64}"
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
 
     <InstallExecuteSequence>
       <Custom Action="SetTaskkillExe" After="CostFinalize" />
-      <Custom Action="StopRunningNodeDeckImmediate" After="SetTaskkillExe" />
+      <Custom Action="SetPowershellExe" After="SetTaskkillExe" />
+      <Custom Action="StopRunningNodeDeckImmediate" After="SetPowershellExe" />
       <Custom Action="StopRunningNodeDeckDeferred" After="InstallInitialize" />
+      <Custom Action="RemoveWindowsMeshDaemon" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetupWindowsMeshDaemon" After="InstallFiles">NOT (REMOVE="ALL")</Custom>
       <RemoveExistingProducts After="InstallFinalize" />
     </InstallExecuteSequence>
 
@@ -227,5 +270,13 @@ rm -f "$OUT_MSI"
 wixl --arch x64 -o "$OUT_MSI" "$WXS_FILE"
 
 ls -lh "$OUT_MSI"
-echo "==> Verifying MSI summary info:"
+echo "==> Verifying MSI summary info & CustomActions:"
 msiinfo suminfo "$OUT_MSI"
+CA_TABLE="$(msiinfo export "$OUT_MSI" CustomAction)"
+echo "$CA_TABLE"
+for req_ca in StopRunningNodeDeckDeferred SetupWindowsMeshDaemon RemoveWindowsMeshDaemon; do
+  if ! printf '%s\n' "$CA_TABLE" | grep -q "^${req_ca}[[:space:]]"; then
+    echo "ERROR: Missing required CustomAction '$req_ca' in built MSI!" >&2
+    exit 1
+  fi
+done
