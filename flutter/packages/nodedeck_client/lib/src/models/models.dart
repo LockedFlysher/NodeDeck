@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 
 import '../i18n/nd_l10n.dart';
 
+/// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
+const String kNdAppVersion = '4.0.4';
+
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
 // ---------------------------------------------------------------------------
@@ -12,6 +15,7 @@ import '../i18n/nd_l10n.dart';
 String _asString(Object? v, [String fallback = '']) {
   if (v == null) return fallback;
   if (v is String) return v;
+  if (v is Map || v is List) return fallback;
   return v.toString();
 }
 
@@ -1250,9 +1254,11 @@ class LocalHostPermissions {
     this.inputMonitoring = true,
     this.fullDiskAccess = true,
     this.firewallAllowed = true,
+    this.sshRemoteLogin,
     this.virtualDisplaySupported = false,
     this.allGranted = true,
     this.message = '',
+    this.lastLogHint = '',
   });
 
   final String platform;
@@ -1261,9 +1267,11 @@ class LocalHostPermissions {
   final bool inputMonitoring;
   final bool fullDiskAccess;
   final bool firewallAllowed;
+  final bool? sshRemoteLogin;
   final bool virtualDisplaySupported;
   final bool allGranted;
   final String message;
+  final String lastLogHint;
 
   factory LocalHostPermissions.fromJson(Map<String, dynamic> json) {
     final src = json['permissions'] is Map ? _asMap(json['permissions']) : json;
@@ -1272,6 +1280,7 @@ class LocalHostPermissions {
     final inp = _asBool(src['input_monitoring'], true);
     final fda = _asBool(src['full_disk_access'], true);
     final fw = _asBool(src['firewall_allowed'], true);
+    final hasSsh = src.containsKey('ssh_remote_login') && src['ssh_remote_login'] != null;
     return LocalHostPermissions(
       platform: _asString(src['platform']),
       screenRecording: sr,
@@ -1279,9 +1288,11 @@ class LocalHostPermissions {
       inputMonitoring: inp,
       fullDiskAccess: fda,
       firewallAllowed: fw,
+      sshRemoteLogin: hasSsh ? _asBool(src['ssh_remote_login']) : null,
       virtualDisplaySupported: _asBool(src['virtual_display_supported']),
       allGranted: _asBool(src['all_granted'], sr && acc && inp),
       message: _asString(src['message']),
+      lastLogHint: _asString(src['last_log_hint']),
     );
   }
 }
@@ -1503,6 +1514,7 @@ class MountRule {
     required this.name,
     required this.remotePath,
     required this.localPath,
+    this.strategy = 'smbFirst',
     this.mounted = false,
     this.autoMount = false,
     this.readOnly = false,
@@ -1515,12 +1527,14 @@ class MountRule {
   final String name;
   final String remotePath;
   final String localPath;
+  final String strategy;
   final bool mounted;
   final bool autoMount;
   final bool readOnly;
   final String error;
 
   factory MountRule.fromJson(Map<String, dynamic> json) {
+    final rawStrategy = _asString(json['strategy'], 'smbFirst').trim();
     return MountRule(
       id: _asString(json['id']),
       hostId: _asString(json['host_id'] ?? json['hostId']),
@@ -1528,6 +1542,7 @@ class MountRule {
       name: _asString(json['name'] ?? json['label']),
       remotePath: _asString(json['remote_path'] ?? json['remotePath']),
       localPath: _asString(json['local_path'] ?? json['localPath']),
+      strategy: rawStrategy.isEmpty ? 'smbFirst' : rawStrategy,
       mounted: _asBool(json['mounted']),
       autoMount: _asBool(json['auto_mount'] ?? json['autoMount']),
       readOnly: _asBool(json['read_only'] ?? json['readOnly']),
@@ -1542,6 +1557,7 @@ class MountRule {
         'name': name,
         'remote_path': remotePath,
         'local_path': localPath,
+        'strategy': strategy,
         'auto_mount': autoMount,
         'read_only': readOnly,
       };

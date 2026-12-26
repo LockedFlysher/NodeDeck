@@ -87,6 +87,10 @@ class NdAppStore extends ChangeNotifier {
   bool _termsAcceptedLocal = false;
   int _lastSeenNoticeId = 0;
 
+  /// Optional host-shell callback invoked when `nodedeck-engine` broadcasts
+  /// an `app_quit` SSE event (for example right before applying an in-app update).
+  VoidCallback? onAppQuit;
+
   StreamSubscription<EngineEvent>? _eventSub;
   Timer? _stateRefreshDebounce;
   Timer? _heartbeatTimer;
@@ -332,6 +336,8 @@ class NdAppStore extends ChangeNotifier {
           _updateInfo = UpdateInfo.fromJson(updRaw);
           _notify();
         }
+      case 'app_quit':
+        onAppQuit?.call();
       case 'poll_tick':
         unawaited(refreshState(silent: true));
         unawaited(refreshLanPeers(silent: true));
@@ -2004,16 +2010,20 @@ class NdAppStore extends ChangeNotifier {
           final code = (inv['code'] ?? '').toString().trim();
           final serverUrl = (inv['server_url'] ?? inv['server'] ?? '').toString().trim();
           if (kind == 'lan-pair' || kind == 'lan_pair') {
-            final ip = (inv['ip'] ?? inv['lan_ip'] ?? '').toString().trim();
-            if (ip.isNotEmpty) {
-              final rawPort = inv['port'] ?? inv['peer_fs_port'];
-              final port = rawPort is int
-                  ? rawPort
-                  : (rawPort is num
-                      ? rawPort.toInt()
-                      : int.tryParse((rawPort ?? '').toString()) ?? 48025);
-              final name = (inv['name'] ?? '').toString().trim();
-              addLink(buildLanPairDeepLink(ip: ip, port: port, name: name));
+            if (code.toLowerCase().startsWith('nodedeck://')) {
+              addLink(code);
+            } else {
+              final ip = (inv['ip'] ?? inv['lan_ip'] ?? '').toString().trim();
+              if (ip.isNotEmpty) {
+                final rawPort = inv['port'] ?? inv['peer_fs_port'];
+                final port = rawPort is int
+                    ? rawPort
+                    : (rawPort is num
+                        ? rawPort.toInt()
+                        : int.tryParse((rawPort ?? '').toString()) ?? 48025);
+                final name = (inv['name'] ?? '').toString().trim();
+                addLink(buildLanPairDeepLink(ip: ip, port: port, name: name));
+              }
             }
           } else if (code.isNotEmpty) {
             final host = (kind == 'collab' || kind == 'assist') ? 'collab' : 'room';

@@ -98,8 +98,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       }
     } catch (e) {
       if (mounted) {
+        final msg = ndFriendlyError(e, fallback: l10n.t('无法调起安装器', 'Unable to launch installer'));
         widget.toasts.err(
-          l10n.t('调起 APK 安装器失败：$e', 'Failed to launch APK installer: $e'),
+          l10n.t('调起 APK 安装器失败：$msg', 'Failed to launch APK installer: $msg'),
         );
       }
     }
@@ -136,7 +137,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         final p = context.nd;
         final l10n = widget.store.l10n;
         final info = widget.store.updateInfo ?? const UpdateInfo();
-        final currentVer = info.currentVersion.isNotEmpty ? info.currentVersion : '4.0.0';
+        final currentVer = info.currentVersion.isNotEmpty ? info.currentVersion : kNdAppVersion;
         final latestVer = info.latestVersion.isNotEmpty ? info.latestVersion : currentVer;
         final isDownloading = info.state == 'downloading';
         final isVerifying = info.state == 'verifying';

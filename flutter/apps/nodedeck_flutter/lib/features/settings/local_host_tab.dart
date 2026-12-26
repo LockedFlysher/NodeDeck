@@ -58,7 +58,10 @@ class _LocalHostTabState extends State<LocalHostTab> {
   void _syncFromLocalHost(LocalHostState lh) {
     if (!_encoderDirty) {
       _selectedEncoder = lh.encoder.isEmpty ? 'auto' : lh.encoder;
-      _portController.text = '${lh.port > 0 ? lh.port : 47989}';
+      final nextPort = '${lh.port > 0 ? lh.port : 47989}';
+      if (_portController.text != nextPort) {
+        _portController.text = nextPort;
+      }
     }
   }
 
@@ -526,7 +529,7 @@ class _LocalHostTabState extends State<LocalHostTab> {
     final p = context.nd;
     final screenOk = perms?.screenRecording ?? true;
     final axOk = perms?.accessibility ?? true;
-    final sshOk = lh.sshRunning;
+    final sshOk = perms?.sshRemoteLogin ?? lh.sshRunning;
 
     return NdCard(
       child: Column(
@@ -841,6 +844,7 @@ class _LocalHostTabState extends State<LocalHostTab> {
                     ),
                     const SizedBox(height: 6),
                     DropdownButtonFormField<String>(
+                      key: ValueKey<String>(_selectedEncoder),
                       initialValue: _selectedEncoder,
                       isExpanded: true,
                       dropdownColor: p.modalBg,

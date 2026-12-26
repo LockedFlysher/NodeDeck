@@ -684,19 +684,28 @@ class _DesktopShellState extends State<DesktopShell> {
     }
   }
 
+  bool _isTextInputFocused() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    return ctx.widget is EditableText || ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     final store = widget.store;
+    final isApple = !kIsWeb && (Platform.isMacOS || Platform.isIOS);
 
     return CallbackShortcuts(
       bindings: (_ptyTerminalHost != null || _activeStreamHost != null)
           ? const <ShortcutActivator, VoidCallback>{}
           : <ShortcutActivator, VoidCallback>{
-              const SingleActivator(LogicalKeyboardKey.keyN, meta: true): _openAddHost,
-              const SingleActivator(LogicalKeyboardKey.keyN, control: true): _openAddHost,
-              const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () => unawaited(_probeAllShortcut()),
-              const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => unawaited(_probeAllShortcut()),
+              SingleActivator(LogicalKeyboardKey.keyN, meta: isApple, control: !isApple): () {
+                if (!_isTextInputFocused()) _openAddHost();
+              },
+              SingleActivator(LogicalKeyboardKey.keyR, meta: isApple, control: !isApple): () {
+                if (!_isTextInputFocused()) unawaited(_probeAllShortcut());
+              },
             },
       child: Focus(
         autofocus: true,

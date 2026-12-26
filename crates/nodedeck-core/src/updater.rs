@@ -230,53 +230,104 @@ impl UpdateManager {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
-    /// Rate-limit-free fallback when `api.github.com` returns HTTP 403/429.
+    fn gh_mirror_urls(url: &str) -> Vec<String> {
+        if url.starts_with("https://github.com/") {
+            vec![
+                url.to_string(),
+                format!("https://edgeone.gh-proxy.com/{url}"),
+                format!("https://hk.gh-proxy.com/{url}"),
+                format!("https://gh-proxy.org/{url}"),
+            ]
+        } else {
+            vec![url.to_string()]
+        }
+    }
+
+    async fn fetch_text_with_mirrors(&self, url: &str, timeout_secs: u64) -> Option<String> {
+        for cand in Self::gh_mirror_urls(url) {
+            if let Ok(r) = self
+                .http
+                .get(&cand)
+                .timeout(Duration::from_secs(timeout_secs))
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(txt) = r.text().await {
+                        if !txt.trim().is_empty() {
+                            return Some(txt);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Rate-limit-free fallback when `api.github.com` returns HTTP 403/429 or is blocked in China.
     /// Follows `github.com/<owner>/<repo>/releases/latest` -> `/releases/tag/<tag>`
-    /// and reads `SHA256SUMS.txt` to reconstruct the exact asset list.
+    /// (with China mirror fallback) and reads `SHA256SUMS.txt` to reconstruct the exact asset list.
     async fn fetch_latest_release_via_web_redirect(&self) -> Result<GhRelease> {
         let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-        let resp = self
-            .http
-            .get(&latest_url)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-            .context("fetch GitHub releases/latest redirect")?;
-        let final_url = resp.url().to_string();
-        let tag_name = final_url
-            .split("/releases/tag/")
-            .nth(1)
-            .map(|s| s.split(['?', '#']).next().unwrap_or("").trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Could not extract tag from redirect URL: {final_url}"))?;
+        let mut tag_name = String::new();
+        let mut final_url = latest_url.clone();
+        let mut last_err = String::from("redirect probe failed");
+        for cand in Self::gh_mirror_urls(&latest_url) {
+            match self
+                .http
+                .get(&cand)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let resolved = resp.url().to_string();
+                    if let Some(tag) = resolved
+                        .split("/releases/tag/")
+                        .nth(1)
+                        .map(|s| s.split(['?', '#']).next().unwrap_or("").trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        tag_name = tag;
+                        final_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag_name}");
+                        break;
+                    }
+                    last_err = format!("no tag in redirect URL: {resolved}");
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if tag_name.is_empty() {
+            bail!("Could not resolve latest release tag ({last_err})");
+        }
 
         let ver = normalize_version(&tag_name);
         let dl_base = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag_name}");
         let sums_url = format!("{dl_base}/SHA256SUMS.txt");
 
         let mut assets: Vec<GhAsset> = Vec::new();
-        if let Ok(sums_resp) = self.http.get(&sums_url).timeout(Duration::from_secs(10)).send().await {
-            if sums_resp.status().is_success() {
-                if let Ok(text) = sums_resp.text().await {
-                    for line in text.lines() {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            let name = parts[1].trim_start_matches('*').trim().to_string();
-                            if !name.is_empty() {
-                                assets.push(GhAsset {
-                                    browser_download_url: format!("{dl_base}/{name}"),
-                                    name,
-                                    size: 0,
-                                });
-                            }
-                        }
+        if let Some(text) = self.fetch_text_with_mirrors(&sums_url, 10).await {
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let name = parts[1].trim_start_matches('*').trim().to_string();
+                    if !name.is_empty() {
+                        assets.push(GhAsset {
+                            browser_download_url: format!("{dl_base}/{name}"),
+                            name,
+                            size: 0,
+                        });
                     }
-                    assets.push(GhAsset {
-                        name: "SHA256SUMS.txt".to_string(),
-                        size: 0,
-                        browser_download_url: sums_url,
-                    });
                 }
+            }
+            if !assets.is_empty() {
+                assets.push(GhAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: 0,
+                    browser_download_url: sums_url,
+                });
             }
         }
         // Always include standard release asset names as fallback if SHA256SUMS.txt was absent.
@@ -414,19 +465,12 @@ impl UpdateManager {
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         {
-            if let Ok(r) = self
-                .http
-                .get(&sums_asset.browser_download_url)
-                .timeout(Duration::from_secs(8))
-                .send()
+            if let Some(txt) = self
+                .fetch_text_with_mirrors(&sums_asset.browser_download_url, 8)
                 .await
             {
-                if r.status().is_success() {
-                    if let Ok(txt) = r.text().await {
-                        if let Some(h) = parse_sha256_sums(&txt).get(&asset.name) {
-                            expected_sha = h.clone();
-                        }
-                    }
+                if let Some(h) = parse_sha256_sums(&txt).get(&asset.name) {
+                    expected_sha = h.clone();
                 }
             }
         }
@@ -500,77 +544,105 @@ impl UpdateManager {
         fs::create_dir_all(&work_dir).context("create update staging directory")?;
         let pkg_path = work_dir.join(&info.asset_name);
 
-        let download_candidates: Vec<String> = if info.download_url.starts_with("https://github.com/") {
-            vec![
-                info.download_url.clone(),
-                format!("https://edgeone.gh-proxy.com/{}", info.download_url),
-                format!("https://hk.gh-proxy.com/{}", info.download_url),
-                format!("https://gh-proxy.org/{}", info.download_url),
-            ]
-        } else {
-            vec![info.download_url.clone()]
-        };
+        let download_candidates = Self::gh_mirror_urls(&info.download_url);
 
-        let mut resp_opt = None;
+        let mut actual_sha = String::new();
+        let mut download_ok = false;
         let mut last_dl_err = String::new();
         for url in &download_candidates {
-            match self.http.get(url).send().await {
-                Ok(r) if r.status().is_success() => {
-                    resp_opt = Some(r);
-                    break;
-                }
-                Ok(r) => {
-                    last_dl_err = format!("HTTP {}", r.status().as_u16());
-                }
-                Err(e) => {
-                    last_dl_err = e.to_string();
-                }
-            }
-        }
-        let mut resp = resp_opt.ok_or_else(|| anyhow!("Download failed ({last_dl_err})"))?;
-        let total = resp.content_length().unwrap_or(info.total_bytes);
-        {
-            let mut s = self.snapshot.lock().unwrap();
-            if total > 0 {
-                s.total_bytes = total;
-            }
-        }
-
-        let mut file = File::create(&pkg_path).context("create temp package file")?;
-        let mut hasher = Sha256::new();
-        let mut received: u64 = 0;
-
-        while let Some(chunk) = resp.chunk().await.context("read download chunk")? {
             if self.cancel_flag.load(Ordering::SeqCst) {
-                drop(file);
                 let _ = fs::remove_file(&pkg_path);
                 bail!("cancelled");
             }
-            file.write_all(&chunk).context("write update chunk")?;
-            hasher.update(&chunk);
-            received += chunk.len() as u64;
-            let mut s = self.snapshot.lock().unwrap();
-            s.bytes_received = received;
-        }
-        file.flush()?;
-        drop(file);
+            let send_fut = self.http.get(url).send();
+            let resp = match tokio::time::timeout(Duration::from_secs(15), send_fut).await {
+                Ok(Ok(r)) if r.status().is_success() => r,
+                Ok(Ok(r)) => {
+                    last_dl_err = format!("HTTP {}", r.status().as_u16());
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    last_dl_err = e.to_string();
+                    continue;
+                }
+                Err(_) => {
+                    last_dl_err = "connect/header timeout".to_string();
+                    continue;
+                }
+            };
+            let mut resp = resp;
+            let total = resp.content_length().unwrap_or(info.total_bytes);
+            {
+                let mut s = self.snapshot.lock().unwrap();
+                s.bytes_received = 0;
+                if total > 0 {
+                    s.total_bytes = total;
+                }
+            }
 
+            let mut file = File::create(&pkg_path).context("create temp package file")?;
+            let mut hasher = Sha256::new();
+            let mut received: u64 = 0;
+            let mut stream_ok = true;
+
+            loop {
+                match tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        if self.cancel_flag.load(Ordering::SeqCst) {
+                            drop(file);
+                            let _ = fs::remove_file(&pkg_path);
+                            bail!("cancelled");
+                        }
+                        file.write_all(&chunk).context("write update chunk")?;
+                        hasher.update(&chunk);
+                        received += chunk.len() as u64;
+                        let mut s = self.snapshot.lock().unwrap();
+                        s.bytes_received = received;
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        last_dl_err = format!("read chunk: {e}");
+                        stream_ok = false;
+                        break;
+                    }
+                    Err(_) => {
+                        last_dl_err = "chunk read stalled".to_string();
+                        stream_ok = false;
+                        break;
+                    }
+                }
+            }
+            file.flush()?;
+            drop(file);
+            if !stream_ok {
+                let _ = fs::remove_file(&pkg_path);
+                continue;
+            }
+            let digest = hasher.finalize();
+            let candidate_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if !info.expected_sha256.is_empty()
+                && !candidate_sha.eq_ignore_ascii_case(&info.expected_sha256)
+            {
+                last_dl_err = format!(
+                    "SHA-256 verification failed (expected {}..., got {}...)",
+                    &info.expected_sha256[..info.expected_sha256.len().min(12)],
+                    &candidate_sha[..candidate_sha.len().min(12)]
+                );
+                let _ = fs::remove_file(&pkg_path);
+                continue;
+            }
+            actual_sha = candidate_sha;
+            download_ok = true;
+            break;
+        }
+        if !download_ok {
+            bail!("Download failed ({last_dl_err})");
+        }
         {
             let mut s = self.snapshot.lock().unwrap();
             s.state = "verifying".to_string();
         }
-        let digest = hasher.finalize();
-        let actual_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if !info.expected_sha256.is_empty()
-            && !actual_sha.eq_ignore_ascii_case(&info.expected_sha256)
-        {
-            let _ = fs::remove_file(&pkg_path);
-            bail!(
-                "SHA-256 verification failed (expected {}..., got {}...)",
-                &info.expected_sha256[..info.expected_sha256.len().min(12)],
-                &actual_sha[..actual_sha.len().min(12)]
-            );
-        }
+        let _ = actual_sha;
 
         {
             let mut s = self.snapshot.lock().unwrap();
@@ -601,7 +673,15 @@ fn launch_platform_installer(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("NodeDeck.exe"));
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|cur| {
+            cur.parent()
+                .map(|d| d.join("NodeDeck.exe"))
+                .filter(|p| p.is_file())
+                .or(Some(cur))
+        })
+        .unwrap_or_else(|| PathBuf::from("NodeDeck.exe"));
     let script_path = pkg_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -680,19 +760,21 @@ fn launch_platform_installer(
     let script = format!(
         "#!/bin/sh\n\
          set -e\n\
-         # Wait up to 8s for NodeDeck process to exit cleanly\n\
+         # Wait up to 8s for NodeDeck engine + GUI to exit cleanly\n\
          i=0\n\
          while kill -0 {pid} 2>/dev/null && [ $i -lt 32 ]; do\n\
            sleep 0.25\n\
            i=$((i + 1))\n\
          done\n\
+         TARGET='{target_esc}'\n\
+         /usr/bin/pkill -TERM -f \"$TARGET/Contents/MacOS/NodeDeck\" >/dev/null 2>&1 || true\n\
+         sleep 0.5\n\
          /usr/bin/ditto -xk '{zip_esc}' '{ext_esc}'\n\
          NEW_APP=\"$(/usr/bin/find '{ext_esc}' -maxdepth 3 -name '*.app' -type d | /usr/bin/head -n 1)\"\n\
          if [ -z \"$NEW_APP\" ]; then\n\
            exit 1\n\
          fi\n\
          /usr/bin/xattr -dr com.apple.quarantine \"$NEW_APP\" >/dev/null 2>&1 || true\n\
-         TARGET='{target_esc}'\n\
          TARGET_DIR=\"$(/usr/bin/dirname \"$TARGET\")\"\n\
          if [ -w \"$TARGET_DIR\" ]; then\n\
            /bin/rm -rf \"$TARGET\"\n\
@@ -700,7 +782,7 @@ fn launch_platform_installer(
          else\n\
            /usr/bin/osascript -e \"do shell script \\\"rm -rf '$TARGET' && mv '$NEW_APP' '$TARGET'\\\" with administrator privileges\"\n\
          fi\n\
-         /usr/bin/open -n \"$TARGET\"\n\
+         /usr/bin/open \"$TARGET\"\n\
          /bin/rm -rf '{ext_esc}' '{self_esc}'\n"
     );
     fs::write(&script_path, script).context("write macOS update script")?;
@@ -762,12 +844,13 @@ fn launch_platform_installer(
     let script = format!(
         "#!/bin/sh\n\
          sleep 0.6\n\
-         pkexec sh -c \"dpkg -i '{deb}' || apt-get install -f -y\"\n\
+         pkexec sh -c \"dpkg -i '{deb}' || (apt-get install -f -y && dpkg -i '{deb}')\"\n\
          RC=$?\n\
          if [ \"$RC\" -eq 0 ]; then\n\
            systemctl --user try-restart nodedeck-host.service >/dev/null 2>&1 || true\n\
-           pkill -f '/opt/nodedeck/nodedeck_flutter' >/dev/null 2>&1 || true\n\
-           sleep 0.3\n\
+           pkill -TERM -f '/opt/nodedeck/nodedeck_flutter' >/dev/null 2>&1 || true\n\
+           pkill -TERM -f '/opt/nodedeck/nodedeck-engine' >/dev/null 2>&1 || true\n\
+           sleep 0.5\n\
            nohup /usr/local/bin/nodedeck >/dev/null 2>&1 &\n\
          fi\n\
          rm -f '{self_script}'\n",

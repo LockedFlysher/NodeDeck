@@ -45,8 +45,52 @@ class NdToastController extends ChangeNotifier {
 
   UnmodifiableListView<NdToastItem> get items => UnmodifiableListView<NdToastItem>(_items);
 
+  static String _sanitizeToastMessage(String raw, NdToastKind kind) {
+    var msg = raw.trim();
+    if (msg.isEmpty) return '';
+
+    // Unwrap Flutter PlatformException(code, message, details, stacktrace).
+    if (msg.startsWith('PlatformException(') && msg.endsWith(')')) {
+      final inner = msg.substring('PlatformException('.length, msg.length - 1);
+      final parts = inner.split(',');
+      if (parts.length >= 2) {
+        final candidate = parts[1].trim();
+        if (candidate.isNotEmpty && candidate != 'null') {
+          msg = candidate;
+        } else if (parts[0].trim().isNotEmpty) {
+          msg = parts[0].trim();
+        }
+      }
+    }
+
+    // Strip internal Dart / Engine exception wrappers.
+    msg = msg.replaceFirst(RegExp(r'^EngineApiException\([^)]*\):\s*'), '').trim();
+    for (final prefix in const <String>[
+      'EngineApiException: ',
+      'FormatException: ',
+      'StateError: ',
+      'Exception: ',
+    ]) {
+      if (msg.startsWith(prefix)) {
+        msg = msg.substring(prefix.length).trim();
+      }
+    }
+
+    // Guard against raw Dart Map / List / Instance dumps leaking into user toasts.
+    if ((msg.startsWith('{') && msg.endsWith('}')) ||
+        (msg.startsWith('[') && msg.endsWith(']')) ||
+        msg.startsWith('Instance of ')) {
+      return kind == NdToastKind.err ? '操作失败，请稍后重试' : '操作已完成';
+    }
+
+    if (msg.length > 260) {
+      msg = '${msg.substring(0, 257)}...';
+    }
+    return msg;
+  }
+
   int show(String message, {NdToastKind kind = NdToastKind.ok, Duration? duration}) {
-    final trimmed = message.trim();
+    final trimmed = _sanitizeToastMessage(message, kind);
     if (trimmed.isEmpty) return -1;
 
     final ttl = duration ?? (kind == NdToastKind.err ? errorDuration : defaultDuration);

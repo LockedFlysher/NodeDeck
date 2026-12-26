@@ -857,12 +857,20 @@ class _GpuRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
             ],
-            NdBadge(
-              label: '${gpu.utilizationPct.round()}%',
-              color: p.severityColor(gpu.utilFraction, brandColor),
-              compact: true,
-              mono: true,
-            ),
+            if (gpu.utilizationPct > 0 || gpu.temperatureC != null || gpu.powerWatts != null)
+              NdBadge(
+                label: '${gpu.utilizationPct.round()}%',
+                color: p.severityColor(gpu.utilFraction, brandColor),
+                compact: true,
+                mono: true,
+              )
+            else
+              NdBadge(
+                label: '—',
+                tone: NdBadgeTone.neutral,
+                compact: true,
+                mono: true,
+              ),
           ],
         ),
         const SizedBox(height: 7),

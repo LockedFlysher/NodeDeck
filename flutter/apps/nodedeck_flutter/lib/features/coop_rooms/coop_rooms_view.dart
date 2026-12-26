@@ -2156,9 +2156,8 @@ class _CoopAvatar extends StatelessWidget {
     if (parts.length < 3) return null;
     final iconKey = parts[1].trim().toLowerCase();
     final hexRaw = parts[2].trim().replaceFirst('#', '');
-    final parsedColor = hexRaw.length == 6
-        ? Color(int.parse('FF$hexRaw', radix: 16))
-        : null;
+    final parsedInt = hexRaw.length == 6 ? int.tryParse('FF$hexRaw', radix: 16) : null;
+    final parsedColor = parsedInt != null ? Color(parsedInt) : null;
     for (final preset in _kAvatarPresets) {
       if (preset.key == iconKey) {
         return (preset.icon, parsedColor ?? preset.color);

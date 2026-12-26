@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-core"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-engine"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-mesh-daemon"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-mobile-ffi"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "nodedeck-engine",
  "reqwest",

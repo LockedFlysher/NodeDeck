@@ -508,12 +508,22 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Verify all 5 platform binaries & generate SHA256SUMS.txt
+      - name: Build Windows x64 MSI installer (wixl / msitools)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y msitools unzip
+          rm -rf .build/win-stage && mkdir -p .build/win-stage
+          unzip -q "dist/NodeDeck-windows-x64-v${VERSION}.zip" -d .build/win-stage
+          bash windows/scripts/build-msi-win.sh .build/win-stage "${VERSION}" "dist/NodeDeck-windows-x86_64-v${VERSION}.msi"
+
+      - name: Verify all 6 platform binaries & generate SHA256SUMS.txt
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           expected=(
             "NodeDeck-macos-arm64-v${VERSION}.zip"
+            "NodeDeck-windows-x86_64-v${VERSION}.msi"
             "NodeDeck-windows-x64-v${VERSION}.zip"
             "nodedeck_${VERSION}_amd64.deb"
             "NodeDeck-ios-arm64-v${VERSION}.ipa"
@@ -550,7 +560,8 @@ jobs:
 
           ## Downloads
           - **macOS (Apple Silicon arm64)**: \`NodeDeck-macos-arm64-v${VERSION}.zip\`
-          - **Windows (x64 self-contained)**: \`NodeDeck-windows-x64-v${VERSION}.zip\`
+          - **Windows (x64 Installer MSI — Recommended)**: \`NodeDeck-windows-x86_64-v${VERSION}.msi\`
+          - **Windows (x64 Portable ZIP)**: \`NodeDeck-windows-x64-v${VERSION}.zip\`
           - **Linux (Debian/Ubuntu amd64)**: \`nodedeck_${VERSION}_amd64.deb\`
           - **iOS (arm64 unsigned IPA for LiveContainer / SideStore / PlayCover)**: \`NodeDeck-ios-arm64-v${VERSION}.ipa\`
           - **Android (arm64-v8a APK)**: \`NodeDeck-android-arm64-v${VERSION}.apk\`

@@ -143,6 +143,7 @@ class _NodeDeckAppState extends State<NodeDeckApp> with WidgetsBindingObserver {
       }
 
       final store = NdAppStore(transport);
+      store.onAppQuit = _handleQuit;
       await store.initialize();
       if (!mounted) {
         store.dispose();
@@ -503,8 +504,8 @@ class _DemoEngineTransport implements EngineTransport {
         'port_forwards': const <Map<String, dynamic>>[],
         'active_forward_ids': const <String>[],
         'update': const <String, dynamic>{
-          'current_version': '4.0.0',
-          'latest_version': '4.0.0',
+          'current_version': kNdAppVersion,
+          'latest_version': kNdAppVersion,
           'has_update': false,
           'state': 'up_to_date',
         },

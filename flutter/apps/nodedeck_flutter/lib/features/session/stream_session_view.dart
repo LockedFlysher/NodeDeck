@@ -497,15 +497,23 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     try {
       final st = await widget.store.setRemotePrivacy(widget.host.id, next);
       if (mounted) {
-        setState(() => _privacyEnabled = st.privacyActive || next);
+        setState(() => _privacyEnabled = st.privacyActive);
       }
-      widget.toasts.ok(
-        st.message.isNotEmpty
-            ? st.message
-            : (next ? l10n.streamPrivacyEnabled : l10n.streamPrivacyDisabled),
-      );
+      if (!st.ok) {
+        widget.toasts.err(
+          st.message.isNotEmpty
+              ? st.message
+              : l10n.t('隐私屏切换失败', 'Failed to toggle privacy screen'),
+        );
+      } else {
+        widget.toasts.ok(
+          st.message.isNotEmpty
+              ? st.message
+              : (st.privacyActive ? l10n.streamPrivacyEnabled : l10n.streamPrivacyDisabled),
+        );
+      }
     } catch (e) {
-      widget.toasts.err(e is EngineApiException ? e.message : e.toString());
+      widget.toasts.err(ndFriendlyError(e));
     } finally {
       if (mounted) {
         setState(() => _busyPrivacy = false);

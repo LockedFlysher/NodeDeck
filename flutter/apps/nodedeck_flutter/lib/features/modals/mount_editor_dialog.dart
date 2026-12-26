@@ -69,7 +69,17 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
     _localMountCtrl = TextEditingController(
       text: ex?.localPath ?? '~/Mounts/$cleanAlias',
     );
+    _strategy = _uiStrategy(ex?.strategy ?? 'smbFirst');
     _autoMount = ex?.autoMount ?? false;
+  }
+
+  String _uiStrategy(String engineValue) {
+    final norm = engineValue.trim().toLowerCase().replaceAll('_', '');
+    return switch (norm) {
+      'sftponly' => 'sftp_only',
+      'smbonly' => 'smb_only',
+      _ => 'smb_first',
+    };
   }
 
   @override

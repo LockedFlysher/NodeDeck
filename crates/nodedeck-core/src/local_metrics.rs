@@ -703,6 +703,11 @@ mod imp {
             || low.contains("remote display")
             || low.contains("mttvdd")
             || low.contains("luminoncore")
+            || low.contains("parallels")
+            || low.contains("vmware")
+            || low.contains("virtio")
+            || low.contains("virtualbox")
+            || low.contains("vbox")
     }
 
     /// Queries ONLY currently present, driver-active hardware GPUs via Win32 DXGI
@@ -1118,9 +1123,47 @@ mod imp {
     }
 
     pub fn collect_static_host_info() -> StaticHostInfo {
-        let os = if cfg!(target_os = "macos") {
-            "macos"
-        } else if cfg!(target_os = "android") {
+        #[cfg(target_os = "macos")]
+        {
+            let run_str = |bin: &str, args: &[&str]| -> Option<String> {
+                Command::new(bin)
+                    .args(args)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let hostname = std::env::var("NODEDECK_DEVICE_NAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| run_str("/usr/sbin/scutil", &["--get", "ComputerName"]))
+                .or_else(|| run_str("/usr/sbin/sysctl", &["-n", "kern.hostname"]))
+                .unwrap_or_else(|| "macOS".to_string());
+            let os_version = run_str("/usr/bin/sw_vers", &["-productVersion"])
+                .map(|v| format!("macOS {v}"))
+                .unwrap_or_else(|| "macOS".to_string());
+            let kernel = run_str("/usr/sbin/sysctl", &["-n", "kern.osrelease"]).unwrap_or_default();
+            let cpu_model =
+                run_str("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]).unwrap_or_default();
+            let cpu_cores = std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
+                .unwrap_or(1);
+            return StaticHostInfo {
+                os: "macos".to_string(),
+                hostname,
+                os_version,
+                kernel,
+                arch: std::env::consts::ARCH.to_string(),
+                cpu_model,
+                cpu_cores,
+            };
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+        let os = if cfg!(target_os = "android") {
             "android"
         } else if cfg!(target_os = "ios") {
             "ios"
@@ -1148,9 +1191,7 @@ mod imp {
                     .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
             })
             .unwrap_or_else(|| {
-                if cfg!(target_os = "macos") {
-                    "macOS".into()
-                } else if cfg!(target_os = "android") {
+                if cfg!(target_os = "android") {
                     "Android".into()
                 } else if cfg!(target_os = "ios") {
                     "iOS".into()
@@ -1182,6 +1223,7 @@ mod imp {
             arch: std::env::consts::ARCH.to_string(),
             cpu_model,
             cpu_cores,
+        }
         }
     }
 

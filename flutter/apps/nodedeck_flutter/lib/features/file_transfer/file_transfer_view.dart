@@ -807,7 +807,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
               ),
               const SizedBox(width: 8),
               NdAsyncButton(
-                label: l10n.t('拉取', 'Send'),
+                label: l10n.t('拉取', 'Pull'),
                 icon: NdIconData.sendLeft,
                 variant: NdButtonVariant.primary,
                 size: NdButtonSize.small,
@@ -1452,86 +1452,151 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
         borderRadius: NdRadii.buttonBorder,
         border: Border.all(color: p.border),
       ),
-      child: Row(
-        children: [
-          NdIcon(
-            isUpload ? NdIconData.sendRight : NdIconData.sendLeft,
-            size: 13,
-            color: isUpload ? p.accent : p.cloudText,
-          ),
-          const SizedBox(width: 7),
-          NdIcon(
-            task.isDir ? NdIconData.folder : NdIconData.file,
-            size: 13,
-            color: task.isDir ? p.ssh : p.textSecondary,
-          ),
-          const SizedBox(width: 7),
-          SizedBox(
-            width: 190,
-            child: Text(
-              task.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: NdTextStyles.ui(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: p.textPrimary,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isCompact = constraints.maxWidth < 560;
+          final meter = NdMeterBar(
+            fraction: task.progressFraction,
+            baseColor: task.status == 'failed'
+                ? p.critical
+                : (task.status == 'completed' ? p.online : p.accent),
+            applySeverity: false,
+            height: 5,
+          );
+          final progressText = task.status == 'transferring'
+              ? '$pct% · ${_formatSpeed(task.speedBps)}'
+              : (task.totalBytes > 0
+                  ? '$pct% · ${_formatBytes(task.totalBytes)}'
+                  : '$pct%');
+          final cancelWidget = task.isActive
+              ? NdAsyncButton(
+                  icon: NdIconData.close,
+                  variant: NdButtonVariant.iconOnly,
+                  size: NdButtonSize.small,
+                  tooltip: l10n.cancel,
+                  onPressed: () async {
+                    try {
+                      await widget.store.cancelTransfer(task.id);
+                    } catch (e) {
+                      widget.toasts.err(_friendlyError(e, l10n));
+                    }
+                  },
+                )
+              : const SizedBox.shrink();
+
+          if (isCompact) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    NdIcon(
+                      isUpload ? NdIconData.sendRight : NdIconData.sendLeft,
+                      size: 13,
+                      color: isUpload ? p.accent : p.cloudText,
+                    ),
+                    const SizedBox(width: 6),
+                    NdIcon(
+                      task.isDir ? NdIconData.folder : NdIconData.file,
+                      size: 13,
+                      color: task.isDir ? p.ssh : p.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        task.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NdTextStyles.ui(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    NdBadge(
+                      label: statusLabel,
+                      tone: tone,
+                      compact: true,
+                      tooltip: task.error.isNotEmpty ? task.error : null,
+                    ),
+                    if (task.isActive) ...[
+                      const SizedBox(width: 4),
+                      SizedBox(width: 24, child: cancelWidget),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(child: meter),
+                    const SizedBox(width: 8),
+                    Text(
+                      progressText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: NdTextStyles.mono(fontSize: 10.5, color: p.textSecondary),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          }
+
+          return Row(
+            children: [
+              NdIcon(
+                isUpload ? NdIconData.sendRight : NdIconData.sendLeft,
+                size: 13,
+                color: isUpload ? p.accent : p.cloudText,
               ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: NdMeterBar(
-              fraction: task.progressFraction,
-              baseColor: task.status == 'failed'
-                  ? p.critical
-                  : (task.status == 'completed' ? p.online : p.accent),
-              applySeverity: false,
-              height: 5,
-            ),
-          ),
-          const SizedBox(width: 10),
-          SizedBox(
-            width: 100,
-            child: Text(
-              task.status == 'transferring'
-                  ? '$pct% · ${_formatSpeed(task.speedBps)}'
-                  : (task.totalBytes > 0
-                      ? '$pct% · ${_formatBytes(task.totalBytes)}'
-                      : '$pct%'),
-              textAlign: TextAlign.right,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: NdTextStyles.mono(fontSize: 10.5, color: p.textSecondary),
-            ),
-          ),
-          const SizedBox(width: 10),
-          NdBadge(
-            label: statusLabel,
-            tone: tone,
-            compact: true,
-            tooltip: task.error.isNotEmpty ? task.error : null,
-          ),
-          const SizedBox(width: 6),
-          SizedBox(
-            width: 24,
-            child: task.isActive
-                ? NdAsyncButton(
-                    icon: NdIconData.close,
-                    variant: NdButtonVariant.iconOnly,
-                    size: NdButtonSize.small,
-                    tooltip: l10n.cancel,
-                    onPressed: () async {
-                      try {
-                        await widget.store.cancelTransfer(task.id);
-                      } catch (e) {
-                        widget.toasts.err(_friendlyError(e, l10n));
-                      }
-                    },
-                  )
-                : const SizedBox.shrink(),
-          ),
-        ],
+              const SizedBox(width: 7),
+              NdIcon(
+                task.isDir ? NdIconData.folder : NdIconData.file,
+                size: 13,
+                color: task.isDir ? p.ssh : p.textSecondary,
+              ),
+              const SizedBox(width: 7),
+              SizedBox(
+                width: 190,
+                child: Text(
+                  task.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: p.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(child: meter),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 100,
+                child: Text(
+                  progressText,
+                  textAlign: TextAlign.right,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.mono(fontSize: 10.5, color: p.textSecondary),
+                ),
+              ),
+              const SizedBox(width: 10),
+              NdBadge(
+                label: statusLabel,
+                tone: tone,
+                compact: true,
+                tooltip: task.error.isNotEmpty ? task.error : null,
+              ),
+              const SizedBox(width: 6),
+              SizedBox(width: 24, child: cancelWidget),
+            ],
+          );
+        },
       ),
     );
   }

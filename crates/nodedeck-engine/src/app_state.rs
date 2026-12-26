@@ -1187,6 +1187,7 @@ impl AppState {
 
     pub fn trigger_app_quit(&self) {
         self.pending_app_quit.store(true, Ordering::SeqCst);
+        self.emit_event("app_quit", serde_json::json!({ "quit": true }));
         if let Some(ref cb) = *self.on_app_quit.lock().unwrap() {
             cb();
         }
@@ -6842,9 +6843,15 @@ fn macos_resolved_app_executable() -> String {
             return user_app.to_string_lossy().into_owned();
         }
     }
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/Applications/NodeDeck.app/Contents/MacOS/NodeDeck".to_string())
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(sibling) = cur.parent().map(|d| d.join("NodeDeck")) {
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+        return cur.to_string_lossy().into_owned();
+    }
+    "/Applications/NodeDeck.app/Contents/MacOS/NodeDeck".to_string()
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -6910,7 +6917,16 @@ pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
     {
         use std::os::windows::process::CommandExt;
         if enabled {
-            let exe = std::env::current_exe().context("resolve NodeDeck.exe path")?;
+            let cur = std::env::current_exe().context("resolve NodeDeck.exe path")?;
+            let exe = cur
+                .parent()
+                .map(|d| d.join("NodeDeck.exe"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let pf = PathBuf::from(r"C:\Program Files\NodeDeck\NodeDeck.exe");
+                    pf.is_file().then_some(pf)
+                })
+                .unwrap_or(cur);
             let val = if silent {
                 format!("\"{}\" --silent", exe.display())
             } else {

@@ -226,6 +226,11 @@ class _EncoderProfileDialogState extends State<_EncoderProfileDialog> {
     }
 
     final st = _status ?? const RemoteEncoderStatus();
+    final plat = widget.host.platform.toLowerCase();
+    final isMacHost = plat.contains('mac') || plat.contains('darwin');
+    final isWinHost = plat.contains('win');
+    final isLinuxHost = !isMacHost && !isWinHost;
+
     final renderNodes = <String>['auto', ...st.renderNodes];
     if (_adapterName.isNotEmpty && !renderNodes.contains(_adapterName)) {
       renderNodes.add(_adapterName);
@@ -233,9 +238,17 @@ class _EncoderProfileDialogState extends State<_EncoderProfileDialog> {
 
     final encoders = <(String, String)>[
       ('auto', l10n.t('自动 (auto)', 'Auto')),
-      ('nvenc', 'NVIDIA NVENC'),
-      ('vaapi', 'VA-API (Intel / AMD)'),
-      ('vulkan', 'Vulkan Video'),
+      if (isMacHost)
+        ('videotoolbox', 'Apple VideoToolbox')
+      else if (isWinHost) ...[
+        ('nvenc', 'NVIDIA NVENC'),
+        ('amdvce', 'AMD AMF / VCE'),
+        ('quicksync', 'Intel QuickSync'),
+      ] else ...[
+        ('nvenc', 'NVIDIA NVENC'),
+        ('vaapi', 'VA-API (Intel / AMD)'),
+        ('vulkan', 'Vulkan Video'),
+      ],
       ('software', l10n.t('CPU 软编 (libx264)', 'Software (libx264)')),
     ];
     if (!encoders.any((e) => e.$1 == _encoder)) {
@@ -309,6 +322,7 @@ class _EncoderProfileDialogState extends State<_EncoderProfileDialog> {
               child: _Field(
                 label: l10n.t('视频编码器', 'Video Encoder'),
                 child: DropdownButtonFormField<String>(
+                  key: ValueKey<String>(_encoder),
                   initialValue: _encoder,
                   isExpanded: true,
                   dropdownColor: p.modalBg,
@@ -322,119 +336,138 @@ class _EncoderProfileDialogState extends State<_EncoderProfileDialog> {
                 ),
               ),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _Field(
-                label: l10n.t('画面采集方式', 'Capture Backend'),
-                child: DropdownButtonFormField<String>(
-                  initialValue: _capture,
-                  isExpanded: true,
-                  dropdownColor: p.modalBg,
-                  style: NdTextStyles.ui(fontSize: 12.5, color: p.textPrimary),
-                  items: captures
-                      .map((e) => DropdownMenuItem<String>(value: e.$1, child: Text(e.$2)))
-                      .toList(growable: false),
-                  onChanged: (v) {
-                    if (v != null) setState(() => _capture = v);
-                  },
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              flex: 3,
-              child: _Field(
-                label: l10n.t('DRM 渲染节点', 'DRM Render Node'),
-                child: DropdownButtonFormField<String>(
-                  initialValue: _adapterName,
-                  isExpanded: true,
-                  dropdownColor: p.modalBg,
-                  style: NdTextStyles.mono(fontSize: 12, color: p.textPrimary),
-                  items: renderNodes
-                      .map(
-                        (n) => DropdownMenuItem<String>(
-                          value: n,
-                          child: Text(n == 'auto' ? l10n.t('自动', 'Auto') : n),
-                        ),
-                      )
-                      .toList(growable: false),
-                  onChanged: (v) {
-                    if (v != null) setState(() => _adapterName = v);
-                  },
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              flex: 2,
-              child: _Field(
-                label: l10n.t('监听端口', 'Host Port'),
-                child: TextField(
-                  controller: _portCtrl,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
-                  style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        NdCard(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          backgroundColor: p.windowBg,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.t('多用户隔离虚拟桌面 (Xvfb / Virtual Display)', 'Multi-User Virtual Display'),
-                          style: NdTextStyles.ui(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                            color: p.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          l10n.t(
-                            '为无头 Linux 或多用户 GPU 服务器分配独立 X11/虚拟显示器',
-                            'Isolate an independent virtual display for headless Linux / multi-user GPU nodes',
-                          ),
-                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                        ),
-                      ],
-                    ),
+            if (isLinuxHost) ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: _Field(
+                  label: l10n.t('画面采集方式', 'Capture Backend'),
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey<String>(_capture),
+                    initialValue: _capture,
+                    isExpanded: true,
+                    dropdownColor: p.modalBg,
+                    style: NdTextStyles.ui(fontSize: 12.5, color: p.textPrimary),
+                    items: captures
+                        .map((e) => DropdownMenuItem<String>(value: e.$1, child: Text(e.$2)))
+                        .toList(growable: false),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _capture = v);
+                    },
                   ),
-                  Switch(
-                    value: _virtualMode,
-                    onChanged: (v) => setState(() => _virtualMode = v),
-                  ),
-                ],
+                ),
               ),
-              if (_virtualMode) ...[
-                const SizedBox(height: 8),
-                _Field(
-                  label: 'DISPLAY',
+            ] else ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: _Field(
+                  label: l10n.t('监听端口', 'Host Port'),
                   child: TextField(
-                    controller: _displayCtrl,
+                    controller: _portCtrl,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
                     style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-                    decoration: const InputDecoration(hintText: ':0 or :10'),
                   ),
                 ),
-              ],
+              ),
+            ],
+          ],
+        ),
+        if (isLinuxHost) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: _Field(
+                  label: l10n.t('DRM 渲染节点', 'DRM Render Node'),
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey<String>(_adapterName),
+                    initialValue: _adapterName,
+                    isExpanded: true,
+                    dropdownColor: p.modalBg,
+                    style: NdTextStyles.mono(fontSize: 12, color: p.textPrimary),
+                    items: renderNodes
+                        .map(
+                          (n) => DropdownMenuItem<String>(
+                            value: n,
+                            child: Text(n == 'auto' ? l10n.t('自动', 'Auto') : n),
+                          ),
+                        )
+                        .toList(growable: false),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _adapterName = v);
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: _Field(
+                  label: l10n.t('监听端口', 'Host Port'),
+                  child: TextField(
+                    controller: _portCtrl,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
+                    style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                  ),
+                ),
+              ),
             ],
           ),
-        ),
+          const SizedBox(height: 12),
+          NdCard(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            backgroundColor: p.windowBg,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            l10n.t('多用户隔离虚拟桌面 (Xvfb / Virtual Display)', 'Multi-User Virtual Display'),
+                            style: NdTextStyles.ui(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            l10n.t(
+                              '为无头 Linux 或多用户 GPU 服务器分配独立 X11/虚拟显示器',
+                              'Isolate an independent virtual display for headless Linux / multi-user GPU nodes',
+                            ),
+                            style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: _virtualMode,
+                      onChanged: (v) => setState(() => _virtualMode = v),
+                    ),
+                  ],
+                ),
+                if (_virtualMode) ...[
+                  const SizedBox(height: 8),
+                  _Field(
+                    label: 'DISPLAY',
+                    child: TextField(
+                      controller: _displayCtrl,
+                      style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
+                      decoration: const InputDecoration(hintText: ':0 or :10'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
         if (_saveError != null && _saveError!.isNotEmpty) ...[
           const SizedBox(height: 10),
           Text(_saveError!, style: NdTextStyles.ui(fontSize: 12, color: p.critical)),

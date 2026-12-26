@@ -1039,8 +1039,15 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
 
     String? usageLabel;
     if (metrics != null) {
-      if (metrics.gpus.isNotEmpty) {
-        usageLabel = 'GPU ${metrics.gpus.first.utilizationPct.round()}%';
+      GpuMetric? telemetryGpu;
+      for (final g in metrics.gpus) {
+        if (g.utilizationPct > 0 || g.temperatureC != null || g.powerWatts != null) {
+          telemetryGpu = g;
+          break;
+        }
+      }
+      if (telemetryGpu != null) {
+        usageLabel = 'GPU ${telemetryGpu.utilizationPct.round()}%';
       } else {
         usageLabel = 'CPU ${metrics.cpuPct.round()}%';
       }

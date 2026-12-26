@@ -5,6 +5,62 @@ import 'dart:math' as math;
 
 import '../models/models.dart';
 
+/// Formats any Dart/engine/platform exception into a clean, user-readable message
+/// without leaking raw `EngineApiException(...)`, `PlatformException(...)`,
+/// `Exception: `, or stringified JSON/Map payloads into UI toasts.
+String ndFriendlyError(Object error, {String fallback = 'Operation failed'}) {
+  String msg;
+  if (error is EngineApiException) {
+    msg = error.message.trim();
+  } else {
+    msg = error.toString().trim();
+  }
+  if (msg.isEmpty) return fallback;
+
+  // Unwrap Flutter PlatformException(code, message, details, stacktrace)
+  if (msg.startsWith('PlatformException(') && msg.endsWith(')')) {
+    final inner = msg.substring('PlatformException('.length, msg.length - 1);
+    final parts = inner.split(',');
+    if (parts.length >= 2) {
+      final candidate = parts[1].trim();
+      if (candidate.isNotEmpty && candidate != 'null') {
+        msg = candidate;
+      } else if (parts[0].trim().isNotEmpty) {
+        msg = parts[0].trim();
+      }
+    }
+  }
+
+  for (final prefix in const <String>[
+    'EngineApiException: ',
+    'FormatException: ',
+    'StateError: ',
+    'Exception: ',
+  ]) {
+    if (msg.startsWith(prefix)) {
+      msg = msg.substring(prefix.length).trim();
+    }
+  }
+
+  // Strip `EngineApiException(500, CODE): ` prefix if serialized via toString().
+  final apiPrefix = RegExp(r'^EngineApiException\([^)]*\):\s*');
+  if (apiPrefix.hasMatch(msg)) {
+    msg = msg.replaceFirst(apiPrefix, '').trim();
+  }
+
+  // Guard against raw Map / JSON / Dart Instance dumps leaking into user toasts.
+  if ((msg.startsWith('{') && msg.endsWith('}')) ||
+      (msg.startsWith('[') && msg.endsWith(']')) ||
+      msg.startsWith('Instance of ')) {
+    return fallback;
+  }
+
+  if (msg.length > 240) {
+    msg = '${msg.substring(0, 237)}...';
+  }
+  return msg.isEmpty ? fallback : msg;
+}
+
 /// Typed exception raised when `nodedeck-engine` returns HTTP >= 400 or `{ "ok": false }`.
 class EngineApiException implements Exception {
   const EngineApiException({
@@ -136,8 +192,12 @@ class HttpEngineTransport implements EngineTransport {
       final okField = decoded['ok'];
       final failed = response.statusCode >= 400 || okField == false;
       if (failed) {
-        final code = (decoded['code'] ?? '').toString();
-        final errMsg = (decoded['error'] ?? decoded['message'] ?? 'HTTP ${response.statusCode}').toString();
+        final rawCode = decoded['code'];
+        final code = rawCode is String ? rawCode : '';
+        final rawErr = decoded['error'] ?? decoded['message'];
+        final errMsg = (rawErr is String && rawErr.trim().isNotEmpty)
+            ? rawErr.trim()
+            : 'HTTP ${response.statusCode}';
         throw EngineApiException(
           statusCode: response.statusCode,
           code: code,

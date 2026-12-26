@@ -44,7 +44,7 @@ class GeneralAboutTab extends StatelessWidget {
     final settings = store.engineState.settings;
     final update = store.updateInfo;
     final currentVersion =
-        (update != null && update.currentVersion.isNotEmpty) ? update.currentVersion : '4.0.0';
+        (update != null && update.currentVersion.isNotEmpty) ? update.currentVersion : kNdAppVersion;
     final hasUpdate = update?.hasUpdate ?? false;
     final currentTheme = settings.theme.toLowerCase();
     final themeValue = (currentTheme == 'light' || currentTheme == 'dark')

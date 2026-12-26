@@ -367,7 +367,11 @@ fn inspect_local_permissions(state: &AppState) -> Value {
         let mut last_log_hint: Option<&'static str> = None;
         if let Ok(raw) = std::fs::read_to_string(nodedeck_core::platform::macos::host_log_path()) {
             let tail = if raw.len() > 8192 {
-                &raw[raw.len() - 8192..]
+                let mut start = raw.len() - 8192;
+                while start < raw.len() && !raw.is_char_boundary(start) {
+                    start += 1;
+                }
+                &raw[start..]
             } else {
                 &raw
             };
@@ -815,11 +819,23 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 "set_policy" => {
                     let req = body["require_same_account_password"].as_bool().unwrap_or(false);
                     state.host_access.set_require_same_account_password(req);
+                    let clients = state.host_access.authorized_clients();
+                    let list: Vec<Value> = clients
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "client_id": c.client_id,
+                                "device_name": c.device_name,
+                                "authorized_at": c.authorized_at,
+                            })
+                        })
+                        .collect();
                     Ok(json!({
                         "ok": true,
                         "password": state.host_access.current_password(),
                         "require_same_account_password": req,
-                        "authorized_count": state.host_access.authorized_clients().len(),
+                        "authorized_count": clients.len(),
+                        "authorized_clients": list,
                     }))
                 }
                 "regenerate" => {
