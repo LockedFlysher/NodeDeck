@@ -2130,13 +2130,16 @@ impl AppState {
 
     fn inspect_local_host_with_mesh(&self, mesh_running: bool) -> LocalHostStatus {
         let bin = resolve_local_host_exe();
+        let is_non_empty_file = |p: &PathBuf| {
+            fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        };
         #[cfg(target_os = "macos")]
         let conf_path = [
             self.state_dir.join("host").join("host.conf"),
             self.state_dir.join("host.conf"),
         ]
         .into_iter()
-        .find(|p| p.is_file())
+        .find(&is_non_empty_file)
         .unwrap_or_else(|| self.state_dir.join("host").join("host.conf"));
         #[cfg(not(target_os = "macos"))]
         let conf_path = [
@@ -2144,7 +2147,7 @@ impl AppState {
             self.state_dir.join("host").join("host.conf"),
         ]
         .into_iter()
-        .find(|p| p.is_file())
+        .find(&is_non_empty_file)
         .unwrap_or_else(|| self.state_dir.join("host.conf"));
         let cfg = fs::read_to_string(&conf_path)
             .map(|s| parse_host_conf(&s))
