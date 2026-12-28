@@ -619,7 +619,8 @@ final class StreamTexturePipeClient: @unchecked Sendable {
             else { return }
             let rawVK = UInt16(truncatingIfNeeded: vkInt) & 0xFF
             var modByte = Int8(truncatingIfNeeded: Self.jsonInt(obj["mods"]) ?? 0)
-            if StreamCanvasNSView.isExtendedVK(rawVK) {
+            let explicitExt = Self.jsonBool(obj["extended"]) ?? false
+            if explicitExt || StreamCanvasNSView.isExtendedVK(rawVK) {
                 modByte |= Int8(MODIFIER_EXTENDED)
             }
             let encodedKey = Int16(bitPattern: 0x8000 | rawVK)

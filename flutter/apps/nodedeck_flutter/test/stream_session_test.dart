@@ -845,4 +845,42 @@ void main() {
       );
     },
   );
+
+  test('StreamSessionView.defaultSwapCmdCtrl keeps Apple-to-Apple unswapped', () {
+    expect(StreamSessionView.defaultSwapCmdCtrl(clientIsApple: true, hostPlatform: 'macos'), isFalse);
+    expect(StreamSessionView.defaultSwapCmdCtrl(clientIsApple: true, hostPlatform: 'windows'), isTrue);
+    expect(StreamSessionView.defaultSwapCmdCtrl(clientIsApple: false, hostPlatform: 'macos'), isTrue);
+    expect(StreamSessionView.defaultSwapCmdCtrl(clientIsApple: false, hostPlatform: 'windows'), isFalse);
+    expect(StreamSessionView.defaultSwapCmdCtrl(clientIsApple: false, hostPlatform: 'linux'), isFalse);
+  });
+
+  test('StreamTextureController maps numpad, printScreen, and extended VKs consistently', () {
+    expect(StreamTextureController.isExtendedVk(0x2C), isTrue); // PrintScreen
+    expect(StreamTextureController.isExtendedVk(0x5D), isTrue); // Apps/Menu
+    expect(StreamTextureController.isExtendedVk(0x6F), isTrue); // NumpadDivide
+    expect(StreamTextureController.isExtendedVk(0x60), isFalse); // Numpad0
+
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.printScreen), 0x2C);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpad0), 0x60);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpad9), 0x69);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpadMultiply), 0x6A);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpadAdd), 0x6B);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpadSubtract), 0x6D);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpadDecimal), 0x6E);
+    expect(StreamTextureController.logicalKeyToWindowsVk(LogicalKeyboardKey.numpadDivide), 0x6F);
+
+    const numpadDiv = KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.numpadDivide,
+      logicalKey: LogicalKeyboardKey.unidentified,
+      timeStamp: Duration.zero,
+    );
+    expect(StreamTextureController.keyEventToWindowsVk(numpadDiv), 0x6F);
+
+    const prtSc = KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.printScreen,
+      logicalKey: LogicalKeyboardKey.unidentified,
+      timeStamp: Duration.zero,
+    );
+    expect(StreamTextureController.keyEventToWindowsVk(prtSc), 0x2C);
+  });
 }

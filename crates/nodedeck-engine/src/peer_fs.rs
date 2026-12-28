@@ -838,6 +838,13 @@ async fn handle_peer_conn(
             write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
         }
 
+        ("GET", "/peer/v1/display-privacy") => {
+            let sd = hooks.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || crate::display_privacy::current_status(&sd, true, ""))
+                .await?;
+            write_peer_json(&mut stream, 200, "OK", serde_json::to_value(st)?).await?;
+        }
+
         ("POST", "/peer/v1/virtual-display") => {
             let body = read_exact_body(&mut stream, initial_body, (content_len as usize).min(64 * 1024)).await?;
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
@@ -1938,6 +1945,25 @@ pub async fn peer_set_privacy_screen(
         "/peer/v1/privacy",
         Some(json!({"enabled": enabled})),
         4000,
+    )
+    .await?;
+    Ok(serde_json::from_value(v)?)
+}
+
+pub async fn peer_get_display_privacy(
+    host: &str,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+    let v = peer_json_request(
+        host,
+        PEER_FILE_AGENT_PORT,
+        auth_token,
+        client_token,
+        "GET",
+        "/peer/v1/display-privacy",
+        None,
+        2000,
     )
     .await?;
     Ok(serde_json::from_value(v)?)

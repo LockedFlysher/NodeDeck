@@ -50,6 +50,15 @@ class StreamSessionView extends StatefulWidget {
   final bool initialShowGameKeys;
   final Duration autoHideDuration;
 
+  static bool defaultSwapCmdCtrl({
+    required bool clientIsApple,
+    required String hostPlatform,
+  }) {
+    final p = hostPlatform.toLowerCase();
+    final hostIsMac = p.contains('mac') || p.contains('darwin');
+    return clientIsApple != hostIsMac;
+  }
+
   @override
   State<StreamSessionView> createState() => _StreamSessionViewState();
 }
@@ -125,9 +134,12 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       _dockEdge = _HudDockEdge.right;
       _edgeFraction = 0.45;
     }
-    final hostPlatform = widget.host.platform.toLowerCase();
-    final hostIsMac = hostPlatform.contains('mac') || hostPlatform.contains('darwin');
-    _swapCmdCtrl = !kIsWeb && (Platform.isMacOS != hostIsMac);
+    final clientIsApple = !kIsWeb && (Platform.isMacOS || Platform.isIOS);
+    _swapCmdCtrl = !kIsWeb &&
+        StreamSessionView.defaultSwapCmdCtrl(
+          clientIsApple: clientIsApple,
+          hostPlatform: widget.host.platform,
+        );
     _keyLayout = VirtualKeyLayoutRegistry.layoutForHost(widget.host.id);
     HardwareKeyboard.instance.addHandler(_onHardwareKeyEvent);
     _scheduleAutoHide();

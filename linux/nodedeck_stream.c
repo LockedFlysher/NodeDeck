@@ -2444,7 +2444,9 @@ static void texpipe_handle_input_json(const char *json, size_t json_len) {
         json_parse_int64(json_find_key(json, "mods"), &mods_int);
         uint16_t raw_vk = (uint16_t)(vk_int & 0xFF);
         char mod_byte = (char)(mods_int & 0xFF);
-        if (is_extended_vk(raw_vk)) {
+        bool explicit_ext = false;
+        json_parse_bool(json_find_key(json, "extended"), &explicit_ext);
+        if (explicit_ext || is_extended_vk(raw_vk)) {
             mod_byte |= (char)MODIFIER_EXTENDED;
         }
         short encoded_key = (short)(0x8000 | raw_vk);

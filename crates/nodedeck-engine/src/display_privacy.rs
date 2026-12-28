@@ -2832,8 +2832,9 @@ fn set_virtual_display_inner(
     #[cfg(target_os = "windows")]
     {
         if !req.enabled {
-            let detach_dev = {
+            let (was_pinned, detach_dev) = {
                 let mut g = state().lock().unwrap();
+                let wp = g.virtual_display_pinned;
                 let dev = std::mem::take(&mut g.virtual_display_id);
                 g.virtual_display_pinned = false;
                 g.virtual_display_mode = "none".to_string();
@@ -2842,8 +2843,9 @@ fn set_virtual_display_inner(
                 g.virtual_display_fps = 0;
                 g.watchdog_saw_stream = false;
                 g.watchdog_idle_ticks = 0;
-                dev
+                (wp, dev)
             };
+            let had_output = read_configured_output_name(state_dir).is_some();
             let marker_dev = read_virtual_display_marker(state_dir)
                 .map(|m| m.device_id)
                 .unwrap_or_default();
@@ -2853,15 +2855,16 @@ fn set_virtual_display_inner(
             // Always detach virtual monitor(s) on teardown when at least one physical monitor is
             // active so the host returns cleanly to single-screen desktop without a ghost monitor.
             let mut target_detach = if !detach_dev.is_empty() {
-                Some(detach_dev)
+                Some(detach_dev.clone())
             } else if !marker_dev.is_empty() {
-                Some(marker_dev)
+                Some(marker_dev.clone())
             } else {
                 win_impl::find_any_virtual_display()
                     .filter(|(_, _, att)| *att)
                     .map(|(id, _, _)| id)
             };
             let mut detach_ok = true;
+            let mut detached_any = false;
             if let Some(dev) = target_detach.take() {
                 let active_displays = win_impl::enumerate_displays();
                 let has_physical = active_displays
@@ -2869,12 +2872,15 @@ fn set_virtual_display_inner(
                     .any(|d| !d.is_virtual && !d.id.eq_ignore_ascii_case(&dev));
                 if has_physical {
                     detach_ok = win_impl::detach_virtual_display(&dev);
+                    detached_any = true;
                 }
             }
-            if restart_only_if_running {
-                restart_sunshine_host_if_running(state_dir);
-            } else {
-                restart_sunshine_host(state_dir);
+            if was_pinned || had_output || !detach_dev.is_empty() || !marker_dev.is_empty() || detached_any {
+                if restart_only_if_running {
+                    restart_sunshine_host_if_running(state_dir);
+                } else {
+                    restart_sunshine_host(state_dir);
+                }
             }
             let msg = if detach_ok {
                 "无线副屏已关闭，已切回默认主显示器"
@@ -3002,8 +3008,9 @@ fn set_virtual_display_inner(
     #[cfg(target_os = "linux")]
     {
         if !req.enabled {
-            let old_virt = {
+            let (was_pinned, old_virt) = {
                 let mut g = state().lock().unwrap();
+                let wp = g.virtual_display_pinned;
                 let v = std::mem::take(&mut g.linux_x11_virtual_output);
                 g.virtual_display_pinned = false;
                 g.virtual_display_mode = "none".to_string();
@@ -3012,17 +3019,18 @@ fn set_virtual_display_inner(
                 g.virtual_display_fps = 0;
                 g.watchdog_saw_stream = false;
                 g.watchdog_idle_ticks = 0;
-                v
+                (wp, v)
             };
-            let had_output_name = read_configured_output_name(state_dir).is_some();
+            let prev_output_name = read_configured_output_name(state_dir);
             let marker_virt = read_virtual_display_marker(state_dir)
                 .map(|m| m.device_id)
                 .unwrap_or_default();
+            let had_marker = !marker_virt.is_empty();
             // After restart `g.linux_x11_virtual_output` is empty — fall back to marker or live xrandr scan
             // so `xrandr --output <virt> --off` ALWAYS executes!
             let target_virt = if !old_virt.is_empty() {
                 Some(old_virt)
-            } else if !marker_virt.is_empty() {
+            } else if had_marker {
                 Some(marker_virt)
             } else {
                 linux_impl::find_x11_virtual_and_primary().0
@@ -3037,7 +3045,8 @@ fn set_virtual_display_inner(
             let primary_idx_str = linux_impl::find_x11_primary_index().map(|i| i.to_string());
             let _ = update_host_conf_output_name(state_dir, primary_idx_str.as_deref());
             remove_virtual_display_marker(state_dir);
-            if disabled_output || had_output_name {
+            let output_changed = prev_output_name.is_some() && prev_output_name != primary_idx_str;
+            if disabled_output || had_marker || was_pinned || output_changed {
                 if restart_only_if_running {
                     restart_sunshine_host_if_running(state_dir);
                 } else {

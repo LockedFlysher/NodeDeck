@@ -199,6 +199,17 @@ fn should_auto_match_mac_vdisplay(
     false
 }
 
+/// Only invoke remote `virtual_display(enabled: false)` cleanup when the peer reports
+/// an active virtual display; if the status probe fails (older peer), fall back to
+/// cleaning up only macOS peers (to avoid unnecessary Sunshine restarts on Windows/Linux).
+#[inline]
+fn should_clear_stale_virtual_display(remote_active: Option<bool>, remote_is_macos: bool) -> bool {
+    match remote_active {
+        Some(active) => active,
+        None => remote_is_macos,
+    }
+}
+
 fn fit_dims_to_monitor_aspect(req_w: u32, req_h: u32, mon_w: u32, mon_h: u32) -> (u32, u32) {
     if req_w < 800 || req_h < 600 || mon_w < 800 || mon_h < 600 {
         return (req_w, req_h);
@@ -3899,21 +3910,32 @@ $out = @{{
             && !gate_peer_tok.is_empty()
             && !addr.is_empty()
         {
-            // Clean up any stale virtual display (e.g. a leftover match_client monitor)
-            // when connecting in normal primary-screen mode so streaming mirrors the physical display.
-            let _ = crate::peer_fs::peer_set_virtual_display(
+            // Probe remote display state before sending teardown so we only clear genuinely
+            // stale virtual displays (e.g. a leftover match_client monitor) without disturbing
+            // idle Windows/Linux Sunshine instances.
+            let remote_active = crate::peer_fs::peer_get_display_privacy(
                 &addr,
                 &gate_peer_tok,
                 &gate_client_tok,
-                false,
-                width,
-                height,
-                fps,
-                "none",
-                &vd_placement,
-                true,
             )
-            .await;
+            .await
+            .ok()
+            .map(|st| st.virtual_display_active);
+            if should_clear_stale_virtual_display(remote_active, remote_is_macos) {
+                let _ = crate::peer_fs::peer_set_virtual_display(
+                    &addr,
+                    &gate_peer_tok,
+                    &gate_client_tok,
+                    false,
+                    width,
+                    height,
+                    fps,
+                    "none",
+                    &vd_placement,
+                    true,
+                )
+                .await;
+            }
         }
 
         if pre_launch_err.is_none() && cancel_flag.load(Ordering::SeqCst) {
@@ -7779,5 +7801,15 @@ Host lab-box
         assert!(!should_auto_match_mac_vdisplay(false, true, true, true));
         assert!(!should_auto_match_mac_vdisplay(true, false, true, true));
         assert!(!should_auto_match_mac_vdisplay(false, false, false, false));
+    }
+
+    #[test]
+    fn stale_vd_cleanup_avoids_restarting_idle_windows_or_linux_hosts() {
+        assert!(should_clear_stale_virtual_display(Some(true), true));
+        assert!(should_clear_stale_virtual_display(Some(true), false));
+        assert!(!should_clear_stale_virtual_display(Some(false), true));
+        assert!(!should_clear_stale_virtual_display(Some(false), false));
+        assert!(should_clear_stale_virtual_display(None, true));
+        assert!(!should_clear_stale_virtual_display(None, false));
     }
 }

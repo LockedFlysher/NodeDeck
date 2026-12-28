@@ -484,10 +484,13 @@ class StreamTextureController extends ChangeNotifier {
   /// Returns `true` when Win32 `vk` requires the Moonlight `MODIFIER_EXTENDED` flag.
   static bool isExtendedVk(int vk) {
     return (vk >= 0x21 && vk <= 0x28) ||
+        vk == 0x2C ||
         vk == 0x2D ||
         vk == 0x2E ||
         vk == 0x5B ||
         vk == 0x5C ||
+        vk == 0x5D ||
+        vk == 0x6F ||
         vk == 0xA1 ||
         vk == 0xA3 ||
         vk == 0xA5;
@@ -587,8 +590,24 @@ class StreamTextureController extends ChangeNotifier {
       PhysicalKeyboardKey.arrowUp: 0x26,
       PhysicalKeyboardKey.arrowRight: 0x27,
       PhysicalKeyboardKey.arrowDown: 0x28,
+      PhysicalKeyboardKey.printScreen: 0x2C,
       PhysicalKeyboardKey.insert: 0x2D,
       PhysicalKeyboardKey.delete: 0x2E,
+      PhysicalKeyboardKey.numpad0: 0x60,
+      PhysicalKeyboardKey.numpad1: 0x61,
+      PhysicalKeyboardKey.numpad2: 0x62,
+      PhysicalKeyboardKey.numpad3: 0x63,
+      PhysicalKeyboardKey.numpad4: 0x64,
+      PhysicalKeyboardKey.numpad5: 0x65,
+      PhysicalKeyboardKey.numpad6: 0x66,
+      PhysicalKeyboardKey.numpad7: 0x67,
+      PhysicalKeyboardKey.numpad8: 0x68,
+      PhysicalKeyboardKey.numpad9: 0x69,
+      PhysicalKeyboardKey.numpadMultiply: 0x6A,
+      PhysicalKeyboardKey.numpadAdd: 0x6B,
+      PhysicalKeyboardKey.numpadSubtract: 0x6D,
+      PhysicalKeyboardKey.numpadDecimal: 0x6E,
+      PhysicalKeyboardKey.numpadDivide: 0x6F,
       PhysicalKeyboardKey.semicolon: 0xBA,
       PhysicalKeyboardKey.equal: 0xBB,
       PhysicalKeyboardKey.comma: 0xBC,
@@ -653,8 +672,24 @@ class StreamTextureController extends ChangeNotifier {
       LogicalKeyboardKey.arrowUp: 0x26,
       LogicalKeyboardKey.arrowRight: 0x27,
       LogicalKeyboardKey.arrowDown: 0x28,
+      LogicalKeyboardKey.printScreen: 0x2C,
       LogicalKeyboardKey.insert: 0x2D,
       LogicalKeyboardKey.delete: 0x2E,
+      LogicalKeyboardKey.numpad0: 0x60,
+      LogicalKeyboardKey.numpad1: 0x61,
+      LogicalKeyboardKey.numpad2: 0x62,
+      LogicalKeyboardKey.numpad3: 0x63,
+      LogicalKeyboardKey.numpad4: 0x64,
+      LogicalKeyboardKey.numpad5: 0x65,
+      LogicalKeyboardKey.numpad6: 0x66,
+      LogicalKeyboardKey.numpad7: 0x67,
+      LogicalKeyboardKey.numpad8: 0x68,
+      LogicalKeyboardKey.numpad9: 0x69,
+      LogicalKeyboardKey.numpadMultiply: 0x6A,
+      LogicalKeyboardKey.numpadAdd: 0x6B,
+      LogicalKeyboardKey.numpadSubtract: 0x6D,
+      LogicalKeyboardKey.numpadDecimal: 0x6E,
+      LogicalKeyboardKey.numpadDivide: 0x6F,
       LogicalKeyboardKey.semicolon: 0xBA,
       LogicalKeyboardKey.equal: 0xBB,
       LogicalKeyboardKey.comma: 0xBC,

@@ -1243,10 +1243,13 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
 
   private static func isExtendedVK(_ vk: UInt16) -> Bool {
     return (vk >= 0x21 && vk <= 0x28)
+      || vk == 0x2C
       || vk == 0x2D
       || vk == 0x2E
       || vk == 0x5B
       || vk == 0x5C
+      || vk == 0x5D
+      || vk == 0x6F
       || vk == 0xA1
       || vk == 0xA3
       || vk == 0xA5

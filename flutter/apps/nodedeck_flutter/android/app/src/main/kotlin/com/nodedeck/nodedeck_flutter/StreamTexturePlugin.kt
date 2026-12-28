@@ -406,7 +406,7 @@ class StreamTexturePlugin(
                 val mods = ((args["mods"] as? Number)?.toInt() ?: 0).toByte()
                 val isExtended = (args["extended"] == true) || vk in setOf(
                     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
-                    0x2D, 0x2E, 0x5B, 0x5C, 0xA1, 0xA3, 0xA5,
+                    0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0x6F, 0xA1, 0xA3, 0xA5,
                 )
                 MoonlightNative.sendVirtualKey(vk, down, isExtended, mods)
                 return true
