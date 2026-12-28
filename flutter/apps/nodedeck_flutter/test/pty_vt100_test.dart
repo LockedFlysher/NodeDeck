@@ -511,16 +511,17 @@ void main() {
         expect(transport.sentInputs, contains('\x1b'));
         expect(transport.sentInputs, contains('\x03'));
 
-        // Collapsible IME bar toggle hides and restores the TextField cleanly
-        expect(find.byType(TextField), findsOneWidget);
-        await tester.tap(find.text('Hide IME'));
-        await tester.pump();
+        // Zero visible TextField: direct keyboard toggle + Tab/Ctrl latch chip
         expect(find.byType(TextField), findsNothing);
-        expect(find.text('IME Bar'), findsOneWidget);
-
-        await tester.tap(find.text('IME Bar'));
+        expect(find.byKey(const ValueKey<String>('pty_keyboard_toggle')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('pty_ctrl_latch')), findsOneWidget);
+        expect(find.text('Keyboard'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
         await tester.pump();
-        expect(find.byType(TextField), findsOneWidget);
+        expect(find.text('Hide'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
+        await tester.pump();
+        expect(find.text('Keyboard'), findsOneWidget);
 
         // Exit TUI alt screen -> primary screen returns intact
         transport.pushChunk('\x1b[?1l\x1b[?1049l');

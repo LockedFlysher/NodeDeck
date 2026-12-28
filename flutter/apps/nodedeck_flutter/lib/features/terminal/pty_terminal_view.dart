@@ -10,6 +10,8 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../../core/direct_soft_keyboard.dart';
+
 /// Adaptive Light / Dark terminal theme derived from [NdPalette].
 @immutable
 class _TermTheme {
@@ -1781,8 +1783,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   final PtyTerminalBuffer _buffer = PtyTerminalBuffer(cols: 100, rows: 30);
   final ScrollController _scrollCtrl = ScrollController();
   final FocusNode _canvasFocus = FocusNode();
-  final TextEditingController _inputCtrl = TextEditingController();
-  final FocusNode _inputFocus = FocusNode();
+  late final DirectSoftKeyboardController _directSoftKb;
 
   List<PtySessionInfo> _sessions = const <PtySessionInfo>[];
   String? _activeSessionId;
@@ -1800,7 +1801,8 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
   final ValueNotifier<bool> _cursorBlinkNotifier = ValueNotifier<bool>(true);
   bool _autoScroll = true;
   bool _canvasFocused = false;
-  bool _showInputBar = true;
+  bool _softKbOpen = false;
+  bool _ctrlLatched = false;
 
   HostCapabilities get _caps => widget.store.capabilitiesFor(widget.host);
   String get _targetHostId => _caps.isSelf ? 'self' : widget.host.id;
@@ -1810,6 +1812,24 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     super.initState();
     _scrollCtrl.addListener(_onScrollChanged);
     _canvasFocus.addListener(_onCanvasFocusChanged);
+    _directSoftKb = DirectSoftKeyboardController(
+      onText: _handleDirectSoftText,
+      onBackspace: () {
+        if (_activeSessionId != null && _alive) {
+          unawaited(_sendRaw('\x7f'));
+        }
+      },
+      onEnter: () {
+        if (_activeSessionId != null && _alive) {
+          unawaited(_sendRaw('\r'));
+        }
+      },
+      onClosed: () {
+        if (mounted && _softKbOpen) {
+          setState(() => _softKbOpen = false);
+        }
+      },
+    );
     _startCursorBlink();
     unawaited(_bootstrap());
   }
@@ -1839,8 +1859,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     _canvasFocus.removeListener(_onCanvasFocusChanged);
     _scrollCtrl.dispose();
     _canvasFocus.dispose();
-    _inputCtrl.dispose();
-    _inputFocus.dispose();
+    _directSoftKb.dispose();
     _cursorBlinkNotifier.dispose();
     super.dispose();
   }
@@ -1870,21 +1889,68 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
   void _focusCanvas() {
     if (!mounted) return;
-    final isMobileTouch = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
-    if (isMobileTouch) {
-      if (!_inputFocus.hasFocus) {
-        FocusScope.of(context).requestFocus(_inputFocus);
-      }
-      _resetCursorBlink();
-      return;
-    }
-    if (_inputFocus.hasFocus) {
-      _inputFocus.unfocus();
-    }
     if (!_canvasFocus.hasFocus) {
       FocusScope.of(context).requestFocus(_canvasFocus);
     }
     _resetCursorBlink();
+    final isMobileTouch = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+    if (isMobileTouch && _activeSessionId != null && _alive) {
+      _openSoftKeyboard();
+    }
+  }
+
+  void _handleDirectSoftText(String text) {
+    if (_activeSessionId == null || !_alive || text.isEmpty) return;
+    if (_ctrlLatched && text.length == 1) {
+      final code = text.codeUnitAt(0);
+      String? ctrlByte;
+      if (code >= 0x61 && code <= 0x7A) {
+        ctrlByte = String.fromCharCode(code - 0x60);
+      } else if (code >= 0x41 && code <= 0x5A) {
+        ctrlByte = String.fromCharCode(code - 0x40);
+      } else {
+        ctrlByte = switch (text) {
+          '[' => '\x1b',
+          '\\' => '\x1c',
+          ']' => '\x1d',
+          '^' => '\x1e',
+          '_' => '\x1f',
+          _ => null,
+        };
+      }
+      if (ctrlByte != null) {
+        setState(() => _ctrlLatched = false);
+        unawaited(_sendRaw(ctrlByte));
+        return;
+      }
+    }
+    unawaited(_sendRaw(text));
+  }
+
+  void _openSoftKeyboard() {
+    final brightness = context.nd.isDark ? Brightness.dark : Brightness.light;
+    _directSoftKb.open(keyboardAppearance: brightness);
+    if (!_softKbOpen && mounted) {
+      setState(() => _softKbOpen = true);
+    }
+  }
+
+  void _closeSoftKeyboard() {
+    _directSoftKb.close();
+    if (_softKbOpen && mounted) {
+      setState(() => _softKbOpen = false);
+    }
+    if (!_canvasFocus.hasFocus && mounted) {
+      FocusScope.of(context).requestFocus(_canvasFocus);
+    }
+  }
+
+  void _toggleSoftKeyboard() {
+    if (_softKbOpen) {
+      _closeSoftKeyboard();
+    } else {
+      _openSoftKeyboard();
+    }
   }
 
   void _onCanvasFocusChanged() {
@@ -1993,7 +2059,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
       });
       _scrollToBottom();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _alive && !_inputFocus.hasFocus) {
+        if (mounted && _alive) {
           _focusCanvas();
         }
       });
@@ -2108,12 +2174,6 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     if (raw == null || raw.isEmpty) return;
     final normalized = raw.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
     await _sendRaw(normalized);
-  }
-
-  Future<void> _submitInputBar() async {
-    final text = _inputCtrl.text;
-    _inputCtrl.clear();
-    await _sendRaw('$text\r');
   }
 
   Future<void> _closeSession(String sessionId) async {
@@ -2239,13 +2299,6 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
       await widget.store.openTerminal(widget.host.id);
     } catch (e) {
       widget.toasts.err(e is EngineApiException ? e.message : e.toString());
-    }
-  }
-
-  void _toggleInputBar() {
-    setState(() => _showInputBar = !_showInputBar);
-    if (!_showInputBar) {
-      _canvasFocus.requestFocus();
     }
   }
 
@@ -2567,171 +2620,134 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
             ),
           ),
 
-          // Bottom Shortcut Keys & Collapsible IME-Friendly Command Input Bar
+          // Slim Direct-Input Shortcut Keys Bar (zero TextField obstruction)
           Container(
-            padding: EdgeInsets.fromLTRB(10, 6, 10, _showInputBar ? 8 : 6),
+            padding: EdgeInsets.fromLTRB(
+              10,
+              6,
+              10,
+              6 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
             decoration: BoxDecoration(
               color: theme.barBg,
               border: Border(top: BorderSide(color: theme.border, width: 1)),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+            child: Row(
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: 'Esc',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('\x1b'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: 'Ctrl+C',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('\x03'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: 'Ctrl+D',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('\x04'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: 'Tab',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('\t'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: '↑',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('${arrowPrefix}A'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: '↓',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('${arrowPrefix}B'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: '←',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('${arrowPrefix}D'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: '→',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('${arrowPrefix}C'));
-                              },
-                            ),
-                            const SizedBox(width: 5),
-                            _QuickKeyChip(
-                              theme: theme,
-                              label: 'Enter',
-                              onPressed: () {
-                                _focusCanvas();
-                                unawaited(_sendRaw('\r'));
-                              },
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              l10n.ptyKeepAliveHint,
-                              style: NdTextStyles.ui(fontSize: 11, color: theme.muted),
-                            ),
-                          ],
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: 'Esc',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('\x1b'));
+                          },
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    _QuickKeyChip(
-                      theme: theme,
-                      label: _showInputBar
-                          ? l10n.t('收起键盘', 'Hide IME')
-                          : l10n.t('显示键盘', 'IME Bar'),
-                      onPressed: _toggleInputBar,
-                    ),
-                  ],
-                ),
-                if (_showInputBar) ...[
-                  const SizedBox(height: 7),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SizedBox(
-                          height: 32,
-                          child: TextField(
-                            controller: _inputCtrl,
-                            focusNode: _inputFocus,
-                            enabled: _activeSessionId != null && _alive,
-                            style: NdTextStyles.mono(fontSize: 12.5, color: theme.fg),
-                            cursorColor: theme.accent,
-                            decoration: InputDecoration(
-                              filled: true,
-                              fillColor: theme.bg,
-                              hintText: l10n.ptyInputHint,
-                              hintStyle: NdTextStyles.ui(fontSize: 12, color: theme.muted),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: NdRadii.controlBorder,
-                                borderSide: BorderSide(color: theme.border, width: 1),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: NdRadii.controlBorder,
-                                borderSide: BorderSide(color: theme.accent, width: 1.2),
-                              ),
-                              disabledBorder: OutlineInputBorder(
-                                borderRadius: NdRadii.controlBorder,
-                                borderSide: BorderSide(color: theme.border, width: 1),
-                              ),
-                            ),
-                            onSubmitted: (_) => unawaited(_submitInputBar()),
-                          ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: 'Tab',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('\t'));
+                          },
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      _TermToolbarButton(
-                        theme: theme,
-                        icon: NdIconData.sendRight,
-                        label: l10n.ptySend,
-                        accent: true,
-                        enabled: _activeSessionId != null && _alive,
-                        onPressed: () => unawaited(_submitInputBar()),
-                      ),
-                    ],
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          key: const ValueKey<String>('pty_ctrl_latch'),
+                          theme: theme,
+                          label: 'Ctrl',
+                          active: _ctrlLatched,
+                          onPressed: () {
+                            setState(() => _ctrlLatched = !_ctrlLatched);
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: 'Ctrl+C',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('\x03'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: 'Ctrl+D',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('\x04'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: '↑',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('${arrowPrefix}A'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: '↓',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('${arrowPrefix}B'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: '←',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('${arrowPrefix}D'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: '→',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('${arrowPrefix}C'));
+                          },
+                        ),
+                        const SizedBox(width: 5),
+                        _QuickKeyChip(
+                          theme: theme,
+                          label: 'Enter',
+                          onPressed: () {
+                            _focusCanvas();
+                            unawaited(_sendRaw('\r'));
+                          },
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          l10n.ptyKeepAliveHint,
+                          style: NdTextStyles.ui(fontSize: 11, color: theme.muted),
+                        ),
+                      ],
+                    ),
                   ),
-                ],
+                ),
+                const SizedBox(width: 8),
+                _QuickKeyChip(
+                  key: const ValueKey<String>('pty_keyboard_toggle'),
+                  theme: theme,
+                  label: _softKbOpen
+                      ? l10n.t('收起', 'Hide')
+                      : l10n.t('键盘', 'Keyboard'),
+                  active: _softKbOpen,
+                  onPressed: _toggleSoftKeyboard,
+                ),
               ],
             ),
           ),
@@ -2803,7 +2819,6 @@ class _TermToolbarButton extends StatefulWidget {
     required this.label,
     required this.onPressed,
     this.accent = false,
-    this.enabled = true,
   });
 
   final _TermTheme theme;
@@ -2811,7 +2826,6 @@ class _TermToolbarButton extends StatefulWidget {
   final String label;
   final VoidCallback onPressed;
   final bool accent;
-  final bool enabled;
 
   @override
   State<_TermToolbarButton> createState() => _TermToolbarButtonState();
@@ -2824,46 +2838,43 @@ class _TermToolbarButtonState extends State<_TermToolbarButton> {
   Widget build(BuildContext context) {
     final t = widget.theme;
     final bg = widget.accent
-        ? (_hovered && widget.enabled ? t.accentHover : t.accent)
-        : (_hovered && widget.enabled ? t.btnHover : t.btnBg);
+        ? (_hovered ? t.accentHover : t.accent)
+        : (_hovered ? t.btnHover : t.btnBg);
     final bd = widget.accent ? Colors.transparent : t.border;
     final fg = widget.accent ? Colors.white : t.fg;
 
-    return Opacity(
-      opacity: widget.enabled ? 1.0 : 0.45,
-      child: MouseRegion(
-        cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.enabled ? widget.onPressed : null,
-          child: Container(
-            height: 26,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: NdRadii.buttonBorder,
-              border: Border.all(color: bd, width: 1),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.icon != null) ...[
-                  NdIcon(widget.icon!, size: 12.5, color: fg),
-                  const SizedBox(width: 5),
-                ],
-                Text(
-                  widget.label,
-                  style: NdTextStyles.ui(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: fg,
-                    height: 1.1,
-                  ),
-                ),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onPressed,
+        child: Container(
+          height: 26,
+          padding: const EdgeInsets.symmetric(horizontal: 9),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: NdRadii.buttonBorder,
+            border: Border.all(color: bd, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (widget.icon != null) ...[
+                NdIcon(widget.icon!, size: 12.5, color: fg),
+                const SizedBox(width: 5),
               ],
-            ),
+              Text(
+                widget.label,
+                style: NdTextStyles.ui(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: fg,
+                  height: 1.1,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -2965,14 +2976,17 @@ class _SessionTabChipState extends State<_SessionTabChip> {
 
 class _QuickKeyChip extends StatefulWidget {
   const _QuickKeyChip({
+    super.key,
     required this.theme,
     required this.label,
     required this.onPressed,
+    this.active = false,
   });
 
   final _TermTheme theme;
   final String label;
   final VoidCallback onPressed;
+  final bool active;
 
   @override
   State<_QuickKeyChip> createState() => _QuickKeyChipState();
@@ -2984,6 +2998,11 @@ class _QuickKeyChipState extends State<_QuickKeyChip> {
   @override
   Widget build(BuildContext context) {
     final t = widget.theme;
+    final bg = widget.active
+        ? t.accent.withValues(alpha: t.isDark ? 0.28 : 0.16)
+        : (_hovered ? t.chipHover : t.chipBg);
+    final borderColor = widget.active ? t.accent : t.border;
+    final fgColor = widget.active ? t.accentPillFg : t.fg;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -2996,16 +3015,16 @@ class _QuickKeyChipState extends State<_QuickKeyChip> {
           padding: const EdgeInsets.symmetric(horizontal: 7),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: _hovered ? t.chipHover : t.chipBg,
+            color: bg,
             borderRadius: BorderRadius.circular(5),
-            border: Border.all(color: t.border, width: 1),
+            border: Border.all(color: borderColor, width: 1),
           ),
           child: Text(
             widget.label,
             style: NdTextStyles.mono(
               fontSize: 10.5,
               fontWeight: FontWeight.w600,
-              color: t.fg,
+              color: fgColor,
             ),
           ),
         ),

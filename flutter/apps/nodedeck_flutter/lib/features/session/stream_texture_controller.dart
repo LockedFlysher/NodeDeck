@@ -496,6 +496,39 @@ class StreamTextureController extends ChangeNotifier {
         vk == 0xA5;
   }
 
+  /// Maps a single printable ASCII character to a Win32 Virtual-Key (`VK_*`)
+  /// code (used when combining direct soft-keyboard characters with a latched
+  /// modifier such as `Ctrl`, `Alt`, or `Cmd/Win`).
+  static int? asciiCharToWindowsVk(String ch) {
+    if (ch.length != 1) return null;
+    final code = ch.codeUnitAt(0);
+    if (code >= 0x61 && code <= 0x7A) {
+      // a-z -> VK_A..VK_Z (0x41..0x5A)
+      return code - 0x20;
+    }
+    if (code >= 0x41 && code <= 0x5A) {
+      return code;
+    }
+    if (code >= 0x30 && code <= 0x39) {
+      return code;
+    }
+    return switch (ch) {
+      ' ' => 0x20,
+      ';' || ':' => 0xBA,
+      '=' || '+' => 0xBB,
+      ',' || '<' => 0xBC,
+      '-' || '_' => 0xBD,
+      '.' || '>' => 0xBE,
+      '/' || '?' => 0xBF,
+      '`' || '~' => 0xC0,
+      '[' || '{' => 0xDB,
+      '\\' || '|' => 0xDC,
+      ']' || '}' => 0xDD,
+      "'" || '"' => 0xDE,
+      _ => null,
+    };
+  }
+
   /// Resolves a [KeyEvent] to a Win32 Virtual-Key (`VK_*`) code, checking
   /// [KeyEvent.logicalKey] first and falling back to [KeyEvent.physicalKey]
   /// (critical on iPadOS/iOS hardware keyboards and IME states).

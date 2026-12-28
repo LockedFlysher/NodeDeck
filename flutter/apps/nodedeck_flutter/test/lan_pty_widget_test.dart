@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_flutter/features/modals/lan_pairing_dialog.dart';
+import 'package:nodedeck_flutter/core/direct_soft_keyboard.dart';
 import 'package:nodedeck_flutter/features/terminal/pty_terminal_view.dart';
 import 'package:nodedeck_flutter/main.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
@@ -516,17 +517,43 @@ void main() {
         expect(find.text('green-ok', findRichText: true), findsOneWidget);
         expect(find.textContaining('studio-mac: ~', findRichText: true), findsNothing);
 
-        // 3. Type command into input bar and tap Send -> sends base64 input & renders polled output
-        final inputField = find.descendant(
-          of: find.byType(PtyTerminalView),
-          matching: find.byType(TextField),
+        // 3. No visible TextField! Open direct soft keyboard, type 'cd /us', hit Tab for completion, Backspace, and Enter
+        expect(
+          find.descendant(
+            of: find.byType(PtyTerminalView),
+            matching: find.byType(TextField),
+          ),
+          findsNothing,
         );
-        await tester.enterText(inputField, 'uname -a');
-        await tester.tap(find.text('Send'));
+        await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
+        await tester.pump();
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '${DirectSoftKeyboardController.sentinel}cd /us',
+            selection: TextSelection.collapsed(offset: 7),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.text('Tab'));
+        await tester.pump();
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(text: '', selection: TextSelection.collapsed(offset: 0)),
+        );
+        await tester.pump();
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '${DirectSoftKeyboardController.sentinel}uname -a',
+            selection: TextSelection.collapsed(offset: 9),
+          ),
+        );
+        await tester.testTextInput.receiveAction(TextInputAction.send);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        expect(transport.sentPtyInputs, contains('uname -a\r'));
+        expect(
+          transport.sentPtyInputs,
+          containsAllInOrder(<String>['cd /us', '\t', '\x7f', 'uname -a', '\r']),
+        );
         expect(find.textContaining('Darwin arm64', findRichText: true), findsOneWidget);
 
         // 4. Tap Back -> detaches terminal view cleanly WITHOUT calling /api/pty/close

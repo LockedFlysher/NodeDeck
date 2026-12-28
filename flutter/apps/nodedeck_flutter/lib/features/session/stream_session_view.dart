@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../../core/direct_soft_keyboard.dart';
 import '../mobile_controls/key_layout_editor_view.dart';
 import '../mobile_controls/virtual_key_models.dart';
 import 'stream_texture_controller.dart';
@@ -67,8 +68,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   static const Color _stageBg = Color(0xFF0A0A0C);
 
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'stream_session_kb');
-  final FocusNode _softKbFocusNode = FocusNode(debugLabel: 'stream_soft_kb');
-  final TextEditingController _softKbCtrl = TextEditingController();
+  late final DirectSoftKeyboardController _directSoftKb;
   final TransformationController _transformController = TransformationController();
 
   Timer? _autoHideTimer;
@@ -141,6 +141,16 @@ class _StreamSessionViewState extends State<StreamSessionView> {
           hostPlatform: widget.host.platform,
         );
     _keyLayout = VirtualKeyLayoutRegistry.layoutForHost(widget.host.id);
+    _directSoftKb = DirectSoftKeyboardController(
+      onText: _handleDirectSoftText,
+      onBackspace: () => _sendQuickSoftKey(0x08),
+      onEnter: () => _sendQuickSoftKey(0x0D),
+      onClosed: () {
+        if (!mounted || !_softKeyboardOpen) return;
+        _releaseLatchedSoftMods();
+        setState(() => _softKeyboardOpen = false);
+      },
+    );
     HardwareKeyboard.instance.addHandler(_onHardwareKeyEvent);
     _scheduleAutoHide();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -166,13 +176,12 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onHardwareKeyEvent);
+    _directSoftKb.dispose();
     _releaseLatchedSoftMods();
     widget.controller.removeListener(_syncVideoSurface);
     _videoSurfaceNotifier.dispose();
     _autoHideTimer?.cancel();
     _keyboardFocusNode.dispose();
-    _softKbFocusNode.dispose();
-    _softKbCtrl.dispose();
     _transformController.dispose();
     super.dispose();
   }
@@ -497,7 +506,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   bool _onHardwareKeyEvent(KeyEvent event) {
-    if (!mounted || _disconnecting || _softKeyboardOpen) return false;
+    if (!mounted || _disconnecting) return false;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return false;
 
@@ -537,6 +546,26 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     }
   }
 
+  void _handleDirectSoftText(String text) {
+    if (text.isEmpty) return;
+    final mods = _latchedSoftMods;
+    if (mods != 0 && text.length == 1) {
+      final vk = StreamTextureController.asciiCharToWindowsVk(text);
+      if (vk != null) {
+        unawaited(() async {
+          await widget.controller.sendKey(vk: vk, down: true, mods: mods);
+          await widget.controller.sendKey(vk: vk, down: false, mods: mods);
+        }());
+        _releaseLatchedSoftMods();
+        if (mounted) {
+          setState(() {});
+        }
+        return;
+      }
+    }
+    unawaited(widget.controller.sendText(text));
+  }
+
   void _toggleSoftKeyboard() {
     final next = !_softKeyboardOpen;
     setState(() {
@@ -544,14 +573,12 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     });
     if (next) {
       _cancelAutoHide();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _softKeyboardOpen) {
-          _softKbFocusNode.requestFocus();
-        }
-      });
+      _directSoftKb.open(
+        keyboardAppearance: context.nd.isDark ? Brightness.dark : Brightness.light,
+      );
     } else {
+      _directSoftKb.close();
       _releaseLatchedSoftMods();
-      _softKbFocusNode.unfocus();
       _keyboardFocusNode.requestFocus();
       _scheduleAutoHide();
     }
@@ -572,19 +599,6 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       await widget.controller.sendKey(vk: vk, down: true, mods: mods);
       await widget.controller.sendKey(vk: vk, down: false, mods: mods);
     }());
-  }
-
-  void _submitSoftKeyboardText() {
-    final text = _softKbCtrl.text;
-    if (text.isEmpty) {
-      _sendQuickSoftKey(0x0D);
-    } else {
-      unawaited(widget.controller.sendText(text));
-      _softKbCtrl.clear();
-    }
-    if (mounted && _softKeyboardOpen) {
-      _softKbFocusNode.requestFocus();
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -946,12 +960,12 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                             // Draggable Edge-Docked Floating HUD
                             _buildPositionedHud(p, l10n, tel, micActive, stageSize),
 
-                            // On-screen soft keyboard + quick modifier/arrow bar
+                            // Slim direct-input accessory strip (no blocking TextField)
                             if (_softKeyboardOpen)
                               Positioned(
                                 left: 10,
                                 right: 10,
-                                bottom: MediaQuery.viewInsetsOf(context).bottom + 8,
+                                bottom: MediaQuery.viewInsetsOf(context).bottom + 6,
                                 child: _buildSoftKeyboardBar(p, l10n),
                               ),
 
@@ -1206,88 +1220,54 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     return _FrostedSurface(
       key: const ValueKey<String>('stream_soft_keyboard_bar'),
       palette: p,
-      borderRadius: BorderRadius.circular(12),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      borderRadius: BorderRadius.circular(10),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      child: Row(
         children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                keyCap('Esc', () => _sendQuickSoftKey(0x1B)),
-                keyCap('Tab', () => _sendQuickSoftKey(0x09)),
-                keyCap(
-                  'Ctrl',
-                  () => _toggleLatchedSoftMod(0x02, 0x11),
-                  latched: (_latchedSoftMods & 0x02) != 0,
-                ),
-                keyCap(
-                  'Alt',
-                  () => _toggleLatchedSoftMod(0x04, 0x12),
-                  latched: (_latchedSoftMods & 0x04) != 0,
-                ),
-                keyCap(
-                  'Cmd/Win',
-                  () => _toggleLatchedSoftMod(0x08, 0x5B),
-                  latched: (_latchedSoftMods & 0x08) != 0,
-                ),
-                keyCap(
-                  'Shift',
-                  () => _toggleLatchedSoftMod(0x01, 0x10),
-                  latched: (_latchedSoftMods & 0x01) != 0,
-                ),
-                keyCap('←', () => _sendQuickSoftKey(0x25)),
-                keyCap('↑', () => _sendQuickSoftKey(0x26)),
-                keyCap('↓', () => _sendQuickSoftKey(0x28)),
-                keyCap('→', () => _sendQuickSoftKey(0x27)),
-                keyCap('Del', () => _sendQuickSoftKey(0x2E)),
-                keyCap('⌫', () => _sendQuickSoftKey(0x08)),
-                keyCap('↵', () => _sendQuickSoftKey(0x0D)),
-              ],
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  keyCap('Esc', () => _sendQuickSoftKey(0x1B)),
+                  keyCap('Tab', () => _sendQuickSoftKey(0x09)),
+                  keyCap(
+                    'Ctrl',
+                    () => _toggleLatchedSoftMod(0x02, 0x11),
+                    latched: (_latchedSoftMods & 0x02) != 0,
+                  ),
+                  keyCap(
+                    'Alt',
+                    () => _toggleLatchedSoftMod(0x04, 0x12),
+                    latched: (_latchedSoftMods & 0x04) != 0,
+                  ),
+                  keyCap(
+                    'Cmd/Win',
+                    () => _toggleLatchedSoftMod(0x08, 0x5B),
+                    latched: (_latchedSoftMods & 0x08) != 0,
+                  ),
+                  keyCap(
+                    'Shift',
+                    () => _toggleLatchedSoftMod(0x01, 0x10),
+                    latched: (_latchedSoftMods & 0x01) != 0,
+                  ),
+                  keyCap('←', () => _sendQuickSoftKey(0x25)),
+                  keyCap('↑', () => _sendQuickSoftKey(0x26)),
+                  keyCap('↓', () => _sendQuickSoftKey(0x28)),
+                  keyCap('→', () => _sendQuickSoftKey(0x27)),
+                  keyCap('Del', () => _sendQuickSoftKey(0x2E)),
+                  keyCap('⌫', () => _sendQuickSoftKey(0x08)),
+                  keyCap('↵', () => _sendQuickSoftKey(0x0D)),
+                ],
+              ),
             ),
           ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 34,
-                  child: TextField(
-                    key: const ValueKey<String>('stream_soft_keyboard_input'),
-                    controller: _softKbCtrl,
-                    focusNode: _softKbFocusNode,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => _submitSoftKeyboardText(),
-                    style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
-                      ),
-                      hintText: l10n.t('输入文本发送到远端…', 'Type text to send remotely…'),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              _ToolbarChip(
-                key: const ValueKey<String>('stream_soft_keyboard_send'),
-                icon: NdIconData.check,
-                label: l10n.t('发送', 'Send'),
-                active: true,
-                onTap: _submitSoftKeyboardText,
-              ),
-              const SizedBox(width: 6),
-              _ToolbarChip(
-                key: const ValueKey<String>('stream_soft_keyboard_close'),
-                icon: NdIconData.close,
-                onTap: _toggleSoftKeyboard,
-              ),
-            ],
+          const SizedBox(width: 6),
+          _ToolbarChip(
+            key: const ValueKey<String>('stream_soft_keyboard_close'),
+            icon: NdIconData.close,
+            onTap: _toggleSoftKeyboard,
           ),
         ],
       ),

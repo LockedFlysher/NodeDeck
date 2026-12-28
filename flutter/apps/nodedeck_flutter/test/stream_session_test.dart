@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
+import 'package:nodedeck_flutter/core/direct_soft_keyboard.dart';
 import 'package:nodedeck_flutter/features/mobile_controls/key_layout_editor_view.dart';
 import 'package:nodedeck_flutter/features/mobile_controls/virtual_key_models.dart';
 import 'package:nodedeck_flutter/features/session/stream_session_view.dart';
@@ -797,21 +798,62 @@ void main() {
         isTrue,
       );
 
-      // 2. Soft keyboard toggle, text send, quick key, and close
+      // 2. Direct soft keyboard toggle (NO TextField / Send button!), direct typing, Backspace, Enter, latched Ctrl+C
       adapter.sentInputs.clear();
       await tester.tap(find.byKey(const ValueKey<String>('stream_keyboard_toggle')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const ValueKey<String>('stream_soft_keyboard_bar')), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
 
-      await tester.enterText(
-        find.byKey(const ValueKey<String>('stream_soft_keyboard_input')),
-        'hello mac',
+      // Direct text streams immediately via TextInputClient
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '${DirectSoftKeyboardController.sentinel}hello mac',
+          selection: TextSelection.collapsed(offset: 10),
+        ),
       );
-      await tester.tap(find.byKey(const ValueKey<String>('stream_soft_keyboard_send')));
       await tester.pump();
       expect(
         adapter.sentInputs.any((e) => e['op'] == 'text' && e['text'] == 'hello mac'),
+        isTrue,
+      );
+
+      // Backspace sentinel fires VK_BACK (0x08)
+      adapter.sentInputs.clear();
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(text: '', selection: TextSelection.collapsed(offset: 0)),
+      );
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x08 && e['down'] == true),
+        isTrue,
+      );
+
+      // Return action fires VK_RETURN (0x0D)
+      adapter.sentInputs.clear();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x0D && e['down'] == true),
+        isTrue,
+      );
+
+      // Latched Ctrl + 'c' sends VK_C (0x43) with CTRL modifier (0x02) and auto-releases
+      adapter.sentInputs.clear();
+      await tester.tap(find.text('Ctrl'));
+      await tester.pump();
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '${DirectSoftKeyboardController.sentinel}c',
+          selection: TextSelection.collapsed(offset: 2),
+        ),
+      );
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any(
+          (e) => e['op'] == 'key' && e['vk'] == 0x43 && ((e['mods'] as int) & 0x02) != 0 && e['down'] == true,
+        ),
         isTrue,
       );
 
