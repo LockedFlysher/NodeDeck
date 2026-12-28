@@ -10,6 +10,7 @@ import 'package:nodedeck_ui/nodedeck_ui.dart';
 import '../features/coop_rooms/coop_rooms_view.dart';
 import '../features/file_transfer/file_transfer_view.dart';
 import '../features/host_detail/host_detail_view.dart';
+import '../features/mobile_controls/virtual_key_models.dart';
 import '../features/remote_assist/remote_assist_view.dart';
 import '../features/settings/settings_view.dart';
 import '../features/terminal/pty_terminal_view.dart';
@@ -88,6 +89,10 @@ class _MobileShellState extends State<MobileShell> {
   @override
   void initState() {
     super.initState();
+    final stateDir = widget.store.engineState.stateDir;
+    if (stateDir.isNotEmpty) {
+      VirtualKeyLayoutRegistry.configureStorageDir(stateDir);
+    }
     _searchCtrl = TextEditingController(text: widget.store.searchQuery);
     if (widget.store.activeDestination == NdDestination.assist) {
       _coopMode = _MobileCoopMode.assist;

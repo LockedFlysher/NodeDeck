@@ -1241,6 +1241,17 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
     emitEvent(["type": "disconnected", "reason": "terminated:\(errorCode)"])
   }
 
+  private static func isExtendedVK(_ vk: UInt16) -> Bool {
+    return (vk >= 0x21 && vk <= 0x28)
+      || vk == 0x2D
+      || vk == 0x2E
+      || vk == 0x5B
+      || vk == 0x5C
+      || vk == 0xA1
+      || vk == 0xA3
+      || vk == 0xA5
+  }
+
   private func handleNativeMoonlightInput(_ args: [String: Any]) -> Bool {
     guard let op = args["op"] as? String else { return false }
     stateLock.lock()
@@ -1295,8 +1306,13 @@ private func flutterIosConnectionTerminated(_ errorCode: Int32) {
     case "key":
       guard let vk = (args["vk"] as? NSNumber)?.intValue else { return false }
       let down = (args["down"] as? Bool) ?? false
-      let mods = Int8(truncatingIfNeeded: (args["mods"] as? NSNumber)?.intValue ?? 0)
-      let encodedKey = Int16(bitPattern: 0x8000 | UInt16(vk & 0xFF))
+      let rawVK = UInt16(vk & 0xFF)
+      var mods = Int8(truncatingIfNeeded: (args["mods"] as? NSNumber)?.intValue ?? 0)
+      let explicitExt = (args["extended"] as? Bool) ?? false
+      if explicitExt || Self.isExtendedVK(rawVK) {
+        mods |= Int8(MODIFIER_EXTENDED)
+      }
+      let encodedKey = Int16(bitPattern: 0x8000 | rawVK)
       LiSendKeyboardEvent2(encodedKey, Int8(down ? KEY_ACTION_DOWN : KEY_ACTION_UP), mods, 0)
       return true
 

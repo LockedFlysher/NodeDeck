@@ -523,6 +523,9 @@ int32_t nd_vdisplay_mirror_primary(uint32_t display_id) {
             gVirtualDisplaySessionConfigured = true;
         }
         usleep(180000);
+        if (!CGDisplayIsInMirrorSet(targetID)) {
+            return (int32_t)kCGErrorFailure;
+        }
     } else {
         CGCancelDisplayConfiguration(cfg);
     }

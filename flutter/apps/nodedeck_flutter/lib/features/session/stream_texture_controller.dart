@@ -331,6 +331,7 @@ class StreamTextureController extends ChangeNotifier {
       'vk': vk,
       'down': down,
       'mods': mods,
+      'extended': isExtendedVk(vk),
     });
   }
 
@@ -375,6 +376,23 @@ class StreamTextureController extends ChangeNotifier {
     final vk = virtualKeyCodeToWindowsVk(keyCode);
     if (vk != null) {
       await sendKey(vk: vk, down: down, mods: 0);
+    }
+  }
+
+  Future<void> sendVirtualMouseButton(String keyCode, {required bool down}) async {
+    switch (keyCode) {
+      case 'MouseLeft':
+        await sendMouseButton(button: 1, down: down);
+      case 'MouseMiddle':
+        await sendMouseButton(button: 2, down: down);
+      case 'MouseRight':
+        await sendMouseButton(button: 3, down: down);
+      case 'MouseWheel':
+        if (down) {
+          await sendScroll(dx: 0, dy: -120);
+        }
+      default:
+        break;
     }
   }
 
@@ -461,6 +479,129 @@ class StreamTextureController extends ChangeNotifier {
     if (alt) mask |= 0x04;
     if (meta) mask |= 0x08;
     return mask;
+  }
+
+  /// Returns `true` when Win32 `vk` requires the Moonlight `MODIFIER_EXTENDED` flag.
+  static bool isExtendedVk(int vk) {
+    return (vk >= 0x21 && vk <= 0x28) ||
+        vk == 0x2D ||
+        vk == 0x2E ||
+        vk == 0x5B ||
+        vk == 0x5C ||
+        vk == 0xA1 ||
+        vk == 0xA3 ||
+        vk == 0xA5;
+  }
+
+  /// Resolves a [KeyEvent] to a Win32 Virtual-Key (`VK_*`) code, checking
+  /// [KeyEvent.logicalKey] first and falling back to [KeyEvent.physicalKey]
+  /// (critical on iPadOS/iOS hardware keyboards and IME states).
+  static int? keyEventToWindowsVk(
+    KeyEvent event, {
+    bool swapCmdCtrl = false,
+  }) {
+    return logicalKeyToWindowsVk(event.logicalKey, swapCmdCtrl: swapCmdCtrl) ??
+        physicalKeyToWindowsVk(event.physicalKey, swapCmdCtrl: swapCmdCtrl);
+  }
+
+  /// Fallback mapping from [PhysicalKeyboardKey] to a Win32 Virtual-Key (`VK_*`)
+  /// code when [LogicalKeyboardKey] does not map cleanly (e.g. non-Latin IME or iPadOS).
+  static int? physicalKeyToWindowsVk(
+    PhysicalKeyboardKey key, {
+    bool swapCmdCtrl = false,
+  }) {
+    if (key == PhysicalKeyboardKey.controlLeft || key == PhysicalKeyboardKey.controlRight) {
+      return swapCmdCtrl ? 0x5B : 0x11;
+    }
+    if (key == PhysicalKeyboardKey.metaLeft || key == PhysicalKeyboardKey.metaRight) {
+      return swapCmdCtrl ? 0x11 : 0x5B;
+    }
+    if (key == PhysicalKeyboardKey.shiftLeft || key == PhysicalKeyboardKey.shiftRight) {
+      return 0x10;
+    }
+    if (key == PhysicalKeyboardKey.altLeft || key == PhysicalKeyboardKey.altRight) {
+      return 0x12;
+    }
+
+    final letters = <PhysicalKeyboardKey, int>{
+      PhysicalKeyboardKey.keyA: 0x41,
+      PhysicalKeyboardKey.keyB: 0x42,
+      PhysicalKeyboardKey.keyC: 0x43,
+      PhysicalKeyboardKey.keyD: 0x44,
+      PhysicalKeyboardKey.keyE: 0x45,
+      PhysicalKeyboardKey.keyF: 0x46,
+      PhysicalKeyboardKey.keyG: 0x47,
+      PhysicalKeyboardKey.keyH: 0x48,
+      PhysicalKeyboardKey.keyI: 0x49,
+      PhysicalKeyboardKey.keyJ: 0x4A,
+      PhysicalKeyboardKey.keyK: 0x4B,
+      PhysicalKeyboardKey.keyL: 0x4C,
+      PhysicalKeyboardKey.keyM: 0x4D,
+      PhysicalKeyboardKey.keyN: 0x4E,
+      PhysicalKeyboardKey.keyO: 0x4F,
+      PhysicalKeyboardKey.keyP: 0x50,
+      PhysicalKeyboardKey.keyQ: 0x51,
+      PhysicalKeyboardKey.keyR: 0x52,
+      PhysicalKeyboardKey.keyS: 0x53,
+      PhysicalKeyboardKey.keyT: 0x54,
+      PhysicalKeyboardKey.keyU: 0x55,
+      PhysicalKeyboardKey.keyV: 0x56,
+      PhysicalKeyboardKey.keyW: 0x57,
+      PhysicalKeyboardKey.keyX: 0x58,
+      PhysicalKeyboardKey.keyY: 0x59,
+      PhysicalKeyboardKey.keyZ: 0x5A,
+      PhysicalKeyboardKey.digit0: 0x30,
+      PhysicalKeyboardKey.digit1: 0x31,
+      PhysicalKeyboardKey.digit2: 0x32,
+      PhysicalKeyboardKey.digit3: 0x33,
+      PhysicalKeyboardKey.digit4: 0x34,
+      PhysicalKeyboardKey.digit5: 0x35,
+      PhysicalKeyboardKey.digit6: 0x36,
+      PhysicalKeyboardKey.digit7: 0x37,
+      PhysicalKeyboardKey.digit8: 0x38,
+      PhysicalKeyboardKey.digit9: 0x39,
+      PhysicalKeyboardKey.f1: 0x70,
+      PhysicalKeyboardKey.f2: 0x71,
+      PhysicalKeyboardKey.f3: 0x72,
+      PhysicalKeyboardKey.f4: 0x73,
+      PhysicalKeyboardKey.f5: 0x74,
+      PhysicalKeyboardKey.f6: 0x75,
+      PhysicalKeyboardKey.f7: 0x76,
+      PhysicalKeyboardKey.f8: 0x77,
+      PhysicalKeyboardKey.f9: 0x78,
+      PhysicalKeyboardKey.f10: 0x79,
+      PhysicalKeyboardKey.f11: 0x7A,
+      PhysicalKeyboardKey.f12: 0x7B,
+      PhysicalKeyboardKey.backspace: 0x08,
+      PhysicalKeyboardKey.tab: 0x09,
+      PhysicalKeyboardKey.enter: 0x0D,
+      PhysicalKeyboardKey.numpadEnter: 0x0D,
+      PhysicalKeyboardKey.capsLock: 0x14,
+      PhysicalKeyboardKey.escape: 0x1B,
+      PhysicalKeyboardKey.space: 0x20,
+      PhysicalKeyboardKey.pageUp: 0x21,
+      PhysicalKeyboardKey.pageDown: 0x22,
+      PhysicalKeyboardKey.end: 0x23,
+      PhysicalKeyboardKey.home: 0x24,
+      PhysicalKeyboardKey.arrowLeft: 0x25,
+      PhysicalKeyboardKey.arrowUp: 0x26,
+      PhysicalKeyboardKey.arrowRight: 0x27,
+      PhysicalKeyboardKey.arrowDown: 0x28,
+      PhysicalKeyboardKey.insert: 0x2D,
+      PhysicalKeyboardKey.delete: 0x2E,
+      PhysicalKeyboardKey.semicolon: 0xBA,
+      PhysicalKeyboardKey.equal: 0xBB,
+      PhysicalKeyboardKey.comma: 0xBC,
+      PhysicalKeyboardKey.minus: 0xBD,
+      PhysicalKeyboardKey.period: 0xBE,
+      PhysicalKeyboardKey.slash: 0xBF,
+      PhysicalKeyboardKey.backquote: 0xC0,
+      PhysicalKeyboardKey.bracketLeft: 0xDB,
+      PhysicalKeyboardKey.backslash: 0xDC,
+      PhysicalKeyboardKey.bracketRight: 0xDD,
+      PhysicalKeyboardKey.quote: 0xDE,
+    };
+    return letters[key];
   }
 
   /// Maps Flutter [LogicalKeyboardKey] to a Win32 Virtual-Key (`VK_*`) code.

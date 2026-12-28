@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_flutter/features/mobile_controls/key_layout_editor_view.dart';
+import 'package:nodedeck_flutter/features/mobile_controls/virtual_key_models.dart';
 import 'package:nodedeck_flutter/features/session/stream_session_view.dart';
 import 'package:nodedeck_flutter/features/session/stream_texture_controller.dart';
 import 'package:nodedeck_flutter/shell/desktop_shell.dart';
@@ -711,6 +712,137 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
       expect(expandedFinder, findsOneWidget);
+    },
+  );
+
+  test('StreamTextureController resolves physicalKey fallback and extended VK flags', () {
+    expect(StreamTextureController.isExtendedVk(0x25), isTrue); // ArrowLeft
+    expect(StreamTextureController.isExtendedVk(0x26), isTrue); // ArrowUp
+    expect(StreamTextureController.isExtendedVk(0x2E), isTrue); // Delete
+    expect(StreamTextureController.isExtendedVk(0x5B), isTrue); // MetaLeft
+    expect(StreamTextureController.isExtendedVk(0x41), isFalse); // KeyA
+
+    final fallbackEvent = const KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.keyW,
+      logicalKey: LogicalKeyboardKey.unidentified,
+      timeStamp: Duration.zero,
+    );
+    expect(StreamTextureController.keyEventToWindowsVk(fallbackEvent), 0x57);
+
+    final arrowEvent = const KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.arrowRight,
+      logicalKey: LogicalKeyboardKey.unidentified,
+      timeStamp: Duration.zero,
+    );
+    expect(StreamTextureController.keyEventToWindowsVk(arrowEvent), 0x27);
+  });
+
+  testWidgets(
+    'StreamSessionView supports soft keyboard text send, quick arrow key, and in-stream game profile switcher',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      VirtualKeyLayoutRegistry.resetForTesting();
+      final customProfile = VirtualKeyLayoutRegistry.createProfile(
+        name: 'Zomboid',
+        gameTag: 'Survival',
+      );
+      addTearDown(VirtualKeyLayoutRegistry.resetForTesting);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter();
+      addTearDown(adapter.close);
+      final controller = StreamTextureController(adapter: adapter);
+      addTearDown(controller.dispose);
+      await controller.createSession();
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: StreamSessionView(
+              store: store,
+              toasts: toasts,
+              host: store.engineState.hosts.first,
+              controller: controller,
+              autoHideDuration: Duration.zero,
+              onDisconnect: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Hardware key forwarding sends `extended` flag for arrows
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any(
+          (e) => e['op'] == 'key' && e['vk'] == 0x25 && e['extended'] == true && e['down'] == true,
+        ),
+        isTrue,
+      );
+
+      // 2. Soft keyboard toggle, text send, quick key, and close
+      adapter.sentInputs.clear();
+      await tester.tap(find.byKey(const ValueKey<String>('stream_keyboard_toggle')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const ValueKey<String>('stream_soft_keyboard_bar')), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('stream_soft_keyboard_input')),
+        'hello mac',
+      );
+      await tester.tap(find.byKey(const ValueKey<String>('stream_soft_keyboard_send')));
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'text' && e['text'] == 'hello mac'),
+        isTrue,
+      );
+
+      await tester.tap(find.text('Esc'));
+      await tester.pump();
+      expect(
+        adapter.sentInputs.any((e) => e['op'] == 'key' && e['vk'] == 0x1B && e['down'] == true),
+        isTrue,
+      );
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_soft_keyboard_close')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const ValueKey<String>('stream_soft_keyboard_bar')), findsNothing);
+
+      // 3. Game keys overlay + live in-stream profile switcher
+      await tester.tap(find.byKey(const ValueKey<String>('stream_game_keys_toggle')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const ValueKey<String>('stream_game_profile_picker')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_game_profile_picker')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Zomboid · Survival'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        VirtualKeyLayoutRegistry.activeProfileIdForHost(store.engineState.hosts.first.id),
+        customProfile.id,
+      );
     },
   );
 }

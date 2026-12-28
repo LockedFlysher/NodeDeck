@@ -512,12 +512,28 @@ class _StreamSettingsCard extends StatelessWidget {
                     initialLayout: initial,
                     l10n: l10n,
                     hostAlias: host.alias,
+                    hostId: host.id,
                   );
                   if (saved != null) {
                     VirtualKeyLayoutRegistry.saveLayoutForHost(host.id, saved);
                     toasts.ok(l10n.keyLayoutSaved);
                   }
                 },
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: context.nd.segmentedBg,
+                  borderRadius: NdRadii.controlBorder,
+                  border: Border.all(color: context.nd.divider),
+                ),
+                child: Text(
+                  VirtualKeyLayoutRegistry.layoutForHost(host.id).name,
+                  style: NdTextStyles.mono(
+                    fontSize: 11,
+                    color: context.nd.textSecondary,
+                  ),
+                ),
               ),
             ],
           ),

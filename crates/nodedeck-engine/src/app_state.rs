@@ -187,6 +187,18 @@ impl HostRecord {
     }
 }
 
+/// Normal Remote Desktop sessions must stream/mirror the Mac's primary physical
+/// display directly instead of auto-spawning a virtual `NodeDeck MatchDisplay` monitor.
+#[inline]
+fn should_auto_match_mac_vdisplay(
+    _secondary_display: bool,
+    _explicit_virtual_display: bool,
+    _match_client_aspect: bool,
+    _remote_is_macos: bool,
+) -> bool {
+    false
+}
+
 fn fit_dims_to_monitor_aspect(req_w: u32, req_h: u32, mon_w: u32, mon_h: u32) -> (u32, u32) {
     if req_w < 800 || req_h < 600 || mon_w < 800 || mon_h < 600 {
         return (req_w, req_h);
@@ -3581,7 +3593,13 @@ $out = @{{
                 .unwrap_or_default()
         };
         let remote_is_macos = remote_os_hint.contains("mac") || remote_os_hint.contains("darwin");
-        let auto_match_mac_vdisplay = !secondary_display && !host.virtual_display && host.match_client_aspect && remote_is_macos;
+        let _ = remote_is_macos;
+        let auto_match_mac_vdisplay = should_auto_match_mac_vdisplay(
+            secondary_display,
+            host.virtual_display,
+            host.match_client_aspect,
+            remote_is_macos,
+        );
         let vd_mode = if secondary_display {
             "extend"
         } else if auto_match_mac_vdisplay {
@@ -3876,6 +3894,26 @@ $out = @{{
                     }
                 }
             }
+        } else if pre_launch_err.is_none()
+            && !want_virtual_display
+            && !gate_peer_tok.is_empty()
+            && !addr.is_empty()
+        {
+            // Clean up any stale virtual display (e.g. a leftover match_client monitor)
+            // when connecting in normal primary-screen mode so streaming mirrors the physical display.
+            let _ = crate::peer_fs::peer_set_virtual_display(
+                &addr,
+                &gate_peer_tok,
+                &gate_client_tok,
+                false,
+                width,
+                height,
+                fps,
+                "none",
+                &vd_placement,
+                true,
+            )
+            .await;
         }
 
         if pre_launch_err.is_none() && cancel_flag.load(Ordering::SeqCst) {
@@ -7733,5 +7771,13 @@ Host lab-box
         assert!(!stream_binary_supports_texture_port(&legacy_bin));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_mac_connect_does_not_auto_spawn_virtual_display() {
+        assert!(!should_auto_match_mac_vdisplay(false, false, true, true));
+        assert!(!should_auto_match_mac_vdisplay(false, true, true, true));
+        assert!(!should_auto_match_mac_vdisplay(true, false, true, true));
+        assert!(!should_auto_match_mac_vdisplay(false, false, false, false));
     }
 }

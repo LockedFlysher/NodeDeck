@@ -2772,7 +2772,17 @@ fn set_virtual_display_inner(
         std::thread::sleep(std::time::Duration::from_millis(350));
 
         if mode == "match_client" {
-            let _ = unsafe { macos_impl::nd_vdisplay_mirror_primary(did) };
+            let mirror_rc = unsafe { macos_impl::nd_vdisplay_mirror_primary(did) };
+            if mirror_rc != 0 {
+                unsafe { macos_impl::nd_vdisplay_destroy() };
+                let _ = update_host_conf_output_name(state_dir, None);
+                remove_virtual_display_marker(state_dir);
+                return current_status(
+                    state_dir,
+                    false,
+                    &format!("虚拟屏镜像主屏失败 (code {mirror_rc})，已回退原生主屏"),
+                );
+            }
         } else {
             let _ = unsafe { macos_impl::nd_vdisplay_position(did, macos_impl::placement_code(placement)) };
         }

@@ -58,6 +58,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   static const Color _stageBg = Color(0xFF0A0A0C);
 
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'stream_session_kb');
+  final FocusNode _softKbFocusNode = FocusNode(debugLabel: 'stream_soft_kb');
+  final TextEditingController _softKbCtrl = TextEditingController();
   final TransformationController _transformController = TransformationController();
 
   Timer? _autoHideTimer;
@@ -66,6 +68,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   bool _toolbarHovered = false;
   bool _pillHovered = false;
   bool _popupMenuOpen = false;
+  bool _softKeyboardOpen = false;
+  int _latchedSoftMods = 0;
 
   // Docked cleanly at mid-right with breathing room so the floating orb is
   // unmistakably visible on any wallpaper while staying clear of the top
@@ -125,6 +129,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     final hostIsMac = hostPlatform.contains('mac') || hostPlatform.contains('darwin');
     _swapCmdCtrl = !kIsWeb && (Platform.isMacOS != hostIsMac);
     _keyLayout = VirtualKeyLayoutRegistry.layoutForHost(widget.host.id);
+    HardwareKeyboard.instance.addHandler(_onHardwareKeyEvent);
     _scheduleAutoHide();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -148,10 +153,14 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onHardwareKeyEvent);
+    _releaseLatchedSoftMods();
     widget.controller.removeListener(_syncVideoSurface);
     _videoSurfaceNotifier.dispose();
     _autoHideTimer?.cancel();
     _keyboardFocusNode.dispose();
+    _softKbFocusNode.dispose();
+    _softKbCtrl.dispose();
     _transformController.dispose();
     super.dispose();
   }
@@ -475,22 +484,95 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     }
   }
 
-  void _handleKeyEvent(KeyEvent event) {
+  bool _onHardwareKeyEvent(KeyEvent event) {
+    if (!mounted || _disconnecting || _softKeyboardOpen) return false;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return false;
+
     final down = event is KeyDownEvent || event is KeyRepeatEvent;
     final up = event is KeyUpEvent;
-    if (!down && !up) return;
+    if (!down && !up) return false;
 
-    final vk = StreamTextureController.logicalKeyToWindowsVk(
-      event.logicalKey,
+    final vk = StreamTextureController.keyEventToWindowsVk(
+      event,
       swapCmdCtrl: _swapCmdCtrl,
     );
-    if (vk == null) return;
+    if (vk == null) return false;
 
     final mods = StreamTextureController.modifierMaskFromKeyboard(
       HardwareKeyboard.instance,
       swapCmdCtrl: _swapCmdCtrl,
-    );
+    ) | _latchedSoftMods;
     unawaited(widget.controller.sendKey(vk: vk, down: down, mods: mods));
+    return true;
+  }
+
+  void _releaseLatchedSoftMods() {
+    if (_latchedSoftMods == 0) return;
+    final mods = _latchedSoftMods;
+    _latchedSoftMods = 0;
+    if ((mods & 0x01) != 0) {
+      unawaited(widget.controller.sendKey(vk: 0x10, down: false, mods: 0));
+    }
+    if ((mods & 0x02) != 0) {
+      unawaited(widget.controller.sendKey(vk: 0x11, down: false, mods: 0));
+    }
+    if ((mods & 0x04) != 0) {
+      unawaited(widget.controller.sendKey(vk: 0x12, down: false, mods: 0));
+    }
+    if ((mods & 0x08) != 0) {
+      unawaited(widget.controller.sendKey(vk: 0x5B, down: false, mods: 0));
+    }
+  }
+
+  void _toggleSoftKeyboard() {
+    final next = !_softKeyboardOpen;
+    setState(() {
+      _softKeyboardOpen = next;
+    });
+    if (next) {
+      _cancelAutoHide();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _softKeyboardOpen) {
+          _softKbFocusNode.requestFocus();
+        }
+      });
+    } else {
+      _releaseLatchedSoftMods();
+      _softKbFocusNode.unfocus();
+      _keyboardFocusNode.requestFocus();
+      _scheduleAutoHide();
+    }
+  }
+
+  void _toggleLatchedSoftMod(int bit, int vk) {
+    final enabled = (_latchedSoftMods & bit) != 0;
+    final next = enabled ? (_latchedSoftMods & ~bit) : (_latchedSoftMods | bit);
+    setState(() {
+      _latchedSoftMods = next;
+    });
+    unawaited(widget.controller.sendKey(vk: vk, down: !enabled, mods: next));
+  }
+
+  void _sendQuickSoftKey(int vk) {
+    final mods = _latchedSoftMods;
+    unawaited(() async {
+      await widget.controller.sendKey(vk: vk, down: true, mods: mods);
+      await widget.controller.sendKey(vk: vk, down: false, mods: mods);
+    }());
+  }
+
+  void _submitSoftKeyboardText() {
+    final text = _softKbCtrl.text;
+    if (text.isEmpty) {
+      _sendQuickSoftKey(0x0D);
+    } else {
+      unawaited(widget.controller.sendText(text));
+      _softKbCtrl.clear();
+    }
+    if (mounted && _softKeyboardOpen) {
+      _softKbFocusNode.requestFocus();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -604,6 +686,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       initialLayout: _keyLayout,
       l10n: widget.store.l10n,
       hostAlias: widget.host.alias,
+      hostId: widget.host.id,
     );
     if (saved != null && mounted) {
       VirtualKeyLayoutRegistry.saveLayoutForHost(widget.host.id, saved);
@@ -702,7 +785,6 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         child: KeyboardListener(
           focusNode: _keyboardFocusNode,
           autofocus: true,
-          onKeyEvent: _handleKeyEvent,
           child: LayoutBuilder(
             builder: (context, stageConstraints) {
               final stageSize = Size(
@@ -773,6 +855,9 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                             unawaited(widget.controller.sendVirtualKey(code, down: false)),
                         onMouseClick: (code) =>
                             unawaited(widget.controller.sendVirtualMouseClick(code)),
+                        onMouseButton: (code, down) => unawaited(
+                          widget.controller.sendVirtualMouseButton(code, down: down),
+                        ),
                       ),
                     ),
 
@@ -848,6 +933,15 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
                             // Draggable Edge-Docked Floating HUD
                             _buildPositionedHud(p, l10n, tel, micActive, stageSize),
+
+                            // On-screen soft keyboard + quick modifier/arrow bar
+                            if (_softKeyboardOpen)
+                              Positioned(
+                                left: 10,
+                                right: 10,
+                                bottom: MediaQuery.viewInsetsOf(context).bottom + 8,
+                                child: _buildSoftKeyboardBar(p, l10n),
+                              ),
 
                             // Integrated Stream Stall / Mobile Disconnect Recovery Overlay
                             if (effectiveStall != null)
@@ -1085,6 +1179,109 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     );
   }
 
+  Widget _buildSoftKeyboardBar(NdPalette p, NdL10n l10n) {
+    Widget keyCap(String label, VoidCallback onTap, {bool latched = false}) {
+      return Padding(
+        padding: const EdgeInsets.only(right: 6),
+        child: _ToolbarChip(
+          label: label,
+          active: latched,
+          onTap: onTap,
+        ),
+      );
+    }
+
+    return _FrostedSurface(
+      key: const ValueKey<String>('stream_soft_keyboard_bar'),
+      palette: p,
+      borderRadius: BorderRadius.circular(12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                keyCap('Esc', () => _sendQuickSoftKey(0x1B)),
+                keyCap('Tab', () => _sendQuickSoftKey(0x09)),
+                keyCap(
+                  'Ctrl',
+                  () => _toggleLatchedSoftMod(0x02, 0x11),
+                  latched: (_latchedSoftMods & 0x02) != 0,
+                ),
+                keyCap(
+                  'Alt',
+                  () => _toggleLatchedSoftMod(0x04, 0x12),
+                  latched: (_latchedSoftMods & 0x04) != 0,
+                ),
+                keyCap(
+                  'Cmd/Win',
+                  () => _toggleLatchedSoftMod(0x08, 0x5B),
+                  latched: (_latchedSoftMods & 0x08) != 0,
+                ),
+                keyCap(
+                  'Shift',
+                  () => _toggleLatchedSoftMod(0x01, 0x10),
+                  latched: (_latchedSoftMods & 0x01) != 0,
+                ),
+                keyCap('←', () => _sendQuickSoftKey(0x25)),
+                keyCap('↑', () => _sendQuickSoftKey(0x26)),
+                keyCap('↓', () => _sendQuickSoftKey(0x28)),
+                keyCap('→', () => _sendQuickSoftKey(0x27)),
+                keyCap('Del', () => _sendQuickSoftKey(0x2E)),
+                keyCap('⌫', () => _sendQuickSoftKey(0x08)),
+                keyCap('↵', () => _sendQuickSoftKey(0x0D)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 34,
+                  child: TextField(
+                    key: const ValueKey<String>('stream_soft_keyboard_input'),
+                    controller: _softKbCtrl,
+                    focusNode: _softKbFocusNode,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _submitSoftKeyboardText(),
+                    style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      hintText: l10n.t('输入文本发送到远端…', 'Type text to send remotely…'),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _ToolbarChip(
+                key: const ValueKey<String>('stream_soft_keyboard_send'),
+                icon: NdIconData.check,
+                label: l10n.t('发送', 'Send'),
+                active: true,
+                onTap: _submitSoftKeyboardText,
+              ),
+              const SizedBox(width: 6),
+              _ToolbarChip(
+                key: const ValueKey<String>('stream_soft_keyboard_close'),
+                icon: NdIconData.close,
+                onTap: _toggleSoftKeyboard,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildExpandedToolbar(
     NdPalette p,
     NdL10n l10n,
@@ -1209,6 +1406,15 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         onTap: _toggleRemoteMic,
       ),
 
+      // On-screen Soft Keyboard toggle
+      _ToolbarChip(
+        key: const ValueKey<String>('stream_keyboard_toggle'),
+        icon: NdIconData.key,
+        label: l10n.t('键盘', 'Keyboard'),
+        active: _softKeyboardOpen,
+        onTap: _toggleSoftKeyboard,
+      ),
+
       // Game Keys Overlay toggle
       _ToolbarChip(
         key: const ValueKey<String>('stream_game_keys_toggle'),
@@ -1220,13 +1426,80 @@ class _StreamSessionViewState extends State<StreamSessionView> {
           _scheduleAutoHide();
         },
       ),
-      if (_showGameKeys)
-        _ToolbarChip(
-          key: const ValueKey<String>('stream_edit_key_layout_btn'),
-          icon: NdIconData.edit,
-          label: l10n.streamEditKeyLayout,
-          onTap: _openKeyEditor,
+      if (_showGameKeys) ...[
+        PopupMenuButton<String>(
+          key: const ValueKey<String>('stream_game_profile_picker'),
+          tooltip: l10n.t('切换游戏按键配置', 'Switch game key profile'),
+          color: p.modalBg,
+          surfaceTintColor: Colors.transparent,
+          elevation: 10,
+          offset: const Offset(0, 34),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(color: p.border),
+          ),
+          onOpened: () {
+            _popupMenuOpen = true;
+            _cancelAutoHide();
+          },
+          onCanceled: () {
+            _popupMenuOpen = false;
+            _scheduleAutoHide();
+          },
+          onSelected: (profileId) {
+            _popupMenuOpen = false;
+            final next = VirtualKeyLayoutRegistry.selectProfileForHost(
+              widget.host.id,
+              profileId,
+            );
+            setState(() => _keyLayout = next);
+            _scheduleAutoHide();
+          },
+          itemBuilder: (_) => <PopupMenuEntry<String>>[
+            for (final prof in VirtualKeyLayoutRegistry.allProfiles())
+              PopupMenuItem<String>(
+                value: prof.id,
+                height: 34,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    NdIcon(
+                      prof.id == _keyLayout.id ? NdIconData.check : NdIconData.gamepad,
+                      size: 13.5,
+                      color: prof.id == _keyLayout.id ? p.accent : p.textSecondary,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      prof.gameTag.isNotEmpty
+                          ? '${prof.name} · ${prof.gameTag}'
+                          : prof.name,
+                      style: NdTextStyles.ui(
+                        fontSize: 12.5,
+                        fontWeight: prof.id == _keyLayout.id
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                        color: prof.id == _keyLayout.id ? p.accent : p.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          child: _ToolbarChip(
+            icon: NdIconData.gamepad,
+            label: _keyLayout.name,
+            active: true,
+          ),
         ),
+        Tooltip(
+          message: l10n.streamEditKeyLayout,
+          child: _ToolbarChip(
+            key: const ValueKey<String>('stream_edit_key_layout_btn'),
+            icon: NdIconData.edit,
+            onTap: _openKeyEditor,
+          ),
+        ),
+      ],
 
       // Quick Actions popup
       PopupMenuButton<String>(
@@ -1261,9 +1534,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
           _quickActionItem(p, 'lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
           _quickActionItem(p, 'sync_clipboard', NdIconData.copy, l10n.streamSyncClipboard),
         ],
-        child: _ToolbarChip(
+        child: const _ToolbarChip(
           icon: NdIconData.moreHorizontal,
-          label: l10n.streamQuickActions,
         ),
       ),
     ];
@@ -1529,7 +1801,7 @@ class _DragGripDots extends StatelessWidget {
 class _ToolbarChip extends StatefulWidget {
   const _ToolbarChip({
     super.key,
-    required this.icon,
+    this.icon,
     this.label,
     this.active = false,
     this.danger = false,
@@ -1537,7 +1809,7 @@ class _ToolbarChip extends StatefulWidget {
     this.onTap,
   });
 
-  final NdIconData icon;
+  final NdIconData? icon;
   final String? label;
   final bool active;
   final bool danger;
@@ -1605,20 +1877,25 @@ class _ToolbarChipState extends State<_ToolbarChip> {
                   color: iconColor,
                 ),
               )
-            else
+            else if (widget.icon != null)
               NdIcon(
-                widget.icon,
+                widget.icon!,
                 size: 13.5,
                 color: iconColor,
               ),
             if (widget.label != null) ...[
-              const SizedBox(width: 5),
-              Text(
-                widget.label!,
-                style: NdTextStyles.ui(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
+              if (widget.busy || widget.icon != null) const SizedBox(width: 5),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 112),
+                child: Text(
+                  widget.label!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyles.ui(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: fg,
+                  ),
                 ),
               ),
             ],

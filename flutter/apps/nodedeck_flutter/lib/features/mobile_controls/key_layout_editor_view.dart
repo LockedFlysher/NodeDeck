@@ -16,6 +16,7 @@ Future<VirtualKeyLayout?> openKeyLayoutEditor(
   required VirtualKeyLayout initialLayout,
   required NdL10n l10n,
   String? hostAlias,
+  String? hostId,
 }) {
   return Navigator.of(context).push<VirtualKeyLayout>(
     MaterialPageRoute<VirtualKeyLayout>(
@@ -24,6 +25,7 @@ Future<VirtualKeyLayout?> openKeyLayoutEditor(
         initialLayout: initialLayout,
         l10n: l10n,
         hostAlias: hostAlias,
+        hostId: hostId,
         onSave: (saved) => Navigator.of(routeCtx).pop(saved),
         onClose: () => Navigator.of(routeCtx).pop(),
       ),
@@ -31,18 +33,133 @@ Future<VirtualKeyLayout?> openKeyLayoutEditor(
   );
 }
 
+/// Owns and disposes its own [TextEditingController]s inside [State.dispose]
+/// so dialog exit animations never reference disposed controllers.
+class _ProfileNameDialog extends StatefulWidget {
+  const _ProfileNameDialog({
+    required this.title,
+    required this.icon,
+    required this.nameLabel,
+    required this.tagLabel,
+    required this.cancelLabel,
+    required this.confirmLabel,
+    required this.nameFieldKey,
+    required this.tagFieldKey,
+    required this.confirmKey,
+    this.subtitle,
+    this.initialName = '',
+    this.initialTag = '',
+    this.nameHint,
+    this.tagHint,
+  });
+
+  final String title;
+  final String? subtitle;
+  final NdIconData icon;
+  final String initialName;
+  final String initialTag;
+  final String nameLabel;
+  final String? nameHint;
+  final String tagLabel;
+  final String? tagHint;
+  final String cancelLabel;
+  final String confirmLabel;
+  final Key nameFieldKey;
+  final Key tagFieldKey;
+  final Key confirmKey;
+
+  @override
+  State<_ProfileNameDialog> createState() => _ProfileNameDialogState();
+}
+
+class _ProfileNameDialogState extends State<_ProfileNameDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _tagCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.initialName);
+    _tagCtrl = TextEditingController(text: widget.initialTag);
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _tagCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dp = context.nd;
+    return NdDialog(
+      title: widget.title,
+      subtitle: widget.subtitle,
+      icon: widget.icon,
+      maxWidth: 420,
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: widget.nameFieldKey,
+            controller: _nameCtrl,
+            autofocus: true,
+            style: NdTextStyles.ui(fontSize: 13, color: dp.textPrimary),
+            decoration: InputDecoration(
+              labelText: widget.nameLabel,
+              hintText: widget.nameHint,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: widget.tagFieldKey,
+            controller: _tagCtrl,
+            style: NdTextStyles.ui(fontSize: 13, color: dp.textPrimary),
+            decoration: InputDecoration(
+              labelText: widget.tagLabel,
+              hintText: widget.tagHint,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        NdButton(
+          label: widget.cancelLabel,
+          variant: NdButtonVariant.secondary,
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        NdButton(
+          key: widget.confirmKey,
+          label: widget.confirmLabel,
+          icon: NdIconData.check,
+          variant: NdButtonVariant.primary,
+          onPressed: () {
+            final name = _nameCtrl.text.trim();
+            if (name.isEmpty) return;
+            Navigator.of(context).pop((name, _tagCtrl.text.trim()));
+          },
+        ),
+      ],
+    );
+  }
+}
+
 /// Interactive full-canvas Virtual Touch / Mouse & WASD Game Key Layout Editor.
 ///
 /// Features a live 16:9 remote canvas preview with subtle grid snapping,
-/// drag-to-reposition keys clamped to `[0.04, 0.96]`, preset switcher
-/// (`WASD` / `MOBA` / `Office`), opacity slider, Touch vs Trackpad toggle,
-/// and a bottom inspector strip for scale, binding, shape, toggle hold, and delete.
+/// drag-to-reposition keys clamped to `[0.04, 0.96]`, multi-game persistent
+/// profile CRUD, preset switcher (`WASD` / `MOBA` / `Office`), opacity slider,
+/// Touch vs Trackpad toggle, and a bottom inspector strip for scale, binding,
+/// shape, toggle hold, and delete.
 class KeyLayoutEditorView extends StatefulWidget {
   const KeyLayoutEditorView({
     super.key,
     required this.initialLayout,
     required this.l10n,
     this.hostAlias,
+    this.hostId,
     this.onSave,
     this.onClose,
   });
@@ -50,6 +167,7 @@ class KeyLayoutEditorView extends StatefulWidget {
   final VirtualKeyLayout initialLayout;
   final NdL10n l10n;
   final String? hostAlias;
+  final String? hostId;
   final ValueChanged<VirtualKeyLayout>? onSave;
   final VoidCallback? onClose;
 
@@ -60,6 +178,7 @@ class KeyLayoutEditorView extends StatefulWidget {
 class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
   late VirtualKeyLayout _layout;
   late String _activePresetId;
+  late List<VirtualKeyLayout> _profiles;
   String? _selectedKeyId;
   int _customKeyCounter = 1;
 
@@ -72,9 +191,134 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
     super.initState();
     _layout = widget.initialLayout;
     _activePresetId = _inferPresetId(widget.initialLayout.id);
+    _reloadProfiles();
     if (_layout.keys.isNotEmpty) {
       _selectedKeyId = _layout.keys.first.id;
     }
+  }
+
+  void _reloadProfiles() {
+    final list = List<VirtualKeyLayout>.of(VirtualKeyLayoutRegistry.allProfiles());
+    if (!list.any((p) => p.id == _layout.id)) {
+      list.add(_layout);
+    }
+    _profiles = list;
+  }
+
+  bool get _isBuiltInCurrent =>
+      VirtualKeyLayoutRegistry.isBuiltInId(_layout.id) || _layout.isBuiltIn;
+
+  void _selectProfile(String profileId) {
+    final target = VirtualKeyLayoutRegistry.profileById(profileId) ??
+        _profiles.firstWhere(
+          (p) => p.id == profileId,
+          orElse: () => VirtualKeyPresets.wasd(),
+        );
+    setState(() {
+      _layout = target;
+      _activePresetId = _inferPresetId(target.id);
+      _selectedKeyId = _layout.keys.isNotEmpty ? _layout.keys.first.id : null;
+      _reloadProfiles();
+    });
+  }
+
+  Future<void> _promptNewProfile() async {
+    final l10n = widget.l10n;
+    final confirmed = await showDialog<(String, String)>(
+      context: context,
+      builder: (_) => _ProfileNameDialog(
+        title: l10n.t('新建游戏配置', 'New Game Profile'),
+        subtitle: l10n.t('为特定游戏保存独立按键布局', 'Save a dedicated layout for a game'),
+        icon: NdIconData.gamepad,
+        nameLabel: l10n.t('配置名称', 'Profile Name'),
+        nameHint: l10n.t('例如：黑神话 / 僵尸毁灭工程', 'e.g. Black Myth / Zomboid'),
+        tagLabel: l10n.t('游戏标签（可选）', 'Game Tag (Optional)'),
+        tagHint: l10n.t('例如：FPS / RPG / Survival', 'e.g. FPS / RPG / Survival'),
+        cancelLabel: l10n.cancel,
+        confirmLabel: l10n.confirm,
+        nameFieldKey: const ValueKey<String>('key_editor_profile_name_input'),
+        tagFieldKey: const ValueKey<String>('key_editor_profile_tag_input'),
+        confirmKey: const ValueKey<String>('key_editor_profile_dialog_confirm'),
+      ),
+    );
+    if (confirmed == null || !mounted) return;
+    final created = VirtualKeyLayoutRegistry.createProfile(
+      name: confirmed.$1,
+      gameTag: confirmed.$2,
+      baseLayout: _layout,
+      hostId: widget.hostId,
+    );
+    setState(() {
+      _layout = created;
+      _reloadProfiles();
+      _selectedKeyId = _layout.keys.isNotEmpty ? _layout.keys.first.id : null;
+    });
+  }
+
+  void _duplicateCurrentProfile() {
+    final l10n = widget.l10n;
+    final suffix = l10n.t('副本', 'Copy');
+    final created = VirtualKeyLayoutRegistry.duplicateProfile(
+      _layout.id,
+      newName: '${_layout.name} ($suffix)',
+      hostId: widget.hostId,
+    );
+    setState(() {
+      _layout = created;
+      _reloadProfiles();
+      _selectedKeyId = _layout.keys.isNotEmpty ? _layout.keys.first.id : null;
+    });
+  }
+
+  Future<void> _promptRenameProfile() async {
+    if (_isBuiltInCurrent) {
+      _duplicateCurrentProfile();
+      return;
+    }
+    final l10n = widget.l10n;
+    final confirmed = await showDialog<(String, String)>(
+      context: context,
+      builder: (_) => _ProfileNameDialog(
+        title: l10n.t('重命名游戏配置', 'Rename Game Profile'),
+        icon: NdIconData.edit,
+        initialName: _layout.name,
+        initialTag: _layout.gameTag,
+        nameLabel: l10n.t('配置名称', 'Profile Name'),
+        tagLabel: l10n.t('游戏标签（可选）', 'Game Tag (Optional)'),
+        cancelLabel: l10n.cancel,
+        confirmLabel: l10n.confirm,
+        nameFieldKey: const ValueKey<String>('key_editor_rename_name_input'),
+        tagFieldKey: const ValueKey<String>('key_editor_rename_tag_input'),
+        confirmKey: const ValueKey<String>('key_editor_rename_confirm'),
+      ),
+    );
+    if (confirmed == null || !mounted) return;
+    final renamed = VirtualKeyLayoutRegistry.renameProfile(
+      _layout.id,
+      confirmed.$1,
+      gameTag: confirmed.$2,
+    );
+    if (renamed != null) {
+      setState(() {
+        _layout = renamed;
+        _reloadProfiles();
+      });
+    }
+  }
+
+  void _deleteCurrentProfile() {
+    if (_isBuiltInCurrent) return;
+    final deleted = VirtualKeyLayoutRegistry.deleteProfile(_layout.id);
+    if (!deleted) return;
+    final fallback = widget.hostId != null
+        ? VirtualKeyLayoutRegistry.layoutForHost(widget.hostId!)
+        : VirtualKeyPresets.wasd();
+    setState(() {
+      _layout = fallback;
+      _activePresetId = _inferPresetId(fallback.id);
+      _reloadProfiles();
+      _selectedKeyId = _layout.keys.isNotEmpty ? _layout.keys.first.id : null;
+    });
   }
 
   String _inferPresetId(String id) {
@@ -114,14 +358,44 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
   void _addKey() {
     final idx = _customKeyCounter++;
     final offset = ((idx % 5) - 2) * 0.04;
+    // Cycle valid Win32 VK-backed keys starting with F1..F12 (0x70..0x7B),
+    // then extra action keys (never unmapped KeyF13+).
+    const selectable = <VirtualKeyBindingOption>[
+      VirtualKeyBindingOption(label: 'F1', keyCode: 'KeyF1'),
+      VirtualKeyBindingOption(label: 'F2', keyCode: 'KeyF2'),
+      VirtualKeyBindingOption(label: 'F3', keyCode: 'KeyF3'),
+      VirtualKeyBindingOption(label: 'F4', keyCode: 'KeyF4'),
+      VirtualKeyBindingOption(label: 'F5', keyCode: 'KeyF5'),
+      VirtualKeyBindingOption(label: 'F6', keyCode: 'KeyF6'),
+      VirtualKeyBindingOption(label: 'F7', keyCode: 'KeyF7'),
+      VirtualKeyBindingOption(label: 'F8', keyCode: 'KeyF8'),
+      VirtualKeyBindingOption(label: 'F9', keyCode: 'KeyF9'),
+      VirtualKeyBindingOption(label: 'F10', keyCode: 'KeyF10'),
+      VirtualKeyBindingOption(label: 'F11', keyCode: 'KeyF11'),
+      VirtualKeyBindingOption(label: 'F12', keyCode: 'KeyF12'),
+      VirtualKeyBindingOption(label: 'G', keyCode: 'KeyG'),
+      VirtualKeyBindingOption(label: 'C', keyCode: 'KeyC'),
+      VirtualKeyBindingOption(label: 'V', keyCode: 'KeyV'),
+      VirtualKeyBindingOption(label: 'X', keyCode: 'KeyX'),
+      VirtualKeyBindingOption(label: 'Z', keyCode: 'KeyZ'),
+      VirtualKeyBindingOption(label: 'M', keyCode: 'KeyM'),
+      VirtualKeyBindingOption(label: 'I', keyCode: 'KeyI'),
+      VirtualKeyBindingOption(label: '1', keyCode: 'Digit1'),
+      VirtualKeyBindingOption(label: '2', keyCode: 'Digit2'),
+      VirtualKeyBindingOption(label: '3', keyCode: 'Digit3'),
+      VirtualKeyBindingOption(label: '4', keyCode: 'Digit4'),
+      VirtualKeyBindingOption(label: '5', keyCode: 'Digit5'),
+      VirtualKeyBindingOption(label: '6', keyCode: 'Digit6'),
+    ];
+    final chosen = selectable[(idx - 1) % selectable.length];
     final newItem = VirtualKeyItem(
       id: 'custom_${DateTime.now().microsecondsSinceEpoch}_$idx',
-      label: 'F$idx',
-      keyCode: 'KeyF$idx',
+      label: chosen.label,
+      keyCode: chosen.keyCode,
       xNorm: (0.50 + offset).clamp(_minNorm, _maxNorm),
       yNorm: (0.50 + offset).clamp(_minNorm, _maxNorm),
       scale: 1.0,
-      shape: VirtualKeyShape.circle,
+      shape: chosen.defaultShape,
     );
     setState(() {
       _layout = _layout.copyWith(
@@ -284,10 +558,12 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
               onPressed: () {
                 final nextLabel = customLabelCtrl.text.trim();
                 final nextCode = customCodeCtrl.text.trim();
+                final resolvedCode = nextCode.isNotEmpty ? nextCode : item.keyCode;
                 Navigator.of(dialogCtx).pop(
                   item.copyWith(
                     label: nextLabel.isNotEmpty ? nextLabel : item.label,
-                    keyCode: nextCode.isNotEmpty ? nextCode : item.keyCode,
+                    keyCode: resolvedCode,
+                    isMouseButton: resolvedCode.startsWith('Mouse'),
                   ),
                 );
               },
@@ -393,12 +669,104 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
                 icon: NdIconData.check,
                 variant: NdButtonVariant.primary,
                 size: NdButtonSize.small,
-                onPressed: () => widget.onSave?.call(_layout),
+                onPressed: () {
+                  if (widget.hostId != null && widget.hostId!.isNotEmpty) {
+                    VirtualKeyLayoutRegistry.saveProfile(_layout, hostId: widget.hostId);
+                  } else if (!_isBuiltInCurrent) {
+                    VirtualKeyLayoutRegistry.saveProfile(_layout);
+                  }
+                  widget.onSave?.call(_layout);
+                },
               ),
             ],
           ),
           const SizedBox(height: 8),
-          // Row 2: Preset selector + Input mode + Opacity + Add/Reset (horizontally scrollable on narrow screens)
+          // Row 2: Multi-game profile CRUD bar
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                Container(
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    color: p.cardBg,
+                    borderRadius: NdRadii.controlBorder,
+                    border: Border.all(color: p.border),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      key: const ValueKey<String>('key_editor_profile_dropdown'),
+                      value: _profiles.any((e) => e.id == _layout.id)
+                          ? _layout.id
+                          : _profiles.first.id,
+                      dropdownColor: p.modalBg,
+                      isDense: true,
+                      style: NdTextStyles.ui(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: p.textPrimary,
+                      ),
+                      items: [
+                        for (final prof in _profiles)
+                          DropdownMenuItem<String>(
+                            value: prof.id,
+                            child: Text(
+                              prof.gameTag.isNotEmpty
+                                  ? '${prof.name} · ${prof.gameTag}'
+                                  : prof.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (id) {
+                        if (id != null) _selectProfile(id);
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                NdButton(
+                  key: const ValueKey<String>('key_editor_new_profile_btn'),
+                  label: l10n.t('新建游戏', 'New Game'),
+                  icon: NdIconData.plus,
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: _promptNewProfile,
+                ),
+                const SizedBox(width: 6),
+                NdButton(
+                  key: const ValueKey<String>('key_editor_duplicate_profile_btn'),
+                  label: l10n.t('复制', 'Duplicate'),
+                  icon: NdIconData.copy,
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: _duplicateCurrentProfile,
+                ),
+                const SizedBox(width: 6),
+                NdButton(
+                  key: const ValueKey<String>('key_editor_rename_profile_btn'),
+                  label: l10n.t('重命名', 'Rename'),
+                  icon: NdIconData.edit,
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: _promptRenameProfile,
+                ),
+                const SizedBox(width: 6),
+                NdButton(
+                  key: const ValueKey<String>('key_editor_delete_profile_btn'),
+                  label: l10n.t('删除配置', 'Delete Profile'),
+                  icon: NdIconData.trash,
+                  variant: NdButtonVariant.danger,
+                  size: NdButtonSize.small,
+                  onPressed: _isBuiltInCurrent ? null : _deleteCurrentProfile,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          // Row 3: Preset selector + Input mode + Opacity + Add/Reset (horizontally scrollable on narrow screens)
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -807,7 +1175,7 @@ class _KeyLayoutEditorViewState extends State<KeyLayoutEditorView> {
 
 /// Read-only interactive virtual control overlay ready to sit above any remote
 /// stream viewport. Uses raw [Listener] pointer events for low-latency
-/// multi-touch keyboard & mouse button input.
+/// multi-touch keyboard, 8-way WASD joystick, and mouse button hold/click input.
 class VirtualKeyOverlay extends StatefulWidget {
   const VirtualKeyOverlay({
     super.key,
@@ -815,12 +1183,14 @@ class VirtualKeyOverlay extends StatefulWidget {
     this.onKeyDown,
     this.onKeyUp,
     this.onMouseClick,
+    this.onMouseButton,
   });
 
   final VirtualKeyLayout layout;
   final ValueChanged<String>? onKeyDown;
   final ValueChanged<String>? onKeyUp;
   final ValueChanged<String>? onMouseClick;
+  final void Function(String keyCode, bool down)? onMouseButton;
 
   @override
   State<VirtualKeyOverlay> createState() => _VirtualKeyOverlayState();
@@ -829,11 +1199,85 @@ class VirtualKeyOverlay extends StatefulWidget {
 class _VirtualKeyOverlayState extends State<VirtualKeyOverlay> {
   final Set<String> _pressedIds = <String>{};
   final Set<String> _toggledIds = <String>{};
+  final Set<String> _pressedMouseIds = <String>{};
+  final Map<String, Offset> _joystickOffsets = <String, Offset>{};
+  final Map<String, Set<String>> _joystickActiveDirs = <String, Set<String>>{};
+
+  static const double _joystickDeadzone = 0.18;
+
+  VirtualKeyItem? _itemById(String id) {
+    for (final k in widget.layout.keys) {
+      if (k.id == id) return k;
+    }
+    return null;
+  }
+
+  void _releaseAllActiveInputs() {
+    for (final id in List<String>.of(_pressedIds)) {
+      final item = _itemById(id);
+      if (item != null && !item.isMouseButton && item.shape != VirtualKeyShape.joystick) {
+        widget.onKeyUp?.call(item.keyCode);
+      }
+    }
+    _pressedIds.clear();
+
+    for (final id in List<String>.of(_toggledIds)) {
+      final item = _itemById(id);
+      if (item != null) {
+        if (item.isMouseButton && widget.onMouseButton != null) {
+          widget.onMouseButton!(item.keyCode, false);
+        } else if (!item.isMouseButton) {
+          widget.onKeyUp?.call(item.keyCode);
+        }
+      }
+    }
+    _toggledIds.clear();
+
+    for (final id in List<String>.of(_pressedMouseIds)) {
+      final item = _itemById(id);
+      if (item != null && widget.onMouseButton != null) {
+        widget.onMouseButton!(item.keyCode, false);
+      }
+    }
+    _pressedMouseIds.clear();
+
+    for (final entry in _joystickActiveDirs.entries) {
+      for (final code in entry.value) {
+        widget.onKeyUp?.call(code);
+      }
+    }
+    _joystickActiveDirs.clear();
+    _joystickOffsets.clear();
+  }
+
+  @override
+  void dispose() {
+    _releaseAllActiveInputs();
+    super.dispose();
+  }
 
   void _handlePointerDown(VirtualKeyItem item) {
+    if (!mounted) return;
     if (item.isMouseButton) {
-      setState(() => _pressedIds.add(item.id));
-      widget.onMouseClick?.call(item.keyCode);
+      if (widget.onMouseButton != null) {
+        if (item.toggleMode) {
+          final wasActive = _toggledIds.contains(item.id);
+          setState(() {
+            if (wasActive) {
+              _toggledIds.remove(item.id);
+            } else {
+              _toggledIds.add(item.id);
+            }
+          });
+          widget.onMouseButton!(item.keyCode, !wasActive);
+        } else if (_pressedMouseIds.add(item.id)) {
+          setState(() => _pressedIds.add(item.id));
+          widget.onMouseButton!(item.keyCode, true);
+        }
+      } else {
+        setState(() => _pressedIds.add(item.id));
+        widget.onMouseClick?.call(item.keyCode);
+      }
       return;
     }
 
@@ -861,9 +1305,16 @@ class _VirtualKeyOverlayState extends State<VirtualKeyOverlay> {
   }
 
   void _handlePointerUpOrCancel(VirtualKeyItem item) {
+    if (!mounted) return;
     if (item.isMouseButton) {
-      if (_pressedIds.remove(item.id)) {
+      if (item.toggleMode && widget.onMouseButton != null) return;
+      final removedMouse = _pressedMouseIds.remove(item.id);
+      final removedVisual = _pressedIds.remove(item.id);
+      if (removedVisual) {
         setState(() {});
+      }
+      if (removedMouse && widget.onMouseButton != null) {
+        widget.onMouseButton!(item.keyCode, false);
       }
       return;
     }
@@ -872,6 +1323,57 @@ class _VirtualKeyOverlayState extends State<VirtualKeyOverlay> {
       setState(() {});
       widget.onKeyUp?.call(item.keyCode);
     }
+  }
+
+  void _updateJoystick(VirtualKeyItem item, Offset localPos, Size keySize) {
+    if (!mounted) return;
+    final radius = math.max(12.0, math.min(keySize.width, keySize.height) / 2.0);
+    final center = Offset(keySize.width / 2.0, keySize.height / 2.0);
+    final raw = localPos - center;
+    final dist = raw.distance;
+    final clamped = dist > radius ? raw * (radius / dist) : raw;
+    final nx = clamped.dx / radius;
+    final ny = clamped.dy / radius;
+
+    final nextDirs = <String>{};
+    if (ny < -_joystickDeadzone) nextDirs.add('KeyW');
+    if (ny > _joystickDeadzone) nextDirs.add('KeyS');
+    if (nx < -_joystickDeadzone) nextDirs.add('KeyA');
+    if (nx > _joystickDeadzone) nextDirs.add('KeyD');
+
+    final prevDirs = _joystickActiveDirs[item.id] ?? const <String>{};
+    for (final code in prevDirs) {
+      if (!nextDirs.contains(code)) {
+        widget.onKeyUp?.call(code);
+      }
+    }
+    for (final code in nextDirs) {
+      if (!prevDirs.contains(code)) {
+        widget.onKeyDown?.call(code);
+      }
+    }
+
+    setState(() {
+      _joystickOffsets[item.id] = clamped;
+      _joystickActiveDirs[item.id] = nextDirs;
+      _pressedIds.add(item.id);
+    });
+  }
+
+  void _releaseJoystick(VirtualKeyItem item) {
+    final prevDirs = _joystickActiveDirs.remove(item.id) ?? const <String>{};
+    for (final code in prevDirs) {
+      widget.onKeyUp?.call(code);
+    }
+    if (!mounted) {
+      _joystickOffsets.remove(item.id);
+      _pressedIds.remove(item.id);
+      return;
+    }
+    setState(() {
+      _joystickOffsets.remove(item.id);
+      _pressedIds.remove(item.id);
+    });
   }
 
   @override
@@ -895,6 +1397,64 @@ class _VirtualKeyOverlayState extends State<VirtualKeyOverlay> {
     final left = (item.xNorm * canvasSize.width) - (keySize.width / 2);
     final top = (item.yNorm * canvasSize.height) - (keySize.height / 2);
     final active = _pressedIds.contains(item.id) || _toggledIds.contains(item.id);
+
+    if (item.shape == VirtualKeyShape.joystick) {
+      final offset = _joystickOffsets[item.id] ?? Offset.zero;
+      final thumbSize = math.min(keySize.width, keySize.height) * 0.42;
+      final maxTravel = math.min(keySize.width, keySize.height) * 0.30;
+      final radius = math.max(12.0, math.min(keySize.width, keySize.height) / 2.0);
+      final visualOffset = offset * (maxTravel / radius);
+      return Positioned(
+        left: left,
+        top: top,
+        width: keySize.width,
+        height: keySize.height,
+        child: Listener(
+          key: ValueKey<String>('overlay_vkey_${item.id}'),
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (e) => _updateJoystick(item, e.localPosition, keySize),
+          onPointerMove: (e) => _updateJoystick(item, e.localPosition, keySize),
+          onPointerUp: (_) => _releaseJoystick(item),
+          onPointerCancel: (_) => _releaseJoystick(item),
+          child: Opacity(
+            opacity: widget.layout.opacity.clamp(0.2, 1.0),
+            child: Container(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: NdPalette.dark.cardHover.withValues(alpha: 0.72),
+                border: Border.all(
+                  color: active ? p.accent : Colors.white.withValues(alpha: 0.32),
+                  width: active ? 2.0 : 1.3,
+                ),
+              ),
+              child: Center(
+                child: Transform.translate(
+                  offset: visualOffset,
+                  child: Container(
+                    width: thumbSize,
+                    height: thumbSize,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: active ? p.accent.withValues(alpha: 0.92) : Colors.white.withValues(alpha: 0.24),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.65), width: 1.2),
+                    ),
+                    child: Text(
+                      item.label,
+                      style: NdTextStyles.mono(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Positioned(
       left: left,

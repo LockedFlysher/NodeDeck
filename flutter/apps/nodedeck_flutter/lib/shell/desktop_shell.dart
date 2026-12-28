@@ -12,6 +12,7 @@ import 'package:nodedeck_ui/nodedeck_ui.dart';
 import '../features/coop_rooms/coop_rooms_view.dart';
 import '../features/file_transfer/file_transfer_view.dart';
 import '../features/host_detail/host_detail_view.dart';
+import '../features/mobile_controls/virtual_key_models.dart';
 import '../features/modals/modals.dart';
 import '../features/remote_assist/remote_assist_view.dart';
 import '../features/session/stream_session_view.dart';
@@ -71,6 +72,10 @@ class _DesktopShellState extends State<DesktopShell> {
   @override
   void initState() {
     super.initState();
+    final stateDir = widget.store.engineState.stateDir;
+    if (stateDir.isNotEmpty) {
+      VirtualKeyLayoutRegistry.configureStorageDir(stateDir);
+    }
     widget.store.addListener(_onStoreChanged);
     widget.store.jankMonitor.start();
     _deepLinkChannel.setMethodCallHandler(_handleDeepLinkMethodCall);
@@ -270,6 +275,10 @@ class _DesktopShellState extends State<DesktopShell> {
 
   void _onStoreChanged() {
     if (!mounted) return;
+    final stateDir = widget.store.engineState.stateDir;
+    if (stateDir.isNotEmpty) {
+      VirtualKeyLayoutRegistry.configureStorageDir(stateDir);
+    }
     final dest = widget.store.activeDestination;
     final selId = widget.store.selectedHostId;
     final closePty = _ptyTerminalHost != null &&

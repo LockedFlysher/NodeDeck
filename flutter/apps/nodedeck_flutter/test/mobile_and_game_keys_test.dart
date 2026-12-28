@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Directory;
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -616,4 +617,178 @@ void main() {
       ),
     );
   });
+
+  test('VirtualKeyLayoutRegistry persists multi-game CRUD profiles to disk', () {
+    final tmp = Directory.systemTemp.createTempSync('nd_vkey_profiles_');
+    addTearDown(() {
+      VirtualKeyLayoutRegistry.resetForTesting();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+
+    VirtualKeyLayoutRegistry.resetForTesting();
+    VirtualKeyLayoutRegistry.configureStorageDir(tmp.path);
+
+    final pz = VirtualKeyLayoutRegistry.createProfile(
+      name: 'Project Zomboid',
+      gameTag: 'Survival',
+      hostId: 'mac-1',
+    );
+    expect(pz.isBuiltIn, isFalse);
+    expect(VirtualKeyLayoutRegistry.activeProfileIdForHost('mac-1'), pz.id);
+
+    final renamed = VirtualKeyLayoutRegistry.renameProfile(
+      pz.id,
+      'Zomboid B42',
+      gameTag: 'Co-op',
+    );
+    expect(renamed?.name, 'Zomboid B42');
+    expect(renamed?.gameTag, 'Co-op');
+
+    final copy = VirtualKeyLayoutRegistry.duplicateProfile(pz.id, newName: 'Zomboid Alt');
+    expect(copy.id, isNot(pz.id));
+
+    // Built-in presets cannot be deleted.
+    expect(VirtualKeyLayoutRegistry.deleteProfile(VirtualKeyPresets.wasdId), isFalse);
+
+    // Reload from disk and verify persistence.
+    VirtualKeyLayoutRegistry.resetForTesting();
+    VirtualKeyLayoutRegistry.configureStorageDir(tmp.path);
+    final loaded = VirtualKeyLayoutRegistry.profileById(pz.id);
+    expect(loaded, isNotNull);
+    expect(loaded!.name, 'Zomboid B42');
+    expect(loaded.gameTag, 'Co-op');
+    expect(VirtualKeyLayoutRegistry.profileById(copy.id), isNotNull);
+    expect(VirtualKeyLayoutRegistry.layoutForHost('mac-1').id, pz.id);
+
+    expect(VirtualKeyLayoutRegistry.deleteProfile(copy.id), isTrue);
+    expect(VirtualKeyLayoutRegistry.profileById(copy.id), isNull);
+  });
+
+  testWidgets(
+    'VirtualKeyOverlay supports 8-way joystick drag, mouse hold, and releases all on dispose',
+    (WidgetTester tester) async {
+      final events = <String>[];
+      const layout = VirtualKeyLayout(
+        id: 'joy_test',
+        name: 'Joy Test',
+        opacity: 0.85,
+        keys: <VirtualKeyItem>[
+          VirtualKeyItem(
+            id: 'joy_move',
+            label: 'WASD',
+            keyCode: 'WASD',
+            xNorm: 0.25,
+            yNorm: 0.5,
+            shape: VirtualKeyShape.joystick,
+          ),
+          VirtualKeyItem(
+            id: 'btn_fire',
+            label: 'LMB',
+            keyCode: 'MouseLeft',
+            xNorm: 0.75,
+            yNorm: 0.5,
+            isMouseButton: true,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 640,
+              height: 360,
+              child: VirtualKeyOverlay(
+                layout: layout,
+                onKeyDown: (code) => events.add('kdown:$code'),
+                onKeyUp: (code) => events.add('kup:$code'),
+                onMouseButton: (code, down) => events.add('m:${down ? 'down' : 'up'}:$code'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Drag joystick diagonally up-right -> expects W + D down.
+      final joyCenter =
+          tester.getCenter(find.byKey(const ValueKey<String>('overlay_vkey_joy_move')));
+      final gJoy = await tester.startGesture(joyCenter);
+      await gJoy.moveBy(const Offset(26, -26));
+      await tester.pump();
+      expect(events, contains('kdown:KeyW'));
+      expect(events, contains('kdown:KeyD'));
+
+      // Hold mouse fire button.
+      final fireCenter =
+          tester.getCenter(find.byKey(const ValueKey<String>('overlay_vkey_btn_fire')));
+      await tester.startGesture(fireCenter);
+      await tester.pump();
+      expect(events, contains('m:down:MouseLeft'));
+
+      // Dispose while held -> must release W, D, and MouseLeft cleanly!
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(events, contains('kup:KeyW'));
+      expect(events, contains('kup:KeyD'));
+      expect(events, contains('m:up:MouseLeft'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'KeyLayoutEditorView creates custom named game profile and adds valid VK key',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1024, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      VirtualKeyLayoutRegistry.resetForTesting();
+      addTearDown(VirtualKeyLayoutRegistry.resetForTesting);
+
+      VirtualKeyLayout? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: KeyLayoutEditorView(
+            initialLayout: VirtualKeyPresets.wasd(),
+            l10n: const NdL10n(NdLocale.zh),
+            hostAlias: 'mac-studio',
+            hostId: 'h-mac',
+            onSave: (l) => saved = l,
+            onClose: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey<String>('key_editor_new_profile_btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('key_editor_profile_name_input')),
+        'Elden Ring',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('key_editor_profile_tag_input')),
+        'ARPG',
+      );
+      await tester.tap(find.byKey(const ValueKey<String>('key_editor_profile_dialog_confirm')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('添加按键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('完成保存'));
+      await tester.pumpAndSettle();
+
+      expect(saved, isNotNull);
+      expect(saved!.name, 'Elden Ring');
+      expect(saved!.gameTag, 'ARPG');
+      expect(saved!.isBuiltIn, isFalse);
+      expect(saved!.keys.any((k) => k.keyCode.startsWith('KeyF13')), isFalse);
+      expect(VirtualKeyLayoutRegistry.layoutForHost('h-mac').name, 'Elden Ring');
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
