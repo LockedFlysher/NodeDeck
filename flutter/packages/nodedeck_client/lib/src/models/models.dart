@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.11';
+const String kNdAppVersion = '4.0.12';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -1201,6 +1201,7 @@ class DisplayPrivacyStatus {
     this.virtualDisplayFps = 60,
     this.virtualDisplayHidpi = false,
     this.virtualDisplayBackend = '',
+    this.activeDisplayId = '',
     this.displays = const <HostDisplayInfo>[],
     this.message = '',
   });
@@ -1220,6 +1221,7 @@ class DisplayPrivacyStatus {
   final int virtualDisplayFps;
   final bool virtualDisplayHidpi;
   final String virtualDisplayBackend;
+  final String activeDisplayId;
   final List<HostDisplayInfo> displays;
   final String message;
 
@@ -1241,6 +1243,7 @@ class DisplayPrivacyStatus {
       virtualDisplayFps: _asInt(target['virtual_display_fps'] ?? target['fps'], 60),
       virtualDisplayHidpi: _asBool(target['virtual_display_hidpi']),
       virtualDisplayBackend: _asString(target['virtual_display_backend']),
+      activeDisplayId: _asString(target['active_display_id']),
       displays: _asModelList(target['displays'], HostDisplayInfo.fromJson),
       message: _asString(target['message']),
     );

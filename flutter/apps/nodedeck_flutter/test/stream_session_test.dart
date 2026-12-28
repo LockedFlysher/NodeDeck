@@ -173,6 +173,38 @@ class _MockStreamTransport implements EngineTransport {
     Map<String, dynamic>? body,
   ]) async {
     calls.add(_RecordedCall(method, path, body == null ? null : Map<String, dynamic>.from(body)));
+    if (path.startsWith('/api/hosts/displays')) {
+      return const <String, dynamic>{
+        'ok': true,
+        'os': 'macos',
+        'privacy_active': false,
+        'virtual_display_active': false,
+        'virtual_display_supported': true,
+        'active_display_id': '1',
+        'displays': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': '1',
+            'name': 'Built-in Retina Display',
+            'width': 1728,
+            'height': 1117,
+            'is_virtual': false,
+            'is_primary': true,
+            'is_builtin': true,
+            'supports_backlight': true,
+          },
+          <String, dynamic>{
+            'id': '2',
+            'name': 'P275MV',
+            'width': 1920,
+            'height': 1080,
+            'is_virtual': false,
+            'is_primary': false,
+            'is_builtin': false,
+            'supports_backlight': false,
+          },
+        ],
+      };
+    }
     switch (path) {
       case '/api/state':
         return _stateJson();
@@ -218,8 +250,31 @@ class _MockStreamTransport implements EngineTransport {
       case '/api/stream/switch-display':
         return <String, dynamic>{
           'ok': true,
-          'virtual_display_active': body?['mode'] != 'primary',
+          'virtual_display_active': body?['mode'] != 'primary' && body?['mode'] != 'physical',
           'virtual_display_mode': body?['mode'] ?? 'primary',
+          'active_display_id': body?['display_id'] ?? '1',
+          'displays': const <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': '1',
+              'name': 'Built-in Retina Display',
+              'width': 1728,
+              'height': 1117,
+              'is_virtual': false,
+              'is_primary': true,
+              'is_builtin': true,
+              'supports_backlight': true,
+            },
+            <String, dynamic>{
+              'id': '2',
+              'name': 'P275MV',
+              'width': 1920,
+              'height': 1080,
+              'is_virtual': false,
+              'is_primary': false,
+              'is_builtin': false,
+              'supports_backlight': false,
+            },
+          ],
           'message': 'Display switched to ${body?['mode']}',
         };
       case '/api/hosts/privacy':
@@ -925,4 +980,72 @@ void main() {
     );
     expect(StreamTextureController.keyEventToWindowsVk(prtSc), 0x2C);
   });
+
+  testWidgets(
+    'Expanded HUD renders as compact card (<= 340px wide) and switches between physical monitors',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1366, 1024);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter();
+      addTearDown(adapter.close);
+      final controller = StreamTextureController(adapter: adapter);
+      addTearDown(controller.dispose);
+      await controller.createSession();
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: StreamSessionView(
+              store: store,
+              toasts: toasts,
+              host: store.engineState.hosts.first,
+              controller: controller,
+              autoHideDuration: Duration.zero,
+              onDisconnect: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      final cardFinder = find.byKey(const ValueKey<String>('stream_toolbar_expanded'));
+      expect(cardFinder, findsOneWidget);
+      final cardRect = tester.getRect(cardFinder);
+      expect(cardRect.width, lessThanOrEqualTo(340.0));
+
+      expect(find.byKey(const ValueKey<String>('stream_physical_display_1')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('stream_physical_display_2')), findsOneWidget);
+      expect(find.text('Built-in Retina Display'), findsOneWidget);
+      expect(find.text('P275MV'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey<String>('stream_physical_display_2')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        transport.calls.any(
+          (c) =>
+              c.path == '/api/stream/switch-display' &&
+              c.body?['mode'] == 'physical' &&
+              c.body?['display_id'] == '2',
+        ),
+        isTrue,
+      );
+    },
+  );
 }

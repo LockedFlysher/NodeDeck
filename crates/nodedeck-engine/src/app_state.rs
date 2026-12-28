@@ -4864,12 +4864,55 @@ $out = @{{
         })
     }
 
-    /// Switches or toggles the display layout (`primary` | `extend` | `virtual_only`) for an active
-    /// or target host session via PeerFS `/peer/v1/virtual-display` (or local virtual display).
+    /// Queries the host's physical & virtual displays (including `active_display_id`).
+    pub async fn get_host_displays(
+        self: &Arc<Self>,
+        host_id: &str,
+    ) -> Result<crate::display_privacy::DisplayPrivacyStatus> {
+        let trimmed_id = host_id.trim();
+        if trimmed_id.is_empty() {
+            bail!("host_id is required");
+        }
+        let host_opt = self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == trimmed_id)
+            .cloned();
+        let is_self = trimmed_id.eq_ignore_ascii_case("self")
+            || host_opt.as_ref().map(|h| self.is_self_host(h)).unwrap_or(false);
+        if is_self {
+            let sd = self.state_dir.clone();
+            return tokio::task::spawn_blocking(move || {
+                crate::display_privacy::current_status(&sd, true, "")
+            })
+            .await
+            .map_err(|e| anyhow!("{e}"));
+        }
+        let peer_ip = self
+            .resolved_peer_address(trimmed_id)
+            .ok_or_else(|| anyhow!("Host not found or no reachable address: {trimmed_id}"))?;
+        let peer_tok = self.peer_auth_token_for_host(trimmed_id, &peer_ip);
+        let mut client_tok = self.client_token_for_host(trimmed_id, &peer_ip);
+        if !peer_tok.is_empty() && client_tok.is_empty() {
+            if let Some((tok, _)) = self
+                .ensure_same_account_auto_auth(trimmed_id, &peer_ip, &peer_tok)
+                .await
+            {
+                client_tok = tok;
+            }
+        }
+        crate::peer_fs::peer_get_display_privacy(&peer_ip, &peer_tok, &client_tok).await
+    }
+
+    /// Switches or toggles the display layout (`primary` | `extend` | `virtual_only` | `physical`)
+    /// for an active or target host session via PeerFS (or local display API).
     pub async fn switch_stream_display(
         self: &Arc<Self>,
         host_id: &str,
         mode: &str,
+        display_id_override: Option<&str>,
         width_override: Option<u32>,
         height_override: Option<u32>,
         fps_override: Option<u32>,
@@ -4878,14 +4921,35 @@ $out = @{{
         if trimmed_id.is_empty() {
             bail!("host_id is required");
         }
-        let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
-            "primary" | "off" | "disabled" => "primary",
-            "extend" | "extend_virtual" | "extend-virtual" | "secondary" => "extend",
-            "virtual_only" | "virtual-only" | "only_virtual" | "only-virtual" | "isolated" => "virtual_only",
-            other => bail!("Invalid display mode '{other}' (expected 'primary', 'extend', or 'virtual_only')"),
+        let target_display_id = display_id_override
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let normalized_mode = if target_display_id.is_some()
+            && (mode.trim().is_empty()
+                || matches!(
+                    mode.trim().to_ascii_lowercase().as_str(),
+                    "physical" | "display" | "monitor"
+                ))
+        {
+            "physical"
+        } else {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "primary" | "off" | "disabled" => "primary",
+                "extend" | "extend_virtual" | "extend-virtual" | "secondary" => "extend",
+                "virtual_only" | "virtual-only" | "only_virtual" | "only-virtual" | "isolated" => "virtual_only",
+                "physical" | "display" | "monitor" => {
+                    if target_display_id.is_none() {
+                        bail!("display_id is required when mode is 'physical'");
+                    }
+                    "physical"
+                }
+                other => bail!("Invalid display mode '{other}' (expected 'primary', 'extend', 'virtual_only', or 'physical')"),
+            }
         };
+        let is_physical_select = normalized_mode == "physical";
         let (enabled, vd_mode) = match normalized_mode {
-            "primary" => (false, "isolated"),
+            "primary" | "physical" => (false, "isolated"),
             "extend" => (true, "extend"),
             _ => (true, "isolated"),
         };
@@ -4938,20 +5002,29 @@ $out = @{{
 
         let switch_res: Result<crate::display_privacy::DisplayPrivacyStatus> = if is_self {
             let state_dir = self.state_dir.clone();
-            let req = crate::display_privacy::VirtualDisplayRequest {
-                enabled,
-                mode: vd_mode.to_string(),
-                placement: placement.clone(),
-                width,
-                height,
-                fps,
-                hidpi: true,
-            };
-            tokio::task::spawn_blocking(move || {
-                crate::display_privacy::set_virtual_display(&state_dir, req)
-            })
-            .await
-            .map_err(|e| anyhow!("{e}"))
+            if is_physical_select {
+                let did = target_display_id.clone().unwrap_or_default();
+                tokio::task::spawn_blocking(move || {
+                    crate::display_privacy::select_physical_display(&state_dir, &did)
+                })
+                .await
+                .map_err(|e| anyhow!("{e}"))
+            } else {
+                let req = crate::display_privacy::VirtualDisplayRequest {
+                    enabled,
+                    mode: vd_mode.to_string(),
+                    placement: placement.clone(),
+                    width,
+                    height,
+                    fps,
+                    hidpi: true,
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::display_privacy::set_virtual_display(&state_dir, req)
+                })
+                .await
+                .map_err(|e| anyhow!("{e}"))
+            }
         } else {
             match self.resolved_peer_address(trimmed_id) {
                 None => Err(anyhow!("Host not found or no reachable address: {trimmed_id}")),
@@ -4966,19 +5039,24 @@ $out = @{{
                             client_tok = tok;
                         }
                     }
-                    crate::peer_fs::peer_set_virtual_display(
-                        &peer_ip,
-                        &peer_tok,
-                        &client_tok,
-                        enabled,
-                        width,
-                        height,
-                        fps,
-                        vd_mode,
-                        &placement,
-                        true,
-                    )
-                    .await
+                    if is_physical_select {
+                        let did = target_display_id.clone().unwrap_or_default();
+                        crate::peer_fs::peer_select_display(&peer_ip, &peer_tok, &client_tok, &did).await
+                    } else {
+                        crate::peer_fs::peer_set_virtual_display(
+                            &peer_ip,
+                            &peer_tok,
+                            &client_tok,
+                            enabled,
+                            width,
+                            height,
+                            fps,
+                            vd_mode,
+                            &placement,
+                            true,
+                        )
+                        .await
+                    }
                 }
             }
         };
@@ -5002,6 +5080,8 @@ $out = @{{
                     "ok": false,
                     "mode": normalized_mode,
                     "active": st.virtual_display_active,
+                    "active_display_id": st.active_display_id,
+                    "displays": st.displays,
                     "width": eff_w,
                     "height": eff_h,
                     "fps": eff_fps,
@@ -5064,6 +5144,8 @@ $out = @{{
             "ok": st.ok,
             "mode": normalized_mode,
             "active": st.virtual_display_active,
+            "active_display_id": st.active_display_id,
+            "displays": st.displays,
             "width": eff_w,
             "height": eff_h,
             "fps": eff_fps,

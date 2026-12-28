@@ -544,10 +544,11 @@ async fn dispatch_stream_api(method: &str, path: &str, body: Value, state: &Arc<
         ("POST", "/api/stream/switch-display") => {
             let host_id = body["host_id"].as_str().unwrap_or("");
             let mode = body["mode"].as_str().unwrap_or("");
+            let display_id = body["display_id"].as_str();
             let width = body["width"].as_u64().map(|v| v as u32);
             let height = body["height"].as_u64().map(|v| v as u32);
             let fps = body["fps"].as_u64().map(|v| v as u32);
-            Box::pin(state.switch_stream_display(host_id, mode, width, height, fps)).await
+            Box::pin(state.switch_stream_display(host_id, mode, display_id, width, height, fps)).await
         }
 
         ("POST", "/api/stream/mic/start") => {
@@ -2085,6 +2086,13 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(serde_json::to_value(st)?)
         }
 
+        ("GET", "/api/hosts/displays") => {
+            let host_id = extract_query_param(query, "host_id")
+                .unwrap_or_else(|| "self".to_string());
+            let st = Box::pin(state.get_host_displays(&host_id)).await?;
+            Ok(serde_json::to_value(st)?)
+        }
+
         ("POST", "/api/local-host/privacy" | "/api/local-host/privacy-screen") => {
             let enabled = body["enabled"].as_bool().unwrap_or(false);
             let state_dir = state.state_dir.clone();
@@ -3561,6 +3569,35 @@ mod local_api_security_tests {
         assert!(
             r_disp_bad.starts_with("HTTP/1.1 400 Bad Request") && r_disp_bad.contains("Invalid display mode"),
             "unexpected switch-display response: {r_disp_bad}"
+        );
+
+        // 2b. POST /api/stream/switch-display rejects mode=physical with missing display_id
+        let bad_phys = json!({ "host_id": "self", "mode": "physical" }).to_string();
+        let r_phys_bad = raw_http_request(
+            port,
+            &format!(
+                "POST /api/stream/switch-display HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_phys.len(),
+                bad_phys
+            ),
+        )
+        .await;
+        assert!(
+            r_phys_bad.starts_with("HTTP/1.1 400 Bad Request") && r_phys_bad.contains("display_id is required"),
+            "unexpected physical switch-display response: {r_phys_bad}"
+        );
+
+        // 2c. GET /api/hosts/displays?host_id=self returns valid display status JSON
+        let r_displays = raw_http_request(
+            port,
+            &format!("GET /api/hosts/displays?host_id=self HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-NodeDeck-UI-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            r_displays.starts_with("HTTP/1.1 200 OK")
+                && r_displays.contains("\"displays\"")
+                && r_displays.contains("\"active_display_id\""),
+            "unexpected displays response: {r_displays}"
         );
 
         // 3. GET /api/stream/mic/status returns inactive baseline

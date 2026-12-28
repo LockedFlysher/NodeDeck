@@ -851,9 +851,18 @@ class NdAppStore extends ChangeNotifier {
     });
   }
 
+  Future<DisplayPrivacyStatus> fetchHostDisplays(String hostId) async {
+    final res = await transport.call(
+      'GET',
+      '/api/hosts/displays?host_id=${Uri.encodeQueryComponent(hostId)}',
+    );
+    return DisplayPrivacyStatus.fromJson(res);
+  }
+
   Future<DisplayPrivacyStatus> switchStreamDisplay(
     String hostId, {
     required String mode,
+    String? displayId,
     int? width,
     int? height,
     int? fps,
@@ -862,6 +871,7 @@ class NdAppStore extends ChangeNotifier {
       final res = await transport.call('POST', '/api/stream/switch-display', <String, dynamic>{
         'host_id': hostId,
         'mode': mode,
+        if (displayId != null && displayId.isNotEmpty) 'display_id': displayId,
         if (width != null) 'width': width,
         if (height != null) 'height': height,
         if (fps != null) 'fps': fps,

@@ -64,6 +64,8 @@ pub struct DisplayPrivacyStatus {
     pub virtual_display_hidpi: bool,
     #[serde(default)]
     pub virtual_display_backend: String,
+    #[serde(default)]
+    pub active_display_id: String,
     pub displays: Vec<HostDisplayInfo>,
     pub message: String,
 }
@@ -1918,6 +1920,33 @@ mod linux_impl {
         (v.map(|(n, _, _)| n), p)
     }
 
+    pub fn find_x11_output_index(target_name: &str) -> Option<usize> {
+        let Ok(out) = run_xrandr(&["--query"]) else {
+            return None;
+        };
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut output_idx: usize = 0;
+        for line in txt.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let name = parts[0];
+            let status = parts[1];
+            if status != "connected" && status != "disconnected" {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(target_name) {
+                return Some(output_idx);
+            }
+            output_idx += 1;
+        }
+        None
+    }
+
     /// Returns the 0-based XRandR output index of the primary connected physical monitor
     /// so Sunshine's `x11grab.cpp` (`output_name = N`) binds exclusively to that monitor
     /// instead of falling back to `id: 0` (which captures the entire multi-monitor X11 root screen).
@@ -2395,12 +2424,20 @@ mod macos_impl {
 pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPrivacyStatus {
     #[cfg(target_os = "macos")]
     {
-        let _ = state_dir;
         let displays = macos_impl::list_displays();
+        let configured = read_configured_output_name(state_dir);
         let vid = unsafe { macos_impl::nd_vdisplay_current_id() };
         let supported = unsafe { macos_impl::nd_vdisplay_is_supported() };
         let g = state().lock().unwrap();
         let vd_active = vid != 0;
+        let active_display_id = configured
+            .as_deref()
+            .filter(|cfg| displays.iter().any(|d| d.id == *cfg))
+            .map(|s| s.to_string())
+            .or_else(|| if vd_active { Some(vid.to_string()) } else { None })
+            .or_else(|| displays.iter().find(|d| d.is_primary).map(|d| d.id.clone()))
+            .or_else(|| displays.first().map(|d| d.id.clone()))
+            .unwrap_or_default();
         let vd_name = if vd_active {
             if g.macos_virtual_display_name.is_empty() {
                 "NodeDeck Virtual".to_string()
@@ -2446,6 +2483,7 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             } else {
                 "none".to_string()
             },
+            active_display_id,
             displays,
             message: message.to_string(),
         };
@@ -2481,6 +2519,24 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             .or_else(|| any_vd.as_ref().map(|v| v.1.clone()))
             .unwrap_or_default();
         let vd_supported = attached_vd.is_some() || any_vd.is_some();
+        let active_display_id = if virtual_active {
+            vd_id.clone()
+        } else {
+            configured
+                .as_deref()
+                .and_then(|cfg| {
+                    displays.iter().find(|d| {
+                        d.id.eq_ignore_ascii_case(cfg)
+                            || parse_sunshine_windows_device_guid(state_dir, &d.id)
+                                .map(|guid| guid.eq_ignore_ascii_case(cfg))
+                                .unwrap_or(false)
+                    })
+                })
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_default()
+        };
         return DisplayPrivacyStatus {
             ok,
             os: "windows".to_string(),
@@ -2513,6 +2569,7 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             virtual_display_fps: if virtual_active { g.virtual_display_fps } else { 0 },
             virtual_display_hidpi: g.virtual_display_hidpi,
             virtual_display_backend: if vd_supported { "windows_vdd".to_string() } else { "none".to_string() },
+            active_display_id,
             displays,
             message: message.to_string(),
         };
@@ -2520,12 +2577,30 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
 
     #[cfg(target_os = "linux")]
     {
-        let _ = state_dir;
+        let configured = read_configured_output_name(state_dir);
         let displays = linux_impl::list_displays();
         let x99 = linux_impl::is_isolated_x99_active();
         let (x11_virt_avail, _) = linux_impl::find_x11_virtual_and_primary();
         let g = state().lock().unwrap();
         let x11_active = g.virtual_display_pinned && !g.linux_x11_virtual_output.is_empty();
+        let active_display_id = if x11_active {
+            g.linux_x11_virtual_output.clone()
+        } else {
+            configured
+                .as_deref()
+                .and_then(|cfg| {
+                    displays.iter().find(|d| {
+                        d.id.eq_ignore_ascii_case(cfg)
+                            || linux_impl::find_x11_output_index(&d.id)
+                                .map(|idx| idx.to_string() == cfg)
+                                .unwrap_or(false)
+                    })
+                })
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_default()
+        };
         let active = x11_active || x99;
         let backend = if x11_active || x11_virt_avail.is_some() {
             "linux_x11_virtual"
@@ -2578,6 +2653,7 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             virtual_display_fps: if active { g.virtual_display_fps } else { 0 },
             virtual_display_hidpi: g.virtual_display_hidpi,
             virtual_display_backend: backend.to_string(),
+            active_display_id,
             displays,
             message: message.to_string(),
         };
@@ -2602,9 +2678,156 @@ pub fn current_status(state_dir: &Path, ok: bool, message: &str) -> DisplayPriva
             virtual_display_fps: 0,
             virtual_display_hidpi: true,
             virtual_display_backend: "none".to_string(),
+            active_display_id: String::new(),
             displays: Vec::new(),
             message: message.to_string(),
         }
+    }
+}
+
+/// Switches Sunshine's capture target to a specific physical monitor (tearing down any
+/// active virtual display first) and restarts Sunshine only when the output changed.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(unused_variables))]
+pub fn select_physical_display(state_dir: &Path, display_id: &str) -> DisplayPrivacyStatus {
+    let target_id = display_id.trim();
+    if target_id.is_empty() {
+        return current_status(state_dir, false, "显示器 ID 不能为空");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let displays = macos_impl::list_displays();
+        let Some(target) = displays.iter().find(|d| !d.is_virtual && d.id == target_id) else {
+            return current_status(state_dir, false, &format!("未找到物理显示器 (ID {target_id})"));
+        };
+        let had_virtual = unsafe { macos_impl::nd_vdisplay_current_id() } != 0;
+        let was_bound = {
+            let mut g = state().lock().unwrap();
+            let b = g.macos_host_bound || g.virtual_display_pinned;
+            g.virtual_display_pinned = false;
+            g.macos_host_bound = false;
+            g.macos_virtual_display_name.clear();
+            g.virtual_display_mode = "none".to_string();
+            g.virtual_display_width = 0;
+            g.virtual_display_height = 0;
+            g.virtual_display_fps = 0;
+            b
+        };
+        if had_virtual {
+            unsafe { macos_impl::nd_vdisplay_destroy() };
+        }
+        remove_virtual_display_marker(state_dir);
+
+        let prev_output = read_configured_output_name(state_dir);
+        let desired_output = if target.is_primary {
+            None
+        } else {
+            Some(target.id.as_str())
+        };
+        if let Err(e) = update_host_conf_output_name(state_dir, desired_output) {
+            return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
+        }
+        let changed = prev_output.as_deref() != desired_output;
+        if had_virtual || was_bound || changed {
+            restart_sunshine_host_if_running(state_dir);
+        }
+        return current_status(
+            state_dir,
+            true,
+            &format!("已切换至显示器：{} ({}×{})", target.name, target.width, target.height),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let displays = win_impl::enumerate_displays();
+        let Some(target) = displays.iter().find(|d| !d.is_virtual && d.id.eq_ignore_ascii_case(target_id)) else {
+            return current_status(state_dir, false, &format!("未找到物理显示器 ({target_id})"));
+        };
+        let (was_pinned, prev_vd) = {
+            let mut g = state().lock().unwrap();
+            let wp = g.virtual_display_pinned;
+            let vd = std::mem::take(&mut g.virtual_display_id);
+            g.virtual_display_pinned = false;
+            g.virtual_display_mode = "none".to_string();
+            g.virtual_display_width = 0;
+            g.virtual_display_height = 0;
+            g.virtual_display_fps = 0;
+            (wp, vd)
+        };
+        let mut detached = false;
+        if !prev_vd.is_empty() {
+            detached = win_impl::detach_virtual_display(&prev_vd);
+        }
+        remove_virtual_display_marker(state_dir);
+
+        let prev_output = read_configured_output_name(state_dir);
+        let resolved_guid = if target.is_primary {
+            None
+        } else {
+            parse_sunshine_windows_device_guid(state_dir, &target.id)
+                .or_else(|| Some(target.id.clone()))
+        };
+        let desired_output = resolved_guid.as_deref();
+        if let Err(e) = update_host_conf_output_name(state_dir, desired_output) {
+            return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
+        }
+        let changed = prev_output.as_deref() != desired_output;
+        if was_pinned || detached || changed {
+            restart_sunshine_host_if_running(state_dir);
+        }
+        return current_status(
+            state_dir,
+            true,
+            &format!("已切换至显示器：{} ({}×{})", target.name, target.width, target.height),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let displays = linux_impl::list_displays();
+        let Some(target) = displays.iter().find(|d| !d.is_virtual && d.id.eq_ignore_ascii_case(target_id)) else {
+            return current_status(state_dir, false, &format!("未找到物理显示器 ({target_id})"));
+        };
+        let (was_pinned, old_virt) = {
+            let mut g = state().lock().unwrap();
+            let wp = g.virtual_display_pinned;
+            let v = std::mem::take(&mut g.linux_x11_virtual_output);
+            g.virtual_display_pinned = false;
+            g.virtual_display_mode = "none".to_string();
+            g.virtual_display_width = 0;
+            g.virtual_display_height = 0;
+            g.virtual_display_fps = 0;
+            (wp, v)
+        };
+        let mut disabled_virt = false;
+        if !old_virt.is_empty() {
+            linux_impl::disable_x11_virtual_display(&old_virt);
+            disabled_virt = true;
+        }
+        remove_virtual_display_marker(state_dir);
+
+        let prev_output = read_configured_output_name(state_dir);
+        let idx_str = linux_impl::find_x11_output_index(&target.id)
+            .or_else(|| if target.is_primary { linux_impl::find_x11_primary_index() } else { None })
+            .map(|i| i.to_string());
+        if let Err(e) = update_host_conf_output_name(state_dir, idx_str.as_deref()) {
+            return current_status(state_dir, false, &format!("写入 host.conf 失败: {e}"));
+        }
+        let changed = prev_output != idx_str;
+        if was_pinned || disabled_virt || changed {
+            restart_sunshine_host_if_running(state_dir);
+        }
+        return current_status(
+            state_dir,
+            true,
+            &format!("已切换至显示器：{} ({}×{})", target.name, target.width, target.height),
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        current_status(state_dir, false, "当前平台不支持切换物理显示器")
     }
 }
 
