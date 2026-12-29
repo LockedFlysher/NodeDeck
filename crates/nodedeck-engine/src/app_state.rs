@@ -199,6 +199,30 @@ fn should_auto_match_mac_vdisplay(
     false
 }
 
+/// Returns `true` when the Control Plane has a matching live device heartbeat
+/// for `host` (within 180s TTL so stale offline caches never stay stuck online).
+fn is_cloud_device_online(
+    account: &Option<AccountSession>,
+    host: &HostRecord,
+    now_epoch: i64,
+) -> bool {
+    let Some(acct) = account.as_ref() else {
+        return false;
+    };
+    acct.devices.iter().any(|d| {
+        let id_match = !host.device_id.is_empty()
+            && !d.device_id.is_empty()
+            && d.device_id.eq_ignore_ascii_case(&host.device_id);
+        let vip_match = !host.virtual_ip.is_empty()
+            && !d.virtual_ip.is_empty()
+            && d.virtual_ip == host.virtual_ip;
+        if !id_match && !vip_match {
+            return false;
+        }
+        d.online && (d.last_seen <= 0 || now_epoch.saturating_sub(d.last_seen) <= 180)
+    })
+}
+
 /// Only invoke remote `virtual_display(enabled: false)` cleanup when the peer reports
 /// an active virtual display; if the status probe fails (older peer), fall back to
 /// cleaning up only macOS peers (to avoid unnecessary Sunshine restarts on Windows/Linux).
@@ -1839,6 +1863,106 @@ impl AppState {
         Ok(())
     }
 
+    /// Seeds/clears `Cloud`-only online probe snapshots from fresh Control Plane
+    /// heartbeats so devices without an active EasyTier VPN (e.g. unsigned iPadOS)
+    /// still display online status accurately without clobbering direct P2P probes.
+    fn sync_cloud_online_probes(&self, acct: &AccountSession) {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mesh_running = self.cached_daemon_running.load(Ordering::Relaxed);
+        let hosts = self.hosts.lock().unwrap().clone();
+        let acct_opt = Some(acct.clone());
+        let mut changed = false;
+        {
+            let mut probes = self.probes.lock().unwrap();
+            for h in &hosts {
+                if self.is_self_host(h) {
+                    continue;
+                }
+                let matches_cloud = acct.devices.iter().any(|d| {
+                    (!h.device_id.is_empty()
+                        && !d.device_id.is_empty()
+                        && d.device_id.eq_ignore_ascii_case(&h.device_id))
+                        || (!h.virtual_ip.is_empty()
+                            && !d.virtual_ip.is_empty()
+                            && d.virtual_ip == h.virtual_ip)
+                });
+                if !matches_cloud {
+                    continue;
+                }
+                let cloud_online = is_cloud_device_online(&acct_opt, h, now_epoch);
+                match probes.get(&h.id) {
+                    None if cloud_online => {
+                        probes.insert(
+                            h.id.clone(),
+                            HostProbeSnapshot {
+                                host_id: h.id.clone(),
+                                online: true,
+                                is_current_device: false,
+                                ssh_reachable: false,
+                                mesh_reachable: false,
+                                ping_reachable: false,
+                                file_agent_reachable: false,
+                                active_address: h.primary_address(),
+                                route_badge: "Cloud".to_string(),
+                                is_p2p: false,
+                                latency_ms: None,
+                                sunshine_reachable: false,
+                                sunshine_busy: false,
+                                sunshine_paired: false,
+                                metrics: None,
+                                last_checked_epoch: now_epoch,
+                                last_error: if !mesh_running {
+                                    "云端在线（当前设备未接入虚拟组网 VPN，仅显示在线状态）".to_string()
+                                } else {
+                                    String::new()
+                                },
+                            },
+                        );
+                        changed = true;
+                    }
+                    Some(prev) if cloud_online && !prev.online => {
+                        let mut next = prev.clone();
+                        next.online = true;
+                        next.route_badge = "Cloud".to_string();
+                        next.is_p2p = false;
+                        next.latency_ms = None;
+                        next.last_checked_epoch = now_epoch;
+                        next.last_error = if !mesh_running {
+                            "云端在线（当前设备未接入虚拟组网 VPN，仅显示在线状态）".to_string()
+                        } else {
+                            String::new()
+                        };
+                        probes.insert(h.id.clone(), next);
+                        changed = true;
+                    }
+                    Some(prev)
+                        if !cloud_online
+                            && prev.online
+                            && !prev.sunshine_reachable
+                            && !prev.ssh_reachable
+                            && !prev.mesh_reachable
+                            && !prev.file_agent_reachable
+                            && !prev.ping_reachable
+                            && prev.route_badge == "Cloud" =>
+                    {
+                        let mut next = prev.clone();
+                        next.online = false;
+                        next.last_checked_epoch = now_epoch;
+                        probes.insert(h.id.clone(), next);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            self.emit_state_changed();
+        }
+    }
+
     pub async fn sync_account_now(&self) -> Result<()> {
         let cur = self.account.lock().unwrap().clone();
         let Some(acct) = cur else {
@@ -1940,6 +2064,7 @@ impl AppState {
             merge_account_devices(&mut h, &updated);
         }
         *self.account.lock().unwrap() = Some(updated.clone());
+        self.sync_cloud_online_probes(&updated);
         self.save_account();
         self.save_hosts();
         self.refresh_peer_file_server_auth();
@@ -3163,6 +3288,7 @@ $out = @{{
             probe_candidates.retain(|c| !is_mesh_virtual_ip(c));
         }
 
+        let cloud_online = is_cloud_device_online(&self.account.lock().unwrap(), &host, now_epoch);
         let plat_low = host.platform.trim().to_ascii_lowercase();
         let is_mobile = plat_low == "ios" || plat_low == "android" || plat_low == "ipad";
         if is_mobile {
@@ -3181,7 +3307,12 @@ $out = @{{
                 route_badge = "LAN".to_string();
                 is_p2p = true;
             }
-            let online = mesh_reachable || ping_ms.is_some();
+            let direct_reachable = mesh_reachable || ping_ms.is_some();
+            let online = direct_reachable || cloud_online;
+            if !direct_reachable && cloud_online {
+                route_badge = "Cloud".to_string();
+                is_p2p = false;
+            }
             if latency_ms.is_none() {
                 latency_ms = ping_ms;
             }
@@ -3202,7 +3333,13 @@ $out = @{{
                 sunshine_paired: false,
                 metrics: None,
                 last_checked_epoch: now_epoch,
-                last_error: if online { String::new() } else { "Mobile device unreachable".to_string() },
+                last_error: if direct_reachable {
+                    String::new()
+                } else if cloud_online {
+                    "云端在线（当前设备未接入虚拟组网 VPN，仅显示在线状态）".to_string()
+                } else {
+                    "Mobile device unreachable".to_string()
+                },
             };
             return Ok(self.commit_probe_snapshot(host_id, snap));
         }
@@ -3355,12 +3492,25 @@ $out = @{{
         };
         let ping_reachable = ping_ms.is_some();
 
-        let online = sunshine_reachable || ssh_reachable || mesh_reachable || file_agent_reachable || ping_reachable;
-        if online {
+        let direct_reachable =
+            sunshine_reachable || ssh_reachable || mesh_reachable || file_agent_reachable || ping_reachable;
+        let online = direct_reachable || cloud_online;
+        if direct_reachable {
             last_error.clear();
-        }
-        if latency_ms.is_none() {
-            latency_ms = ping_ms.or(if online { Some(1.0) } else { None });
+            if latency_ms.is_none() {
+                latency_ms = ping_ms.or(Some(1.0));
+            }
+        } else if cloud_online {
+            route_badge = "Cloud".to_string();
+            is_p2p = false;
+            latency_ms = None;
+            last_error = if !mesh_running {
+                "云端在线（当前设备未接入虚拟组网 VPN，仅显示在线状态）".to_string()
+            } else {
+                String::new()
+            };
+        } else if latency_ms.is_none() {
+            latency_ms = ping_ms;
         }
 
         let snap = HostProbeSnapshot {
@@ -7893,5 +8043,148 @@ Host lab-box
         assert!(!should_clear_stale_virtual_display(Some(false), false));
         assert!(should_clear_stale_virtual_display(None, true));
         assert!(!should_clear_stale_virtual_display(None, false));
+    }
+
+    #[test]
+    fn cloud_heartbeat_marks_unreachable_mesh_host_online_without_vpn() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("nd-cloud-online-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state = AppState::new_with_state_dir(Some(tmp.clone())).expect("AppState");
+
+        let gpu_host = HostRecord {
+            id: "linux-5090".into(),
+            alias: "5090".into(),
+            hostname: "10.99.0.1".into(),
+            virtual_ip: "10.99.0.1".into(),
+            lan_ip: "10.119.44.66".into(),
+            lan_ips: vec!["10.119.44.66".into()],
+            mac_addresses: vec![],
+            ssh_user: "sunnypea".into(),
+            ssh_port: 22,
+            ssh_password: String::new(),
+            identity_file: "~/.ssh/id_ed25519".into(),
+            proxy_jump: String::new(),
+            http_port: 47989,
+            https_port: 47984,
+            has_custom_port: false,
+            resolution: "1080p".into(),
+            fps: 60,
+            codec: "auto".into(),
+            hwaccel: "auto".into(),
+            auto_bitrate: true,
+            custom_bitrate_kbps: 25000,
+            clipboard_sync: true,
+            privacy_screen: false,
+            virtual_display: false,
+            match_client_aspect: true,
+            extend_placement: "right".into(),
+            pinned: false,
+            platform: "linux".into(),
+            source: "account".into(),
+            device_id: "linux-5090".into(),
+            recent_vscode_paths: vec![],
+        };
+        let fresh_dev = nodedeck_core::models::ControlPlaneDevice {
+            device_id: "linux-5090".into(),
+            device_name: "5090".into(),
+            platform: "linux".into(),
+            role: "both".into(),
+            virtual_ip: "10.99.0.1".into(),
+            virtual_cidr: "10.99.0.1/24".into(),
+            ssh_user: "sunnypea".into(),
+            ssh_port: 22,
+            sunshine_http_port: 47989,
+            sunshine_https_port: 47984,
+            sunshine_enabled: true,
+            lan_ips: vec!["10.119.44.66".into()],
+            mac_addresses: vec![],
+            online: true,
+            last_seen: now - 5,
+        };
+        let stale_dev = nodedeck_core::models::ControlPlaneDevice {
+            last_seen: now - 300,
+            ..fresh_dev.clone()
+        };
+        let mk_acct = |dev: nodedeck_core::models::ControlPlaneDevice| AccountSession {
+            server_url: "https://example.invalid".into(),
+            token: "tok".into(),
+            ssh_user: "ipad".into(),
+            user: nodedeck_core::models::ControlPlaneUser {
+                id: 1,
+                username: "u".into(),
+                display_name: "U".into(),
+                avatar: String::new(),
+            },
+            device: nodedeck_core::models::ControlPlaneDevice {
+                device_id: "ios-test".into(),
+                device_name: "iPad".into(),
+                platform: "ios".into(),
+                ..dev.clone()
+            },
+            mesh: nodedeck_core::models::ControlPlaneMeshInfo {
+                network_name: "nd-test".into(),
+                network_secret: "sec".into(),
+                seed_uri: String::new(),
+                subnet: "10.99.0.0/24".into(),
+                listen_port: 28443,
+            },
+            devices: vec![dev],
+            client_certs: vec![],
+            ssh_public_keys: vec![],
+            active_room: None,
+        };
+
+        // Fresh heartbeat -> online; stale >180s -> offline
+        assert!(is_cloud_device_online(&Some(mk_acct(fresh_dev.clone())), &gpu_host, now));
+        assert!(!is_cloud_device_online(&Some(mk_acct(stale_dev.clone())), &gpu_host, now));
+
+        // Seed Cloud online probe when no VPN is running
+        *state.hosts.lock().unwrap() = vec![gpu_host.clone()];
+        state.sync_cloud_online_probes(&mk_acct(fresh_dev));
+        {
+            let p = state.probes.lock().unwrap();
+            let s = p.get("linux-5090").expect("seeded probe");
+            assert!(s.online);
+            assert_eq!(s.route_badge, "Cloud");
+            assert!(s.latency_ms.is_none());
+        }
+
+        // Flip Cloud-only probe offline when heartbeat goes stale
+        state.sync_cloud_online_probes(&mk_acct(stale_dev.clone()));
+        assert!(!state.probes.lock().unwrap().get("linux-5090").unwrap().online);
+
+        // Do NOT clobber an active direct P2P probe
+        state.probes.lock().unwrap().insert(
+            "linux-5090".into(),
+            HostProbeSnapshot {
+                host_id: "linux-5090".into(),
+                online: true,
+                is_current_device: false,
+                ssh_reachable: true,
+                mesh_reachable: true,
+                ping_reachable: false,
+                file_agent_reachable: true,
+                active_address: "10.99.0.1".into(),
+                route_badge: "P2P · UDP".into(),
+                is_p2p: true,
+                latency_ms: Some(18.0),
+                sunshine_reachable: true,
+                sunshine_busy: false,
+                sunshine_paired: true,
+                metrics: None,
+                last_checked_epoch: now,
+                last_error: String::new(),
+            },
+        );
+        state.sync_cloud_online_probes(&mk_acct(stale_dev));
+        let p2p = state.probes.lock().unwrap().get("linux-5090").cloned().unwrap();
+        assert!(p2p.online);
+        assert_eq!(p2p.route_badge, "P2P · UDP");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
