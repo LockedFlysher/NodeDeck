@@ -223,14 +223,58 @@ class GeneralAboutTab extends StatelessWidget {
                   ),
                   NdButton(
                     icon: NdIconData.downloadCircle,
-                    label: hasUpdate
-                        ? l10n.t('立即更新', 'Update Now')
-                        : l10n.checkUpdate,
-                    variant: hasUpdate ? NdButtonVariant.primary : NdButtonVariant.secondary,
+                    label: (update != null && update.isReadyToInstall)
+                        ? l10n.t('立即安装', 'Install Now')
+                        : (update != null && (update.state == 'downloading' || update.state == 'verifying')
+                            ? l10n.t('查看进度', 'View Progress')
+                            : (hasUpdate
+                                ? l10n.t('立即更新', 'Update Now')
+                                : l10n.checkUpdate)),
+                    variant: (hasUpdate || (update?.isReadyToInstall ?? false))
+                        ? NdButtonVariant.primary
+                        : NdButtonVariant.secondary,
                     onPressed: onOpenUpdater,
                   ),
                 ],
               ),
+              if (update != null &&
+                  (update.state == 'downloading' ||
+                      update.state == 'verifying' ||
+                      update.isReadyToInstall)) ...[
+                const SizedBox(height: 10),
+                if (update.state == 'downloading' && update.totalBytes <= 0)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      minHeight: 5,
+                      backgroundColor: p.accent.withValues(alpha: p.isDark ? 0.22 : 0.14),
+                      valueColor: AlwaysStoppedAnimation<Color>(p.accent),
+                    ),
+                  )
+                else
+                  NdMeterBar(
+                    fraction: update.isReadyToInstall || update.state == 'verifying'
+                        ? 1.0
+                        : update.downloadFraction,
+                    baseColor: update.isReadyToInstall ? p.online : p.accent,
+                    height: 5,
+                    applySeverity: false,
+                  ),
+                const SizedBox(height: 5),
+                Text(
+                  update.isReadyToInstall
+                      ? l10n.t('安装包已就绪，点击「立即安装」', 'Package ready — tap "Install Now"')
+                      : (update.state == 'verifying'
+                          ? l10n.t('校验 SHA-256…', 'Verifying SHA-256…')
+                          : (update.totalBytes > 0
+                              ? '${l10n.t('下载中', 'Downloading')} ${update.downloadPercent}%'
+                              : l10n.t('正在下载…', 'Downloading…'))),
+                  style: NdTextStyles.ui(
+                    fontSize: 11.5,
+                    color: update.isReadyToInstall ? p.online : p.textSecondary,
+                  ),
+                ),
+              ],
               Divider(height: 18, color: p.divider),
               Row(
                 children: [

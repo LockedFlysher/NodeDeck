@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.13';
+const String kNdAppVersion = '4.0.14';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers

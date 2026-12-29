@@ -504,6 +504,7 @@ impl UpdateManager {
             }
             s.state = "downloading".to_string();
             s.bytes_received = 0;
+            s.downloaded_path.clear();
             s.message.clear();
             s.clone()
         };
@@ -535,7 +536,9 @@ impl UpdateManager {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let work_dir = base_dir.join(format!("nodedeck-update-{}", info.latest_version));
+        let work_dir_name = format!("nodedeck-update-{}", info.latest_version);
+        cleanup_stale_update_dirs(&base_dir, &work_dir_name);
+        let work_dir = base_dir.join(&work_dir_name);
         fs::create_dir_all(&work_dir).context("create update staging directory")?;
         let pkg_path = work_dir.join(&info.asset_name);
 
@@ -650,7 +653,7 @@ impl UpdateManager {
                 s.message = "APK 已下载并完成 SHA-256 校验，正在调起系统安装器…".to_string();
             } else if cfg!(target_os = "ios") {
                 s.state = "ready_to_install".to_string();
-                s.message = "IPA 已就绪，请通过 SideStore / LiveContainer 或浏览器下载页安装。".to_string();
+                s.message = "IPA 已下载并完成 SHA-256 校验，正在调起系统安装菜单（可直接选 LiveContainer / SideStore / AltStore / 巨魔安装）。".to_string();
             } else {
                 s.state = "installing".to_string();
                 s.message = "Launching installer…".to_string();
@@ -802,8 +805,27 @@ fn launch_platform_installer(
     _on_request_quit: &(impl Fn() + Send + Sync + 'static),
 ) -> Result<()> {
     // On Android/iOS the Flutter shell observes `state == "ready_to_install"` with
-    // `downloaded_path` and invokes Android FileProvider ACTION_VIEW / iOS release URL.
+    // `downloaded_path` and invokes Android FileProvider ACTION_VIEW / iOS `installIpa`
+    // (`UIActivityViewController` handoff to LiveContainer / SideStore / AltStore / TrollStore / Files).
     Ok(())
+}
+
+fn cleanup_stale_update_dirs(base_dir: &std::path::Path, keep_dir_name: &str) {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("nodedeck-update-") && name != keep_dir_name {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 #[cfg(all(
@@ -920,5 +942,36 @@ e89e30421eb7479c5a5ba1a40260f6e3883f951ca9ee7ae2297f31c760e5dbc1 *nodedeck_2.3.9
         assert_eq!(select_platform_asset(&assets, "macos").map(|a| a.name.as_str()), Some("NodeDeck-macos-arm64-v4.0.1.zip"));
         assert_eq!(select_platform_asset(&assets, "android").map(|a| a.name.as_str()), Some("NodeDeck-android-arm64-v4.0.1.apk"));
         assert_eq!(select_platform_asset(&assets, "ios").map(|a| a.name.as_str()), Some("NodeDeck-ios-arm64-v4.0.1-unsigned.ipa"));
+
+        let ios_standard = vec![
+            GhAsset { name: "NodeDeck-ios-arm64-v4.0.14.ipa".into(), size: 10, browser_download_url: "u6".into() },
+            GhAsset { name: "NodeDeck-macos-arm64-v4.0.14.zip".into(), size: 11, browser_download_url: "u7".into() },
+        ];
+        assert_eq!(select_platform_asset(&ios_standard, "ios").map(|a| a.name.as_str()), Some("NodeDeck-ios-arm64-v4.0.14.ipa"));
+    }
+
+    #[test]
+    fn cleanup_stale_update_dirs_keeps_current_and_unrelated() {
+        let root = std::env::temp_dir().join(format!(
+            "nodedeck-updater-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let old_dir = root.join("nodedeck-update-4.0.12");
+        let keep_dir = root.join("nodedeck-update-4.0.14");
+        let other_dir = root.join("unrelated-folder");
+        let other_file = root.join("notes.txt");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&keep_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(&other_file, "keep").unwrap();
+
+        cleanup_stale_update_dirs(&root, "nodedeck-update-4.0.14");
+
+        assert!(!old_dir.exists());
+        assert!(keep_dir.exists());
+        assert!(other_dir.exists());
+        assert!(other_file.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

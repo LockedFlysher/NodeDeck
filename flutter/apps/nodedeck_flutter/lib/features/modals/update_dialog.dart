@@ -15,6 +15,8 @@ Future<void> showUpdateDialog(
   required NdAppStore store,
   required NdToastController toasts,
   bool autoCheck = false,
+  bool? isIosOverride,
+  bool? isAndroidOverride,
 }) {
   return showDialog<void>(
     context: context,
@@ -22,6 +24,8 @@ Future<void> showUpdateDialog(
       store: store,
       toasts: toasts,
       autoCheck: autoCheck,
+      isIosOverride: isIosOverride,
+      isAndroidOverride: isAndroidOverride,
     ),
   );
 }
@@ -31,11 +35,15 @@ class _UpdateDialog extends StatefulWidget {
     required this.store,
     required this.toasts,
     required this.autoCheck,
+    this.isIosOverride,
+    this.isAndroidOverride,
   });
 
   final NdAppStore store;
   final NdToastController toasts;
   final bool autoCheck;
+  final bool? isIosOverride;
+  final bool? isAndroidOverride;
 
   @override
   State<_UpdateDialog> createState() => _UpdateDialogState();
@@ -43,16 +51,20 @@ class _UpdateDialog extends StatefulWidget {
 
 class _UpdateDialogState extends State<_UpdateDialog> {
   static const MethodChannel _platformChannel = MethodChannel('com.nodedeck.app/platform');
-  String? _autoLaunchedApkPath;
+  String? _autoLaunchedPackagePath;
 
-  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
-  bool get _isIos => !kIsWeb && Platform.isIOS;
+  bool get _isAndroid => widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+  bool get _isIos => widget.isIosOverride ?? (!kIsWeb && Platform.isIOS);
 
   @override
   void initState() {
     super.initState();
+    final existing = widget.store.updateInfo;
+    if (existing != null && existing.isReadyToInstall && existing.downloadedPath.isNotEmpty) {
+      _autoLaunchedPackagePath = existing.downloadedPath;
+    }
     widget.store.addListener(_onStoreChanged);
-    final st = widget.store.updateInfo?.state ?? 'idle';
+    final st = existing?.state ?? 'idle';
     if (widget.autoCheck && st != 'downloading' && st != 'installing' && st != 'verifying') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_runCheck());
@@ -67,14 +79,48 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   }
 
   void _onStoreChanged() {
-    if (!mounted || !_isAndroid) return;
+    if (!mounted || (!_isAndroid && !_isIos)) return;
     final info = widget.store.updateInfo;
     if (info != null &&
         info.isReadyToInstall &&
         info.downloadedPath.isNotEmpty &&
-        _autoLaunchedApkPath != info.downloadedPath) {
-      _autoLaunchedApkPath = info.downloadedPath;
-      unawaited(_launchAndroidApkInstaller(info.downloadedPath));
+        _autoLaunchedPackagePath != info.downloadedPath) {
+      _autoLaunchedPackagePath = info.downloadedPath;
+      if (_isAndroid) {
+        unawaited(_launchAndroidApkInstaller(info.downloadedPath));
+      } else {
+        unawaited(_launchIosIpaInstaller(info.downloadedPath));
+      }
+    }
+  }
+
+  Future<void> _launchIosIpaInstaller(String ipaPath) async {
+    final l10n = widget.store.l10n;
+    try {
+      final status = await _platformChannel.invokeMethod<String>(
+        'installIpa',
+        <String, dynamic>{'path': ipaPath},
+      );
+      if (!mounted) return;
+      if (status == 'shared') {
+        widget.toasts.ok(
+          l10n.t('已将 IPA 交给系统安装程序', 'Handed IPA to iOS installer'),
+        );
+      } else if (status == 'dismissed') {
+        widget.toasts.info(
+          l10n.t(
+            '可随时点击「安装 / 导入 IPA」或在「文件 → NodeDeck → Updates」中导入',
+            'Tap "Install / Import IPA" anytime or open Files → NodeDeck → Updates',
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        final msg = ndFriendlyError(e, fallback: l10n.t('无法调起安装菜单', 'Unable to open install menu'));
+        widget.toasts.err(
+          l10n.t('调起 IPA 安装菜单失败：$msg', 'Failed to open IPA install menu: $msg'),
+        );
+      }
     }
   }
 
@@ -152,10 +198,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               compact: true,
             ),
           'downloading' => NdBadge(
-              label: '${l10n.t('下载中', 'Downloading')} ${info.downloadPercent}%',
+              label: info.totalBytes > 0
+                  ? '${l10n.t('下载中', 'Downloading')} ${info.downloadPercent}%'
+                  : l10n.t('下载中…', 'Downloading…'),
               tone: NdBadgeTone.cloud,
               compact: true,
-              mono: true,
+              mono: info.totalBytes > 0,
             ),
           'verifying' => NdBadge(
               label: l10n.t('校验 SHA-256…', 'Verifying SHA-256…'),
@@ -237,29 +285,52 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               ),
               if (isBusyTransfer) ...[
                 const SizedBox(height: 12),
-                NdMeterBar(
-                  fraction: isInstalling ? 1.0 : info.downloadFraction,
-                  baseColor: p.accent,
-                  height: 7,
-                  applySeverity: false,
-                ),
+                if (isDownloading && info.totalBytes <= 0)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      minHeight: 7,
+                      backgroundColor: p.accent.withValues(alpha: p.isDark ? 0.22 : 0.14),
+                      valueColor: AlwaysStoppedAnimation<Color>(p.accent),
+                    ),
+                  )
+                else
+                  NdMeterBar(
+                    fraction: (isInstalling || isVerifying) ? 1.0 : info.downloadFraction,
+                    baseColor: p.accent,
+                    height: 7,
+                    applySeverity: false,
+                  ),
                 const SizedBox(height: 6),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      isInstalling
-                          ? l10n.installingUpdate(latestVer)
-                          : (isVerifying
-                              ? l10n.t('正在校验安装包完整性…', 'Verifying installer checksum…')
-                              : l10n.updatingProgress(latestVer, info.downloadPercent)),
-                      style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
-                    ),
-                    if (info.totalBytes > 0)
-                      Text(
-                        '${_formatBytes(info.bytesReceived)} / ${_formatBytes(info.totalBytes)}',
-                        style: NdTextStyles.mono(fontSize: 11.5, color: p.textTertiary),
+                    Expanded(
+                      child: Text(
+                        isInstalling
+                            ? l10n.installingUpdate(latestVer)
+                            : (isVerifying
+                                ? l10n.t('正在校验安装包完整性…', 'Verifying installer checksum…')
+                                : (info.totalBytes > 0
+                                    ? l10n.updatingProgress(latestVer, info.downloadPercent)
+                                    : l10n.t('正在下载 v$latestVer…', 'Downloading v$latestVer…'))),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
                       ),
+                    ),
+                    if (info.totalBytes > 0 || info.bytesReceived > 0) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          info.totalBytes > 0
+                              ? '${_formatBytes(info.bytesReceived)} / ${_formatBytes(info.totalBytes)}'
+                              : _formatBytes(info.bytesReceived),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: NdTextStyles.mono(fontSize: 11.5, color: p.textTertiary),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ],
@@ -334,37 +405,44 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 variant: NdButtonVariant.secondary,
                 onPressed: _runCheck,
               ),
-            if (info.isReadyToInstall && _isAndroid)
+            if (info.isReadyToInstall && (_isAndroid || _isIos))
               NdAsyncButton(
                 icon: NdIconData.downloadCircle,
-                label: l10n.t('立即安装 APK', 'Install APK'),
+                label: _isAndroid
+                    ? l10n.t('立即安装 APK', 'Install APK')
+                    : l10n.t('安装 / 导入 IPA', 'Install / Import IPA'),
                 variant: NdButtonVariant.primary,
-                onPressed: () => _launchAndroidApkInstaller(info.downloadedPath),
+                onPressed: () => _isAndroid
+                    ? _launchAndroidApkInstaller(info.downloadedPath)
+                    : _launchIosIpaInstaller(info.downloadedPath),
               )
-            else if (info.hasUpdate && !isBusyTransfer && _isIos)
-              NdAsyncButton(
-                icon: NdIconData.externalLink,
-                label: l10n.t('打开下载页', 'Open Release Page'),
-                variant: NdButtonVariant.primary,
-                onPressed: () => _openReleasePage(info.releaseUrl),
-              )
-            else if (info.hasUpdate && !isBusyTransfer)
+            else if (info.hasUpdate && !isBusyTransfer) ...[
+              if (info.state == 'error' && info.releaseUrl.isNotEmpty)
+                NdAsyncButton(
+                  icon: NdIconData.externalLink,
+                  label: l10n.t('打开下载页', 'Release Page'),
+                  variant: NdButtonVariant.secondary,
+                  onPressed: () => _openReleasePage(info.releaseUrl),
+                ),
               NdAsyncButton(
                 icon: NdIconData.downloadCircle,
                 label: _isAndroid
                     ? l10n.t('下载并安装 APK', 'Download & Install APK')
-                    : l10n.t('安装并重启', 'Install & Relaunch'),
+                    : (_isIos
+                        ? l10n.t('下载并安装 IPA', 'Download & Install IPA')
+                        : l10n.t('安装并重启', 'Install & Relaunch')),
                 variant: NdButtonVariant.primary,
                 onPressed: () async {
                   try {
-                    _autoLaunchedApkPath = null;
+                    _autoLaunchedPackagePath = null;
                     await widget.store.installUpdate();
-                    widget.toasts.ok(l10n.t('开始下载并安装更新…', 'Starting update installation…'));
+                    widget.toasts.ok(l10n.t('开始下载更新包…', 'Starting update download…'));
                   } catch (e) {
                     widget.toasts.err(e is EngineApiException ? e.message : e.toString());
                   }
                 },
               ),
+            ],
           ],
         );
       },

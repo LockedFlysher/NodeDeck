@@ -106,7 +106,7 @@ import UIKit
       name: "com.nodedeck.app/platform",
       binaryMessenger: messenger
     )
-    platChannel.setMethodCallHandler { call, result in
+    platChannel.setMethodCallHandler { [weak self] call, result in
       switch call.method {
       case "openUrl":
         if let args = call.arguments as? [String: Any],
@@ -119,6 +119,47 @@ import UIKit
           }
         } else {
           result(false)
+        }
+      case "installIpa":
+        guard let args = call.arguments as? [String: Any],
+              let rawPath = args["path"] as? String else {
+          result(FlutterError(code: "INVALID_ARGS", message: "Missing IPA path", details: nil))
+          return
+        }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else {
+          result(FlutterError(code: "NOT_FOUND", message: "IPA file not found", details: trimmed))
+          return
+        }
+        DispatchQueue.main.async {
+          guard let presenter = self?.topViewController() else {
+            result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Unable to find active view controller", details: nil))
+            return
+          }
+          if presenter is UIActivityViewController {
+            result("already_presented")
+            return
+          }
+          let fileURL = URL(fileURLWithPath: trimmed)
+          let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+          if let pop = activityVC.popoverPresentationController {
+            pop.sourceView = presenter.view
+            pop.sourceRect = CGRect(
+              x: presenter.view.bounds.midX,
+              y: presenter.view.bounds.midY,
+              width: 1,
+              height: 1
+            )
+            pop.permittedArrowDirections = []
+          }
+          var settled = false
+          activityVC.completionWithItemsHandler = { _, completed, _, _ in
+            if !settled {
+              settled = true
+              result(completed ? "shared" : "dismissed")
+            }
+          }
+          presenter.present(activityVC, animated: true, completion: nil)
         }
       default:
         result(FlutterMethodNotImplemented)
@@ -141,6 +182,32 @@ import UIKit
     }
   }
 
+  private func topViewController() -> UIViewController? {
+    let windowScenes = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+    let orderedScenes = windowScenes.sorted { lhs, rhs in
+      let lActive = lhs.activationState == .foregroundActive
+      let rActive = rhs.activationState == .foregroundActive
+      return lActive && !rActive
+    }
+    var rootVC: UIViewController?
+    for scene in orderedScenes {
+      if let keyRoot = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+        rootVC = keyRoot
+        break
+      }
+      if let firstRoot = scene.windows.first?.rootViewController {
+        rootVC = firstRoot
+        break
+      }
+    }
+    var current = rootVC
+    while let presented = current?.presentedViewController {
+      current = presented
+    }
+    return current
+  }
+
   private func startEmbeddedEngine() -> Result<[String: Any], NSError> {
     let baseDir =
       FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -157,11 +224,18 @@ import UIKit
     if !devName.isEmpty {
       setenv("NODEDECK_DEVICE_NAME", devName, 1)
     }
+    var configuredUpdateDir = false
     if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
       try? FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
       setenv("NODEDECK_LOCAL_FILES_DIR", docsDir.path, 1)
+      let updDir = docsDir.appendingPathComponent("Updates", isDirectory: true)
+      if (try? FileManager.default.createDirectory(at: updDir, withIntermediateDirectories: true)) != nil {
+        setenv("NODEDECK_UPDATE_DIR", updDir.path, 1)
+        configuredUpdateDir = true
+      }
     }
-    if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+    if !configuredUpdateDir,
+       let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
       let updDir = cachesDir.appendingPathComponent("nodedeck-updates", isDirectory: true)
       try? FileManager.default.createDirectory(at: updDir, withIntermediateDirectories: true)
       setenv("NODEDECK_UPDATE_DIR", updDir.path, 1)

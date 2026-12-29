@@ -1356,7 +1356,11 @@ class _UpdateReadyBarState extends State<_UpdateReadyBar> {
 
     final String label;
     if (u.state == 'downloading') {
-      label = l10n.updatingProgress(u.latestVersion, u.downloadPercent);
+      label = u.totalBytes > 0
+          ? l10n.updatingProgress(u.latestVersion, u.downloadPercent)
+          : l10n.t('正在下载 v${u.latestVersion}…', 'Downloading v${u.latestVersion}…');
+    } else if (u.state == 'ready_to_install') {
+      label = l10n.t('安装包已就绪 v${u.latestVersion}', 'Update Ready v${u.latestVersion}');
     } else if (u.state == 'installing' || u.state == 'verifying') {
       label = l10n.installingUpdate(u.latestVersion);
     } else {
