@@ -20,7 +20,11 @@ Future<bool?> showHostAuthDialog(
       toasts: toasts,
       hostId: hostId,
     ),
-  );
+  ).whenComplete(() {
+    if (store.pendingAuthHostId == hostId) {
+      store.clearPendingAuthHost();
+    }
+  });
 }
 
 /// Prompts whether to promote a one-time authorized session to remembered trust

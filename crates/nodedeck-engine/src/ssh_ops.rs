@@ -216,7 +216,7 @@ fn configure_ssh_cmd(cmd: &mut Command, target: &SshTarget, connect_timeout: u64
     }
 }
 
-fn expand_tilde(p: &str) -> String {
+pub(crate) fn expand_tilde(p: &str) -> String {
     if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest).to_string_lossy().into_owned();
@@ -838,9 +838,9 @@ print(json.dumps({{
 
 pub async fn set_privacy_screen(target: &SshTarget, enabled: bool) -> bool {
     let remote_cmd = if enabled {
-        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
+        "if [ \"$(uname -s 2>/dev/null)\" = \"Linux\" ] && command -v brightnessctl >/dev/null 2>&1; then brightnessctl -s >/dev/null 2>&1 && brightnessctl set 0 >/dev/null 2>&1; else exit 2; fi"
     } else {
-        "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
+        "if [ \"$(uname -s 2>/dev/null)\" = \"Linux\" ] && command -v brightnessctl >/dev/null 2>&1; then brightnessctl -r >/dev/null 2>&1; else exit 2; fi"
     };
     run_ssh_command(target, remote_cmd, None, 6)
         .await
@@ -1621,7 +1621,7 @@ pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         // Note: on Ubuntu 25.04+ / GNOME 47+, `/usr/bin/x-terminal-emulator` points to `ptyxis`,
         // which rejects `-e` and requires `--new-window -- <cmd...>`. Check ptyxis & modern terminals first.
@@ -1656,6 +1656,11 @@ pub fn open_ssh_terminal(target: &SshTarget) -> Result<()> {
             }
         }
         bail!("No supported terminal emulator found (tried ptyxis, gnome-terminal, konsole, xfce4-terminal, alacritty, kitty, x-terminal-emulator, xterm)")
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = ssh_args;
+        bail!("Launching a local system terminal is not supported on mobile devices")
     }
 }
 
@@ -1718,13 +1723,18 @@ pub fn open_vscode_remote(alias: &str, remote_path: &str) -> Result<()> {
             .context("launch VS Code via open -b com.microsoft.VSCode")?;
         return Ok(());
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         std::process::Command::new("code")
             .args(["--remote", &target_arg, path])
             .spawn()
             .context("launch VS Code Remote-SSH (ensure `code` is in PATH)")?;
         Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (target_arg, path);
+        bail!("Launching VS Code Remote-SSH is not supported on mobile devices")
     }
 }
 
@@ -1754,13 +1764,17 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
         }
         return Ok(());
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)
             .spawn()
             .context("open URL via xdg-open")?;
         Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        bail!("Opening URLs via engine is not supported on mobile devices; use the native app launcher")
     }
 }
 
@@ -1791,13 +1805,17 @@ pub fn open_explorer_path(path: &str) -> Result<()> {
         }
         return Ok(());
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
             .arg(&expanded)
             .spawn()
             .context("open path via xdg-open")?;
         Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        bail!("Opening system file explorer is not supported on mobile devices")
     }
 }
 

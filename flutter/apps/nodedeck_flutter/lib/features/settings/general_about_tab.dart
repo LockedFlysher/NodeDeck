@@ -76,16 +76,18 @@ class GeneralAboutTab extends StatelessWidget {
                   value: settings.launchAtLogin,
                   onChanged: (v) => _updateSetting(() => store.updateSettings(launchAtLogin: v)),
                 ),
-                Divider(height: 16, color: p.divider),
-                _ToggleRow(
-                  title: l10n.silentStart,
-                  subtitle: l10n.t(
-                    '启动后静默最小化到系统托盘并在后台保活',
-                    'Start minimized to system tray and keep services alive',
+                if (!kIsWeb && Platform.isMacOS) ...[
+                  Divider(height: 16, color: p.divider),
+                  _ToggleRow(
+                    title: l10n.silentStart,
+                    subtitle: l10n.t(
+                      '启动后静默最小化到顶部菜单栏并在后台保活',
+                      'Start minimized to the menu bar and keep services alive',
+                    ),
+                    value: settings.silentStart,
+                    onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
                   ),
-                  value: settings.silentStart,
-                  onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
-                ),
+                ],
                 Divider(height: 16, color: p.divider),
                 _ToggleRow(
                   title: l10n.autoStartHost,
@@ -305,7 +307,7 @@ class GeneralAboutTab extends StatelessWidget {
                   ),
                 ],
               ),
-              if (kIsWeb || !Platform.isIOS) ...[
+              if (!isMobileClient && !kIsWeb) ...[
                 Divider(height: 18, color: p.divider),
                 Row(
                   children: [

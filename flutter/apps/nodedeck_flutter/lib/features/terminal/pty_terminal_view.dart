@@ -1749,6 +1749,10 @@ String? encodeVtKey({
   if (character != null && character.isNotEmpty) {
     final first = character.codeUnitAt(0);
     if (first >= 0x20 && first != 0x7F) {
+      // Preserve printable AltGr (Ctrl+Alt) characters verbatim without prepending ESC.
+      if (ctrl && alt) {
+        return character;
+      }
       return alt ? '\x1b$character' : character;
     }
   }
@@ -1767,6 +1771,7 @@ class PtyTerminalView extends StatefulWidget {
     required this.host,
     required this.onClose,
     this.enableResizeDebounce = true,
+    this.isMobileOverride,
   });
 
   final NdAppStore store;
@@ -1774,6 +1779,7 @@ class PtyTerminalView extends StatefulWidget {
   final HostConfig host;
   final VoidCallback onClose;
   final bool enableResizeDebounce;
+  final bool? isMobileOverride;
 
   @override
   State<PtyTerminalView> createState() => _PtyTerminalViewState();
@@ -1806,6 +1812,7 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
 
   HostCapabilities get _caps => widget.store.capabilitiesFor(widget.host);
   String get _targetHostId => _caps.isSelf ? 'self' : widget.host.id;
+  bool get _isMobileTouch => widget.isMobileOverride ?? widget.store.isMobileClient;
 
   @override
   void initState() {
@@ -1887,47 +1894,50 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
     _startCursorBlink();
   }
 
-  void _focusCanvas() {
+  void _focusCanvas({bool openSoftKeyboard = true}) {
     if (!mounted) return;
     if (!_canvasFocus.hasFocus) {
       FocusScope.of(context).requestFocus(_canvasFocus);
     }
     _resetCursorBlink();
-    final isMobileTouch = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
-    if (isMobileTouch && _activeSessionId != null && _alive) {
+    if (openSoftKeyboard && _isMobileTouch && _activeSessionId != null && _alive) {
       _openSoftKeyboard();
     }
   }
 
   void _handleDirectSoftText(String text) {
     if (_activeSessionId == null || !_alive || text.isEmpty) return;
-    if (_ctrlLatched && text.length == 1) {
-      final code = text.codeUnitAt(0);
-      String? ctrlByte;
-      if (code >= 0x61 && code <= 0x7A) {
-        ctrlByte = String.fromCharCode(code - 0x60);
-      } else if (code >= 0x41 && code <= 0x5A) {
-        ctrlByte = String.fromCharCode(code - 0x40);
-      } else {
-        ctrlByte = switch (text) {
-          '[' => '\x1b',
-          '\\' => '\x1c',
-          ']' => '\x1d',
-          '^' => '\x1e',
-          '_' => '\x1f',
-          _ => null,
-        };
-      }
-      if (ctrlByte != null) {
-        setState(() => _ctrlLatched = false);
-        unawaited(_sendRaw(ctrlByte));
-        return;
+    if (_ctrlLatched) {
+      setState(() => _ctrlLatched = false);
+      if (text.length == 1) {
+        final code = text.codeUnitAt(0);
+        String? ctrlByte;
+        if (code >= 0x61 && code <= 0x7A) {
+          ctrlByte = String.fromCharCode(code - 0x60);
+        } else if (code >= 0x41 && code <= 0x5A) {
+          ctrlByte = String.fromCharCode(code - 0x40);
+        } else {
+          ctrlByte = switch (text) {
+            ' ' => '\x00',
+            '[' => '\x1b',
+            '\\' => '\x1c',
+            ']' => '\x1d',
+            '^' => '\x1e',
+            '_' => '\x1f',
+            _ => null,
+          };
+        }
+        if (ctrlByte != null) {
+          unawaited(_sendRaw(ctrlByte));
+          return;
+        }
       }
     }
     unawaited(_sendRaw(text));
   }
 
   void _openSoftKeyboard() {
+    if (!_isMobileTouch) return;
     final brightness = context.nd.isDark ? Brightness.dark : Brightness.light;
     _directSoftKb.open(keyboardAppearance: brightness);
     if (!_softKbOpen && mounted) {
@@ -2271,10 +2281,15 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
       return KeyEventResult.ignored;
     }
 
+    final effectiveCtrl = ctrl || _ctrlLatched;
+    if (_ctrlLatched && !meta) {
+      setState(() => _ctrlLatched = false);
+    }
+
     final mapped = encodeVtKey(
       key: key,
       character: event.character,
-      ctrl: ctrl,
+      ctrl: effectiveCtrl,
       alt: alt,
       shift: shift,
       appCursorKeys: _buffer.applicationCursorKeys,
@@ -2560,14 +2575,47 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                   onKeyEvent: _handleCanvasKey,
                   child: MouseRegion(
                     cursor: SystemMouseCursors.text,
-                    child: Listener(
-                      behavior: HitTestBehavior.translucent,
-                      onPointerDown: (_) => _focusCanvas(),
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _focusCanvas,
-                        onSecondaryTap: () => unawaited(_pasteClipboard()),
-                        child: Container(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _focusCanvas,
+                      onSecondaryTap: () => unawaited(_pasteClipboard()),
+                      onLongPressStart: _isMobileTouch
+                          ? (details) => unawaited(
+                                showMenu<String>(
+                                  context: context,
+                                  position: RelativeRect.fromLTRB(
+                                    details.globalPosition.dx,
+                                    details.globalPosition.dy,
+                                    details.globalPosition.dx,
+                                    details.globalPosition.dy,
+                                  ),
+                                  items: [
+                                    PopupMenuItem<String>(
+                                      value: 'paste',
+                                      child: Text(l10n.t('粘贴', 'Paste')),
+                                    ),
+                                    PopupMenuItem<String>(
+                                      value: 'copy_all',
+                                      child: Text(l10n.ptyCopyAll),
+                                    ),
+                                    PopupMenuItem<String>(
+                                      value: 'clear',
+                                      child: Text(l10n.ptyClearScreen),
+                                    ),
+                                  ],
+                                ).then((val) {
+                                  if (val == 'paste') {
+                                    unawaited(_pasteClipboard());
+                                  } else if (val == 'copy_all') {
+                                    unawaited(_copyAll());
+                                  } else if (val == 'clear') {
+                                    setState(() => _buffer.clear());
+                                    _focusCanvas();
+                                  }
+                                }),
+                              )
+                          : null,
+                      child: Container(
                           width: double.infinity,
                           height: double.infinity,
                           color: theme.bg,
@@ -2614,143 +2662,146 @@ class _PtyTerminalViewState extends State<PtyTerminalView> {
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
             ),
           ),
 
-          // Slim Direct-Input Shortcut Keys Bar (zero TextField obstruction)
-          Container(
-            padding: EdgeInsets.fromLTRB(
-              10,
-              6,
-              10,
-              6 + MediaQuery.viewInsetsOf(context).bottom,
-            ),
-            decoration: BoxDecoration(
-              color: theme.barBg,
-              border: Border(top: BorderSide(color: theme.border, width: 1)),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: 'Esc',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('\x1b'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: 'Tab',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('\t'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          key: const ValueKey<String>('pty_ctrl_latch'),
-                          theme: theme,
-                          label: 'Ctrl',
-                          active: _ctrlLatched,
-                          onPressed: () {
-                            setState(() => _ctrlLatched = !_ctrlLatched);
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: 'Ctrl+C',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('\x03'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: 'Ctrl+D',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('\x04'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: '↑',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('${arrowPrefix}A'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: '↓',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('${arrowPrefix}B'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: '←',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('${arrowPrefix}D'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: '→',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('${arrowPrefix}C'));
-                          },
-                        ),
-                        const SizedBox(width: 5),
-                        _QuickKeyChip(
-                          theme: theme,
-                          label: 'Enter',
-                          onPressed: () {
-                            _focusCanvas();
-                            unawaited(_sendRaw('\r'));
-                          },
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          l10n.ptyKeepAliveHint,
-                          style: NdTextStyles.ui(fontSize: 11, color: theme.muted),
-                        ),
-                      ],
+          // Slim Direct-Input Shortcut Keys Bar (mobile / touch only — Desktop uses physical keyboard)
+          if (_isMobileTouch)
+            Container(
+              padding: EdgeInsets.fromLTRB(
+                10,
+                6,
+                10,
+                6 + MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              decoration: BoxDecoration(
+                color: theme.barBg,
+                border: Border(top: BorderSide(color: theme.border, width: 1)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: 'Esc',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('\x1b'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: 'Tab',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('\t'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            key: const ValueKey<String>('pty_ctrl_latch'),
+                            theme: theme,
+                            label: 'Ctrl',
+                            active: _ctrlLatched,
+                            onPressed: () {
+                              _focusCanvas();
+                              setState(() => _ctrlLatched = !_ctrlLatched);
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: 'Ctrl+C',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('\x03'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: 'Ctrl+D',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('\x04'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: '↑',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('${arrowPrefix}A'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: '↓',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('${arrowPrefix}B'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: '←',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('${arrowPrefix}D'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: '→',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('${arrowPrefix}C'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            theme: theme,
+                            label: 'Enter',
+                            onPressed: () {
+                              _focusCanvas();
+                              unawaited(_sendRaw('\r'));
+                            },
+                          ),
+                          const SizedBox(width: 5),
+                          _QuickKeyChip(
+                            key: const ValueKey<String>('pty_paste_chip'),
+                            theme: theme,
+                            label: l10n.t('粘贴', 'Paste'),
+                            onPressed: () => unawaited(_pasteClipboard()),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                _QuickKeyChip(
-                  key: const ValueKey<String>('pty_keyboard_toggle'),
-                  theme: theme,
-                  label: _softKbOpen
-                      ? l10n.t('收起', 'Hide')
-                      : l10n.t('键盘', 'Keyboard'),
-                  active: _softKbOpen,
-                  onPressed: _toggleSoftKeyboard,
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  _QuickKeyChip(
+                    key: const ValueKey<String>('pty_keyboard_toggle'),
+                    theme: theme,
+                    label: _softKbOpen
+                        ? l10n.t('收起', 'Hide')
+                        : l10n.t('键盘', 'Keyboard'),
+                    active: _softKbOpen,
+                    onPressed: _toggleSoftKeyboard,
+                  ),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );

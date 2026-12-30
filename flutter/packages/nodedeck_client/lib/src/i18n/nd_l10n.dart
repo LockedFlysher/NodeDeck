@@ -86,6 +86,12 @@ class NdL10n {
         '自动兼容本机 ~/.ssh/config，也可登录账号自动同步名下所有组网节点。',
         'Reads ~/.ssh/config automatically, or sign in to sync all mesh nodes.',
       );
+  String noHostSubFor(bool isMobile) => isMobile
+      ? t(
+          '手动添加主机、局域网扫码配对，或登录账号同步云端设备。',
+          'Add a host manually, pair over LAN, or sign in to sync devices.',
+        )
+      : noHostSub;
 
   // Overview Telemetry
   String get resUsage => t('资源占用', 'Resource Usage');
@@ -122,7 +128,7 @@ class NdL10n {
   String get paired => t('已配对', 'Paired');
   String get unpaired => t('未配对', 'Not Paired');
   String get pairWithPin => t('PIN 码配对', 'Pair with PIN');
-  String get sunshineOffline => t('被控端未响应', 'Host Unreachable');
+  String get sunshineOffline => t('桌面服务未运行', 'Stream Service Offline');
   String get connecting => t('正在连接…', 'Connecting…');
 
   // Workspace / Ops

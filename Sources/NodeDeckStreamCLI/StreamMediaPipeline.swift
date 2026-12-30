@@ -76,6 +76,7 @@ final class LimelightLifecycle: @unchecked Sendable {
     /// remote host so a signal, disconnect, or focus loss never leaves keys stuck down.
     func releaseAllRemoteModifiers() {
         let modifierVKs: [(vk: UInt16, extended: Bool)] = [
+            (0x10, false), (0x11, false), (0x12, false), // Generic Shift/Ctrl/Alt
             (0xA0, false), (0xA1, true), // L/R Shift
             (0xA2, false), (0xA3, true), // L/R Ctrl
             (0xA4, false), (0xA5, true), // L/R Alt

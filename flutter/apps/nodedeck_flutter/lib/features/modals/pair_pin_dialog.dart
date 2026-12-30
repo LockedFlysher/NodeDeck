@@ -81,8 +81,8 @@ class _PairPinDialogState extends State<_PairPinDialog> {
         children: [
           Text(
             l10n.t(
-              '在目标主机的 Sunshine Web 控制台 (PIN 页面) 中输入下方 4 位数字，或输入主机显示的配对 PIN。',
-              'Enter the 4-digit pairing PIN from the target host Sunshine console to establish TLS trust.',
+              '输入任意 4 位数字配对 PIN，并在目标主机的 Sunshine Web 控制台 (PIN 页面) 中输入相同的 4 位数字以建立 TLS 信任。',
+              'Enter any 4-digit pairing PIN here and enter the exact same PIN on the target host Sunshine Web UI (PIN page) to establish TLS trust.',
             ),
             style: NdTextStyles.ui(fontSize: 12.5, color: p.textSecondary, height: 1.45),
           ),

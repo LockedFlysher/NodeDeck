@@ -67,7 +67,7 @@ class HostDetailView extends StatelessWidget {
             child: NdEmptyState(
               icon: NdIconData.server,
               title: l10n.noHostTitle,
-              subtitle: l10n.noHostSub,
+              subtitle: l10n.noHostSubFor(store.isMobileClient),
               actions: [
                 NdButton(
                   label: l10n.addHost,
@@ -91,10 +91,7 @@ class HostDetailView extends StatelessWidget {
 
         final probe = store.probeFor(host.id);
         final caps = store.capabilitiesFor(host);
-        final hostPlat = store.engineState.hostPlatform.toLowerCase();
-        final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
-            hostPlat == 'android' ||
-            hostPlat == 'ios';
+        final isMobileClient = store.isMobileClient;
         final showOpsTab = caps.supportsSsh && !isMobileClient;
 
         final tabs = <NdSegmentItem<NdHostTab>>[
@@ -120,10 +117,13 @@ class HostDetailView extends StatelessWidget {
         final NdHostTab effectiveTab;
         if (caps.isSelf || caps.isMobile) {
           effectiveTab = NdHostTab.overview;
-        } else if (!showOpsTab && store.activeHostTab == NdHostTab.ops) {
-          effectiveTab = caps.supportsRemoteDesktop ? NdHostTab.remote : NdHostTab.overview;
         } else {
-          effectiveTab = store.activeHostTab;
+          final candidate = store.activeHostTab;
+          if (tabs.any((t) => t.value == candidate)) {
+            effectiveTab = candidate;
+          } else {
+            effectiveTab = NdHostTab.overview;
+          }
         }
 
         return ColoredBox(
@@ -482,7 +482,9 @@ class _HeroLaunchpadHeader extends StatelessWidget {
   }) {
     final p = context.nd;
     final connecting = store.isConnectingStream;
-    final showWake = !caps.isSelf && !caps.isMobile && (!isOnline || !sunshineReachable);
+    final isMobileClient = store.isMobileClient;
+    final isMobileSelf = caps.isMobile || isMobileClient;
+    final showWake = !caps.isSelf && !caps.isMobile && !isOnline;
 
     return Wrap(
       spacing: 7,
@@ -491,14 +493,14 @@ class _HeroLaunchpadHeader extends StatelessWidget {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (caps.isSelf) ...[
-          if (!caps.isMobile && caps.supportsPty)
+          if (!isMobileSelf && caps.supportsPty)
             NdButton(
               label: l10n.openTerminal,
               icon: NdIconData.terminal,
               variant: NdButtonVariant.secondary,
               onPressed: () => onOpenPtyTerminal(host),
             ),
-          if (caps.isMobile)
+          if (isMobileSelf)
             NdButton(
               label: l10n.t('账号与组网', 'Account & Mesh'),
               icon: NdIconData.network,
@@ -532,7 +534,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
               variant: NdButtonVariant.secondary,
               onPressed: () => onOpenPtyTerminal(host),
             )
-          else if (caps.supportsSsh)
+          else if (caps.supportsSsh && !isMobileClient)
             NdAsyncButton(
               label: l10n.openTerminal,
               icon: NdIconData.terminal,
@@ -637,6 +639,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
         ),
         _HostOverflowMenuButton(
           host: host,
+          canEdit: !caps.isSelf && !caps.isMobile,
           canLockRemote: isOnline && !caps.isSelf && !caps.isMobile,
           canDelete: !caps.isSelf,
           l10n: l10n,
@@ -704,6 +707,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
 class _HostOverflowMenuButton extends StatefulWidget {
   const _HostOverflowMenuButton({
     required this.host,
+    required this.canEdit,
     required this.canLockRemote,
     required this.canDelete,
     required this.l10n,
@@ -714,6 +718,7 @@ class _HostOverflowMenuButton extends StatefulWidget {
   });
 
   final HostConfig host;
+  final bool canEdit;
   final bool canLockRemote;
   final bool canDelete;
   final NdL10n l10n;
@@ -786,7 +791,8 @@ class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
           widget.host.pinned ? NdIconData.pinFilled : NdIconData.pin,
           widget.host.pinned ? l10n.unpin : l10n.pin,
         ),
-        entry('edit', NdIconData.edit, l10n.edit),
+        if (widget.canEdit)
+          entry('edit', NdIconData.edit, l10n.edit),
         if (widget.canLockRemote) ...[
           const PopupMenuDivider(height: 6),
           entry('lock_remote', NdIconData.lock, l10n.lockRemoteScreen),

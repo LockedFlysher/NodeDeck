@@ -2305,6 +2305,7 @@ static short clamp_i16_from_double(double v) {
 
 static void release_all_remote_modifiers(void) {
     static const struct { uint16_t vk; bool extended; } kMods[] = {
+        { 0x10, false }, { 0x11, false }, { 0x12, false },
         { 0xA0, false }, { 0xA1, true },
         { 0xA2, false }, { 0xA3, true },
         { 0xA4, false }, { 0xA5, true },

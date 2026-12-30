@@ -318,7 +318,26 @@ fn enumerate_os_lan_ips() -> Vec<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(res) = Command::new("ipconfig").creation_flags(CREATE_NO_WINDOW).output() {
             let text = String::from_utf8_lossy(&res.stdout);
+            let mut skip_adapter = false;
             for line in text.lines() {
+                if !line.starts_with(' ') && !line.starts_with('\t') && line.contains("adapter") {
+                    let h = line.to_ascii_lowercase();
+                    skip_adapter = h.contains("vethernet")
+                        || h.contains("wsl")
+                        || h.contains("vmware")
+                        || h.contains("vmnet")
+                        || h.contains("virtualbox")
+                        || h.contains("tap-")
+                        || h.contains("wintun")
+                        || h.contains("wireguard")
+                        || h.contains("easytier")
+                        || h.contains("loopback")
+                        || h.contains("bluetooth");
+                    continue;
+                }
+                if skip_adapter {
+                    continue;
+                }
                 if (line.contains("IPv4") || line.contains("IP Address")) && line.contains(':') {
                     if let Some(rhs) = line.rsplit(':').next() {
                         let ip = rhs.trim().trim_end_matches("(Preferred)").trim();
@@ -433,11 +452,14 @@ pub fn build_easytier_mobile_toml(
 ) -> String {
     let base = build_easytier_runtime_toml_with_mode(session, &[], None, mode);
     let clean_inst = instance_name.replace('"', "");
-    // Strip the default `instance_name = "..."` header emitted by
-    // `build_easytier_runtime_toml_with_mode` so EasyTierJNI never sees a duplicate key.
+    // Strip `instance_name = "..."` and `rpc_portal = "..."` headers emitted by
+    // `build_easytier_runtime_toml_with_mode` so EasyTierJNI never sees duplicates or binds TCP RPC.
     let body: String = base
         .lines()
-        .filter(|line| !line.trim_start().starts_with("instance_name"))
+        .filter(|line| {
+            let t = line.trim_start();
+            !t.starts_with("instance_name") && !t.starts_with("rpc_portal")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!("instance_name = \"{clean_inst}\"\n{body}\n")

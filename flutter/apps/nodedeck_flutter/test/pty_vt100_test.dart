@@ -473,6 +473,7 @@ void main() {
                   host: host,
                   onClose: () {},
                   enableResizeDebounce: false,
+                  isMobileOverride: true,
                 ),
               ),
             ),
@@ -511,17 +512,18 @@ void main() {
         expect(transport.sentInputs, contains('\x1b'));
         expect(transport.sentInputs, contains('\x03'));
 
-        // Zero visible TextField: direct keyboard toggle + Tab/Ctrl latch chip
+        // Zero visible TextField: direct keyboard toggle + Tab/Ctrl/Paste latch chips on mobile
         expect(find.byType(TextField), findsNothing);
         expect(find.byKey(const ValueKey<String>('pty_keyboard_toggle')), findsOneWidget);
         expect(find.byKey(const ValueKey<String>('pty_ctrl_latch')), findsOneWidget);
-        expect(find.text('Keyboard'), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
-        await tester.pump();
+        expect(find.byKey(const ValueKey<String>('pty_paste_chip')), findsOneWidget);
         expect(find.text('Hide'), findsOneWidget);
         await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
         await tester.pump();
         expect(find.text('Keyboard'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey<String>('pty_keyboard_toggle')));
+        await tester.pump();
+        expect(find.text('Hide'), findsOneWidget);
 
         // Exit TUI alt screen -> primary screen returns intact
         transport.pushChunk('\x1b[?1l\x1b[?1049l');

@@ -16,6 +16,7 @@ class _PaneState {
   bool loading = false;
   String? errorMessage;
   bool isProtectedPathError = false;
+  bool isMacOsPermissionDenied = false;
   bool isAuthRequiredError = false;
   List<FsEntry> entries = const <FsEntry>[];
   final List<String> history = <String>[];
@@ -135,6 +136,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       pane.loading = true;
       pane.errorMessage = null;
       pane.isProtectedPathError = false;
+      pane.isMacOsPermissionDenied = false;
       pane.isAuthRequiredError = false;
     });
 
@@ -176,7 +178,8 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       setState(() {
         pane.loading = false;
         pane.errorMessage = e.message;
-        pane.isProtectedPathError = e.isProtectedPath || e.isPermissionDenied;
+        pane.isProtectedPathError = e.isProtectedPath;
+        pane.isMacOsPermissionDenied = e.isPermissionDenied;
         pane.isAuthRequiredError = isRemote && e.isHostAuthRequired;
       });
     } catch (e) {
@@ -495,6 +498,9 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
 
   List<(String label, String path)> _breadcrumbSegments(String rawPath) {
     final trimmed = rawPath.trim();
+    if (trimmed == '__DRIVES__') {
+      return <(String, String)>[(widget.store.l10n.t('驱动器', 'Drives'), '__DRIVES__')];
+    }
     if (trimmed.isEmpty || trimmed == '~') {
       return const <(String, String)>[('~', '~')];
     }
@@ -547,6 +553,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
         return LayoutBuilder(
           builder: (context, constraints) {
             final isCompact = constraints.maxWidth < 760.0;
+            final isMobileOs = widget.store.isMobileClient;
             if (isCompact) {
               return Material(
                 color: p.modalBg,
@@ -569,7 +576,7 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                                 NdSegmentItem<bool>(
                                   value: false,
                                   label: l10n.localFiles,
-                                  icon: NdIconData.phone,
+                                  icon: isMobileOs ? NdIconData.phone : NdIconData.desktop,
                                 ),
                                 NdSegmentItem<bool>(
                                   value: true,
@@ -1103,7 +1110,8 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
     required List<FsEntry> sorted,
     bool compactPane = false,
   }) {
-    if (pane.isProtectedPathError) {
+    if (pane.isMacOsPermissionDenied || pane.isProtectedPathError) {
+      final isMacPerm = pane.isMacOsPermissionDenied;
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(18),
@@ -1124,10 +1132,15 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        l10n.t(
-                          '需要 macOS 完全磁盘访问权限',
-                          'macOS Full Disk Access Required',
-                        ),
+                        isMacPerm
+                            ? l10n.t(
+                                '需要 macOS 完全磁盘访问权限',
+                                'macOS Full Disk Access Required',
+                              )
+                            : l10n.t(
+                                '受保护的系统或凭证路径不可访问',
+                                'Protected System / Credential Path',
+                              ),
                         style: NdTextStyles.ui(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -1139,10 +1152,15 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  l10n.t(
-                    '此目录受 macOS 隐私保护（桌面、文稿、下载等）。请在目标 Mac 上打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，开启 NodeDeck 后重试。',
-                    'This directory is protected by macOS privacy controls (Desktop, Documents, Downloads). Open System Settings -> Privacy & Security -> Full Disk Access on the target Mac, enable NodeDeck, and retry.',
-                  ),
+                  isMacPerm
+                      ? l10n.t(
+                          '此目录受 macOS 隐私保护（桌面、文稿、下载等）。请在目标 Mac 上打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，开启 NodeDeck 后重试。',
+                          'This directory is protected by macOS privacy controls (Desktop, Documents, Downloads). Open System Settings -> Privacy & Security -> Full Disk Access on the target Mac, enable NodeDeck, and retry.',
+                        )
+                      : l10n.t(
+                          '为保护安全凭证与系统核心配置，NodeDeck 拒绝通过文件管理器访问此目录。',
+                          'Access to this directory is blocked to protect sensitive credentials and core system configuration.',
+                        ),
                   style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary, height: 1.45),
                 ),
                 if (pane.errorMessage != null && pane.errorMessage!.isNotEmpty) ...[
@@ -1302,9 +1320,10 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       );
     }
 
+    final isTouchOs = widget.store.isMobileClient;
     return ListView.builder(
       itemCount: sorted.length,
-      itemExtent: compactPane ? 38 : 30,
+      itemExtent: (compactPane || isTouchOs) ? 42 : 30,
       itemBuilder: (context, index) {
         final entry = sorted[index];
         final selected = pane.selectedPaths.contains(entry.path);
@@ -1315,7 +1334,9 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
           modifiedText: _formatTimestamp(entry.modified),
           showModified: !compactPane,
           onToggleCheckbox: () => _handleRowTap(pane, sorted, index, forceToggle: true),
-          onTap: () => _handleRowTap(pane, sorted, index),
+          onTap: (isTouchOs && entry.isDir)
+              ? () => unawaited(_loadPane(isRemote: isRemote, path: entry.path))
+              : () => _handleRowTap(pane, sorted, index),
           onDoubleTap: entry.isDir
               ? () => unawaited(_loadPane(isRemote: isRemote, path: entry.path))
               : null,
@@ -1368,27 +1389,27 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                     style: NdTextStyles.ui(fontSize: 11, color: p.textTertiary),
                   ),
                   const SizedBox(width: 6),
-                  NdSegmentedBar<String>(
-                    compact: true,
-                    selected: _conflictPolicy,
-                    onChanged: (v) => setState(() => _conflictPolicy = v),
-                    items: <NdSegmentItem<String>>[
-                      NdSegmentItem<String>(
-                        value: 'overwrite',
-                        label: l10n.t('覆盖', 'Overwrite'),
-                      ),
-                      NdSegmentItem<String>(
-                        value: 'skip',
-                        label: l10n.t('跳过', 'Skip'),
-                      ),
-                      NdSegmentItem<String>(
-                        value: 'rename',
-                        label: l10n.t('重命名', 'Rename'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 8),
                 ],
+                NdSegmentedBar<String>(
+                  compact: true,
+                  selected: _conflictPolicy,
+                  onChanged: (v) => setState(() => _conflictPolicy = v),
+                  items: <NdSegmentItem<String>>[
+                    NdSegmentItem<String>(
+                      value: 'overwrite',
+                      label: l10n.t('覆盖', 'Overwrite'),
+                    ),
+                    NdSegmentItem<String>(
+                      value: 'skip',
+                      label: l10n.t('跳过', 'Skip'),
+                    ),
+                    NdSegmentItem<String>(
+                      value: 'rename',
+                      label: l10n.t('重命名', 'Rename'),
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 8),
                 NdAsyncButton(
                   label: l10n.clearCompleted,
                   variant: NdButtonVariant.ghost,

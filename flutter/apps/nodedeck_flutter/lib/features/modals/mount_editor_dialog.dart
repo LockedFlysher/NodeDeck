@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
@@ -67,7 +70,8 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
                 : '/home');
     _remotePathCtrl = TextEditingController(text: ex?.remotePath ?? defaultRemote);
     _localMountCtrl = TextEditingController(
-      text: ex?.localPath ?? '~/Mounts/$cleanAlias',
+      text: ex?.localPath ??
+          (!kIsWeb && Platform.isWindows ? 'Z:' : '~/Mounts/$cleanAlias'),
     );
     _strategy = _uiStrategy(ex?.strategy ?? 'smbFirst');
     _autoMount = ex?.autoMount ?? false;
@@ -151,7 +155,7 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
       title: l10n.t('远程目录挂载 · ${widget.host.alias}', 'Remote Directory Mount · ${widget.host.alias}'),
       subtitle: l10n.t(
         '将远端工作目录挂载为本地文件夹（SMB / SFTP）',
-        'Mount a remote directory locally via SMB or rclone SFTP',
+        'Mount a remote directory locally via SMB or SFTP',
       ),
       maxWidth: 480,
       body: Column(
@@ -178,7 +182,9 @@ class _MountEditorDialogState extends State<_MountEditorDialog> {
           TextField(
             controller: _localMountCtrl,
             style: NdTextStyles.mono(fontSize: 12.5, color: p.textPrimary),
-            decoration: const InputDecoration(hintText: '~/Mounts/server'),
+            decoration: InputDecoration(
+              hintText: !kIsWeb && Platform.isWindows ? 'Z:' : '~/Mounts/server',
+            ),
           ),
           const SizedBox(height: 12),
           _Label(l10n.t('挂载协议策略', 'Mount Strategy')),

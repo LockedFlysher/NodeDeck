@@ -46,7 +46,7 @@ class DirectSoftKeyboardController with TextInputClient {
       TextInputConfiguration(
         inputType: TextInputType.text,
         autocorrect: false,
-        enableSuggestions: true,
+        enableSuggestions: false,
         smartDashesType: SmartDashesType.disabled,
         smartQuotesType: SmartQuotesType.disabled,
         inputAction: TextInputAction.send,

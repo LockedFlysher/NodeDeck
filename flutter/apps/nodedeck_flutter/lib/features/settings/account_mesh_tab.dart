@@ -42,6 +42,17 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
   final TextEditingController _serverCtrl = TextEditingController();
 
   bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+  bool get _isIos =>
+      (!kIsWeb && Platform.isIOS) ||
+      widget.store.engineState.hostPlatform.toLowerCase() == 'ios';
+
+  String _deviceNameHint(NdL10n l10n) {
+    if (_isIos) return l10n.t('例如 iPad-Pro', 'e.g. iPad-Pro');
+    if (_isAndroid) return l10n.t('例如 Pixel-Phone', 'e.g. Pixel-Phone');
+    if (!kIsWeb && Platform.isWindows) return l10n.t('例如 Workstation-PC', 'e.g. Workstation-PC');
+    if (!kIsWeb && Platform.isLinux) return l10n.t('例如 Linux-Server', 'e.g. Linux-Server');
+    return l10n.t('例如 MacBook-Pro', 'e.g. MacBook-Pro');
+  }
 
   @override
   void initState() {
@@ -297,7 +308,7 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                 controller: _deviceCtrl,
                 style: NdTextStyles.ui(fontSize: 13, color: p.textPrimary),
                 decoration: InputDecoration(
-                  hintText: l10n.t('例如 MacBook-Pro', 'e.g. MacBook-Pro'),
+                  hintText: _deviceNameHint(l10n),
                 ),
               ),
               const SizedBox(height: 10),
@@ -519,73 +530,85 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
                   },
                 ),
               ],
-              Divider(height: 20, color: p.divider),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final titleBlock = Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        l10n.routingMode,
-                        style: NdTextStyles.ui(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        l10n.t(
-                          '平衡最低延迟打洞或更稳定的高码率中继链路',
-                          'Choose lowest-latency P2P preference or high-throughput stability.',
-                        ),
-                        style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
-                      ),
-                    ],
-                  );
-                  final segmented = NdSegmentedBar<String>(
-                    compact: true,
-                    selected: routingMode == 'quality' ? 'quality' : 'latency',
-                    items: <NdSegmentItem<String>>[
-                      NdSegmentItem<String>(value: 'latency', label: l10n.latencyFirst),
-                      NdSegmentItem<String>(value: 'quality', label: l10n.qualityFirst),
-                    ],
-                    onChanged: (mode) async {
-                      try {
-                        await widget.store.updateSettings(meshRoutingMode: mode);
-                        widget.toasts.ok(
-                          l10n.t('路由策略已更新', 'Mesh routing policy updated'),
-                        );
-                        if (_isAndroid && _androidVpnActive) {
-                          unawaited(_startAndroidMeshVpn());
-                        }
-                      } catch (e) {
-                        widget.toasts.err(_friendlyError(e));
-                      }
-                    },
-                  );
-                  if (constraints.maxWidth < 420) {
-                    return Column(
+              if (_isIos) ...[
+                Divider(height: 20, color: p.divider),
+                Text(
+                  l10n.t(
+                    'iPadOS / iOS 通过局域网或云端直连，无需本地 EasyTier 虚拟网卡。',
+                    'iPadOS / iOS connects over LAN or cloud relay without a local EasyTier VPN tunnel.',
+                  ),
+                  style: NdTextStyles.ui(fontSize: 12, color: p.textSecondary),
+                ),
+              ] else ...[
+                Divider(height: 20, color: p.divider),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final titleBlock = Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        titleBlock,
-                        const SizedBox(height: 10),
+                        Text(
+                          l10n.routingMode,
+                          style: NdTextStyles.ui(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          l10n.t(
+                            '平衡最低延迟打洞或更稳定的高码率中继链路',
+                            'Choose lowest-latency P2P preference or high-throughput stability.',
+                          ),
+                          style: NdTextStyles.ui(fontSize: 11.5, color: p.textSecondary),
+                        ),
+                      ],
+                    );
+                    final segmented = NdSegmentedBar<String>(
+                      compact: true,
+                      selected: routingMode == 'quality' ? 'quality' : 'latency',
+                      items: <NdSegmentItem<String>>[
+                        NdSegmentItem<String>(value: 'latency', label: l10n.latencyFirst),
+                        NdSegmentItem<String>(value: 'quality', label: l10n.qualityFirst),
+                      ],
+                      onChanged: (mode) async {
+                        try {
+                          await widget.store.updateSettings(meshRoutingMode: mode);
+                          widget.toasts.ok(
+                            l10n.t('路由策略已更新', 'Mesh routing policy updated'),
+                          );
+                          if (_isAndroid && _androidVpnActive) {
+                            unawaited(_startAndroidMeshVpn());
+                          }
+                        } catch (e) {
+                          widget.toasts.err(_friendlyError(e));
+                        }
+                      },
+                    );
+                    if (constraints.maxWidth < 420) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          titleBlock,
+                          const SizedBox(height: 10),
+                          segmented,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: titleBlock),
+                        const SizedBox(width: 12),
                         segmented,
                       ],
                     );
-                  }
-                  return Row(
-                    children: [
-                      Expanded(child: titleBlock),
-                      const SizedBox(width: 12),
-                      segmented,
-                    ],
-                  );
-                },
-              ),
+                  },
+                ),
+              ],
             ],
           ),
         ),
+        if (!_isIos) ...[
         const SizedBox(height: NdSpacing.md),
         NdCard(
           padding: EdgeInsets.zero,
@@ -689,6 +712,7 @@ class _AccountMeshTabState extends State<AccountMeshTab> {
             ],
           ),
         ),
+        ],
       ],
     );
   }

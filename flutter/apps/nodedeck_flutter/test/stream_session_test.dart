@@ -366,6 +366,7 @@ void main() {
                 toasts: toasts,
                 host: host,
                 controller: controller,
+                enableMobileControlsOverride: true,
                 onDisconnect: () => disconnectedCount++,
               ),
             ),
@@ -835,6 +836,7 @@ void main() {
               host: store.engineState.hosts.first,
               controller: controller,
               autoHideDuration: Duration.zero,
+              enableMobileControlsOverride: true,
               onDisconnect: () {},
             ),
           ),
@@ -1016,6 +1018,7 @@ void main() {
               host: store.engineState.hosts.first,
               controller: controller,
               autoHideDuration: Duration.zero,
+              enableMobileControlsOverride: true,
               onDisconnect: () {},
             ),
           ),
@@ -1046,6 +1049,59 @@ void main() {
         ),
         isTrue,
       );
+    },
+  );
+
+  testWidgets(
+    'Desktop StreamSessionView hides virtual soft keyboard and virtual game-keys overlay',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter();
+      addTearDown(adapter.close);
+      final controller = StreamTextureController(adapter: adapter);
+      addTearDown(controller.dispose);
+      await controller.createSession();
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: StreamSessionView(
+              store: store,
+              toasts: toasts,
+              host: store.selectedHost!,
+              controller: controller,
+              initialShowGameKeys: true,
+              enableMobileControlsOverride: false,
+              autoHideDuration: Duration.zero,
+              onDisconnect: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(const ValueKey<String>('stream_keyboard_toggle')), findsNothing);
+      expect(find.byKey(const ValueKey<String>('stream_game_keys_toggle')), findsNothing);
+      expect(find.byKey(const ValueKey<String>('stream_virtual_key_overlay')), findsNothing);
+      expect(find.byKey(const ValueKey<String>('stream_privacy_toggle')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('stream_mic_toggle')), findsOneWidget);
     },
   );
 }

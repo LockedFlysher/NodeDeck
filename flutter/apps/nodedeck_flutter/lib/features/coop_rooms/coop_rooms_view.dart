@@ -752,6 +752,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
         final payload = widget.store.roomsPayload;
         final rooms = _visibleGameRooms(payload);
         final activeRoom = payload.activeGameRoom;
+        final isMobileClient = widget.store.isMobileClient;
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -765,23 +766,62 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                   alignment: Alignment.topCenter,
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 960),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _buildProfileBar(context, p, l10n),
-                        if (activeRoom != null) ...[
-                          const SizedBox(height: 12),
-                          _buildVoiceBar(context, p, l10n, activeRoom),
-                        ],
-                        const SizedBox(height: 16),
-                        if (_tab == _CoopSubTab.rooms)
-                          _buildRoomsList(context, p, l10n, rooms, payload.roomPeers)
-                        else if (_tab == _CoopSubTab.create)
-                          _buildCreateRoomForm(context, p, l10n)
-                        else
-                          _buildJoinRoomForm(context, p, l10n),
-                      ],
-                    ),
+                    child: isMobileClient
+                        ? NdCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    NdIcon(NdIconData.gamepad, size: 18, color: p.accent),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        l10n.t(
+                                          '联机虚拟局域网暂仅支持桌面端',
+                                          'Co-op Virtual LAN Requires Desktop',
+                                        ),
+                                        style: NdTextStyles.ui(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  l10n.t(
+                                    '游戏联机房间需要独立的 10.100.x.0/24 虚拟网卡通道，当前仅 macOS / Windows / Linux 桌面版支持创建与连接联机房间。移动端仍可正常远程桌面与文件传输。',
+                                    'Co-op rooms require an isolated 10.100.x.0/24 virtual LAN tunnel, currently supported on macOS, Windows, and Linux desktop clients.',
+                                  ),
+                                  style: NdTextStyles.ui(
+                                    fontSize: 12.5,
+                                    color: p.textSecondary,
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _buildProfileBar(context, p, l10n),
+                              if (activeRoom != null) ...[
+                                const SizedBox(height: 12),
+                                _buildVoiceBar(context, p, l10n, activeRoom),
+                              ],
+                              const SizedBox(height: 16),
+                              if (_tab == _CoopSubTab.rooms)
+                                _buildRoomsList(context, p, l10n, rooms, payload.roomPeers)
+                              else if (_tab == _CoopSubTab.create)
+                                _buildCreateRoomForm(context, p, l10n)
+                              else
+                                _buildJoinRoomForm(context, p, l10n),
+                            ],
+                          ),
                   ),
                 ),
               ),
@@ -936,7 +976,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                 name: displayName,
                 avatarData: avatarData,
                 size: 34,
-                speaking: _effectiveVoiceState.active && !_voiceMuted,
+                speaking: false,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -1490,10 +1530,15 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      l10n.t(
-                        '本机联机网络通道尚未启动，可能无法直连房主；点击右侧重试（Windows 需允许管理员授权）。',
-                        'Local room tunnel is not running yet; click Retry to start it (approve UAC prompt on Windows).',
-                      ),
+                      !kIsWeb && Platform.isWindows
+                          ? l10n.t(
+                              '本机联机网络通道尚未启动，可能无法直连房主；点击右侧重试（需允许管理员授权）。',
+                              'Local room tunnel is not running yet; click Retry to start it (approve UAC prompt on Windows).',
+                            )
+                          : l10n.t(
+                              '本机联机网络通道尚未启动，可能无法直连房主；点击右侧重试。',
+                              'Local room tunnel is not running yet; click Retry to start it.',
+                            ),
                       style: NdTextStyles.ui(fontSize: 12, color: p.textPrimary),
                     ),
                   ),
@@ -1608,7 +1653,8 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                     child: Row(
                       children: [
                         NdBadge(
-                          label: '${portItem.protocol.toUpperCase()} :${portItem.port}',
+                          label:
+                              '${portItem.protocol.toLowerCase() == 'both' ? 'TCP+UDP' : portItem.protocol.toUpperCase()} :${portItem.port}',
                           tone: NdBadgeTone.cloud,
                           mono: true,
                           compact: true,
@@ -1891,7 +1937,12 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                     ),
                   if (canManageHost && !member.isSelf) ...[
                     const SizedBox(width: 6),
-                    if (!member.isGuest && !isHostMember && member.userId > 0 && member.deviceId.isNotEmpty)
+                    if (!member.isGuest &&
+                        !isHostMember &&
+                        member.userId > 0 &&
+                        member.deviceId.isNotEmpty &&
+                        !const <String>{'ios', 'android'}
+                            .contains(member.platform.toLowerCase()))
                       NdAsyncButton(
                         label: l10n.t('设为房主', 'Make Host'),
                         icon: NdIconData.crown,

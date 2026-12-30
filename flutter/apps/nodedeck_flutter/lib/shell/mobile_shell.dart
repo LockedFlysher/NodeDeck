@@ -227,14 +227,6 @@ class _MobileShellState extends State<MobileShell> {
       );
     }
 
-    if (store.activeDestination == NdDestination.assist &&
-        _coopMode != _MobileCoopMode.assist) {
-      _coopMode = _MobileCoopMode.assist;
-    } else if (store.activeDestination == NdDestination.rooms &&
-        _coopMode != _MobileCoopMode.rooms) {
-      _coopMode = _MobileCoopMode.rooms;
-    }
-
     return PopScope(
       canPop: canPopApp,
       onPopInvokedWithResult: (didPop, _) {
@@ -262,7 +254,7 @@ class _MobileShellState extends State<MobileShell> {
                       toasts: widget.toasts,
                       onOpenUpdater: widget.onOpenUpdater,
                       onOpenAgreement: widget.onOpenAgreement,
-                      onQuitRequested: widget.onQuitRequested,
+                      onQuitRequested: null,
                     ),
                 },
               ),
@@ -632,6 +624,9 @@ class _MobileShellState extends State<MobileShell> {
     NdPalette p,
     NdL10n l10n,
   ) {
+    final effectiveCoopMode = widget.store.activeDestination == NdDestination.assist
+        ? _MobileCoopMode.assist
+        : _coopMode;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -640,7 +635,7 @@ class _MobileShellState extends State<MobileShell> {
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
           child: NdSegmentedBar<_MobileCoopMode>(
             expand: true,
-            selected: _coopMode,
+            selected: effectiveCoopMode,
             onChanged: (next) {
               setState(() => _coopMode = next);
               widget.store.selectDestination(
@@ -665,7 +660,7 @@ class _MobileShellState extends State<MobileShell> {
         ),
         Divider(height: 1, thickness: 1, color: p.divider),
         Expanded(
-          child: _coopMode == _MobileCoopMode.rooms
+          child: effectiveCoopMode == _MobileCoopMode.rooms
               ? CoopRoomsView(store: widget.store, toasts: widget.toasts)
               : RemoteAssistView(store: widget.store, toasts: widget.toasts),
         ),

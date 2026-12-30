@@ -350,15 +350,20 @@ void StreamTexturePlugin::HandleCreateSession(
                 frame->height == 0) {
               return nullptr;
             }
-            auto* hold = new std::shared_ptr<FrameBuffer>(frame);
-            frame->descriptor.buffer = frame->rgba.data();
-            frame->descriptor.width = frame->width;
-            frame->descriptor.height = frame->height;
-            frame->descriptor.release_context = hold;
-            frame->descriptor.release_callback = [](void* ctx) {
-              delete static_cast<std::shared_ptr<FrameBuffer>*>(ctx);
+            struct PixelBufferHold {
+              std::shared_ptr<FrameBuffer> frame;
+              FlutterDesktopPixelBuffer descriptor{};
             };
-            return &frame->descriptor;
+            auto* hold = new PixelBufferHold();
+            hold->frame = frame;
+            hold->descriptor.buffer = hold->frame->rgba.data();
+            hold->descriptor.width = hold->frame->width;
+            hold->descriptor.height = hold->frame->height;
+            hold->descriptor.release_context = hold;
+            hold->descriptor.release_callback = [](void* ctx) {
+              delete static_cast<PixelBufferHold*>(ctx);
+            };
+            return &hold->descriptor;
           }));
 
   const int64_t tid = texture_registrar_->RegisterTexture(texture_variant_.get());
@@ -557,13 +562,16 @@ bool StreamTexturePlugin::HandleClient(uint64_t generation,
 
   bool should_emit_disconnect = false;
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (client_socket_ == client_socket) {
-      client_socket_ = kInvalidSocketVal;
-      should_emit_disconnect = (session_generation_.load() == generation);
+    std::lock_guard<std::mutex> write_lock(write_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (client_socket_ == client_socket) {
+        client_socket_ = kInvalidSocketVal;
+        should_emit_disconnect = (session_generation_.load() == generation);
+      }
     }
+    closesocket(sock);
   }
-  closesocket(sock);
 
   if (should_emit_disconnect) {
     flutter::EncodableMap ev;
@@ -614,6 +622,7 @@ void StreamTexturePlugin::UpdateFrameFromBgra(uint32_t width, uint32_t height,
 }
 
 bool StreamTexturePlugin::SendControlJson(const std::string& json_payload) {
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
   uintptr_t sock_val = kInvalidSocketVal;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -637,7 +646,6 @@ bool StreamTexturePlugin::SendControlJson(const std::string& json_payload) {
   packet.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
   packet.insert(packet.end(), json_payload.begin(), json_payload.end());
 
-  std::lock_guard<std::mutex> lock(write_mutex_);
   return SendAll(ToSocket(sock_val), packet.data(), packet.size());
 }
 

@@ -185,7 +185,7 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
     }
     final vip = widget.store.engineState.account.virtualIp.trim();
     if (vip.isNotEmpty) return vip;
-    return '127.0.0.1';
+    return '';
   }
 
   String _resolveLocalDeviceName() {
@@ -601,13 +601,16 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
   Widget _buildQrPairingCard(BuildContext context, NdL10n l10n) {
     final p = context.nd;
     final localIp = _resolveLocalIp();
+    final hasValidIp = localIp.isNotEmpty && localIp != '127.0.0.1';
     final deviceName = _resolveLocalDeviceName();
     final pairPort = widget.store.lanLocalPeerFsPort;
-    final pairUri = buildLanPairDeepLink(
-      ip: localIp,
-      port: pairPort,
-      name: deviceName,
-    );
+    final pairUri = hasValidIp
+        ? buildLanPairDeepLink(
+            ip: localIp,
+            port: pairPort,
+            name: deviceName,
+          )
+        : '';
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -618,12 +621,30 @@ class _LanPairingDialogState extends State<LanPairingDialog> {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final qrWidget = NdQrCode(
-            data: pairUri,
-            size: constraints.maxWidth < 380 ? 156 : 148,
-            quietZone: 4,
-            semanticLabel: l10n.lanQrCardTitle,
-          );
+          final qrSize = constraints.maxWidth < 380 ? 156.0 : 148.0;
+          final qrWidget = hasValidIp
+              ? NdQrCode(
+                  data: pairUri,
+                  size: qrSize,
+                  quietZone: 4,
+                  semanticLabel: l10n.lanQrCardTitle,
+                )
+              : Container(
+                  width: qrSize,
+                  height: qrSize,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: p.cardBg,
+                    borderRadius: NdRadii.cardBorder,
+                    border: Border.all(color: p.divider, width: 1),
+                  ),
+                  child: Text(
+                    l10n.t('正在获取局域网地址…', 'Resolving LAN IP…'),
+                    textAlign: TextAlign.center,
+                    style: NdTextStyles.ui(fontSize: 11.5, color: p.textTertiary),
+                  ),
+                );
           final details = Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -1075,13 +1096,18 @@ class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
     final l10n = widget.store.l10n;
     final req = widget.request;
 
-    return NdDialog(
-      icon: NdIconData.shield,
-      title: l10n.lanIncomingTitle,
-      subtitle: '${req.displayName} · ${req.requesterIp}',
-      maxWidth: 440,
-      showCloseButton: false,
-      body: Column(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_respond(false));
+      },
+      child: NdDialog(
+        icon: NdIconData.shield,
+        title: l10n.lanIncomingTitle,
+        subtitle: '${req.displayName} · ${req.requesterIp}',
+        maxWidth: 440,
+        showCloseButton: false,
+        body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1172,12 +1198,19 @@ class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
       ),
       actions: [
         if (_remainingSec == 0)
-          NdButton(
+          NdAsyncButton(
             label: l10n.close,
             variant: NdButtonVariant.secondary,
-            onPressed: () {
+            onPressed: () async {
+              final nav = Navigator.of(context);
+              try {
+                await widget.store.respondLanPair(
+                  requestId: widget.request.requestId,
+                  approve: false,
+                );
+              } catch (_) {}
               unawaited(widget.store.refreshLanPeers(silent: true));
-              Navigator.of(context).pop(false);
+              if (mounted) nav.pop(false);
             },
           )
         else ...[
@@ -1195,6 +1228,7 @@ class _IncomingLanPairDialogState extends State<IncomingLanPairDialog> {
           ),
         ],
       ],
+      ),
     );
   }
 }

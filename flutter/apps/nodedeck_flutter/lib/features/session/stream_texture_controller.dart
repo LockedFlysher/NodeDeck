@@ -343,6 +343,10 @@ class StreamTextureController extends ChangeNotifier {
     });
   }
 
+  Future<void> releaseAllModifiers() async {
+    await sendInput(<String, dynamic>{'op': 'release_all'});
+  }
+
   Future<void> sendCtrlAltDel() async {
     const int vkCtrl = 0x11;
     const int vkAlt = 0x12;

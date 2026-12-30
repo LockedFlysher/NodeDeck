@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -270,10 +268,7 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
         final p = context.nd;
         final l10n = widget.store.l10n;
         final account = widget.store.engineState.account;
-        final hostPlat = widget.store.engineState.hostPlatform.toLowerCase();
-        final isMobileClient = (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
-            hostPlat == 'android' ||
-            hostPlat == 'ios';
+        final isMobileClient = widget.store.isMobileClient;
         final collab = widget.store.roomsPayload.activeCollabRoom;
         final isHosting = _isHostingRoom(collab);
         final isAssisting = collab != null && !isHosting;
@@ -290,30 +285,81 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
                   alignment: Alignment.topCenter,
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 880),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (!isMobileClient) ...[
-                          _buildThisDeviceCard(
-                            context,
-                            p,
-                            l10n,
-                            account: account,
-                            collab: isHosting ? collab : null,
-                            isHosting: isHosting,
+                    child: isMobileClient
+                        ? NdCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    NdIcon(NdIconData.assist, size: 18, color: p.accent),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        l10n.t(
+                                          '远程协助暂仅支持桌面端',
+                                          'Remote Assist Requires Desktop',
+                                        ),
+                                        style: NdTextStyles.ui(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  l10n.t(
+                                    '远程协助依赖桌面端隔离隧道与被控串流服务，当前请在 macOS / Windows / Linux 桌面版中使用。',
+                                    'Remote Assist requires desktop isolated tunneling and host streaming. Please use NodeDeck Desktop on macOS, Windows, or Linux.',
+                                  ),
+                                  style: NdTextStyles.ui(
+                                    fontSize: 12.5,
+                                    color: p.textSecondary,
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _buildThisDeviceCard(
+                                context,
+                                p,
+                                l10n,
+                                account: account,
+                                collab: isHosting ? collab : null,
+                                isHosting: isHosting,
+                              ),
+                              const SizedBox(height: 16),
+                              if (!isHosting)
+                                _buildPartnerCard(
+                                  context,
+                                  p,
+                                  l10n,
+                                  account: account,
+                                  collab: isAssisting ? collab : null,
+                                  isAssisting: isAssisting,
+                                )
+                              else
+                                NdCard(
+                                  child: Text(
+                                    l10n.t(
+                                      '本机正在共享屏幕供他人协助。如需连接他人设备，请先停止当前协助会话。',
+                                      'This device is currently hosting an assist session. Stop hosting before connecting to another device.',
+                                    ),
+                                    style: NdTextStyles.ui(
+                                      fontSize: 12.5,
+                                      color: p.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
-                          const SizedBox(height: 16),
-                        ],
-                        _buildPartnerCard(
-                          context,
-                          p,
-                          l10n,
-                          account: account,
-                          collab: isAssisting ? collab : null,
-                          isAssisting: isAssisting,
-                        ),
-                      ],
-                    ),
                   ),
                 ),
               ),
@@ -912,6 +958,11 @@ class _RemoteAssistViewState extends State<RemoteAssistView> {
                       'Enter C-XXXX XXXX or paste shared invite link / text',
                     ),
                   ),
+                  onChanged: (_) {
+                    if (_inspected != null) {
+                      setState(() => _inspected = null);
+                    }
+                  },
                   onSubmitted: (_) => unawaited(_inspectPartnerInput(l10n)),
                 ),
               ),

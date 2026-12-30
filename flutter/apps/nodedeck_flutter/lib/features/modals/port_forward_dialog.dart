@@ -128,7 +128,9 @@ class _PortForwardDialogState extends State<_PortForwardDialog> {
 
     return NdDialog(
       icon: NdIconData.link,
-      title: l10n.t('新增端口转发 · ${widget.host.alias}', 'Add Port Forward · ${widget.host.alias}'),
+      title: widget.existing != null
+          ? l10n.t('编辑端口转发 · ${widget.host.alias}', 'Edit Port Forward · ${widget.host.alias}')
+          : l10n.t('新增端口转发 · ${widget.host.alias}', 'Add Port Forward · ${widget.host.alias}'),
       subtitle: l10n.t(
         '通过 SSH 隧道安全映射本地或远端服务端口',
         'Securely tunnel local, remote, or dynamic SOCKS5 ports over SSH',

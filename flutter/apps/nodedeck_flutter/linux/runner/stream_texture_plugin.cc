@@ -421,6 +421,7 @@ static bool send_control_json(NdStreamTexturePlugin* self,
                               const std::string& json_payload) {
   if (self == nullptr || self->impl == nullptr) return false;
 
+  std::lock_guard<std::mutex> write_lock(self->impl->write_mutex);
   int fd = -1;
   {
     std::lock_guard<std::mutex> lock(self->impl->state_mutex);
@@ -442,7 +443,6 @@ static bool send_control_json(NdStreamTexturePlugin* self,
   packet.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
   packet.insert(packet.end(), json_payload.begin(), json_payload.end());
 
-  std::lock_guard<std::mutex> lock(self->impl->write_mutex);
   return SendAll(fd, packet.data(), packet.size());
 }
 
@@ -577,13 +577,16 @@ static bool handle_client_socket(NdStreamTexturePlugin* self,
 
   bool should_emit_disconnect = false;
   {
-    std::lock_guard<std::mutex> lock(self->impl->state_mutex);
-    if (self->impl->client_fd == sock) {
-      self->impl->client_fd = -1;
-      should_emit_disconnect = (self->impl->generation.load() == generation);
+    std::lock_guard<std::mutex> write_lock(self->impl->write_mutex);
+    {
+      std::lock_guard<std::mutex> lock(self->impl->state_mutex);
+      if (self->impl->client_fd == sock) {
+        self->impl->client_fd = -1;
+        should_emit_disconnect = (self->impl->generation.load() == generation);
+      }
     }
+    close(sock);
   }
-  close(sock);
 
   if (should_emit_disconnect) {
     schedule_event(self, "disconnected", "", reason);

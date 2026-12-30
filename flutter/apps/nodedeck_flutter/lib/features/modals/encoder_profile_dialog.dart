@@ -229,7 +229,8 @@ class _EncoderProfileDialogState extends State<_EncoderProfileDialog> {
     final plat = widget.host.platform.toLowerCase();
     final isMacHost = plat.contains('mac') || plat.contains('darwin');
     final isWinHost = plat.contains('win');
-    final isLinuxHost = !isMacHost && !isWinHost;
+    final isLinuxHost =
+        plat.contains('linux') || st.renderNodes.isNotEmpty || st.sessionType.isNotEmpty;
 
     final renderNodes = <String>['auto', ...st.renderNodes];
     if (_adapterName.isNotEmpty && !renderNodes.contains(_adapterName)) {

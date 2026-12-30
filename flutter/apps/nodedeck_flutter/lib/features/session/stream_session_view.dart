@@ -38,6 +38,7 @@ class StreamSessionView extends StatefulWidget {
     this.initialDisplayMode = 'primary',
     this.initialShowGameKeys = false,
     this.autoHideDuration = const Duration(milliseconds: 2600),
+    this.enableMobileControlsOverride,
   });
 
   final NdAppStore store;
@@ -50,6 +51,7 @@ class StreamSessionView extends StatefulWidget {
   final String initialDisplayMode;
   final bool initialShowGameKeys;
   final Duration autoHideDuration;
+  final bool? enableMobileControlsOverride;
 
   static bool defaultSwapCmdCtrl({
     required bool clientIsApple,
@@ -64,12 +66,17 @@ class StreamSessionView extends StatefulWidget {
   State<StreamSessionView> createState() => _StreamSessionViewState();
 }
 
-class _StreamSessionViewState extends State<StreamSessionView> {
+class _StreamSessionViewState extends State<StreamSessionView>
+    with WidgetsBindingObserver {
   static const Color _stageBg = Color(0xFF0A0A0C);
 
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'stream_session_kb');
   late final DirectSoftKeyboardController _directSoftKb;
   final TransformationController _transformController = TransformationController();
+  double _currentScale = 1.0;
+
+  bool get _isMobileControls =>
+      widget.enableMobileControlsOverride ?? widget.store.isMobileClient;
 
   Timer? _autoHideTimer;
   bool _toolbarCollapsed = false;
@@ -126,8 +133,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     );
     widget.controller.addListener(_syncVideoSurface);
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
-    _showGameKeys = widget.initialShowGameKeys;
+    _showGameKeys = _isMobileControls && widget.initialShowGameKeys;
     _privacyEnabled = widget.host.privacyScreen;
+    WidgetsBinding.instance.addObserver(this);
+    _transformController.addListener(_onTransformChanged);
     if (!kIsWeb && Platform.isAndroid) {
       _dockEdge = _HudDockEdge.top;
       _edgeFraction = 0.5;
@@ -177,8 +186,43 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     }
   }
 
+  void _onTransformChanged() {
+    final s = _transformController.value.getMaxScaleOnAxis();
+    final zoomed = s > 1.01;
+    final wasZoomed = _currentScale > 1.01;
+    _currentScale = s;
+    if (zoomed != wasZoomed && mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _releaseStuckInputs();
+    }
+  }
+
+  void _releaseStuckInputs() {
+    if (_activeMouseButtons != 0) {
+      final mask = _activeMouseButtons;
+      _activeMouseButtons = 0;
+      for (final btn in const <int>[1, 2, 3, 4, 5]) {
+        if ((mask & (1 << btn)) != 0) {
+          unawaited(widget.controller.sendMouseButton(button: btn, down: false));
+        }
+      }
+    }
+    _releaseLatchedSoftMods();
+    unawaited(widget.controller.releaseAllModifiers());
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _transformController.removeListener(_onTransformChanged);
     HardwareKeyboard.instance.removeHandler(_onHardwareKeyEvent);
     _directSoftKb.dispose();
     _releaseLatchedSoftMods();
@@ -249,13 +293,17 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   double _hudMinTop(BuildContext context) {
+    final padTop = MediaQuery.paddingOf(context).top;
     if (!kIsWeb && Platform.isIOS) {
-      return math.max(MediaQuery.paddingOf(context).top, 24.0) + 28.0;
+      return math.max(padTop, 16.0) + 12.0;
     }
     if (!kIsWeb && Platform.isAndroid) {
-      return math.max(MediaQuery.paddingOf(context).top, 12.0) + 8.0;
+      return math.max(padTop, 12.0) + 8.0;
     }
-    return 44.0;
+    if (!kIsWeb && Platform.isMacOS) {
+      return math.max(padTop + 10.0, 44.0);
+    }
+    return math.max(padTop + 10.0, 12.0);
   }
 
   Offset _currentAnchorPx(Size stage) {
@@ -572,6 +620,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
   }
 
   void _toggleSoftKeyboard() {
+    if (!_isMobileControls) return;
     final next = !_softKeyboardOpen;
     setState(() {
       _softKeyboardOpen = next;
@@ -924,26 +973,31 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                                 transformationController: _transformController,
                                 minScale: 1.0,
                                 maxScale: 3.0,
-                                panEnabled: false,
-                                scaleEnabled: true,
-                                child: Listener(
-                                  key: const ValueKey<String>('stream_video_input_surface'),
-                                  behavior: HitTestBehavior.opaque,
-                                  onPointerDown: (e) => _handlePointerDown(e, videoSize),
-                                  onPointerUp: (e) => _handlePointerUp(e, videoSize),
-                                  onPointerCancel: _handlePointerCancel,
-                                  onPointerMove: (e) => _handlePointerMove(e, videoSize),
-                                  onPointerHover: (e) => _handlePointerHover(e, videoSize),
-                                  onPointerSignal: _handlePointerSignal,
-                                  child: textureId != null
-                                      ? Texture(
-                                          key: ValueKey<String>('stream_video_texture_$textureId'),
-                                          textureId: textureId,
-                                          filterQuality: FilterQuality.medium,
-                                        )
-                                      : _WaitingPlaceholder(
-                                          label: widget.store.l10n.streamSessionConnecting,
-                                        ),
+                                panEnabled: _isMobileControls && _currentScale > 1.01,
+                                scaleEnabled: _isMobileControls,
+                                child: MouseRegion(
+                                  cursor: (!_isMobileControls && _toolbarCollapsed)
+                                      ? SystemMouseCursors.none
+                                      : SystemMouseCursors.basic,
+                                  child: Listener(
+                                    key: const ValueKey<String>('stream_video_input_surface'),
+                                    behavior: HitTestBehavior.opaque,
+                                    onPointerDown: (e) => _handlePointerDown(e, videoSize),
+                                    onPointerUp: (e) => _handlePointerUp(e, videoSize),
+                                    onPointerCancel: _handlePointerCancel,
+                                    onPointerMove: (e) => _handlePointerMove(e, videoSize),
+                                    onPointerHover: (e) => _handlePointerHover(e, videoSize),
+                                    onPointerSignal: _handlePointerSignal,
+                                    child: textureId != null
+                                        ? Texture(
+                                            key: ValueKey<String>('stream_video_texture_$textureId'),
+                                            textureId: textureId,
+                                            filterQuality: FilterQuality.medium,
+                                          )
+                                        : _WaitingPlaceholder(
+                                            label: widget.store.l10n.streamSessionConnecting,
+                                          ),
+                                  ),
                                 ),
                               );
                             },
@@ -953,8 +1007,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                     },
                   ),
 
-                  // 2. Virtual Game Keys Overlay directly over the video texture
-                  if (_showGameKeys)
+                  // 2. Virtual Game Keys Overlay (mobile / touch only — never on Desktop)
+                  if (_isMobileControls && _showGameKeys)
                     Positioned.fill(
                       child: VirtualKeyOverlay(
                         key: const ValueKey<String>('stream_virtual_key_overlay'),
@@ -1044,8 +1098,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                             // Draggable Edge-Docked Floating HUD
                             _buildPositionedHud(p, l10n, tel, micActive, stageSize),
 
-                            // Slim direct-input accessory strip (no blocking TextField)
-                            if (_softKeyboardOpen)
+                            // Slim direct-input accessory strip (mobile / touch only)
+                            if (_isMobileControls && _softKeyboardOpen)
                               Positioned(
                                 left: 10,
                                 right: 10,
@@ -1088,6 +1142,9 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     Size stage,
   ) {
     final anchor = _currentAnchorPx(stage);
+    final mediaPad = MediaQuery.paddingOf(context);
+    final edgeLeft = math.max(12.0, mediaPad.left + 8.0);
+    final edgeRight = math.max(12.0, mediaPad.right + 8.0);
 
     if (_toolbarCollapsed) {
       final isDragging = _dragOffset != null;
@@ -1099,30 +1156,30 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
       if (isDragging) {
         return Positioned(
-          left: (anchor.dx - 22).clamp(10.0, (stage.width - 54).clamp(10.0, double.infinity)),
-          top: (anchor.dy - 22).clamp(38.0, (stage.height - 54).clamp(38.0, double.infinity)),
+          left: (anchor.dx - 22).clamp(edgeLeft, (stage.width - 54 - mediaPad.right).clamp(edgeLeft, double.infinity)),
+          top: (anchor.dy - 22).clamp(38.0, (stage.height - 54 - mediaPad.bottom).clamp(38.0, double.infinity)),
           child: orb,
         );
       }
       if (isRight) {
         return Positioned(
-          right: 14,
-          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64).clamp(48.0, double.infinity)),
+          right: math.max(14.0, mediaPad.right + 8.0),
+          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64 - mediaPad.bottom).clamp(48.0, double.infinity)),
           child: orb,
         );
       }
       if (isLeft) {
         return Positioned(
-          left: 14,
-          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64).clamp(48.0, double.infinity)),
+          left: math.max(14.0, mediaPad.left + 8.0),
+          top: (anchor.dy - 22).clamp(48.0, (stage.height - 64 - mediaPad.bottom).clamp(48.0, double.infinity)),
           child: orb,
         );
       }
       if (isBottom) {
         return Positioned(
-          bottom: 14,
-          left: 14,
-          right: 14,
+          bottom: math.max(14.0, mediaPad.bottom + 8.0),
+          left: edgeLeft,
+          right: edgeRight,
           child: Align(
             alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.82, 0.82), 1.0),
             child: orb,
@@ -1132,8 +1189,8 @@ class _StreamSessionViewState extends State<StreamSessionView> {
       final minTop = _hudMinTop(context);
       return Positioned(
         top: minTop,
-        left: 78, // Always clear of macOS traffic lights & iOS 27 window controls
-        right: 78,
+        left: math.max(78.0, mediaPad.left + 14.0),
+        right: math.max(78.0, mediaPad.right + 14.0),
         child: Align(
           alignment: Alignment((_edgeFraction * 2 - 1).clamp(-0.75, 0.75), -1.0),
           child: orb,
@@ -1147,9 +1204,9 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     final expanded = _buildExpandedToolbar(p, l10n, tel, micActive, stage);
     if (_dragOffset != null) {
       return Positioned(
-        left: 12,
-        right: 12,
-        top: (anchor.dy - 22).clamp(minTop, (stage.height - 62).clamp(minTop, double.infinity)),
+        left: edgeLeft,
+        right: edgeRight,
+        top: (anchor.dy - 22).clamp(minTop, (stage.height - 62 - mediaPad.bottom).clamp(minTop, double.infinity)),
         child: Align(
           alignment: Alignment(
             ((anchor.dx / stage.width) * 2 - 1).clamp(-1.0, 1.0),
@@ -1163,33 +1220,30 @@ class _StreamSessionViewState extends State<StreamSessionView> {
     switch (_dockEdge) {
       case _HudDockEdge.right:
         return Positioned(
-          right: 12,
-          left: 12,
-          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64).clamp(minTop, double.infinity)),
+          right: edgeRight,
+          left: edgeLeft,
+          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64 - mediaPad.bottom).clamp(minTop, double.infinity)),
           child: Align(alignment: Alignment.centerRight, child: expanded),
         );
       case _HudDockEdge.left:
         return Positioned(
-          left: 12,
-          right: 12,
-          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64).clamp(minTop, double.infinity)),
+          left: edgeLeft,
+          right: edgeRight,
+          top: (anchor.dy - 22).clamp(minTop, (stage.height - 64 - mediaPad.bottom).clamp(minTop, double.infinity)),
           child: Align(alignment: Alignment.centerLeft, child: expanded),
         );
       case _HudDockEdge.bottom:
         return Positioned(
-          bottom: 14,
-          left: 12,
-          right: 12,
-          child: SafeArea(
-            top: false,
-            child: Align(alignment: Alignment.bottomCenter, child: expanded),
-          ),
+          bottom: math.max(14.0, mediaPad.bottom + 8.0),
+          left: edgeLeft,
+          right: edgeRight,
+          child: Align(alignment: Alignment.bottomCenter, child: expanded),
         );
       case _HudDockEdge.top:
         return Positioned(
           top: minTop,
-          left: 12,
-          right: 12,
+          left: edgeLeft,
+          right: edgeRight,
           child: Align(alignment: Alignment.topCenter, child: expanded),
         );
     }
@@ -1434,7 +1488,10 @@ class _StreamSessionViewState extends State<StreamSessionView> {
         _toolbarHovered = false;
         _scheduleAutoHide(const Duration(milliseconds: 2000));
       },
-      child: ConstrainedBox(
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _scheduleAutoHide(),
+        child: ConstrainedBox(
         constraints: BoxConstraints(
           maxWidth: cardWidth,
           minWidth: math.min(288.0, cardWidth),
@@ -1742,129 +1799,153 @@ class _StreamSessionViewState extends State<StreamSessionView> {
 
                 const SizedBox(height: 10),
 
-                // 4. Compact 2-column Controls Grid
-                Row(
-                  children: [
-                    panelControlTile(
-                      key: const ValueKey<String>('stream_keyboard_toggle'),
-                      icon: NdIconData.key,
-                      label: l10n.t('键盘', 'Keyboard'),
-                      active: _softKeyboardOpen,
-                      onTap: _toggleSoftKeyboard,
-                    ),
-                    const SizedBox(width: 6),
-                    panelControlTile(
-                      key: const ValueKey<String>('stream_privacy_toggle'),
-                      icon: _privacyEnabled ? NdIconData.eyeOff : NdIconData.eye,
-                      label: l10n.streamPrivacyShort,
-                      active: _privacyEnabled,
-                      busy: _busyPrivacy,
-                      onTap: _togglePrivacy,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    panelControlTile(
-                      key: const ValueKey<String>('stream_mic_toggle'),
-                      icon: micActive ? NdIconData.mic : NdIconData.micOff,
-                      label: l10n.streamRemoteMic,
-                      active: micActive,
-                      busy: _busyMic,
-                      onTap: _toggleRemoteMic,
-                    ),
-                    const SizedBox(width: 6),
-                    panelControlTile(
-                      key: const ValueKey<String>('stream_game_keys_toggle'),
-                      icon: NdIconData.gamepad,
-                      label: l10n.streamGameKeys,
-                      active: _showGameKeys,
-                      onTap: () {
-                        setState(() => _showGameKeys = !_showGameKeys);
-                        _scheduleAutoHide();
-                      },
-                    ),
-                  ],
-                ),
-                if (_showGameKeys) ...[
+                // 4. Controls Grid (Desktop omits virtual soft keyboard & virtual touch gamepad!)
+                if (_isMobileControls) ...[
+                  Row(
+                    children: [
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_keyboard_toggle'),
+                        icon: NdIconData.key,
+                        label: l10n.t('键盘', 'Keyboard'),
+                        active: _softKeyboardOpen,
+                        onTap: _toggleSoftKeyboard,
+                      ),
+                      const SizedBox(width: 6),
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_privacy_toggle'),
+                        icon: _privacyEnabled ? NdIconData.eyeOff : NdIconData.eye,
+                        label: l10n.streamPrivacyShort,
+                        active: _privacyEnabled,
+                        busy: _busyPrivacy,
+                        onTap: _togglePrivacy,
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      Expanded(
-                        child: PopupMenuButton<String>(
-                          key: const ValueKey<String>('stream_game_profile_picker'),
-                          tooltip: l10n.t('切换游戏按键配置', 'Switch game key profile'),
-                          color: p.modalBg,
-                          surfaceTintColor: Colors.transparent,
-                          elevation: 10,
-                          offset: const Offset(0, 32),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            side: BorderSide(color: p.border),
-                          ),
-                          onOpened: () {
-                            _popupMenuOpen = true;
-                            _cancelAutoHide();
-                          },
-                          onCanceled: () {
-                            _popupMenuOpen = false;
-                            _scheduleAutoHide();
-                          },
-                          onSelected: (profileId) {
-                            _popupMenuOpen = false;
-                            final next = VirtualKeyLayoutRegistry.selectProfileForHost(
-                              widget.host.id,
-                              profileId,
-                            );
-                            setState(() => _keyLayout = next);
-                            _scheduleAutoHide();
-                          },
-                          itemBuilder: (_) => <PopupMenuEntry<String>>[
-                            for (final prof in VirtualKeyLayoutRegistry.allProfiles())
-                              PopupMenuItem<String>(
-                                value: prof.id,
-                                height: 34,
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    NdIcon(
-                                      prof.id == _keyLayout.id ? NdIconData.check : NdIconData.gamepad,
-                                      size: 13.5,
-                                      color: prof.id == _keyLayout.id ? p.accent : p.textSecondary,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      prof.gameTag.isNotEmpty
-                                          ? '${prof.name} · ${prof.gameTag}'
-                                          : prof.name,
-                                      style: NdTextStyles.ui(
-                                        fontSize: 12.5,
-                                        fontWeight: prof.id == _keyLayout.id
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
-                                        color: prof.id == _keyLayout.id ? p.accent : p.textPrimary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                          ],
-                          child: _ToolbarChip(
-                            icon: NdIconData.gamepad,
-                            label: _keyLayout.name,
-                            active: true,
-                          ),
-                        ),
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_mic_toggle'),
+                        icon: micActive ? NdIconData.mic : NdIconData.micOff,
+                        label: l10n.streamRemoteMic,
+                        active: micActive,
+                        busy: _busyMic,
+                        onTap: _toggleRemoteMic,
                       ),
                       const SizedBox(width: 6),
-                      Tooltip(
-                        message: l10n.streamEditKeyLayout,
-                        child: _ToolbarChip(
-                          key: const ValueKey<String>('stream_edit_key_layout_btn'),
-                          icon: NdIconData.edit,
-                          onTap: _openKeyEditor,
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_game_keys_toggle'),
+                        icon: NdIconData.gamepad,
+                        label: l10n.streamGameKeys,
+                        active: _showGameKeys,
+                        onTap: () {
+                          setState(() => _showGameKeys = !_showGameKeys);
+                          _scheduleAutoHide();
+                        },
+                      ),
+                    ],
+                  ),
+                  if (_showGameKeys) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: PopupMenuButton<String>(
+                            key: const ValueKey<String>('stream_game_profile_picker'),
+                            tooltip: l10n.t('切换游戏按键配置', 'Switch game key profile'),
+                            color: p.modalBg,
+                            surfaceTintColor: Colors.transparent,
+                            elevation: 10,
+                            offset: const Offset(0, 32),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              side: BorderSide(color: p.border),
+                            ),
+                            onOpened: () {
+                              _popupMenuOpen = true;
+                              _cancelAutoHide();
+                            },
+                            onCanceled: () {
+                              _popupMenuOpen = false;
+                              _scheduleAutoHide();
+                            },
+                            onSelected: (profileId) {
+                              _popupMenuOpen = false;
+                              final next = VirtualKeyLayoutRegistry.selectProfileForHost(
+                                widget.host.id,
+                                profileId,
+                              );
+                              setState(() => _keyLayout = next);
+                              _scheduleAutoHide();
+                            },
+                            itemBuilder: (_) => <PopupMenuEntry<String>>[
+                              for (final prof in VirtualKeyLayoutRegistry.allProfiles())
+                                PopupMenuItem<String>(
+                                  value: prof.id,
+                                  height: 34,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      NdIcon(
+                                        prof.id == _keyLayout.id ? NdIconData.check : NdIconData.gamepad,
+                                        size: 13.5,
+                                        color: prof.id == _keyLayout.id ? p.accent : p.textSecondary,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        prof.gameTag.isNotEmpty
+                                            ? '${prof.name} · ${prof.gameTag}'
+                                            : prof.name,
+                                        style: NdTextStyles.ui(
+                                          fontSize: 12.5,
+                                          fontWeight: prof.id == _keyLayout.id
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: prof.id == _keyLayout.id ? p.accent : p.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                            child: _ToolbarChip(
+                              icon: NdIconData.gamepad,
+                              label: _keyLayout.name,
+                              active: true,
+                            ),
+                          ),
                         ),
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: l10n.streamEditKeyLayout,
+                          child: _ToolbarChip(
+                            key: const ValueKey<String>('stream_edit_key_layout_btn'),
+                            icon: NdIconData.edit,
+                            onTap: _openKeyEditor,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ] else ...[
+                  Row(
+                    children: [
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_privacy_toggle'),
+                        icon: _privacyEnabled ? NdIconData.eyeOff : NdIconData.eye,
+                        label: l10n.streamPrivacyShort,
+                        active: _privacyEnabled,
+                        busy: _busyPrivacy,
+                        onTap: _togglePrivacy,
+                      ),
+                      const SizedBox(width: 6),
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_mic_toggle'),
+                        icon: micActive ? NdIconData.mic : NdIconData.micOff,
+                        label: l10n.streamRemoteMic,
+                        active: micActive,
+                        busy: _busyMic,
+                        onTap: _toggleRemoteMic,
                       ),
                     ],
                   ),
@@ -1897,18 +1978,26 @@ class _StreamSessionViewState extends State<StreamSessionView> {
                         _scheduleAutoHide();
                       },
                       onSelected: _handleQuickAction,
-                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                        _quickActionItem(p, 'ctrl_alt_del', NdIconData.bolt, l10n.streamCtrlAltDel),
-                        _quickActionItem(
-                          p,
-                          'swap_cmd_ctrl',
-                          _swapCmdCtrl ? NdIconData.check : NdIconData.key,
-                          l10n.streamSwapCmdCtrl,
-                          highlighted: _swapCmdCtrl,
-                        ),
-                        _quickActionItem(p, 'lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
-                        _quickActionItem(p, 'sync_clipboard', NdIconData.copy, l10n.streamSyncClipboard),
-                      ],
+                      itemBuilder: (_) {
+                        final hostPlat = widget.host.platform.toLowerCase();
+                        final hostIsMac = hostPlat.contains('mac') || hostPlat.contains('darwin');
+                        final hostIsLinux = hostPlat.contains('linux');
+                        final clientIsApple = !kIsWeb && (Platform.isMacOS || Platform.isIOS);
+                        return <PopupMenuEntry<String>>[
+                          if (!hostIsMac && !hostIsLinux)
+                            _quickActionItem(p, 'ctrl_alt_del', NdIconData.bolt, l10n.streamCtrlAltDel),
+                          if (clientIsApple || hostIsMac)
+                            _quickActionItem(
+                              p,
+                              'swap_cmd_ctrl',
+                              _swapCmdCtrl ? NdIconData.check : NdIconData.key,
+                              l10n.streamSwapCmdCtrl,
+                              highlighted: _swapCmdCtrl,
+                            ),
+                          _quickActionItem(p, 'lock_remote', NdIconData.lock, l10n.lockRemoteScreen),
+                          _quickActionItem(p, 'sync_clipboard', NdIconData.copy, l10n.streamSyncClipboard),
+                        ];
+                      },
                       child: _ToolbarChip(
                         icon: NdIconData.moreHorizontal,
                         label: l10n.streamQuickActions,
@@ -1929,6 +2018,7 @@ class _StreamSessionViewState extends State<StreamSessionView> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

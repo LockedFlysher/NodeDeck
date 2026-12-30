@@ -1129,5 +1129,51 @@ void main() {
         ),
       );
     });
+
+    test('HostCapabilities classifies darwin as macOS, avoids empty self->windows, and gates mobile SSH', () {
+      const darwinHost = HostConfig(
+        id: 'h-mac',
+        alias: 'MacStudio',
+        hostname: '10.99.0.5',
+        platform: 'darwin',
+        source: 'account',
+      );
+      final macCaps = HostCapabilities.resolve(
+        host: darwinHost,
+        localVirtualIp: '10.99.0.10',
+        localHostPlatform: 'macos',
+      );
+      expect(macCaps.platform, 'macos');
+      expect(macCaps.supportsSsh, isTrue);
+
+      final macFromMobile = HostCapabilities.resolve(
+        host: darwinHost,
+        localVirtualIp: '10.99.0.6',
+        localHostPlatform: 'ios',
+        isMobileClient: true,
+      );
+      expect(macFromMobile.platform, 'macos');
+      expect(macFromMobile.supportsSsh, isFalse);
+
+      const unknownSelf = HostConfig(
+        id: 'h-self',
+        alias: 'ThisDevice',
+        hostname: '10.99.0.99',
+        virtualIp: '10.99.0.99',
+        platform: '',
+      );
+      final selfCaps = HostCapabilities.resolve(
+        host: unknownSelf,
+        localVirtualIp: '10.99.0.99',
+        localHostPlatform: '',
+      );
+      expect(selfCaps.isSelf, isTrue);
+      expect(selfCaps.platform, 'unknown');
+
+      final emptyPerms = LocalHostPermissions.fromJson(const <String, dynamic>{});
+      expect(emptyPerms.screenRecording, isFalse);
+      expect(emptyPerms.accessibility, isFalse);
+      expect(emptyPerms.allGranted, isFalse);
+    });
   });
 }

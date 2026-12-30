@@ -138,8 +138,7 @@ class _SelfDeviceSummaryCard extends StatelessWidget {
     final p = context.nd;
     final lh = state.localHost;
     final acc = state.account;
-    final hostPlat = state.hostPlatform.toLowerCase();
-    final isMobileSelf = caps.isMobile || hostPlat == 'android' || hostPlat == 'ios';
+    final isMobileSelf = caps.isMobile || store.isMobileClient;
 
     if (isMobileSelf) {
       return NdCard(
@@ -1290,7 +1289,7 @@ class _InfoPanelsRow extends StatelessWidget {
           host.hostname != host.virtualIp &&
           host.hostname != host.lanIp)
         (l10n.t('主机地址', 'Hostname'), host.hostname, true),
-      if (host.sshUser.isNotEmpty || caps.supportsSsh)
+      if (!caps.isSelf && !caps.isMobile && caps.supportsSsh)
         (
           'SSH',
           '${host.sshUser.isNotEmpty ? '${host.sshUser}@' : ''}${host.primaryAddress}:${host.sshPort}',

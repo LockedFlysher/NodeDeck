@@ -22,6 +22,7 @@ class SidebarView extends StatelessWidget {
     required this.onOpenLanPairing,
     required this.onPairPin,
     required this.onOpenEncoderSettings,
+    this.onOpenUpdater,
     this.onStartStream,
   });
 
@@ -34,6 +35,7 @@ class SidebarView extends StatelessWidget {
   final VoidCallback onOpenLanPairing;
   final void Function(HostConfig host) onPairPin;
   final void Function(HostConfig host) onOpenEncoderSettings;
+  final VoidCallback? onOpenUpdater;
   final Future<void> Function(
     HostConfig host, {
     bool secondaryDisplay,
@@ -144,30 +146,33 @@ class SidebarView extends StatelessWidget {
                         color: p.textSecondary,
                       ),
                     ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      child: Text(
-                        '·',
-                        style: NdTextStyles.ui(
-                          fontSize: 11,
-                          color: p.textTertiary,
+                    if (!store.isMobileClient) ...[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          '·',
+                          style: NdTextStyles.ui(
+                            fontSize: 11,
+                            color: p.textTertiary,
+                          ),
                         ),
                       ),
-                    ),
-                    NdIcon(NdIconData.terminal, size: 12, color: p.ssh),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        l10n.t('本地 SSH', 'Local SSH'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: NdTextStyles.ui(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          color: p.textSecondary,
+                      NdIcon(NdIconData.terminal, size: 12, color: p.ssh),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          l10n.t('本地 SSH', 'Local SSH'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: NdTextStyles.ui(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: p.textSecondary,
+                          ),
                         ),
                       ),
-                    ),
+                    ] else
+                      const Spacer(),
                     NdButton(
                       icon: NdIconData.refresh,
                       variant: NdButtonVariant.iconOnly,
@@ -247,10 +252,16 @@ class SidebarView extends StatelessWidget {
                       _UpdateReadyBar(
                         update: update,
                         l10n: l10n,
-                        onTap: () => store.selectDestination(
-                          NdDestination.settings,
-                          settingsTab: NdSettingsTab.general,
-                        ),
+                        onTap: () {
+                          if (onOpenUpdater != null) {
+                            onOpenUpdater!();
+                          } else {
+                            store.selectDestination(
+                              NdDestination.settings,
+                              settingsTab: NdSettingsTab.general,
+                            );
+                          }
+                        },
                       ),
                       const SizedBox(height: 4),
                     ],
@@ -334,7 +345,6 @@ class SidebarView extends StatelessWidget {
     final p = context.nd;
     final l10n = store.l10n;
     final isOnline = caps.isSelf || (probe?.online ?? false);
-    final sunshineReachable = probe?.sunshineReachable ?? false;
 
     final items = <PopupMenuEntry<String>>[];
 
@@ -394,7 +404,7 @@ class SidebarView extends StatelessWidget {
         l10n.t('主机编码器配置…', 'Host Config…'),
       ));
     }
-    if (!caps.isSelf && (!isOnline || !sunshineReachable)) {
+    if (!caps.isSelf && !caps.isMobile && !isOnline) {
       items.add(entry(
         'wake',
         NdIconData.bolt,

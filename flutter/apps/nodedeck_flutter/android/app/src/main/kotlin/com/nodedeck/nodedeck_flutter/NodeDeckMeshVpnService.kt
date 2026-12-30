@@ -87,6 +87,7 @@ class NodeDeckMeshVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 Log.i(TAG, "ACTION_STOP received — disconnecting Mesh VPN")
+                startForegroundSafe(buildNotification("Disconnecting Mesh VPN…"))
                 executor.execute {
                     stopMeshLocked()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -108,6 +109,8 @@ class NodeDeckMeshVpnService : VpnService() {
                 if (ipv4.isEmpty() || toml.isEmpty()) {
                     lastError = "Missing Mesh IPv4 or runtime TOML"
                     Log.w(TAG, "Stopping: missing ipv4 or toml")
+                    startForegroundSafe(buildNotification("Mesh VPN configuration missing"))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -115,7 +118,7 @@ class NodeDeckMeshVpnService : VpnService() {
                 executor.execute {
                     startOrReloadMesh(instanceName, ipv4, toml)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }

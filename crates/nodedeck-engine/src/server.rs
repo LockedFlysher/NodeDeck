@@ -392,7 +392,21 @@ fn inspect_local_permissions(state: &AppState) -> Value {
             "last_log_hint": last_log_hint,
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+        return json!({
+            "ok": true,
+            "supported": false,
+            "platform": nodedeck_core::platform::current_platform_name(),
+            "screen_recording": false,
+            "accessibility": false,
+            "ssh_remote_login": false,
+            "all_granted": false,
+            "last_log_hint": Value::Null,
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     {
         let lh = state.inspect_local_host();
         json!({
@@ -1290,6 +1304,10 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         // Cross-User Remote Collaboration (Initiator MUST be logged in; Collaborator can be Guest or Logged-in!)
         ("POST", "/api/collab/create") => {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                anyhow::bail!("Remote Assist hosting is only supported on Desktop (macOS / Windows / Linux)");
+            }
             let (server_url, token) = require_account_creds(state, "发起远程协作必须先登录 NodeDeck 账号")?;
             let title = body["title"].as_str().unwrap_or("").trim();
             let http_port = state.ensure_local_host_for_collab();
@@ -1757,18 +1775,30 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
 
         ("POST", "/api/fs/list") => {
             let local_path = body["path"].as_str().unwrap_or("~").to_string();
+            let check_p = std::path::PathBuf::from(ssh_ops::expand_tilde(&local_path));
+            if nodedeck_core::peer_protocol::is_protected_security_path(&check_p) {
+                anyhow::bail!("PROTECTED_PATH: Access to sensitive credential/system path is restricted.");
+            }
             let (cwd, home, entries) = tokio::task::spawn_blocking(move || ssh_ops::local_list_dir(&local_path)).await??;
             Ok(json!({ "ok": true, "cwd": cwd, "home": home, "entries": entries }))
         }
 
         ("POST", "/api/fs/mkdir") => {
             let local_path = body["path"].as_str().unwrap_or("").to_string();
+            let check_p = std::path::PathBuf::from(ssh_ops::expand_tilde(&local_path));
+            if nodedeck_core::peer_protocol::is_protected_security_path(&check_p) {
+                anyhow::bail!("PROTECTED_PATH: Access to sensitive credential/system path is restricted.");
+            }
             tokio::task::spawn_blocking(move || ssh_ops::local_mkdir(&local_path)).await??;
             Ok(json!({ "ok": true }))
         }
 
         ("POST", "/api/fs/delete") => {
             let local_path = body["path"].as_str().unwrap_or("").to_string();
+            let check_p = std::path::PathBuf::from(ssh_ops::expand_tilde(&local_path));
+            if nodedeck_core::peer_protocol::is_protected_security_path(&check_p) {
+                anyhow::bail!("PROTECTED_PATH: Access to sensitive credential/system path is restricted.");
+            }
             tokio::task::spawn_blocking(move || ssh_ops::local_delete(&local_path)).await??;
             Ok(json!({ "ok": true }))
         }

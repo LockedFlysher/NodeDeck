@@ -154,10 +154,33 @@ class _UpdateDialogState extends State<_UpdateDialog> {
 
   Future<void> _openReleasePage(String url) async {
     if (url.isEmpty) return;
+    final l10n = widget.store.l10n;
+    if (_isAndroid || _isIos) {
+      try {
+        final ok = await _platformChannel.invokeMethod<dynamic>(
+          'openUrl',
+          <String, dynamic>{'url': url},
+        );
+        if (ok == false && mounted) {
+          widget.toasts.err(l10n.t('无法打开下载页', 'Unable to open release page'));
+        }
+      } catch (e) {
+        if (mounted) {
+          widget.toasts.err(
+            ndFriendlyError(e, fallback: l10n.t('无法打开下载页', 'Unable to open release page')),
+          );
+        }
+      }
+      return;
+    }
     try {
-      await _platformChannel.invokeMethod<dynamic>('openUrl', <String, dynamic>{'url': url});
-    } catch (_) {
       await widget.store.openUrl(url);
+    } catch (e) {
+      if (mounted) {
+        widget.toasts.err(
+          ndFriendlyError(e, fallback: l10n.t('无法打开下载页', 'Unable to open release page')),
+        );
+      }
     }
   }
 
@@ -403,6 +426,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 icon: NdIconData.refresh,
                 label: l10n.checkUpdate,
                 variant: NdButtonVariant.secondary,
+                enabled: !isChecking,
                 onPressed: _runCheck,
               ),
             if (info.isReadyToInstall && (_isAndroid || _isIos))

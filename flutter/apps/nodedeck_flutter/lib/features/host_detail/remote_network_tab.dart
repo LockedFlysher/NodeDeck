@@ -241,7 +241,9 @@ class _StreamSettingsCard extends StatelessWidget {
     final normCodec = _normalizeCodec(host.codec);
     final normHwaccel = _normalizeHwaccel(host.hwaccel);
     final normPlacement = _normalizePlacement(host.extendPlacement);
-    final showHostConfig = !isMobileClient && (caps.supportsSsh || caps.platform == 'linux');
+    final showHostConfig = !isMobileClient &&
+        caps.sshReachable &&
+        (caps.platform == 'linux' || caps.platform == 'macos');
 
     return NdCard(
       child: Column(
@@ -310,15 +312,6 @@ class _StreamSettingsCard extends StatelessWidget {
                       NdIconData.externalLink,
                       l10n.t('打开 Web UI', 'Open Web UI'),
                     ),
-                    if ((probe?.online ?? false) && !caps.isSelf && !caps.isMobile) ...[
-                      const PopupMenuDivider(height: 6),
-                      _menuEntry(
-                        p,
-                        'lock_remote',
-                        NdIconData.lock,
-                        l10n.lockRemoteScreen,
-                      ),
-                    ],
                   ],
                   child: const _MenuIconSquare(icon: NdIconData.moreHorizontal),
                 ),
@@ -500,41 +493,43 @@ class _StreamSettingsCard extends StatelessWidget {
                 value: host.matchClientAspect,
                 onChanged: (v) => _updatePrefs(matchClientAspect: v),
               ),
-              NdButton(
-                label: l10n.touchGameKeyLayout,
-                icon: NdIconData.gamepad,
-                variant: NdButtonVariant.secondary,
-                size: NdButtonSize.small,
-                onPressed: () async {
-                  final initial = VirtualKeyLayoutRegistry.layoutForHost(host.id);
-                  final saved = await openKeyLayoutEditor(
-                    context,
-                    initialLayout: initial,
-                    l10n: l10n,
-                    hostAlias: host.alias,
-                    hostId: host.id,
-                  );
-                  if (saved != null) {
-                    VirtualKeyLayoutRegistry.saveLayoutForHost(host.id, saved);
-                    toasts.ok(l10n.keyLayoutSaved);
-                  }
-                },
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: context.nd.segmentedBg,
-                  borderRadius: NdRadii.controlBorder,
-                  border: Border.all(color: context.nd.divider),
+              if (isMobileClient) ...[
+                NdButton(
+                  label: l10n.touchGameKeyLayout,
+                  icon: NdIconData.gamepad,
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.small,
+                  onPressed: () async {
+                    final initial = VirtualKeyLayoutRegistry.layoutForHost(host.id);
+                    final saved = await openKeyLayoutEditor(
+                      context,
+                      initialLayout: initial,
+                      l10n: l10n,
+                      hostAlias: host.alias,
+                      hostId: host.id,
+                    );
+                    if (saved != null) {
+                      VirtualKeyLayoutRegistry.saveLayoutForHost(host.id, saved);
+                      toasts.ok(l10n.keyLayoutSaved);
+                    }
+                  },
                 ),
-                child: Text(
-                  VirtualKeyLayoutRegistry.layoutForHost(host.id).name,
-                  style: NdTextStyles.mono(
-                    fontSize: 11,
-                    color: context.nd.textSecondary,
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: context.nd.segmentedBg,
+                    borderRadius: NdRadii.controlBorder,
+                    border: Border.all(color: context.nd.divider),
+                  ),
+                  child: Text(
+                    VirtualKeyLayoutRegistry.layoutForHost(host.id).name,
+                    style: NdTextStyles.mono(
+                      fontSize: 11,
+                      color: context.nd.textSecondary,
+                    ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ],

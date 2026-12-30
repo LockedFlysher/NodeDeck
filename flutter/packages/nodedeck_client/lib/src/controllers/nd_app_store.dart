@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -134,10 +135,23 @@ class NdAppStore extends ChangeNotifier {
   StreamStallAlert? get activeStreamStall => _activeStreamStall;
   RemoteMicStatus get remoteMicStatus => _remoteMicStatus;
 
+  bool get isIosClient =>
+      (!kIsWeb && Platform.isIOS) ||
+      _engineState.hostPlatform.toLowerCase() == 'ios';
+
+  bool get isAndroidClient =>
+      (!kIsWeb && Platform.isAndroid) ||
+      _engineState.hostPlatform.toLowerCase() == 'android';
+
+  bool get isMobileClient => isIosClient || isAndroidClient;
+
   String? get selectedHostId => _selectedHostId;
   NdDestination get activeDestination => _activeDestination;
   NdHostTab get activeHostTab => _activeHostTab;
-  NdSettingsTab get activeSettingsTab => _activeSettingsTab;
+  NdSettingsTab get activeSettingsTab =>
+      (isMobileClient && _activeSettingsTab == NdSettingsTab.host)
+          ? NdSettingsTab.account
+          : _activeSettingsTab;
   NdHostFilter get hostFilter => _hostFilter;
   String get searchQuery => _searchQuery;
   Set<String> get busyActions => Set<String>.unmodifiable(_busyActions);
@@ -172,6 +186,7 @@ class NdAppStore extends ChangeNotifier {
       probe: _engineState.probes[host.id],
       localVirtualIp: _engineState.account.virtualIp,
       localHostPlatform: _engineState.hostPlatform,
+      isMobileClient: isMobileClient,
     );
   }
 
@@ -421,10 +436,11 @@ class NdAppStore extends ChangeNotifier {
       final host = selectedHost;
       if (host != null) {
         final caps = capabilitiesFor(host);
-        if (caps.platform == 'windows' && !caps.sshReachable && !caps.isSelf) {
-          _activeHostTab = NdHostTab.remote;
-        } else if (!caps.supportsSsh && _activeHostTab == NdHostTab.ops) {
-          _activeHostTab = NdHostTab.remote;
+        if (!caps.supportsSsh && _activeHostTab == NdHostTab.ops) {
+          _activeHostTab =
+              caps.supportsRemoteDesktop ? NdHostTab.remote : NdHostTab.overview;
+        } else if (!caps.supportsRemoteDesktop && _activeHostTab == NdHostTab.remote) {
+          _activeHostTab = NdHostTab.overview;
         }
       }
     }

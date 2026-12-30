@@ -21,7 +21,11 @@ Future<bool?> showStreamConflictDialog(
       conflict: conflict,
       onConfirmTakeover: onConfirmTakeover,
     ),
-  );
+  ).whenComplete(() {
+    if (store.pendingStreamConflict == conflict) {
+      store.clearPendingStreamConflict();
+    }
+  });
 }
 
 class _StreamConflictDialog extends StatelessWidget {

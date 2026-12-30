@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.14';
+const String kNdAppVersion = '4.0.15';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -641,6 +641,7 @@ class HostCapabilities {
     HostProbe? probe,
     String localVirtualIp = '',
     String localHostPlatform = '',
+    bool isMobileClient = false,
   }) {
     final myVip = localVirtualIp.trim().toLowerCase();
     final hVip = host.virtualIp.trim().toLowerCase();
@@ -653,30 +654,29 @@ class HostCapabilities {
             : (probe?.metrics?.osName ?? ''))
         .toLowerCase();
 
+    String parsePlatformString(String value) {
+      if (value.contains('mac') || value.contains('darwin')) {
+        return 'macos';
+      } else if (value.contains('ios') || value.contains('ipad') || value.contains('iphone')) {
+        return 'ios';
+      } else if (value.contains('android')) {
+        return 'android';
+      } else if (value.contains('win')) {
+        return 'windows';
+      } else if (value.contains('linux') || value.contains('ubuntu') || value.contains('debian')) {
+        return 'linux';
+      }
+      return 'unknown';
+    }
+
     String platform = 'unknown';
     if (isSelf) {
-      final lp = localHostPlatform.toLowerCase();
-      if (lp.contains('mac') || lp.contains('darwin')) {
-        platform = 'macos';
-      } else if (lp.contains('android')) {
-        platform = 'android';
-      } else if (lp.contains('ios') || lp.contains('ipad') || lp.contains('iphone')) {
-        platform = 'ios';
-      } else if (lp.contains('linux')) {
-        platform = 'linux';
-      } else {
-        platform = 'windows';
+      platform = parsePlatformString(localHostPlatform.toLowerCase());
+      if (platform == 'unknown') {
+        platform = parsePlatformString(rawPlat);
       }
-    } else if (rawPlat.contains('win')) {
-      platform = 'windows';
-    } else if (rawPlat.contains('mac') || rawPlat.contains('darwin')) {
-      platform = 'macos';
-    } else if (rawPlat.contains('ios') || rawPlat.contains('ipad') || rawPlat.contains('iphone')) {
-      platform = 'ios';
-    } else if (rawPlat.contains('android')) {
-      platform = 'android';
-    } else if (rawPlat.contains('linux') || rawPlat.contains('ubuntu') || rawPlat.contains('debian')) {
-      platform = 'linux';
+    } else {
+      platform = parsePlatformString(rawPlat);
     }
 
     final isMobile = platform == 'ios' || platform == 'android';
@@ -685,15 +685,17 @@ class HostCapabilities {
     final sshReachable = probe?.sshReachable ?? false;
     final fileAgentReachable = probe?.fileAgentReachable ?? false;
     final supportsRemoteDesktop = !isSelf && !isMobile;
-    final supportsSsh = !isSelf && !isMobile && (platform != 'windows' || sshReachable);
+    final supportsSsh =
+        !isSelf && !isMobile && !isMobileClient && (platform != 'windows' || sshReachable);
     final supportsPty = !isMobile &&
         (isSelf ||
             host.isCloud ||
             host.isLan ||
             fileAgentReachable ||
             (probe?.meshReachable ?? false));
-    final supportsFileTransfer =
-        !isSelf && !isMobile && (supportsSsh || fileAgentReachable || host.isLan);
+    final supportsFileTransfer = !isSelf &&
+        !isMobile &&
+        (supportsSsh || fileAgentReachable || host.isLan || (isMobileClient && host.isCloud));
 
     final platformLabel = switch (platform) {
       'windows' => 'Windows',
@@ -1280,11 +1282,11 @@ class LocalHostPermissions {
 
   factory LocalHostPermissions.fromJson(Map<String, dynamic> json) {
     final src = json['permissions'] is Map ? _asMap(json['permissions']) : json;
-    final sr = _asBool(src['screen_recording'], true);
-    final acc = _asBool(src['accessibility'], true);
-    final inp = _asBool(src['input_monitoring'], true);
-    final fda = _asBool(src['full_disk_access'], true);
-    final fw = _asBool(src['firewall_allowed'], true);
+    final sr = _asBool(src['screen_recording'], false);
+    final acc = _asBool(src['accessibility'], false);
+    final inp = _asBool(src['input_monitoring'], false);
+    final fda = _asBool(src['full_disk_access'], false);
+    final fw = _asBool(src['firewall_allowed'], false);
     final hasSsh = src.containsKey('ssh_remote_login') && src['ssh_remote_login'] != null;
     return LocalHostPermissions(
       platform: _asString(src['platform']),

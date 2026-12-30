@@ -338,7 +338,7 @@ impl Default for AppSettings {
             theme: default_theme(),
             launch_at_login: false,
             silent_start: false,
-            auto_start_host: true,
+            auto_start_host: !cfg!(any(target_os = "android", target_os = "ios")),
             auto_lock_on_disconnect: false,
             accepted_terms_version: String::new(),
         }
@@ -1420,6 +1420,12 @@ impl AppState {
     // ---- Mesh Daemon Supervision ----
 
     pub fn ensure_mesh_daemon_running(&self) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            return;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
         let logged_in = self
             .account
             .lock()
@@ -1490,6 +1496,7 @@ impl AppState {
         }
         if let Ok(child) = cmd.spawn() {
             *self.mesh_daemon_pid.lock().unwrap() = Some(child.id());
+        }
         }
     }
 
@@ -2120,7 +2127,7 @@ impl AppState {
                         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                         {
                             let _ = (&state_dir, sun_http);
-                            true
+                            false
                         }
                     })
                     .await
@@ -3684,7 +3691,11 @@ $out = @{{
                 anyhow!(if cfg!(target_os = "windows") {
                     "nodedeck-stream.exe not found next to NodeDeck.exe"
                 } else {
+                    if cfg!(target_os = "macos") {
+                    "nodedeck-stream not found (expected NodeDeck.app/Contents/MacOS/nodedeck-stream)"
+                } else {
                     "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+                }
                 })
             })?)
         };
@@ -4977,6 +4988,16 @@ $out = @{{
     /// Returns the EasyTier runtime TOML and identity metadata for mobile VPN clients
     /// (`NodeDeckMeshVpnService` on Android / `NEPacketTunnelProvider` on iOS).
     pub fn mesh_runtime_config(&self) -> serde_json::Value {
+        #[cfg(target_os = "ios")]
+        {
+            return serde_json::json!({
+                "ok": true,
+                "configured": false,
+                "supported": false,
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
         let acct = self.account.lock().unwrap().clone();
         let Some(sess) = acct else {
             return serde_json::json!({
@@ -5012,6 +5033,7 @@ $out = @{{
             "routing_mode": mode.as_str(),
             "toml": toml,
         })
+        }
     }
 
     /// Queries the host's physical & virtual displays (including `active_display_id`).
@@ -5753,7 +5775,11 @@ $out = @{{
             .ok_or_else(|| anyhow!(if cfg!(target_os = "windows") {
                 "nodedeck-stream.exe not found next to NodeDeck.exe"
             } else {
-                "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+                if cfg!(target_os = "macos") {
+                    "nodedeck-stream not found (expected NodeDeck.app/Contents/MacOS/nodedeck-stream)"
+                } else {
+                    "nodedeck-stream not found (expected /opt/nodedeck/nodedeck-stream)"
+                }
             }))?;
 
         let host_ip = room
@@ -7261,7 +7287,7 @@ pub fn read_os_launch_at_login() -> bool {
         };
         raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>")
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         let Some(path) = linux_autostart_desktop_path() else {
             return false;
@@ -7278,6 +7304,10 @@ pub fn read_os_launch_at_login() -> bool {
             }
         }
         raw.lines().any(|l| l.trim().starts_with("Exec="))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        false
     }
 }
 
@@ -7385,7 +7415,7 @@ pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
         }
         Ok(read_os_launch_at_login())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         let path = linux_autostart_desktop_path()
             .ok_or_else(|| anyhow!("无法定位 ~/.config/autostart 目录"))?;
@@ -7422,6 +7452,11 @@ pub fn apply_os_launch_at_login(enabled: bool, silent: bool) -> Result<bool> {
             fs::remove_file(&path).context("remove nodedeck.desktop autostart entry")?;
         }
         Ok(read_os_launch_at_login())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (enabled, silent);
+        Ok(false)
     }
 }
 

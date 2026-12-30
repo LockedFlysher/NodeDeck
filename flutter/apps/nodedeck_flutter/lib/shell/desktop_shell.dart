@@ -111,6 +111,7 @@ class _DesktopShellState extends State<DesktopShell> {
 
   Future<void> _tryAutoStartAndroidMeshVpn() async {
     try {
+      if (!widget.store.termsAccepted) return;
       if (!widget.store.engineState.account.loggedIn) return;
       const meshChannel = MethodChannel('com.nodedeck.app/mobile_mesh');
       final status = await meshChannel.invokeMethod<dynamic>('getStatus');
@@ -766,21 +767,22 @@ class _DesktopShellState extends State<DesktopShell> {
   Widget build(BuildContext context) {
     final p = context.nd;
     final store = widget.store;
-    final isApple = !kIsWeb && (Platform.isMacOS || Platform.isIOS);
+    final isMobileClient = store.isMobileClient;
+    final isAppleDesktop = !kIsWeb && Platform.isMacOS;
 
     return CallbackShortcuts(
-      bindings: (_ptyTerminalHost != null || _activeStreamHost != null)
+      bindings: (isMobileClient || _ptyTerminalHost != null || _activeStreamHost != null)
           ? const <ShortcutActivator, VoidCallback>{}
           : <ShortcutActivator, VoidCallback>{
-              SingleActivator(LogicalKeyboardKey.keyN, meta: isApple, control: !isApple): () {
+              SingleActivator(LogicalKeyboardKey.keyN, meta: isAppleDesktop, control: !isAppleDesktop): () {
                 if (!_isTextInputFocused()) _openAddHost();
               },
-              SingleActivator(LogicalKeyboardKey.keyR, meta: isApple, control: !isApple): () {
+              SingleActivator(LogicalKeyboardKey.keyR, meta: isAppleDesktop, control: !isAppleDesktop): () {
                 if (!_isTextInputFocused()) unawaited(_probeAllShortcut());
               },
             },
       child: Focus(
-        autofocus: true,
+        autofocus: !isMobileClient,
         child: Scaffold(
           backgroundColor: p.windowBg,
           body: ListenableBuilder(
@@ -796,6 +798,7 @@ class _DesktopShellState extends State<DesktopShell> {
                 onOpenLanPairing: _openLanPairing,
                 onPairPin: _openPairPin,
                 onOpenEncoderSettings: _openEncoderSettings,
+                onOpenUpdater: _openUpdater,
                 onStartStream: openEmbeddedStreamSession,
               );
 
@@ -885,7 +888,7 @@ class _DesktopShellState extends State<DesktopShell> {
                       )
                     : LayoutBuilder(
                   builder: (context, constraints) {
-                    if (constraints.maxWidth < 760.0) {
+                    if (store.isMobileClient && constraints.maxWidth < 760.0) {
                       return MobileShell(
                         store: store,
                         toasts: widget.toasts,
@@ -910,9 +913,34 @@ class _DesktopShellState extends State<DesktopShell> {
                       );
                     }
 
+                    final isNarrowDesktop =
+                        !store.isMobileClient && constraints.maxWidth < 760.0;
                     final detailContent = Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        if (isNarrowDesktop)
+                          Container(
+                            height: 38,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            decoration: BoxDecoration(
+                              color: p.sidebarBg,
+                              border: Border(
+                                bottom: BorderSide(color: p.divider, width: 1),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                NdButton(
+                                  icon: NdIconData.server,
+                                  label: store.l10n.t('设备列表', 'Devices'),
+                                  variant: NdButtonVariant.ghost,
+                                  size: NdButtonSize.small,
+                                  onPressed: () =>
+                                      setState(() => _compactSidebarOpen = true),
+                                ),
+                              ],
+                            ),
+                          ),
                         if (stallBanner != null) stallBanner,
                         Expanded(child: destination),
                       ],
@@ -997,7 +1025,7 @@ class _DesktopShellState extends State<DesktopShell> {
                         ? math.max(mediaPad.top, 24.0) + 14.0
                         : (isMobileOs ? mediaPad.top : 0.0);
 
-                    return NdSplitView(
+                    final splitView = NdSplitView(
                       sidebar: isMobileOs
                           ? ColoredBox(
                               color: p.sidebarBg,
@@ -1030,6 +1058,22 @@ class _DesktopShellState extends State<DesktopShell> {
                         setState(() => _compactSidebarOpen = open);
                       },
                     );
+                    if (store.isAndroidClient &&
+                        (_fileTransferHost != null || _ptyTerminalHost != null)) {
+                      return PopScope(
+                        canPop: false,
+                        onPopInvokedWithResult: (didPop, _) {
+                          if (didPop) return;
+                          if (_fileTransferHost != null) {
+                            _closeFileTransfer();
+                          } else if (_ptyTerminalHost != null) {
+                            _closePtyTerminal();
+                          }
+                        },
+                        child: splitView,
+                      );
+                    }
+                    return splitView;
                   },
                 ),
               );
