@@ -101,6 +101,8 @@ class _StreamSessionViewState extends State<StreamSessionView>
   bool _busyDisplay = false;
   bool _busyPrivacy = false;
   bool _busyMic = false;
+  bool _showPointerLockHint = false;
+  Timer? _pointerLockHintTimer;
   String _displayMode = 'primary';
   List<HostDisplayInfo> _remoteDisplays = const <HostDisplayInfo>[];
   String _activeDisplayId = '';
@@ -201,6 +203,9 @@ class _StreamSessionViewState extends State<StreamSessionView>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
+      if (widget.controller.pointerLocked) {
+        unawaited(widget.controller.setPointerLock(false));
+      }
       _releaseStuckInputs();
     }
   }
@@ -221,6 +226,10 @@ class _StreamSessionViewState extends State<StreamSessionView>
 
   @override
   void dispose() {
+    _pointerLockHintTimer?.cancel();
+    if (widget.controller.pointerLocked) {
+      unawaited(widget.controller.setPointerLock(false));
+    }
     WidgetsBinding.instance.removeObserver(this);
     _transformController.removeListener(_onTransformChanged);
     HardwareKeyboard.instance.removeHandler(_onHardwareKeyEvent);
@@ -267,9 +276,31 @@ class _StreamSessionViewState extends State<StreamSessionView>
   }
 
   void _expandToolbar() {
+    if (widget.controller.pointerLocked) {
+      unawaited(widget.controller.setPointerLock(false));
+    }
     setState(() => _toolbarCollapsed = false);
     unawaited(_refreshRemoteDisplays());
     _scheduleAutoHide();
+  }
+
+  Future<void> _togglePointerLock() async {
+    if (_isMobileControls) return;
+    final next = !widget.controller.pointerLocked;
+    if (next) {
+      _collapseToolbar();
+    }
+    final locked = await widget.controller.setPointerLock(next);
+    if (!mounted) return;
+    _pointerLockHintTimer?.cancel();
+    if (locked) {
+      setState(() => _showPointerLockHint = true);
+      _pointerLockHintTimer = Timer(const Duration(milliseconds: 2600), () {
+        if (mounted) setState(() => _showPointerLockHint = false);
+      });
+    } else {
+      setState(() => _showPointerLockHint = false);
+    }
   }
 
   void _collapseToolbar() {
@@ -387,6 +418,7 @@ class _StreamSessionViewState extends State<StreamSessionView>
   // ---------------------------------------------------------------------------
 
   void _forwardPointerPosition(Offset localPosition, Size videoSize) {
+    if (widget.controller.pointerLocked) return;
     if (videoSize.width <= 0 || videoSize.height <= 0) return;
     final xNorm = (localPosition.dx / videoSize.width).clamp(0.0, 1.0);
     final yNorm = (localPosition.dy / videoSize.height).clamp(0.0, 1.0);
@@ -566,6 +598,21 @@ class _StreamSessionViewState extends State<StreamSessionView>
     final down = event is KeyDownEvent || event is KeyRepeatEvent;
     final up = event is KeyUpEvent;
     if (!down && !up) return false;
+
+    // Desktop FPS / Minecraft relative mouse lock toggle: Cmd+Option+M (macOS) or Ctrl+Alt+M (Win/Linux)
+    if (!_isMobileControls &&
+        event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.keyM) {
+      final kb = HardwareKeyboard.instance;
+      final isMac = !kIsWeb && Platform.isMacOS;
+      final match = isMac
+          ? (kb.isMetaPressed && kb.isAltPressed && !kb.isControlPressed)
+          : (kb.isControlPressed && kb.isAltPressed && !kb.isMetaPressed);
+      if (match) {
+        unawaited(_togglePointerLock());
+        return true;
+      }
+    }
 
     final vk = StreamTextureController.keyEventToWindowsVk(
       event,
@@ -1105,6 +1152,44 @@ class _StreamSessionViewState extends State<StreamSessionView>
                                 right: 10,
                                 bottom: MediaQuery.viewInsetsOf(context).bottom + 6,
                                 child: _buildSoftKeyboardBar(p, l10n),
+                              ),
+
+                            // Brief FPS / Minecraft pointer-lock exit hint pill
+                            if (!_isMobileControls &&
+                                widget.controller.pointerLocked &&
+                                _showPointerLockHint)
+                              Positioned(
+                                bottom: 20,
+                                left: 0,
+                                right: 0,
+                                child: IgnorePointer(
+                                  child: Center(
+                                    child: _FrostedSurface(
+                                      palette: p,
+                                      borderRadius: BorderRadius.circular(999),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 7,
+                                      ),
+                                      child: Text(
+                                        !kIsWeb && Platform.isMacOS
+                                            ? l10n.t(
+                                                '已锁定鼠标 (FPS / MC) · 按 ⌘⌥M 退出锁定',
+                                                'Mouse Locked (FPS / MC) · Press Cmd+Option+M to unlock',
+                                              )
+                                            : l10n.t(
+                                                '已锁定鼠标 (FPS / MC) · 按 Ctrl+Alt+M 退出锁定',
+                                                'Mouse Locked (FPS / MC) · Press Ctrl+Alt+M to unlock',
+                                              ),
+                                        style: NdTextStyles.ui(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
 
                             // Integrated Stream Stall / Mobile Disconnect Recovery Overlay
@@ -1946,6 +2031,20 @@ class _StreamSessionViewState extends State<StreamSessionView>
                         active: micActive,
                         busy: _busyMic,
                         onTap: _toggleRemoteMic,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      panelControlTile(
+                        key: const ValueKey<String>('stream_pointer_lock_toggle'),
+                        icon: NdIconData.lock,
+                        label: widget.controller.pointerLocked
+                            ? l10n.t('解除锁鼠', 'Unlock Mouse')
+                            : l10n.t('锁鼠模式 (FPS)', 'Mouse Lock (FPS)'),
+                        active: widget.controller.pointerLocked,
+                        onTap: () => unawaited(_togglePointerLock()),
                       ),
                     ],
                   ),

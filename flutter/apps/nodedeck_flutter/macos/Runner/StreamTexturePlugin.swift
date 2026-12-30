@@ -147,6 +147,10 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private var clientFd: Int32 = -1
   private var acceptSource: DispatchSourceRead?
   private var sessionGeneration: UInt64 = 0
+  private var pointerLocked: Bool = false
+  private var cursorHidden: Bool = false
+  private var mouseDeltaMonitor: Any?
+  private var resignObserver: NSObjectProtocol?
 
   init(textureRegistry: FlutterTextureRegistry) {
     self.textureRegistry = textureRegistry
@@ -195,6 +199,16 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     switch call.method {
     case "createSession":
       handleCreateSession(result: result)
+    case "setPointerLock":
+      let locked = ((call.arguments as? [String: Any])?["locked"] as? Bool) ?? false
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else {
+          result(false)
+          return
+        }
+        self.setPointerLockOnMain(locked, emitEvent: false)
+        result(self.pointerLocked)
+      }
     case "sendInput":
       guard let args = call.arguments as? [String: Any] else {
         result(FlutterError(code: "INVALID_ARGS", message: "sendInput expects a map argument", details: nil))
@@ -273,7 +287,70 @@ final class StreamTexturePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     ])
   }
 
+  private func setPointerLockOnMain(_ locked: Bool, emitEvent: Bool) {
+    if locked {
+      if pointerLocked { return }
+      pointerLocked = true
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+      if !cursorHidden {
+        NSCursor.hide()
+        cursorHidden = true
+      }
+      if mouseDeltaMonitor == nil {
+        mouseDeltaMonitor = NSEvent.addLocalMonitorForEvents(
+          matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] event in
+          guard let self = self, self.pointerLocked else { return event }
+          let dx = Int(event.deltaX.rounded())
+          let dy = Int(event.deltaY.rounded())
+          if dx != 0 || dy != 0 {
+            self.sendControlJsonAsync(["op": "mouse_rel", "dx": dx, "dy": dy])
+          }
+          return event
+        }
+      }
+      if resignObserver == nil {
+        resignObserver = NotificationCenter.default.addObserver(
+          forName: NSApplication.didResignActiveNotification,
+          object: nil,
+          queue: .main
+        ) { [weak self] _ in
+          self?.setPointerLockOnMain(false, emitEvent: true)
+        }
+      }
+    } else {
+      let wasLocked = pointerLocked
+      pointerLocked = false
+      if let monitor = mouseDeltaMonitor {
+        NSEvent.removeMonitor(monitor)
+        mouseDeltaMonitor = nil
+      }
+      if let obs = resignObserver {
+        NotificationCenter.default.removeObserver(obs)
+        resignObserver = nil
+      }
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+      if cursorHidden {
+        NSCursor.unhide()
+        cursorHidden = false
+      }
+      if emitEvent && wasLocked {
+        stateLock.lock()
+        let gen = sessionGeneration
+        stateLock.unlock()
+        self.emitEvent(["type": "pointer_lock", "locked": false], expectedGeneration: gen)
+      }
+    }
+  }
+
   private func teardownSessionInternal(sendStopPacket: Bool) {
+    if Thread.isMainThread {
+      setPointerLockOnMain(false, emitEvent: false)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.setPointerLockOnMain(false, emitEvent: false)
+      }
+    }
     if sendStopPacket {
       _ = sendControlJson(["op": "stop"])
     }

@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.15';
+const String kNdAppVersion = '4.0.16';
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -2042,11 +2042,19 @@ class VoiceState {
     this.active = false,
     this.speakingIps = const <String>[],
     this.peerLevels = const <String, int>{},
+    this.muted = false,
+    this.selfSpeaking = false,
+    this.selfLevel = 0,
+    this.micError = '',
   });
 
   final bool active;
   final List<String> speakingIps;
   final Map<String, int> peerLevels;
+  final bool muted;
+  final bool selfSpeaking;
+  final int selfLevel;
+  final String micError;
 
   bool isSpeaking(String ip) => speakingIps.contains(ip);
   double levelFor(String ip) => ((peerLevels[ip] ?? 0) / 255.0).clamp(0.0, 1.0);
@@ -2064,6 +2072,10 @@ class VoiceState {
       active: _asBool(src['active']),
       speakingIps: _asStringList(src['speaking_ips']),
       peerLevels: levels,
+      muted: _asBool(src['muted']),
+      selfSpeaking: _asBool(src['self_speaking']),
+      selfLevel: _asInt(src['self_level']),
+      micError: _asString(src['mic_error']),
     );
   }
 }

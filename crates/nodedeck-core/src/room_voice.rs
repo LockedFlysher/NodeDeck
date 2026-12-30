@@ -71,6 +71,10 @@ pub struct VoiceStatusSnapshot {
     pub active: bool,
     pub speaking_ips: Vec<String>,
     pub peer_levels: HashMap<String, u8>,
+    pub muted: bool,
+    pub self_speaking: bool,
+    pub self_level: u8,
+    pub mic_error: String,
 }
 
 struct PeerVoiceMeta {
@@ -176,6 +180,75 @@ impl RoomVoiceEngine {
         self.inner.rx_queue.lock().unwrap().clear();
         self.inner.peers.lock().unwrap().clear();
         self.inner.allowed_peers.lock().unwrap().clear();
+    }
+
+    pub fn update_allowed_peers(&self, peer_ips: &[String]) {
+        let mut allowed = self.inner.allowed_peers.lock().unwrap();
+        allowed.clear();
+        for ip_s in peer_ips {
+            if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
+                if is_room_mesh_ip(ip) {
+                    allowed.insert(ip);
+                }
+            }
+        }
+    }
+
+    pub fn send_raw_pcm_frame(
+        &self,
+        peer_ips: &[String],
+        display_name: &str,
+        speaking: bool,
+        level: u8,
+        pcm_payload: &[u8],
+    ) {
+        self.update_allowed_peers(peer_ips);
+        if !self.inner.running.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(sock) = self.inner.socket.lock().unwrap().clone() else {
+            return;
+        };
+        let chunks: Vec<&[u8]> = if pcm_payload.is_empty() {
+            let mut last_ka = self.inner.last_keepalive.lock().unwrap();
+            if speaking || last_ka.elapsed() >= KEEPALIVE_INTERVAL {
+                *last_ka = Instant::now();
+                vec![&[]]
+            } else {
+                Vec::new()
+            }
+        } else {
+            *self.inner.last_keepalive.lock().unwrap() = Instant::now();
+            pcm_payload.chunks(MAX_PCM16_FRAME_BYTES).collect()
+        };
+        for chunk in chunks {
+            let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+            let pkt = build_packet_with_codec(
+                VOICE_CODEC_PCM16_24K,
+                speaking,
+                seq,
+                if speaking { level } else { 0 },
+                display_name,
+                chunk,
+            );
+            for ip in peer_ips {
+                let clean = ip.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed_ip) = clean.parse::<IpAddr>() {
+                    if is_room_mesh_ip(parsed_ip) {
+                        let addr = SocketAddr::new(parsed_ip, crate::ROOM_VOICE_UDP_PORT);
+                        let _ = sock.send_to(&pkt, addr);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn drain_rx_frames(&self) -> Vec<VoiceRxFrame> {
+        let mut q = self.inner.rx_queue.lock().unwrap();
+        q.drain(..).collect()
     }
 
     pub fn send_frames_and_poll_codec(
@@ -293,6 +366,10 @@ impl RoomVoiceEngine {
             active,
             speaking_ips,
             peer_levels,
+            muted: false,
+            self_speaking: false,
+            self_level: 0,
+            mic_error: String::new(),
         }
     }
 }

@@ -235,53 +235,58 @@ class _NdToastTile extends StatelessWidget {
       NdToastKind.err => (p.critical, NdIconData.warning),
     };
 
-    return Material(
-      color: Colors.transparent,
-      child: GestureDetector(
-        onTap: onDismiss,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: p.modalBg,
-              borderRadius: NdRadii.cardBorder,
-              border: Border.all(color: accent.withValues(alpha: 0.45), width: 1),
-              boxShadow: <BoxShadow>[
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: p.isDark ? 0.36 : 0.12),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
-                ),
-              ],
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(top: 1.5),
-                  child: NdIcon(icon, size: 14, color: accent),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    item.message,
-                    maxLines: 5,
-                    overflow: TextOverflow.ellipsis,
-                    style: NdTextStyles.ui(
-                      fontSize: 12.5,
-                      color: p.textPrimary,
-                      height: 1.4,
+    return Dismissible(
+      key: ValueKey<String>('nd_toast_${item.id}'),
+      direction: DismissDirection.horizontal,
+      onDismissed: (_) => onDismiss(),
+      child: Material(
+        color: Colors.transparent,
+        child: GestureDetector(
+          onTap: onDismiss,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: p.modalBg,
+                borderRadius: NdRadii.cardBorder,
+                border: Border.all(color: accent.withValues(alpha: 0.45), width: 1),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: p.isDark ? 0.36 : 0.12),
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1.5),
+                    child: NdIcon(icon, size: 14, color: accent),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      item.message,
+                      maxLines: 5,
+                      overflow: TextOverflow.ellipsis,
+                      style: NdTextStyles.ui(
+                        fontSize: 12.5,
+                        color: p.textPrimary,
+                        height: 1.4,
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Padding(
-                  padding: const EdgeInsets.only(top: 1.5),
-                  child: NdIcon(NdIconData.close, size: 12, color: p.textTertiary),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1.5),
+                    child: NdIcon(NdIconData.close, size: 12, color: p.textTertiary),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

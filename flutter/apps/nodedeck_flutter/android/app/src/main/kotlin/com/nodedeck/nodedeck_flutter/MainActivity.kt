@@ -9,10 +9,13 @@ import android.net.VpnService
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -30,6 +33,7 @@ class MainActivity : FlutterActivity() {
         private const val MOBILE_MESH_CHANNEL = "com.nodedeck.app/mobile_mesh"
         private const val PLATFORM_CHANNEL = "com.nodedeck.app/platform"
         private const val REQ_VPN_CONSENT = 48091
+        private const val REQ_PICK_FILES = 48092
     }
 
     private val engineExecutor = Executors.newSingleThreadExecutor()
@@ -40,6 +44,8 @@ class MainActivity : FlutterActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pendingMeshStartArgs: Map<String, String>? = null
     private var pendingMeshResult: MethodChannel.Result? = null
+    private var pendingPickFilesDestDir: File? = null
+    private var pendingPickFilesResult: MethodChannel.Result? = null
     @Volatile
     private var activeEnginePort: Int = 0
     @Volatile
@@ -106,6 +112,43 @@ class MainActivity : FlutterActivity() {
                         result.success(status)
                     } catch (t: Throwable) {
                         result.error("INSTALL_APK_FAILED", t.message ?: t.javaClass.simpleName, null)
+                    }
+                }
+                "shareFile" -> {
+                    val path = call.argument<String>("path")?.trim().orEmpty()
+                    if (path.isEmpty()) {
+                        result.error("INVALID_PATH", "File path is empty", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val status = launchShareSheet(File(path))
+                        result.success(status)
+                    } catch (t: Throwable) {
+                        result.error("SHARE_FILE_FAILED", t.message ?: t.javaClass.simpleName, null)
+                    }
+                }
+                "pickFilesToDir" -> {
+                    val destRaw = call.argument<String>("destDir")?.trim().orEmpty()
+                    if (destRaw.isEmpty()) {
+                        result.error("INVALID_ARGS", "Missing destDir", null)
+                        return@setMethodCallHandler
+                    }
+                    val destDir = File(destRaw).apply { mkdirs() }
+                    pendingPickFilesResult?.success(emptyList<String>())
+                    pendingPickFilesDestDir = destDir
+                    pendingPickFilesResult = result
+                    try {
+                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(pickIntent, REQ_PICK_FILES)
+                    } catch (t: Throwable) {
+                        pendingPickFilesDestDir = null
+                        pendingPickFilesResult = null
+                        result.error("PICK_FILES_FAILED", t.message ?: t.javaClass.simpleName, null)
                     }
                 }
                 "openUrl" -> {
@@ -202,7 +245,9 @@ class MainActivity : FlutterActivity() {
                                         Os.setenv("NODEDECK_LAN_IP", wifiLanIps.joinToString(","), true)
                                     }
                                     Os.setenv("NODEDECK_UPDATE_DIR", File(stateDir, "updates").absolutePath, true)
-                                    Os.setenv("NODEDECK_LOCAL_FILES_DIR", File(stateDir, "files").absolutePath, true)
+                                    val localFilesDir = (getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                                        ?: File(stateDir, "files")).apply { mkdirs() }
+                                    Os.setenv("NODEDECK_LOCAL_FILES_DIR", localFilesDir.absolutePath, true)
                                 }
                                 val raw = EmbeddedEngineBridge.nativeStartEngine(stateDir.absolutePath)
                                 val json = JSONObject(raw)
@@ -296,6 +341,63 @@ class MainActivity : FlutterActivity() {
         }
         startActivity(installIntent)
         return "launched"
+    }
+
+    private fun launchShareSheet(file: File): String {
+        if (!file.isFile || !file.exists()) {
+            throw IllegalStateException("File not found: ${file.absolutePath}")
+        }
+        val contentUri = FileProvider.getUriForFile(
+            this,
+            "$packageName.fileprovider",
+            file,
+        )
+        val ext = file.extension.lowercase()
+        val mime = if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        } else {
+            "*/*"
+        }
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(sendIntent, file.name).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(chooser)
+        return "shared"
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)?.trim().orEmpty()
+                        if (name.isNotEmpty()) return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "imported_file"
+    }
+
+    private fun uniqueDestinationFile(dir: File, preferredName: String): File {
+        val safeName = preferredName.replace('/', '_').replace('\\', '_').ifBlank { "imported_file" }
+        var candidate = File(dir, safeName)
+        if (!candidate.exists()) return candidate
+        val dot = safeName.lastIndexOf('.')
+        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+        val ext = if (dot > 0) safeName.substring(dot) else ""
+        for (i in 1..999) {
+            candidate = File(dir, "$stem ($i)$ext")
+            if (!candidate.exists()) return candidate
+        }
+        return File(dir, "${stem}-${System.currentTimeMillis()}$ext")
     }
 
     private fun acquireMulticastLock() {
@@ -412,6 +514,41 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (requestCode == REQ_PICK_FILES) {
+            val destDir = pendingPickFilesDestDir
+            val cb = pendingPickFilesResult
+            pendingPickFilesDestDir = null
+            pendingPickFilesResult = null
+            if (resultCode != Activity.RESULT_OK || destDir == null || data == null) {
+                cb?.success(emptyList<String>())
+                return
+            }
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            val copied = mutableListOf<String>()
+            for (uri in uris) {
+                runCatching {
+                    val dst = uniqueDestinationFile(destDir, queryDisplayName(uri))
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    if (dst.exists()) {
+                        copied.add(dst.absolutePath)
+                    }
+                }
+            }
+            cb?.success(copied)
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -471,6 +608,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingMeshResult = null
+        pendingMeshStartArgs = null
+        pendingPickFilesResult = null
+        pendingPickFilesDestDir = null
         releaseMulticastLock()
         deepLinkChannel?.setMethodCallHandler(null)
         deepLinkChannel = null

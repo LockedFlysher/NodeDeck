@@ -2,14 +2,17 @@ import Darwin
 import Flutter
 import Security
 import UIKit
+import UniformTypeIdentifiers
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, UIDocumentPickerDelegate {
   private let engineQueue = DispatchQueue(label: "com.nodedeck.app.engine", qos: .userInitiated)
   private var engineChannel: FlutterMethodChannel?
   private var deepLinkChannel: FlutterMethodChannel?
   private var platformChannel: FlutterMethodChannel?
   private var pendingDeepLink: String?
+  private var pendingPickDestDir: URL?
+  private var pendingPickResult: FlutterResult?
 
   override func application(
     _ application: UIApplication,
@@ -120,52 +123,161 @@ import UIKit
         } else {
           result(false)
         }
-      case "installIpa":
+      case "installIpa", "shareFile":
         guard let args = call.arguments as? [String: Any],
               let rawPath = args["path"] as? String else {
-          result(FlutterError(code: "INVALID_ARGS", message: "Missing IPA path", details: nil))
+          result(FlutterError(code: "INVALID_ARGS", message: "Missing file path", details: nil))
           return
         }
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else {
-          result(FlutterError(code: "NOT_FOUND", message: "IPA file not found", details: trimmed))
+        self?.presentShareSheet(filePath: rawPath, result: result)
+      case "pickFilesToDir":
+        guard let args = call.arguments as? [String: Any],
+              let rawDest = args["destDir"] as? String else {
+          result(FlutterError(code: "INVALID_ARGS", message: "Missing destDir", details: nil))
           return
         }
-        DispatchQueue.main.async {
-          guard let presenter = self?.topViewController() else {
-            result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Unable to find active view controller", details: nil))
-            return
-          }
-          if presenter is UIActivityViewController {
-            result("already_presented")
-            return
-          }
-          let fileURL = URL(fileURLWithPath: trimmed)
-          let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-          if let pop = activityVC.popoverPresentationController {
-            pop.sourceView = presenter.view
-            pop.sourceRect = CGRect(
-              x: presenter.view.bounds.midX,
-              y: presenter.view.bounds.midY,
-              width: 1,
-              height: 1
-            )
-            pop.permittedArrowDirections = []
-          }
-          var settled = false
-          activityVC.completionWithItemsHandler = { _, completed, _, _ in
-            if !settled {
-              settled = true
-              result(completed ? "shared" : "dismissed")
-            }
-          }
-          presenter.present(activityVC, animated: true, completion: nil)
-        }
+        self?.presentDocumentPicker(destDir: rawDest, result: result)
       default:
         result(FlutterMethodNotImplemented)
       }
     }
     self.platformChannel = platChannel
+  }
+
+  private func presentShareSheet(filePath rawPath: String, result: @escaping FlutterResult) {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else {
+      result(FlutterError(code: "NOT_FOUND", message: "File not found", details: trimmed))
+      return
+    }
+    DispatchQueue.main.async { [weak self] in
+      guard let presenter = self?.topViewController() else {
+        result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Unable to find active view controller", details: nil))
+        return
+      }
+      if presenter is UIActivityViewController {
+        result("already_presented")
+        return
+      }
+      let fileURL = URL(fileURLWithPath: trimmed)
+      let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+      if let pop = activityVC.popoverPresentationController {
+        pop.sourceView = presenter.view
+        pop.sourceRect = CGRect(
+          x: presenter.view.bounds.midX,
+          y: presenter.view.bounds.midY,
+          width: 1,
+          height: 1
+        )
+        pop.permittedArrowDirections = []
+      }
+      var settled = false
+      activityVC.completionWithItemsHandler = { _, completed, _, _ in
+        if !settled {
+          settled = true
+          result(completed ? "shared" : "dismissed")
+        }
+      }
+      presenter.present(activityVC, animated: true, completion: nil)
+    }
+  }
+
+  private func presentDocumentPicker(destDir rawDest: String, result: @escaping FlutterResult) {
+    let trimmed = rawDest.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      result(FlutterError(code: "INVALID_ARGS", message: "Empty destDir", details: nil))
+      return
+    }
+    let destURL = URL(fileURLWithPath: trimmed, isDirectory: true)
+    try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else {
+        result(FlutterError(code: "UNAVAILABLE", message: "AppDelegate released", details: nil))
+        return
+      }
+      guard let presenter = self.topViewController() else {
+        result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Unable to find active view controller", details: nil))
+        return
+      }
+      if let previous = self.pendingPickResult {
+        previous([])
+        self.pendingPickResult = nil
+        self.pendingPickDestDir = nil
+      }
+      self.pendingPickDestDir = destURL
+      self.pendingPickResult = result
+      let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+      picker.delegate = self
+      picker.allowsMultipleSelection = true
+      if let pop = picker.popoverPresentationController {
+        pop.sourceView = presenter.view
+        pop.sourceRect = CGRect(
+          x: presenter.view.bounds.midX,
+          y: presenter.view.bounds.midY,
+          width: 1,
+          height: 1
+        )
+        pop.permittedArrowDirections = []
+      }
+      presenter.present(picker, animated: true, completion: nil)
+    }
+  }
+
+  private func uniqueDestinationURL(in dir: URL, preferredName: String) -> URL {
+    let sanitized = preferredName.isEmpty ? "imported_file" : preferredName
+    let fm = FileManager.default
+    var candidate = dir.appendingPathComponent(sanitized)
+    if !fm.fileExists(atPath: candidate.path) {
+      return candidate
+    }
+    let baseURL = URL(fileURLWithPath: sanitized)
+    let stem = baseURL.deletingPathExtension().lastPathComponent
+    let ext = baseURL.pathExtension
+    for idx in 1...999 {
+      let name = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+      candidate = dir.appendingPathComponent(name)
+      if !fm.fileExists(atPath: candidate.path) {
+        return candidate
+      }
+    }
+    let fallback = ext.isEmpty
+      ? "\(stem)-\(Int(Date().timeIntervalSince1970))"
+      : "\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)"
+    return dir.appendingPathComponent(fallback)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    let result = pendingPickResult
+    let destDir = pendingPickDestDir
+    pendingPickResult = nil
+    pendingPickDestDir = nil
+    guard let result = result, let destDir = destDir else { return }
+
+    var copied: [String] = []
+    let fm = FileManager.default
+    for srcURL in urls {
+      let accessed = srcURL.startAccessingSecurityScopedResource()
+      defer {
+        if accessed {
+          srcURL.stopAccessingSecurityScopedResource()
+        }
+      }
+      let dstURL = uniqueDestinationURL(in: destDir, preferredName: srcURL.lastPathComponent)
+      do {
+        try fm.copyItem(at: srcURL, to: dstURL)
+        copied.append(dstURL.path)
+      } catch {
+        continue
+      }
+    }
+    result(copied)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    let result = pendingPickResult
+    pendingPickResult = nil
+    pendingPickDestDir = nil
+    result?([])
   }
 
   func deliverDeepLink(_ rawURL: String) {

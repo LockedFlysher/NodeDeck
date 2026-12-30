@@ -96,6 +96,7 @@ final class LimelightLifecycle: @unchecked Sendable {
 
     /// Synchronously stops Limelight on the serial lifecycle queue (with a safety timeout so exit never hangs).
     func stopConnectionSync(timeoutSeconds: Double = 2.0) {
+        GamepadManager.shared.stop()
         releaseAllRemoteModifiers()
         interruptAndDisableInput()
         let sem = DispatchSemaphore(value: 0)

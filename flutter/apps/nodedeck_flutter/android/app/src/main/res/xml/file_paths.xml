@@ -2,5 +2,6 @@
 <paths>
     <files-path name="nodedeck_updates" path="nodedeck/updates/" />
     <files-path name="nodedeck_files" path="nodedeck/files/" />
+    <external-files-path name="nodedeck_ext_files" path="." />
     <cache-path name="nodedeck_cache" path="." />
 </paths>

@@ -46,6 +46,8 @@ class FileTransferOverlay extends StatefulWidget {
 }
 
 class _FileTransferOverlayState extends State<FileTransferOverlay> {
+  static const MethodChannel _platformChannel = MethodChannel('com.nodedeck.app/platform');
+
   final _PaneState _local = _PaneState();
   final _PaneState _remote = _PaneState();
 
@@ -284,6 +286,46 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
       return '$parent\\';
     }
     return parent;
+  }
+
+  Future<void> _importLocalFiles() async {
+    final l10n = widget.store.l10n;
+    final destDir = _local.cwd.isNotEmpty && _local.cwd != '~'
+        ? _local.cwd
+        : _local.home;
+    try {
+      final raw = await _platformChannel.invokeMethod<dynamic>(
+        'pickFilesToDir',
+        <String, dynamic>{'destDir': destDir},
+      );
+      if (!mounted) return;
+      final imported = (raw is List)
+          ? raw.map((e) => e.toString()).where((s) => s.isNotEmpty).toList()
+          : const <String>[];
+      if (imported.isEmpty) return;
+      widget.toasts.ok(
+        l10n.t('已导入 ${imported.length} 个文件', 'Imported ${imported.length} file(s)'),
+      );
+      await _loadPane(isRemote: false, path: destDir, pushHistory: false);
+    } catch (e) {
+      widget.toasts.err(_friendlyError(e, l10n));
+    }
+  }
+
+  Future<void> _shareSelectedLocalFile() async {
+    final l10n = widget.store.l10n;
+    if (_local.selectedPaths.length != 1) return;
+    final path = _local.selectedPaths.first;
+    final entry = _local.entries.where((e) => e.path == path).firstOrNull;
+    if (entry == null || entry.isDir) return;
+    try {
+      await _platformChannel.invokeMethod<dynamic>(
+        'shareFile',
+        <String, dynamic>{'path': entry.path},
+      );
+    } catch (e) {
+      widget.toasts.err(_friendlyError(e, l10n));
+    }
   }
 
   Future<void> _promptNewFolder({required bool isRemote}) async {
@@ -978,6 +1020,29 @@ class _FileTransferOverlayState extends State<FileTransferOverlay> {
                 tooltip: l10n.newFolder,
                 onPressed: () => unawaited(_promptNewFolder(isRemote: isRemote)),
               ),
+              if (!isRemote && widget.store.isMobileClient) ...[
+                NdButton(
+                  key: const ValueKey<String>('ft_local_import_btn'),
+                  icon: NdIconData.plus,
+                  variant: NdButtonVariant.iconOnly,
+                  size: NdButtonSize.small,
+                  tooltip: l10n.t('导入本地文件', 'Import files'),
+                  onPressed: () => unawaited(_importLocalFiles()),
+                ),
+                NdButton(
+                  key: const ValueKey<String>('ft_local_share_btn'),
+                  icon: NdIconData.externalLink,
+                  variant: NdButtonVariant.iconOnly,
+                  size: NdButtonSize.small,
+                  tooltip: l10n.t('系统分享', 'Share file'),
+                  onPressed: _local.selectedPaths.length == 1 &&
+                          _local.entries.any(
+                            (e) => !e.isDir && e.path == _local.selectedPaths.first,
+                          )
+                      ? () => unawaited(_shareSelectedLocalFile())
+                      : null,
+                ),
+              ],
               NdButton(
                 icon: NdIconData.trash,
                 variant: NdButtonVariant.iconOnly,

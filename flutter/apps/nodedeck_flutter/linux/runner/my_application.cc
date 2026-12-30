@@ -1,12 +1,76 @@
 #include "my_application.h"
 
+#include <dlfcn.h>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <flutter_linux/flutter_linux.h>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "stream_texture_plugin.h"
 
 static constexpr const char* kDeepLinkChannelName = "com.nodedeck.app/deeplink";
+
+// Runtime AppIndicator3 loader (Wayland / modern GNOME native tray without hard build dep)
+struct AppIndicatorApi {
+  void* lib = nullptr;
+  void* (*indicator_new)(const char* id, const char* icon_name, int category) = nullptr;
+  void (*set_status)(void* ind, int status) = nullptr;
+  void (*set_menu)(void* ind, GtkMenu* menu) = nullptr;
+  void (*set_title)(void* ind, const char* title) = nullptr;
+  void (*set_icon_full)(void* ind, const char* icon_name, const char* desc) = nullptr;
+};
+
+static bool load_app_indicator_api(AppIndicatorApi* api) {
+  const char* libs[] = {
+      "libayatana-appindicator3.so.1",
+      "libappindicator3.so.1",
+  };
+  for (const char* name : libs) {
+    void* h = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) continue;
+    api->lib = h;
+    api->indicator_new = reinterpret_cast<decltype(api->indicator_new)>(
+        dlsym(h, "app_indicator_new"));
+    api->set_status = reinterpret_cast<decltype(api->set_status)>(
+        dlsym(h, "app_indicator_set_status"));
+    api->set_menu = reinterpret_cast<decltype(api->set_menu)>(
+        dlsym(h, "app_indicator_set_menu"));
+    api->set_title = reinterpret_cast<decltype(api->set_title)>(
+        dlsym(h, "app_indicator_set_title"));
+    api->set_icon_full = reinterpret_cast<decltype(api->set_icon_full)>(
+        dlsym(h, "app_indicator_set_icon_full"));
+    if (api->indicator_new && api->set_status && api->set_menu) {
+      return true;
+    }
+    dlclose(h);
+    *api = AppIndicatorApi{};
+  }
+  return false;
+}
+
+static void read_linux_settings_hints(bool* out_silent, bool* out_lang_zh) {
+  *out_silent = false;
+  *out_lang_zh = true;
+  const gchar* home = g_get_home_dir();
+  if (!home) return;
+  g_autofree gchar* path =
+      g_build_filename(home, ".config", "nodedeck", "settings.json", nullptr);
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return;
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  const std::string content = oss.str();
+  if (content.find("\"language\":\"en\"") != std::string::npos ||
+      content.find("\"language\": \"en\"") != std::string::npos) {
+    *out_lang_zh = false;
+  }
+  if (content.find("\"silent_start\":true") != std::string::npos ||
+      content.find("\"silent_start\": true") != std::string::npos) {
+    *out_silent = true;
+  }
+}
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -15,6 +79,11 @@ struct _MyApplication {
   FlMethodChannel* deeplink_channel;
   gchar* pending_deep_link;
   gboolean deeplink_ready;
+  gboolean start_silent;
+  gboolean force_show;
+  gboolean lang_zh;
+  AppIndicatorApi app_ind_api;
+  void* app_indicator;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   GtkStatusIcon* tray_icon;
@@ -65,7 +134,11 @@ static void deeplink_method_call_cb(FlMethodChannel* /*channel*/,
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
-  gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+  const bool has_tray = (self->app_indicator != nullptr) ||
+                        (self->tray_icon != nullptr);
+  if (!self->start_silent || !has_tray) {
+    gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+  }
 }
 
 static void show_main_window(MyApplication* self) {
@@ -128,8 +201,10 @@ static gboolean window_delete_event_cb(GtkWidget* widget,
                                        GdkEvent* /*event*/,
                                        gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
-  if (!self->quit_requested && self->tray_icon != nullptr &&
-      gtk_status_icon_is_embedded(self->tray_icon)) {
+  const bool tray_ready =
+      (self->app_indicator != nullptr) ||
+      (self->tray_icon != nullptr && gtk_status_icon_is_embedded(self->tray_icon));
+  if (!self->quit_requested && tray_ready) {
     gtk_widget_hide(widget);
     return TRUE;
   }
@@ -142,7 +217,7 @@ static void window_destroy_cb(GtkWidget* /*widget*/, gpointer user_data) {
 }
 
 static void setup_system_tray(MyApplication* self) {
-  if (self->tray_icon != nullptr) {
+  if (self->app_indicator != nullptr || self->tray_icon != nullptr) {
     return;
   }
 
@@ -160,6 +235,42 @@ static void setup_system_tray(MyApplication* self) {
     }
   }
 
+  self->tray_menu = gtk_menu_new();
+  g_object_ref_sink(self->tray_menu);
+  GtkWidget* show_item = gtk_menu_item_new_with_label(
+      self->lang_zh ? "显示 NodeDeck" : "Show NodeDeck");
+  GtkWidget* separator = gtk_separator_menu_item_new();
+  GtkWidget* quit_item = gtk_menu_item_new_with_label(
+      self->lang_zh ? "退出 NodeDeck" : "Quit NodeDeck");
+
+  g_signal_connect(show_item, "activate", G_CALLBACK(tray_menu_show_cb), self);
+  g_signal_connect(quit_item, "activate", G_CALLBACK(tray_menu_quit_cb), self);
+
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), show_item);
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), separator);
+  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), quit_item);
+  gtk_widget_show_all(self->tray_menu);
+
+  // Prefer AppIndicator3 / StatusNotifierItem (works on Wayland & modern GNOME)
+  if (load_app_indicator_api(&self->app_ind_api)) {
+    const char* icon_arg = bundled_icon != nullptr ? bundled_icon : "nodedeck";
+    self->app_indicator =
+        self->app_ind_api.indicator_new("nodedeck", icon_arg, 0);
+    if (self->app_indicator != nullptr) {
+      if (self->app_ind_api.set_title) {
+        self->app_ind_api.set_title(self->app_indicator, "NodeDeck");
+      }
+      if (self->app_ind_api.set_icon_full && bundled_icon != nullptr) {
+        self->app_ind_api.set_icon_full(self->app_indicator, bundled_icon,
+                                        "NodeDeck");
+      }
+      self->app_ind_api.set_menu(self->app_indicator, GTK_MENU(self->tray_menu));
+      self->app_ind_api.set_status(self->app_indicator, 1 /* ACTIVE */);
+      return;
+    }
+  }
+
+  // Legacy X11 fallback via GtkStatusIcon
   if (bundled_icon != nullptr) {
     self->tray_icon = gtk_status_icon_new_from_file(bundled_icon);
   } else {
@@ -169,19 +280,6 @@ static void setup_system_tray(MyApplication* self) {
   gtk_status_icon_set_title(self->tray_icon, "NodeDeck");
   gtk_status_icon_set_tooltip_text(self->tray_icon, "NodeDeck");
   gtk_status_icon_set_visible(self->tray_icon, TRUE);
-
-  self->tray_menu = gtk_menu_new();
-  g_object_ref_sink(self->tray_menu);
-  GtkWidget* show_item = gtk_menu_item_new_with_label("Show NodeDeck");
-  GtkWidget* separator = gtk_separator_menu_item_new();
-  GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit NodeDeck");
-
-  g_signal_connect(show_item, "activate", G_CALLBACK(tray_menu_show_cb), self);
-  g_signal_connect(quit_item, "activate", G_CALLBACK(tray_menu_quit_cb), self);
-
-  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), show_item);
-  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), separator);
-  gtk_menu_shell_append(GTK_MENU_SHELL(self->tray_menu), quit_item);
 
   g_signal_connect(self->tray_icon, "activate", G_CALLBACK(tray_activate_cb),
                    self);
@@ -242,16 +340,27 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
+  bool settings_silent = false;
+  bool settings_zh = true;
+  read_linux_settings_hints(&settings_silent, &settings_zh);
+  self->lang_zh = settings_zh ? TRUE : FALSE;
+  if (!self->force_show && self->pending_deep_link == nullptr && settings_silent) {
+    self->start_silent = TRUE;
+  }
+
   setup_system_tray(self);
   g_signal_connect(window, "delete-event", G_CALLBACK(window_delete_event_cb),
                    self);
   g_signal_connect(window, "destroy", G_CALLBACK(window_destroy_cb), self);
 
-  // Show the top-level window so GTK realizes the FlView and starts the Flutter
-  // engine immediately on both desktop X11/Wayland and virtual Xorg displays.
+  // Show the top-level window unless started silently with an active tray icon.
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
                            self);
-  gtk_widget_show(GTK_WIDGET(window));
+  const bool has_tray = (self->app_indicator != nullptr) ||
+                        (self->tray_icon != nullptr);
+  if (!self->start_silent || !has_tray) {
+    gtk_widget_show(GTK_WIDGET(window));
+  }
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
@@ -290,10 +399,18 @@ static int my_application_command_line(GApplication* application,
       self->dart_entrypoint_arguments = g_strdupv(argv + 1);
     }
     for (int i = 1; i < argc; ++i) {
-      if (argv[i] != nullptr &&
-          g_ascii_strncasecmp(argv[i], "nodedeck://", 11) == 0) {
+      if (argv[i] == nullptr) continue;
+      if (std::strcmp(argv[i], "--silent") == 0 ||
+          std::strcmp(argv[i], "--background") == 0) {
+        self->start_silent = TRUE;
+      } else if (std::strcmp(argv[i], "--show") == 0) {
+        self->force_show = TRUE;
+        self->start_silent = FALSE;
+      } else if (g_ascii_strncasecmp(argv[i], "nodedeck://", 11) == 0) {
         g_free(deep_link);
         deep_link = g_strdup(argv[i]);
+        self->force_show = TRUE;
+        self->start_silent = FALSE;
       }
     }
     g_strfreev(argv);
@@ -334,6 +451,11 @@ static void my_application_dispose(GObject* object) {
   if (self->tray_menu != nullptr) {
     gtk_widget_destroy(self->tray_menu);
     g_clear_object(&self->tray_menu);
+  }
+  self->app_indicator = nullptr;
+  if (self->app_ind_api.lib != nullptr) {
+    dlclose(self->app_ind_api.lib);
+    self->app_ind_api = AppIndicatorApi{};
   }
   g_clear_object(&self->deeplink_channel);
   g_clear_pointer(&self->pending_deep_link, g_free);

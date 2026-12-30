@@ -399,7 +399,7 @@ pub async fn launch_stream(
 
     let make_qs = || {
         format!(
-            "uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode=0&surroundAudioInfo=196610&remoteControllersBitmap=0&gcmap=0&gcpersist=0&corever=1",
+            "uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode=0&surroundAudioInfo=196610&remoteControllersBitmap=15&gcmap=15&gcpersist=0&corever=1",
             identity.unique_id,
             random_uuid_hex(),
             target.id,

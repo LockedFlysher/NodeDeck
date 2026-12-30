@@ -2303,6 +2303,135 @@ static short clamp_i16_from_double(double v) {
     return (short)r;
 }
 
+static SDL_GameController *g_controllers[4] = { NULL, NULL, NULL, NULL };
+static SDL_JoystickID g_controller_ids[4] = { -1, -1, -1, -1 };
+static uint16_t g_controller_mask = 0;
+
+static short gamepad_axis_negate(Sint16 raw) {
+    int v = -(int)raw;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return (short)v;
+}
+
+static uint8_t gamepad_detect_type(SDL_GameController *gc) {
+    const char *name = SDL_GameControllerName(gc);
+    if (!name) return LI_CTYPE_XBOX;
+    char low[128];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(low); i++) {
+        char c = name[i];
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    low[i] = '\0';
+    if (strstr(low, "dualshock") || strstr(low, "dualsense") || strstr(low, "playstation") || strstr(low, "ps4") || strstr(low, "ps5")) {
+        return LI_CTYPE_PS;
+    }
+    if (strstr(low, "switch") || strstr(low, "pro controller") || strstr(low, "joy-con") || strstr(low, "nintendo")) {
+        return LI_CTYPE_NINTENDO;
+    }
+    return LI_CTYPE_XBOX;
+}
+
+static void gamepad_send_state_slot(int slot) {
+    if (slot < 0 || slot >= 4 || !g_controllers[slot]) return;
+    SDL_GameController *gc = g_controllers[slot];
+    int flags = 0;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A)) flags |= A_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B)) flags |= B_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X)) flags |= X_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_Y)) flags |= Y_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP)) flags |= UP_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN)) flags |= DOWN_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT)) flags |= LEFT_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) flags |= RIGHT_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) flags |= LB_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) flags |= RB_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START)) flags |= PLAY_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK)) flags |= BACK_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK)) flags |= LS_CLK_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK)) flags |= RS_CLK_FLAG;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_GUIDE)) flags |= SPECIAL_FLAG;
+
+    int lti = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    int rti = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    unsigned char lt = (unsigned char)((lti > 0 ? lti : 0) * 255 / 32767);
+    unsigned char rt = (unsigned char)((rti > 0 ? rti : 0) * 255 / 32767);
+    short lx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
+    short ly = gamepad_axis_negate(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+    short rx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX);
+    short ry = gamepad_axis_negate(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
+
+    if (g_input_mutex) SDL_LockMutex(g_input_mutex);
+    if (g_input_allowed) {
+        LiSendMultiControllerEvent((uint8_t)slot, g_controller_mask, flags, lt, rt, lx, ly, rx, ry);
+    }
+    if (g_input_mutex) SDL_UnlockMutex(g_input_mutex);
+}
+
+static void gamepad_poll(void) {
+    SDL_GameControllerUpdate();
+    /* Remove disconnected controllers */
+    for (int s = 0; s < 4; s++) {
+        if (g_controllers[s] && !SDL_GameControllerGetAttached(g_controllers[s])) {
+            SDL_GameControllerClose(g_controllers[s]);
+            g_controllers[s] = NULL;
+            g_controller_ids[s] = -1;
+            g_controller_mask &= (uint16_t)~(1u << s);
+            if (g_input_mutex) SDL_LockMutex(g_input_mutex);
+            if (g_input_allowed) {
+                LiSendMultiControllerEvent((uint8_t)s, g_controller_mask, 0, 0, 0, 0, 0, 0, 0);
+            }
+            if (g_input_mutex) SDL_UnlockMutex(g_input_mutex);
+        }
+    }
+    /* Attach newly connected controllers */
+    int n = SDL_NumJoysticks();
+    for (int i = 0; i < n; i++) {
+        if (!SDL_IsGameController(i)) continue;
+        SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        bool exists = false;
+        int free_slot = -1;
+        for (int s = 0; s < 4; s++) {
+            if (g_controllers[s] && g_controller_ids[s] == jid) {
+                exists = true;
+                break;
+            }
+            if (!g_controllers[s] && free_slot < 0) free_slot = s;
+        }
+        if (exists || free_slot < 0) continue;
+        SDL_GameController *gc = SDL_GameControllerOpen(i);
+        if (!gc) continue;
+        g_controllers[free_slot] = gc;
+        g_controller_ids[free_slot] = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+        g_controller_mask |= (uint16_t)(1u << free_slot);
+        uint8_t ctype = gamepad_detect_type(gc);
+        uint32_t supported = (uint32_t)(A_FLAG | B_FLAG | X_FLAG | Y_FLAG |
+            UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+            LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG |
+            LS_CLK_FLAG | RS_CLK_FLAG | SPECIAL_FLAG);
+        if (g_input_mutex) SDL_LockMutex(g_input_mutex);
+        if (g_input_allowed) {
+            LiSendControllerArrivalEvent((uint8_t)free_slot, g_controller_mask, ctype, supported, LI_CCAP_ANALOG_TRIGGERS);
+        }
+        if (g_input_mutex) SDL_UnlockMutex(g_input_mutex);
+    }
+    for (int s = 0; s < 4; s++) {
+        if (g_controllers[s]) gamepad_send_state_slot(s);
+    }
+}
+
+static void gamepad_shutdown(void) {
+    for (int s = 0; s < 4; s++) {
+        if (g_controllers[s]) {
+            SDL_GameControllerClose(g_controllers[s]);
+            g_controllers[s] = NULL;
+            g_controller_ids[s] = -1;
+        }
+    }
+    g_controller_mask = 0;
+}
+
 static void release_all_remote_modifiers(void) {
     static const struct { uint16_t vk; bool extended; } kMods[] = {
         { 0x10, false }, { 0x11, false }, { 0x12, false },
@@ -3028,26 +3157,31 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     SDL_SetMainReady();
 #endif
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (g_texture_pipe_mode) {
         /* Headless mode: NEVER initialize SDL_INIT_VIDEO or create an SDL window/renderer */
-        if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
-            fprintf(stderr, "[nodedeck-stream] SDL audio init failed (%s), continuing with timer-only headless mode\n", SDL_GetError());
-            fflush(stderr);
-            if (SDL_Init(SDL_INIT_TIMER) != 0) {
-                fprintf(stderr, "SDL_Init(SDL_INIT_TIMER) failed: %s\n", SDL_GetError());
+        if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER | SDL_INIT_GAMECONTROLLER) != 0) {
+            if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+                fprintf(stderr, "[nodedeck-stream] SDL audio init failed (%s), continuing with timer-only headless mode\n", SDL_GetError());
+                fflush(stderr);
+                if (SDL_Init(SDL_INIT_TIMER) != 0) {
+                    fprintf(stderr, "SDL_Init(SDL_INIT_TIMER) failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+                    WSACleanup();
+#endif
+                    return 2;
+                }
+            }
+        }
+    } else {
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
+            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
+                fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 #ifdef _WIN32
                 WSACleanup();
 #endif
                 return 2;
             }
-        }
-    } else {
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
-            fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-#ifdef _WIN32
-            WSACleanup();
-#endif
-            return 2;
         }
     }
 
@@ -3228,7 +3362,8 @@ int main(int argc, char **argv) {
         Uint32 last_1s_tick = last_stats_tick;
 
         while (g_running) {
-            SDL_Delay(20);
+            gamepad_poll();
+            SDL_Delay(16);
             if (!g_running) break;
 
             Uint32 now = SDL_GetTicks();
@@ -3607,6 +3742,7 @@ int main(int argc, char **argv) {
     }
     if (g_frame_mutex) SDL_DestroyMutex(g_frame_mutex);
     if (g_route_mutex) SDL_DestroyMutex(g_route_mutex);
+    gamepad_shutdown();
     SDL_Quit();
 #ifdef _WIN32
     WSACleanup();

@@ -35,12 +35,13 @@ class NdCard extends StatefulWidget {
 
 class _NdCardState extends State<NdCard> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     final canHover = widget.interactive || widget.onTap != null;
-    final bg = _hovered && canHover
+    final bg = (_hovered || _pressed) && canHover
         ? p.cardHover
         : (widget.backgroundColor ?? p.cardBg);
     final border = widget.borderColor ?? p.border;
@@ -62,9 +63,15 @@ class _NdCardState extends State<NdCard> {
       surface = MouseRegion(
         cursor: widget.onTap != null ? SystemMouseCursors.click : MouseCursor.defer,
         onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
+        onExit: (_) => setState(() {
+          _hovered = false;
+          _pressed = false;
+        }),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          onTapDown: canHover ? (_) => setState(() => _pressed = true) : null,
+          onTapUp: canHover ? (_) => setState(() => _pressed = false) : null,
+          onTapCancel: () => setState(() => _pressed = false),
           onTap: widget.onTap,
           onSecondaryTapDown: widget.onSecondaryTapDown,
           child: surface,

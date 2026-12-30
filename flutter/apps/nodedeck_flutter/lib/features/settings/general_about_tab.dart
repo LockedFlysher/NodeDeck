@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
@@ -76,18 +77,21 @@ class GeneralAboutTab extends StatelessWidget {
                   value: settings.launchAtLogin,
                   onChanged: (v) => _updateSetting(() => store.updateSettings(launchAtLogin: v)),
                 ),
-                if (!kIsWeb && Platform.isMacOS) ...[
-                  Divider(height: 16, color: p.divider),
-                  _ToggleRow(
-                    title: l10n.silentStart,
-                    subtitle: l10n.t(
-                      '启动后静默最小化到顶部菜单栏并在后台保活',
-                      'Start minimized to the menu bar and keep services alive',
-                    ),
-                    value: settings.silentStart,
-                    onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
-                  ),
-                ],
+                Divider(height: 16, color: p.divider),
+                _ToggleRow(
+                  title: l10n.silentStart,
+                  subtitle: (!kIsWeb && Platform.isMacOS)
+                      ? l10n.t(
+                          '启动后静默最小化到顶部菜单栏并在后台保活',
+                          'Start minimized to the menu bar and keep services alive',
+                        )
+                      : l10n.t(
+                          '启动后静默最小化到系统托盘并在后台保活',
+                          'Start minimized to the system tray and keep services alive',
+                        ),
+                  value: settings.silentStart,
+                  onChanged: (v) => _updateSetting(() => store.updateSettings(silentStart: v)),
+                ),
                 Divider(height: 16, color: p.divider),
                 _ToggleRow(
                   title: l10n.autoStartHost,
@@ -439,6 +443,22 @@ class _DiagnosticsPerformanceCard extends StatelessWidget {
                       ? result.path
                       : l10n.t('默认诊断目录', 'diagnostics folder');
                   toasts.ok(l10n.diagnosticsExported(savedPath));
+                  final hostPlat = store.engineState.hostPlatform.toLowerCase();
+                  final isMobileClient =
+                      (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) ||
+                      hostPlat == 'android' ||
+                      hostPlat == 'ios';
+                  if (isMobileClient && result.path.isNotEmpty) {
+                    try {
+                      await const MethodChannel('com.nodedeck.app/platform')
+                          .invokeMethod<dynamic>(
+                        'shareFile',
+                        <String, dynamic>{'path': result.path},
+                      );
+                    } catch (_) {
+                      // Best-effort share sheet handoff on mobile.
+                    }
+                  }
                 } catch (e) {
                   toasts.err(friendlyError(e));
                 }

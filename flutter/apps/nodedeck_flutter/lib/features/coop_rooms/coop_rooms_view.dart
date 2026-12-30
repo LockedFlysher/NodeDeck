@@ -354,7 +354,7 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
           'display_name': displayName,
           'speaking': false,
           'level': 0,
-          'codec': 1,
+          'codec': 2,
           'frames_b64': const <String>[],
         },
       );
@@ -976,7 +976,9 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                 name: displayName,
                 avatarData: avatarData,
                 size: 34,
-                speaking: false,
+                speaking: _effectiveVoiceState.active &&
+                    !_effectiveVoiceState.muted &&
+                    _effectiveVoiceState.selfSpeaking,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -1225,14 +1227,19 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
                   ),
                   Text(
                     voice.active
-                        ? l10n.t(
-                            'P2P 语音信令已连接（当前仅监听模式，本地麦克风采集待接入）',
-                            'P2P voice channel joined (listen-only; local mic capture pending)',
-                          )
-                        : l10n.t('点对点 UDP 16kHz 加密语音通道', 'Direct UDP 16kHz voice channel'),
+                        ? (voice.micError.isNotEmpty
+                            ? l10n.t(
+                                '仅收听模式（${voice.micError}）',
+                                'Listen-only (${voice.micError})',
+                              )
+                            : l10n.t(
+                                '点对点 24kHz HD 加密语音已开启',
+                                '24kHz HD P2P encrypted voice active',
+                              ))
+                        : l10n.t('点对点 UDP 24kHz 加密语音通道', 'Direct UDP 24kHz voice channel'),
                     style: NdTextStyles.ui(
                       fontSize: 11,
-                      color: p.textSecondary,
+                      color: voice.micError.isNotEmpty ? p.warning : p.textSecondary,
                     ),
                   ),
                 ],
@@ -1275,6 +1282,27 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
               ),
             ),
             NdAsyncButton(
+              label: _voiceMuted
+                  ? l10n.t('取消静音', 'Unmute')
+                  : l10n.t('静音', 'Mute'),
+              icon: _voiceMuted ? NdIconData.micOff : NdIconData.mic,
+              variant: _voiceMuted ? NdButtonVariant.secondary : NdButtonVariant.ghost,
+              size: NdButtonSize.small,
+              onPressed: () async {
+                final next = !_voiceMuted;
+                try {
+                  final st = await widget.store.setVoiceMuted(next);
+                  if (!mounted) return;
+                  setState(() {
+                    _voiceMuted = st.muted;
+                    _polledVoiceState = st;
+                  });
+                } catch (e) {
+                  widget.toasts.err(_friendlyError(e, l10n));
+                }
+              },
+            ),
+            NdAsyncButton(
               label: l10n.t('离开语音', 'Leave'),
               icon: NdIconData.logOut,
               variant: NdButtonVariant.danger,
@@ -1301,9 +1329,19 @@ class _CoopRoomsViewState extends State<CoopRoomsView> {
               size: NdButtonSize.small,
               onPressed: () async {
                 try {
-                  await widget.store.startVoice();
+                  final peerIps = activeRoom.members
+                      .where((m) => !m.isSelf && m.online && m.virtualIp.isNotEmpty)
+                      .map((m) => m.virtualIp)
+                      .toList(growable: false);
+                  final st = await widget.store.startVoice(
+                    peerIps: peerIps,
+                    displayName: _currentDisplayName(widget.store),
+                  );
                   if (!mounted) return;
-                  setState(() => _voiceMuted = false);
+                  setState(() {
+                    _voiceMuted = st.muted;
+                    _polledVoiceState = st;
+                  });
                   widget.toasts.ok(l10n.t('已加入房间语音', 'Joined room voice'));
                 } catch (e) {
                   widget.toasts.err(_friendlyError(e, l10n));

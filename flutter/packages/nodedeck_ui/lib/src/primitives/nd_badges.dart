@@ -325,27 +325,34 @@ class _NdSegmentChip<T> extends StatefulWidget {
 
 class _NdSegmentChipState<T> extends State<_NdSegmentChip<T>> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     final fg = widget.selected
         ? p.textPrimary
-        : (_hovered ? p.textPrimary : p.textSecondary);
+        : ((_hovered || _pressed) ? p.textPrimary : p.textSecondary);
     final bg = widget.selected
         ? p.cardBg
-        : (_hovered
+        : ((_hovered || _pressed)
             ? (p.isDark
-                ? Colors.white.withValues(alpha: 0.04)
-                : Colors.black.withValues(alpha: 0.03))
+                ? Colors.white.withValues(alpha: _pressed ? 0.08 : 0.04)
+                : Colors.black.withValues(alpha: _pressed ? 0.06 : 0.03))
             : Colors.transparent);
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _pressed = false;
+      }),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 110),

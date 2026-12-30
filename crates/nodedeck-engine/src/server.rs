@@ -1616,15 +1616,38 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
             Ok(res)
         }
 
-        // Co-op Room P2P UDP Voice Chat (16kHz mono μ-law over isolated 10.100.x.0/24 UDP 28445)
+        // Co-op Room P2P UDP Voice Chat (24kHz HD PCM16LE over isolated 10.100.x.0/24 UDP 28445)
         ("POST", "/api/rooms/voice/start") => {
             state.room_voice.start()?;
-            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
+            let peer_ips: Vec<String> = body["peer_ips"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let display_name = body["display_name"].as_str().unwrap_or("Player").to_string();
+            state.room_voice_audio.start(state.room_voice.clone(), peer_ips, display_name);
+            let mut status = state.room_voice.status();
+            state.room_voice_audio.enrich_status(&mut status);
+            Ok(json!({ "ok": true, "voice": status }))
         }
 
         ("POST", "/api/rooms/voice/stop") => {
+            state.room_voice_audio.stop();
             state.room_voice.stop();
-            Ok(json!({ "ok": true, "voice": state.room_voice.status() }))
+            let mut status = state.room_voice.status();
+            state.room_voice_audio.enrich_status(&mut status);
+            Ok(json!({ "ok": true, "voice": status }))
+        }
+
+        ("POST", "/api/rooms/voice/mute") => {
+            let muted = body["muted"].as_bool().unwrap_or(false);
+            state.room_voice_audio.set_muted(muted);
+            let mut status = state.room_voice.status();
+            state.room_voice_audio.enrich_status(&mut status);
+            Ok(json!({ "ok": true, "voice": status }))
         }
 
         ("POST", "/api/rooms/voice/tx") => {
@@ -1637,9 +1660,10 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                 })
                 .unwrap_or_default();
             let display_name = body["display_name"].as_str().unwrap_or("Player");
+            state.room_voice_audio.update_peers(peer_ips.clone(), display_name.to_string());
             let speaking = body["speaking"].as_bool().unwrap_or(false);
             let level = body["level"].as_u64().unwrap_or(0).min(255) as u8;
-            let codec = body["codec"].as_u64().unwrap_or(1) as u8;
+            let codec = body["codec"].as_u64().unwrap_or(2) as u8;
             let frames_b64: Vec<String> = body["frames_b64"]
                 .as_array()
                 .map(|arr| {
@@ -1648,14 +1672,20 @@ async fn dispatch_api(method: &str, path: &str, query: &str, body: Value, state:
                         .collect()
                 })
                 .unwrap_or_default();
-            let (rx_frames, status) = state.room_voice.send_frames_and_poll_codec(
-                &peer_ips,
-                display_name,
-                speaking,
-                level,
-                codec,
-                &frames_b64,
-            );
+            let (rx_frames, mut status) = if !frames_b64.is_empty() || speaking {
+                state.room_voice.send_frames_and_poll_codec(
+                    &peer_ips,
+                    display_name,
+                    speaking,
+                    level,
+                    codec,
+                    &frames_b64,
+                )
+            } else {
+                state.room_voice.update_allowed_peers(&peer_ips);
+                (Vec::new(), state.room_voice.status())
+            };
+            state.room_voice_audio.enrich_status(&mut status);
             Ok(json!({
                 "ok": true,
                 "rx_frames": rx_frames,

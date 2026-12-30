@@ -1,5 +1,6 @@
 #include "stream_texture_plugin.h"
 
+#include <gtk/gtk.h>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cmath>
@@ -346,6 +347,13 @@ struct StreamTexturePluginState {
   int listen_fd = -1;
   int client_fd = -1;
   bool event_listening = false;
+  bool pointer_locked = false;
+  guint pointer_lock_timer_id = 0;
+  GdkWindow* locked_window = nullptr;
+  GdkSeat* locked_seat = nullptr;
+  GdkDevice* locked_pointer = nullptr;
+  int lock_center_x = 0;
+  int lock_center_y = 0;
   std::thread worker_thread;
 };
 
@@ -446,8 +454,111 @@ static bool send_control_json(NdStreamTexturePlugin* self,
   return SendAll(fd, packet.data(), packet.size());
 }
 
+static void set_pointer_lock(NdStreamTexturePlugin* self,
+                             bool locked,
+                             bool emit_event);
+
+static gboolean pointer_lock_tick_cb(gpointer user_data) {
+  NdStreamTexturePlugin* self = ND_STREAM_TEXTURE_PLUGIN(user_data);
+  if (self == nullptr || self->impl == nullptr || !self->impl->pointer_locked) {
+    if (self != nullptr && self->impl != nullptr) {
+      self->impl->pointer_lock_timer_id = 0;
+    }
+    return G_SOURCE_REMOVE;
+  }
+  if (self->impl->locked_window == nullptr ||
+      self->impl->locked_pointer == nullptr ||
+      !gdk_window_is_visible(self->impl->locked_window)) {
+    set_pointer_lock(self, false, true);
+    return G_SOURCE_REMOVE;
+  }
+  gint rx = 0;
+  gint ry = 0;
+  gdk_device_get_position(self->impl->locked_pointer, nullptr, &rx, &ry);
+  const int dx = rx - self->impl->lock_center_x;
+  const int dy = ry - self->impl->lock_center_y;
+  if (dx != 0 || dy != 0) {
+    GdkScreen* screen = gdk_window_get_screen(self->impl->locked_window);
+    if (screen != nullptr) {
+      gdk_device_warp(self->impl->locked_pointer, screen,
+                      self->impl->lock_center_x, self->impl->lock_center_y);
+    }
+    std::ostringstream oss;
+    oss << "{\"op\":\"mouse_rel\",\"dx\":" << dx << ",\"dy\":" << dy << "}";
+    send_control_json(self, oss.str());
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void set_pointer_lock(NdStreamTexturePlugin* self,
+                             bool locked,
+                             bool emit_event) {
+  if (self == nullptr || self->impl == nullptr) return;
+  if (locked) {
+    if (self->impl->pointer_locked) return;
+    GdkDisplay* display = gdk_display_get_default();
+    if (display == nullptr) return;
+    GdkSeat* seat = gdk_display_get_default_seat(display);
+    if (seat == nullptr) return;
+    GdkDevice* pointer = gdk_seat_get_pointer(seat);
+    if (pointer == nullptr) return;
+    GdkWindow* win = gdk_device_get_window_at_position(pointer, nullptr, nullptr);
+    if (win != nullptr) {
+      win = gdk_window_get_toplevel(win);
+    }
+    if (win == nullptr) return;
+
+    gint ox = 0, oy = 0;
+    gdk_window_get_origin(win, &ox, &oy);
+    const int w = gdk_window_get_width(win);
+    const int h = gdk_window_get_height(win);
+    if (w <= 0 || h <= 0) return;
+
+    GdkCursor* blank = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
+    GdkGrabStatus status = gdk_seat_grab(
+        seat, win, GDK_SEAT_CAPABILITY_POINTER, FALSE, blank, nullptr, nullptr,
+        nullptr);
+    if (blank != nullptr) g_object_unref(blank);
+    if (status != GDK_GRAB_SUCCESS) return;
+
+    self->impl->locked_window = GDK_WINDOW(g_object_ref(win));
+    self->impl->locked_seat = seat;
+    self->impl->locked_pointer = pointer;
+    self->impl->lock_center_x = ox + w / 2;
+    self->impl->lock_center_y = oy + h / 2;
+    self->impl->pointer_locked = true;
+    GdkScreen* screen = gdk_window_get_screen(win);
+    if (screen != nullptr) {
+      gdk_device_warp(pointer, screen, self->impl->lock_center_x,
+                      self->impl->lock_center_y);
+    }
+    self->impl->pointer_lock_timer_id =
+        g_timeout_add(4, pointer_lock_tick_cb, self);
+  } else {
+    const bool was_locked = self->impl->pointer_locked;
+    self->impl->pointer_locked = false;
+    if (self->impl->pointer_lock_timer_id != 0) {
+      g_source_remove(self->impl->pointer_lock_timer_id);
+      self->impl->pointer_lock_timer_id = 0;
+    }
+    if (self->impl->locked_seat != nullptr) {
+      gdk_seat_ungrab(self->impl->locked_seat);
+      self->impl->locked_seat = nullptr;
+    }
+    self->impl->locked_pointer = nullptr;
+    if (self->impl->locked_window != nullptr) {
+      g_object_unref(self->impl->locked_window);
+      self->impl->locked_window = nullptr;
+    }
+    if (emit_event && was_locked) {
+      schedule_event(self, "pointer_lock", "{\"locked\":false}");
+    }
+  }
+}
+
 static void teardown_session(NdStreamTexturePlugin* self,
                              bool send_stop_packet) {
+  set_pointer_lock(self, false, false);
   if (self == nullptr || self->impl == nullptr) return;
   if (send_stop_packet) {
     send_control_json(self, "{\"op\":\"stop\"}");
@@ -700,6 +811,19 @@ static void method_call_cb(FlMethodChannel* /*channel*/,
   g_autoptr(FlMethodResponse) response = nullptr;
   if (strcmp(method, "createSession") == 0) {
     response = handle_create_session(self);
+  } else if (strcmp(method, "setPointerLock") == 0) {
+    bool locked = false;
+    FlValue* args = fl_method_call_get_args(method_call);
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* lv = fl_value_lookup_string(args, "locked");
+      if (lv != nullptr && fl_value_get_type(lv) == FL_VALUE_TYPE_BOOL) {
+        locked = fl_value_get_bool(lv) == TRUE;
+      }
+    }
+    set_pointer_lock(self, locked, false);
+    g_autoptr(FlValue) val =
+        fl_value_new_bool(self->impl->pointer_locked ? TRUE : FALSE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (strcmp(method, "sendInput") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
     if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {

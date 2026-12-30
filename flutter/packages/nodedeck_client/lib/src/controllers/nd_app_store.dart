@@ -1577,13 +1577,34 @@ class NdAppStore extends ChangeNotifier {
     });
   }
 
-  Future<VoiceState> startVoice() {
+  Future<VoiceState> startVoice({
+    List<String> peerIps = const <String>[],
+    String displayName = '',
+  }) {
     return _runBusy('startVoice', () async {
-      final res = await transport.call('POST', '/api/rooms/voice/start');
+      final res = await transport.call(
+        'POST',
+        '/api/rooms/voice/start',
+        <String, dynamic>{
+          if (peerIps.isNotEmpty) 'peer_ips': peerIps,
+          if (displayName.isNotEmpty) 'display_name': displayName,
+        },
+      );
       _voiceState = VoiceState.fromJson(res);
       _notify();
       return _voiceState;
     });
+  }
+
+  Future<VoiceState> setVoiceMuted(bool muted) async {
+    final res = await transport.call(
+      'POST',
+      '/api/rooms/voice/mute',
+      <String, dynamic>{'muted': muted},
+    );
+    _voiceState = VoiceState.fromJson(res);
+    _notify();
+    return _voiceState;
   }
 
   Future<VoiceState> stopVoice() {

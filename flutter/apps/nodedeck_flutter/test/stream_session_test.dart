@@ -31,6 +31,7 @@ class _FakeTextureAdapter implements StreamTextureChannelAdapter {
   final StreamController<dynamic> eventController =
       StreamController<dynamic>.broadcast();
   final List<Map<String, dynamic>> sentInputs = <Map<String, dynamic>>[];
+  final List<bool> pointerLockCalls = <bool>[];
   int createCalls = 0;
   int destroyCalls = 0;
 
@@ -50,6 +51,12 @@ class _FakeTextureAdapter implements StreamTextureChannelAdapter {
 
   @override
   Future<bool> startNativeMoonlight(Map<String, dynamic> params) async => true;
+
+  @override
+  Future<bool> setPointerLock(bool locked) async {
+    pointerLockCalls.add(locked);
+    return locked;
+  }
 
   @override
   Future<bool> sendInput(Map<String, dynamic> event) async {
@@ -1102,6 +1109,81 @@ void main() {
       expect(find.byKey(const ValueKey<String>('stream_virtual_key_overlay')), findsNothing);
       expect(find.byKey(const ValueKey<String>('stream_privacy_toggle')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('stream_mic_toggle')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Desktop StreamSessionView supports FPS pointer lock toggle, suppresses mouse_abs while locked, and unlocks on native event',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _MockStreamTransport();
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+
+      final adapter = _FakeTextureAdapter();
+      addTearDown(adapter.close);
+      final controller = StreamTextureController(adapter: adapter);
+      addTearDown(controller.dispose);
+      await controller.createSession();
+
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: StreamSessionView(
+              store: store,
+              toasts: toasts,
+              host: store.selectedHost!,
+              controller: controller,
+              enableMobileControlsOverride: false,
+              autoHideDuration: Duration.zero,
+              onDisconnect: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final lockToggle = find.byKey(const ValueKey<String>('stream_pointer_lock_toggle'));
+      expect(lockToggle, findsOneWidget);
+
+      await tester.tap(lockToggle);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(adapter.pointerLockCalls, contains(true));
+      expect(controller.pointerLocked, isTrue);
+      // HUD should collapse immediately when entering FPS pointer lock
+      expect(find.byKey(const ValueKey<String>('stream_toolbar_expanded')), findsNothing);
+
+      // Hover move while pointer-locked must NOT emit mouse_abs
+      adapter.sentInputs.clear();
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(400, 300));
+      await tester.pump();
+      await mouse.moveTo(const Offset(520, 360));
+      await tester.pump();
+      await mouse.removePointer();
+      expect(adapter.sentInputs.where((e) => e['op'] == 'mouse_abs'), isEmpty);
+
+      // Native pointer_lock=false event (e.g. Linux JSON or macOS/Win map) resets controller state
+      adapter.emitEvent(<String, dynamic>{'type': 'pointer_lock', 'json': '{"locked":false}'});
+      await tester.pump();
+      expect(controller.pointerLocked, isFalse);
+      // Drain the 2.6s exit hint timer cleanly
+      await tester.pump(const Duration(seconds: 3));
     },
   );
 }

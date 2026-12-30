@@ -192,6 +192,10 @@ mod macos_mic_ffi {
             out_name_buf: *mut c_char,
             out_name_len: usize,
         ) -> *mut c_void;
+        pub fn nd_macos_default_speaker_open(
+            sample_rate: u32,
+            channels: u16,
+        ) -> *mut c_void;
         pub fn nd_macos_virtual_out_write(
             handle: *mut c_void,
             data: *const u8,
@@ -526,6 +530,67 @@ mod winmm_ffi {
     unsafe impl Send for WinmmVirtualOut {}
 
     impl WinmmVirtualOut {
+        pub fn try_open_default(sample_rate: u32, channels: u16) -> Option<Self> {
+            unsafe {
+                let hmod = LoadLibraryW(winmm_wide().as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let wave_out_open: WaveOutOpenFn = load_sym(hmod, b"waveOutOpen\0").ok()?;
+                let wave_out_prepare_header: WaveOutHdrFn =
+                    load_sym(hmod, b"waveOutPrepareHeader\0").ok()?;
+                let wave_out_unprepare_header: WaveOutHdrFn =
+                    load_sym(hmod, b"waveOutUnprepareHeader\0").ok()?;
+                let wave_out_write: WaveOutHdrFn = load_sym(hmod, b"waveOutWrite\0").ok()?;
+                let wave_out_reset: WaveOutSimpleFn = load_sym(hmod, b"waveOutReset\0").ok()?;
+                let wave_out_close: WaveOutSimpleFn = load_sym(hmod, b"waveOutClose\0").ok()?;
+
+                let block_align = channels * 2;
+                let wfx = WaveFormatEx {
+                    w_format_tag: WAVE_FORMAT_PCM,
+                    n_channels: channels,
+                    n_samples_per_sec: sample_rate,
+                    n_avg_bytes_per_sec: sample_rate * (block_align as u32),
+                    n_block_align: block_align,
+                    w_bits_per_sample: 16,
+                    cb_size: 0,
+                };
+                let mut hwo: HWAVEOUT = null_mut();
+                const WAVE_MAPPER: u32 = u32::MAX;
+                let rc = wave_out_open(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+                if rc != MMSYSERR_NOERROR || hwo.is_null() {
+                    return None;
+                }
+                let mut slots = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    let buf = vec![0u8; 16384].into_boxed_slice();
+                    let hdr = Box::new(WaveHdr {
+                        lp_data: null_mut(),
+                        dw_buffer_length: 0,
+                        dw_bytes_recorded: 0,
+                        dw_user: 0,
+                        dw_flags: 0,
+                        dw_loops: 0,
+                        lp_next: null_mut(),
+                        reserved: 0,
+                    });
+                    slots.push((buf, hdr));
+                }
+                Some(Self {
+                    device_name: "default".to_string(),
+                    hmod,
+                    hwo,
+                    wave_out_prepare_header,
+                    wave_out_unprepare_header,
+                    wave_out_write,
+                    wave_out_reset,
+                    wave_out_close,
+                    slots,
+                    next_slot: 0,
+                })
+            }
+        }
+
         pub fn try_open(sample_rate: u32, channels: u16) -> Option<Self> {
             let preferred = std::env::var("NODEDECK_MIC_SINK")
                 .ok()
@@ -1792,6 +1857,371 @@ impl RemoteMicManager {
     }
 }
 
+// =============================================================================
+// Co-op Room Real-Time 24kHz HD Voice Runtime (Hardware Mic TX + Default Speaker RX)
+// =============================================================================
+
+#[cfg(not(test))]
+struct DefaultSpeakerOut {
+    #[cfg(target_os = "macos")]
+    macos_out: *mut std::ffi::c_void,
+    #[cfg(target_os = "windows")]
+    winmm_out: Option<winmm_ffi::WinmmVirtualOut>,
+    #[cfg(target_os = "linux")]
+    child: Option<std::process::Child>,
+    #[cfg(target_os = "linux")]
+    stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(not(test))]
+unsafe impl Send for DefaultSpeakerOut {}
+
+#[cfg(not(test))]
+impl DefaultSpeakerOut {
+    fn try_open(sample_rate: u32, channels: u16) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let h = unsafe { macos_mic_ffi::nd_macos_default_speaker_open(sample_rate, channels) };
+            if h.is_null() {
+                return None;
+            }
+            Some(Self { macos_out: h })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let out = winmm_ffi::WinmmVirtualOut::try_open_default(sample_rate, channels)?;
+            Some(Self {
+                winmm_out: Some(out),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::{Command, Stdio};
+            let rate = sample_rate.to_string();
+            let ch = channels.to_string();
+            let mut child = Command::new("pacat")
+                .args([
+                    "--playback",
+                    "--raw",
+                    "--format=s16le",
+                    &format!("--rate={rate}"),
+                    &format!("--channels={ch}"),
+                    "--latency-msec=40",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .or_else(|_| {
+                    Command::new("pw-cat")
+                        .args([
+                            "--playback",
+                            "--raw",
+                            "--format=s16",
+                            "--rate",
+                            &rate,
+                            "--channels",
+                            &ch,
+                            "-",
+                        ])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                })
+                .ok()?;
+            let stdin = child.stdin.take()?;
+            Some(Self {
+                child: Some(child),
+                stdin: Some(stdin),
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (sample_rate, channels);
+            None
+        }
+    }
+
+    fn write_pcm(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.macos_out.is_null() {
+                unsafe {
+                    macos_mic_ffi::nd_macos_virtual_out_write(
+                        self.macos_out,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref mut w) = self.winmm_out {
+                let _ = w.write_pcm(bytes);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            if let Some(ref mut sin) = self.stdin {
+                let _ = sin.write_all(bytes);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for DefaultSpeakerOut {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.macos_out.is_null() {
+                unsafe { macos_mic_ffi::nd_macos_virtual_out_close(self.macos_out) };
+                self.macos_out = std::ptr::null_mut();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.winmm_out.take();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.stdin.take();
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
+fn ulaw_decode_sample(u_val: u8) -> i16 {
+    let u = !u_val;
+    let t = (((u & 0x0F) as i32) << 3) + 0x84;
+    let t = t << ((u & 0x70) >> 4);
+    let sample = if (u & 0x80) != 0 { 0x84 - t } else { t - 0x84 };
+    sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Mixes incoming `VoiceRxFrame` packets into 24kHz mono PCM16LE bytes with `i16` saturation.
+pub fn mix_room_voice_frames_24k(frames: &[nodedeck_core::room_voice::VoiceRxFrame]) -> Vec<u8> {
+    let mut mixed: Vec<i32> = Vec::new();
+    for frame in frames {
+        if frame.b64.is_empty() {
+            continue;
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(frame.b64.trim()) else {
+            continue;
+        };
+        let samples: Vec<i16> = if frame.codec == nodedeck_core::room_voice::VOICE_CODEC_PCM16_24K {
+            raw.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        } else {
+            // Simple upsample 16kHz μ-law -> 24kHz (1.5x linear hold)
+            let decoded: Vec<i16> = raw.iter().map(|&b| ulaw_decode_sample(b)).collect();
+            let mut up = Vec::with_capacity((decoded.len() * 3) / 2);
+            for (i, &s) in decoded.iter().enumerate() {
+                up.push(s);
+                if i % 2 == 1 {
+                    up.push(s);
+                }
+            }
+            up
+        };
+        if mixed.len() < samples.len() {
+            mixed.resize(samples.len(), 0);
+        }
+        for (i, &s) in samples.iter().enumerate() {
+            mixed[i] += s as i32;
+        }
+    }
+    let mut out = Vec::with_capacity(mixed.len() * 2);
+    for s in mixed {
+        out.extend_from_slice(&(s.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
+    }
+    out
+}
+
+pub struct RoomVoiceAudioRuntime {
+    running: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    self_speaking: Arc<AtomicBool>,
+    self_level: Arc<std::sync::atomic::AtomicU8>,
+    peer_ips: Arc<Mutex<Vec<String>>>,
+    display_name: Arc<Mutex<String>>,
+    mic_error: Arc<Mutex<String>>,
+}
+
+impl Default for RoomVoiceAudioRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RoomVoiceAudioRuntime {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            self_speaking: Arc::new(AtomicBool::new(false)),
+            self_level: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            peer_ips: Arc::new(Mutex::new(Vec::new())),
+            display_name: Arc::new(Mutex::new("Player".to_string())),
+            mic_error: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    pub fn update_peers(&self, peer_ips: Vec<String>, display_name: String) {
+        *self.peer_ips.lock().unwrap() = peer_ips;
+        if !display_name.trim().is_empty() {
+            *self.display_name.lock().unwrap() = display_name;
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::SeqCst);
+        if muted {
+            self.self_speaking.store(false, Ordering::SeqCst);
+            self.self_level.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn enrich_status(&self, status: &mut nodedeck_core::room_voice::VoiceStatusSnapshot) {
+        status.muted = self.muted.load(Ordering::SeqCst);
+        status.self_speaking = !status.muted && self.self_speaking.load(Ordering::SeqCst);
+        status.self_level = if status.muted {
+            0
+        } else {
+            self.self_level.load(Ordering::SeqCst)
+        };
+        status.mic_error = self.mic_error.lock().unwrap().clone();
+    }
+
+    pub fn start(
+        &self,
+        engine: nodedeck_core::room_voice::RoomVoiceEngine,
+        peer_ips: Vec<String>,
+        display_name: String,
+    ) {
+        self.update_peers(peer_ips, display_name);
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *self.mic_error.lock().unwrap() = String::new();
+        self.self_speaking.store(false, Ordering::SeqCst);
+        self.self_level.store(0, Ordering::SeqCst);
+
+        #[cfg(not(test))]
+        {
+            // TX Thread: real 24kHz mono PCM16LE hardware mic capture (20ms = 960 bytes)
+            let running_tx = Arc::clone(&self.running);
+            let muted_tx = Arc::clone(&self.muted);
+            let speaking_tx = Arc::clone(&self.self_speaking);
+            let level_tx = Arc::clone(&self.self_level);
+            let peers_tx = Arc::clone(&self.peer_ips);
+            let name_tx = Arc::clone(&self.display_name);
+            let err_tx = Arc::clone(&self.mic_error);
+            let engine_tx = engine.clone();
+            std::thread::spawn(move || {
+                const SR: u32 = 24_000;
+                const CH: u16 = 1;
+                const FRAME_BYTES: usize = 960; // 20ms @ 24kHz mono PCM16LE
+                let mut capture = match HardwareMicCapture::open(SR, CH, FRAME_BYTES) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        *err_tx.lock().unwrap() = e.to_string();
+                        None
+                    }
+                };
+                let mut buf = vec![0u8; FRAME_BYTES];
+                while running_tx.load(Ordering::SeqCst) {
+                    let peers = peers_tx.lock().unwrap().clone();
+                    let name = name_tx.lock().unwrap().clone();
+                    let is_muted = muted_tx.load(Ordering::SeqCst);
+
+                    if let Some(ref mut cap) = capture {
+                        match cap.read_frame(&mut buf, 40) {
+                            Ok(n) if n >= 2 => {
+                                let usable = n - (n % 2);
+                                if is_muted {
+                                    speaking_tx.store(false, Ordering::SeqCst);
+                                    level_tx.store(0, Ordering::SeqCst);
+                                    engine_tx.send_raw_pcm_frame(&peers, &name, false, 0, &[]);
+                                } else {
+                                    let samples: Vec<i16> = buf[..usable]
+                                        .chunks_exact(2)
+                                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                        .collect();
+                                    let rms = compute_pcm16_rms_level(&samples);
+                                    let lvl = (rms * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    let is_spk = lvl >= 8;
+                                    speaking_tx.store(is_spk, Ordering::SeqCst);
+                                    level_tx.store(lvl, Ordering::SeqCst);
+                                    if is_spk {
+                                        engine_tx.send_raw_pcm_frame(
+                                            &peers,
+                                            &name,
+                                            true,
+                                            lvl,
+                                            &buf[..usable],
+                                        );
+                                    } else {
+                                        engine_tx.send_raw_pcm_frame(&peers, &name, false, 0, &[]);
+                                    }
+                                }
+                            }
+                            _ => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    } else {
+                        // Receive-only fallback: still send periodic keepalives so peer audio arrives.
+                        engine_tx.send_raw_pcm_frame(&peers, &name, false, 0, &[]);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                speaking_tx.store(false, Ordering::SeqCst);
+                level_tx.store(0, Ordering::SeqCst);
+            });
+
+            // RX Thread: drain incoming UDP voice packets and play to default speaker
+            let running_rx = Arc::clone(&self.running);
+            std::thread::spawn(move || {
+                let mut speaker = DefaultSpeakerOut::try_open(24_000, 1);
+                while running_rx.load(Ordering::SeqCst) {
+                    let frames = engine.drain_rx_frames();
+                    if !frames.is_empty() {
+                        let mixed = mix_room_voice_frames_24k(&frames);
+                        if !mixed.is_empty() {
+                            if let Some(ref mut spk) = speaker {
+                                spk.write_pcm(&mixed);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            });
+        }
+        #[cfg(test)]
+        {
+            let _ = engine;
+        }
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.self_speaking.store(false, Ordering::SeqCst);
+        self.self_level.store(0, Ordering::SeqCst);
+        *self.mic_error.lock().unwrap() = String::new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1954,5 +2384,68 @@ mod tests {
         );
         let denied = macos_mic_ffi::error_message(-1);
         assert!(denied.contains("麦克风") && denied.contains("Microphone"));
+    }
+
+    #[test]
+    fn room_voice_24k_mixer_saturates_and_runtime_tracks_mute() {
+        use nodedeck_core::room_voice::{
+            VoiceRxFrame, VoiceStatusSnapshot, VOICE_CODEC_PCM16_24K,
+        };
+        let encode_samples = |vals: &[i16]| -> String {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let frames = vec![
+            VoiceRxFrame {
+                ip: "10.100.42.2".into(),
+                name: "PeerA".into(),
+                level: 100,
+                speaking: true,
+                codec: VOICE_CODEC_PCM16_24K,
+                sample_rate: 24_000,
+                b64: encode_samples(&[20_000, -25_000, 1_000]),
+            },
+            VoiceRxFrame {
+                ip: "10.100.42.3".into(),
+                name: "PeerB".into(),
+                level: 120,
+                speaking: true,
+                codec: VOICE_CODEC_PCM16_24K,
+                sample_rate: 24_000,
+                b64: encode_samples(&[20_000, -25_000, 500]),
+            },
+        ];
+        let mixed = mix_room_voice_frames_24k(&frames);
+        let samples: Vec<i16> = mixed
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![i16::MAX, i16::MIN, 1_500]);
+
+        let rt = RoomVoiceAudioRuntime::new();
+        rt.self_speaking.store(true, Ordering::SeqCst);
+        rt.self_level.store(77, Ordering::SeqCst);
+        let mut status = VoiceStatusSnapshot {
+            active: true,
+            speaking_ips: vec![],
+            peer_levels: Default::default(),
+            muted: false,
+            self_speaking: false,
+            self_level: 0,
+            mic_error: String::new(),
+        };
+        rt.enrich_status(&mut status);
+        assert!(!status.muted);
+        assert!(status.self_speaking);
+        assert_eq!(status.self_level, 77);
+
+        rt.set_muted(true);
+        rt.enrich_status(&mut status);
+        assert!(status.muted);
+        assert!(!status.self_speaking);
+        assert_eq!(status.self_level, 0);
     }
 }

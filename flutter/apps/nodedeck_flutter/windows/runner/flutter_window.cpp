@@ -1,15 +1,87 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
+#include <cstdlib>
+#include <fstream>
 #include <optional>
+#include <sstream>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
 #include "stream_texture_plugin.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool start_silent,
+                             std::string initial_deep_link,
+                             bool force_show)
+    : project_(project),
+      start_silent_(start_silent),
+      force_show_(force_show),
+      pending_deep_link_(std::move(initial_deep_link)) {
+  LoadSettingsHints();
+}
 
 FlutterWindow::~FlutterWindow() {}
+
+void FlutterWindow::LoadSettingsHints() {
+  wchar_t appdata[MAX_PATH]{};
+  DWORD len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return;
+  std::wstring path = std::wstring(appdata) + L"\\NodeDeck\\settings.json";
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return;
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  const std::string content = oss.str();
+  if (content.find("\"language\":\"en\"") != std::string::npos ||
+      content.find("\"language\": \"en\"") != std::string::npos) {
+    lang_zh_ = false;
+  }
+  if (!force_show_ && pending_deep_link_.empty() &&
+      (content.find("\"silent_start\":true") != std::string::npos ||
+       content.find("\"silent_start\": true") != std::string::npos)) {
+    start_silent_ = true;
+  }
+}
+
+void FlutterWindow::RegisterDeepLinkChannel() {
+  if (!flutter_controller_ || !flutter_controller_->engine()) return;
+  deeplink_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.nodedeck.app/deeplink",
+          &flutter::StandardMethodCodec::GetInstance());
+  deeplink_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "getInitialDeepLink") {
+          deeplink_ready_ = true;
+          if (!pending_deep_link_.empty()) {
+            std::string link = std::move(pending_deep_link_);
+            pending_deep_link_.clear();
+            result->Success(flutter::EncodableValue(link));
+          } else {
+            result->Success(flutter::EncodableValue());
+          }
+        } else {
+          result->NotImplemented();
+        }
+      });
+}
+
+void FlutterWindow::DeliverDeepLink(const std::string& uri) {
+  if (uri.empty()) return;
+  if (deeplink_ready_ && deeplink_channel_) {
+    deeplink_channel_->InvokeMethod(
+        "onDeepLink",
+        std::make_unique<flutter::EncodableValue>(uri));
+  } else {
+    pending_deep_link_ = uri;
+  }
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -36,10 +108,13 @@ bool FlutterWindow::OnCreate() {
   }
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  RegisterDeepLinkChannel();
   AddTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!start_silent_ || !tray_icon_added_) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -122,9 +197,11 @@ void FlutterWindow::ShowTrayContextMenu() {
     return;
   }
 
-  AppendMenuW(menu, MF_STRING, kTrayMenuShowId, L"Show NodeDeck");
+  AppendMenuW(menu, MF_STRING, kTrayMenuShowId,
+              lang_zh_ ? L"显示 NodeDeck" : L"Show NodeDeck");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kTrayMenuQuitId, L"Quit NodeDeck");
+  AppendMenuW(menu, MF_STRING, kTrayMenuQuitId,
+              lang_zh_ ? L"退出 NodeDeck" : L"Quit NodeDeck");
 
   POINT cursor_pos{};
   GetCursorPos(&cursor_pos);
@@ -151,6 +228,17 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_COPYDATA && lparam != 0) {
+    const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (cds->dwData == kDeepLinkCopyDataTag && cds->lpData != nullptr &&
+        cds->cbData > 0 && cds->cbData < 4096) {
+      std::string uri(static_cast<const char*>(cds->lpData), cds->cbData);
+      DeliverDeepLink(uri);
+      RestoreFromTray();
+      return TRUE;
+    }
+  }
+
   // Intercept window close before Flutter's lifecycle handler so clicking the
   // titlebar close button hides to the system tray and keeps nodedeck-engine
   // alive in the background.

@@ -15,6 +15,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -255,6 +256,19 @@ void StreamTexturePlugin::HandleMethodCall(
   const std::string& method = method_call.method_name();
   if (method == "createSession") {
     HandleCreateSession(std::move(result));
+  } else if (method == "setPointerLock") {
+    bool locked = false;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+      auto it = args->find(flutter::EncodableValue("locked"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          locked = *b;
+        }
+      }
+    }
+    SetPointerLock(locked, false);
+    result->Success(flutter::EncodableValue(pointer_locked_.load()));
   } else if (method == "sendInput") {
     if (!method_call.arguments()) {
       result->Error("INVALID_ARGS", "sendInput expects a map argument");
@@ -393,7 +407,105 @@ void StreamTexturePlugin::HandleCreateSession(
   result->Success(flutter::EncodableValue(reply));
 }
 
+void StreamTexturePlugin::SetPointerLock(bool locked, bool emit_event) {
+  if (locked) {
+    if (pointer_locked_.load()) return;
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) hwnd = GetActiveWindow();
+    if (!hwnd) return;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return;
+    POINT tl{rc.left, rc.top};
+    POINT br{rc.right, rc.bottom};
+    ClientToScreen(hwnd, &tl);
+    ClientToScreen(hwnd, &br);
+    RECT clip{tl.x, tl.y, br.x, br.y};
+    if (clip.right <= clip.left || clip.bottom <= clip.top) return;
+
+    const int cx = (clip.left + clip.right) / 2;
+    const int cy = (clip.top + clip.bottom) / 2;
+    locked_hwnd_val_ = reinterpret_cast<uintptr_t>(hwnd);
+    ClipCursor(&clip);
+    if (!cursor_hidden_.exchange(true)) {
+      while (ShowCursor(FALSE) >= 0) {
+      }
+    }
+    SetCursorPos(cx, cy);
+    pointer_locked_.store(true);
+
+    if (pointer_lock_thread_.joinable()) {
+      pointer_lock_thread_.join();
+    }
+    pointer_lock_thread_ = std::thread([this, hwnd, cx, cy]() {
+      while (pointer_locked_.load()) {
+        if (GetForegroundWindow() != hwnd) {
+          pointer_locked_.store(false);
+          ClipCursor(nullptr);
+          HWND dispatch_hwnd = nullptr;
+          {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            dispatch_hwnd = static_cast<HWND>(dispatch_hwnd_);
+          }
+          if (dispatch_hwnd) {
+            auto restore_cursor = +[](void* ctx) {
+              auto* self = static_cast<StreamTexturePlugin*>(ctx);
+              if (self->cursor_hidden_.exchange(false)) {
+                while (ShowCursor(TRUE) < 0) {
+                }
+              }
+            };
+            PostMessageW(dispatch_hwnd, kDrainEventsMsg,
+                         reinterpret_cast<WPARAM>(restore_cursor),
+                         reinterpret_cast<LPARAM>(this));
+          }
+          flutter::EncodableMap ev;
+          ev[flutter::EncodableValue("type")] =
+              flutter::EncodableValue("pointer_lock");
+          ev[flutter::EncodableValue("locked")] =
+              flutter::EncodableValue(false);
+          EmitEvent(ev);
+          break;
+        }
+        POINT cur{};
+        if (GetCursorPos(&cur)) {
+          const int dx = cur.x - cx;
+          const int dy = cur.y - cy;
+          if (dx != 0 || dy != 0) {
+            SetCursorPos(cx, cy);
+            std::ostringstream oss;
+            oss << "{\"op\":\"mouse_rel\",\"dx\":" << dx << ",\"dy\":" << dy
+                << "}";
+            SendControlJson(oss.str());
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+  } else {
+    const bool was_locked = pointer_locked_.exchange(false);
+    if (pointer_lock_thread_.joinable()) {
+      if (std::this_thread::get_id() != pointer_lock_thread_.get_id()) {
+        pointer_lock_thread_.join();
+      }
+    }
+    locked_hwnd_val_ = 0;
+    ClipCursor(nullptr);
+    if (cursor_hidden_.exchange(false)) {
+      while (ShowCursor(TRUE) < 0) {
+      }
+    }
+    if (was_locked && emit_event) {
+      flutter::EncodableMap ev;
+      ev[flutter::EncodableValue("type")] =
+          flutter::EncodableValue("pointer_lock");
+      ev[flutter::EncodableValue("locked")] = flutter::EncodableValue(false);
+      EmitEvent(ev);
+    }
+  }
+}
+
 void StreamTexturePlugin::TeardownSession(bool send_stop_packet) {
+  SetPointerLock(false, false);
   if (send_stop_packet) {
     SendControlJson("{\"op\":\"stop\"}");
   }

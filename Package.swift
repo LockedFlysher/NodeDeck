@@ -77,6 +77,7 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("GameController"),
                 .linkedFramework("QuartzCore")
             ]
         ),

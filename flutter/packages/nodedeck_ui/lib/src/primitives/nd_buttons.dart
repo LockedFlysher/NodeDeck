@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
@@ -154,7 +156,12 @@ class _NdButtonState extends State<NdButton> {
             button: true,
             enabled: _enabled,
             label: widget.tooltip ?? widget.label,
-            child: button,
+            child: (!kIsWeb && (Platform.isIOS || Platform.isAndroid))
+                ? ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                    child: Center(widthFactor: 1.0, heightFactor: 1.0, child: button),
+                  )
+                : button,
           ),
         ),
       ),

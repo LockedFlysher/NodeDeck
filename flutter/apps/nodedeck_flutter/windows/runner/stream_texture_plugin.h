@@ -43,6 +43,7 @@ class StreamTexturePlugin : public flutter::Plugin {
   void HandleCreateSession(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void TeardownSession(bool send_stop_packet);
+  void SetPointerLock(bool locked, bool emit_event);
 
   void WorkerLoop(uint64_t generation, uintptr_t listen_socket,
                   std::string expected_token);
@@ -82,6 +83,10 @@ class StreamTexturePlugin : public flutter::Plugin {
   std::shared_ptr<FrameBuffer> back_frame_;
 
   std::atomic<uint64_t> session_generation_{0};
+  std::atomic<bool> pointer_locked_{false};
+  std::atomic<bool> cursor_hidden_{false};
+  std::thread pointer_lock_thread_;
+  uintptr_t locked_hwnd_val_ = 0;
   uintptr_t listen_socket_ = ~static_cast<uintptr_t>(0);
   uintptr_t client_socket_ = ~static_cast<uintptr_t>(0);
   std::thread worker_thread_;

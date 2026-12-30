@@ -167,6 +167,7 @@ final class StreamSession: ObservableObject {
             }
 
             self.state = .streaming
+            GamepadManager.shared.start()
             self.pushLiveWindowTitle()
             self.startStatsPolling()
             self.updateClipboardSyncTask()

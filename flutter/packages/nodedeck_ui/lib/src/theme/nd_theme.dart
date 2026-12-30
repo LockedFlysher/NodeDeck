@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
@@ -109,6 +112,7 @@ abstract final class NdTheme {
 
   static ThemeData _build(NdPalette p) {
     final isDark = p.isDark;
+    final isMobile = !kIsWeb && (Platform.isIOS || Platform.isAndroid);
     final colorScheme = ColorScheme(
       brightness: p.brightness,
       primary: p.accent,
@@ -193,14 +197,20 @@ abstract final class NdTheme {
       fontFamilyFallback: NdTextStyles.uiFontFallback,
       textTheme: baseTextTheme,
       iconTheme: IconThemeData(color: p.textPrimary),
-      splashFactory: NoSplash.splashFactory,
-      highlightColor: Colors.transparent,
-      splashColor: Colors.transparent,
+      splashFactory: isMobile ? null : NoSplash.splashFactory,
+      highlightColor: isMobile
+          ? (isDark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.black.withValues(alpha: 0.06))
+          : Colors.transparent,
+      splashColor: isMobile
+          ? p.accent.withValues(alpha: 0.12)
+          : Colors.transparent,
       hoverColor: isDark
           ? Colors.white.withValues(alpha: 0.05)
           : Colors.black.withValues(alpha: 0.04),
       focusColor: p.accent.withValues(alpha: 0.22),
-      visualDensity: VisualDensity.compact,
+      visualDensity: isMobile ? VisualDensity.standard : VisualDensity.compact,
       dividerTheme: DividerThemeData(
         color: p.divider,
         thickness: 1,

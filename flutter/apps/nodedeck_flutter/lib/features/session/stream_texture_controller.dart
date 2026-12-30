@@ -49,6 +49,7 @@ class StreamTextureSessionInfo {
 abstract class StreamTextureChannelAdapter {
   Future<Map<String, dynamic>?> createSession();
   Future<bool> startNativeMoonlight(Map<String, dynamic> params) async => false;
+  Future<bool> setPointerLock(bool locked) async => false;
   Future<bool> sendInput(Map<String, dynamic> event);
   Future<void> destroySession({int? textureId});
   Stream<dynamic> events();
@@ -82,6 +83,19 @@ class MethodChannelStreamTextureAdapter implements StreamTextureChannelAdapter {
   Future<bool> startNativeMoonlight(Map<String, dynamic> params) async {
     final res = await _methodChannel.invokeMethod<dynamic>('startNativeMoonlight', params);
     return res == true;
+  }
+
+  @override
+  Future<bool> setPointerLock(bool locked) async {
+    try {
+      final res = await _methodChannel.invokeMethod<dynamic>(
+        'setPointerLock',
+        <String, dynamic>{'locked': locked},
+      );
+      return res == true;
+    } on MissingPluginException {
+      return false;
+    }
   }
 
   @override
@@ -125,6 +139,7 @@ class StreamTextureController extends ChangeNotifier {
   bool _supported = true;
   bool _connected = false;
   bool _sessionCreated = false;
+  bool _pointerLocked = false;
   bool _disposed = false;
   StreamTelemetry _telemetry = const StreamTelemetry();
   String? _error;
@@ -136,6 +151,7 @@ class StreamTextureController extends ChangeNotifier {
   bool get supported => _supported;
   bool get connected => _connected;
   bool get sessionCreated => _sessionCreated;
+  bool get pointerLocked => _pointerLocked;
   bool get isDisposed => _disposed;
   StreamTelemetry get telemetry => _telemetry;
   String? get error => _error;
@@ -198,6 +214,20 @@ class StreamTextureController extends ChangeNotifier {
     return _adapter.startNativeMoonlight(params);
   }
 
+  /// Locks/unlocks the local OS mouse cursor to stream raw relative deltas (`mouse_rel`)
+  /// for FPS / Minecraft camera look on Desktop (macOS / Windows / Linux).
+  Future<bool> setPointerLock(bool locked) async {
+    if (_disposed) return false;
+    if (!locked && !_pointerLocked) return false;
+    final ok = await _adapter.setPointerLock(locked);
+    final next = locked ? ok : false;
+    if (_pointerLocked != next) {
+      _pointerLocked = next;
+      _notify();
+    }
+    return next;
+  }
+
   /// Applies initial stream resolution/codec metadata from `StreamPrepareResult`
   /// before live telemetry packets arrive.
   void seedMetadata({int width = 1920, int height = 1080, String codec = ''}) {
@@ -246,8 +276,25 @@ class StreamTextureController extends ChangeNotifier {
         }
       case 'disconnected':
         _connected = false;
+        _pointerLocked = false;
         _disconnectReason = (map['reason'] ?? 'disconnected').toString();
         _notify();
+      case 'pointer_lock':
+        bool locked = false;
+        if (map['locked'] is bool) {
+          locked = map['locked'] as bool;
+        } else if (map['json'] is String) {
+          try {
+            final parsed = jsonDecode(map['json'] as String);
+            if (parsed is Map && parsed['locked'] is bool) {
+              locked = parsed['locked'] as bool;
+            }
+          } catch (_) {}
+        }
+        if (_pointerLocked != locked) {
+          _pointerLocked = locked;
+          _notify();
+        }
       case 'error':
         _error = (map['message'] ?? map['error'] ?? 'Unknown texture error').toString();
         _notify();

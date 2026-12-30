@@ -546,6 +546,56 @@ void *nd_macos_virtual_out_open(
     }
 }
 
+/// Opens the macOS default audio output device (speakers/headphones) for non-blocking
+/// PCM16LE playback (used by Co-op Room P2P voice chat RX mixing).
+void *nd_macos_default_speaker_open(uint32_t sample_rate, uint16_t channels) {
+    @autoreleasepool {
+        uint32_t sr = sample_rate == 0 ? 24000u : sample_rate;
+        uint16_t ch = channels == 0 ? 1u : (channels > 2u ? 2u : channels);
+
+        NDMacVirtualOutContext *ctx = (NDMacVirtualOutContext *)calloc(1, sizeof(NDMacVirtualOutContext));
+        if (!ctx) return NULL;
+        pthread_mutex_init(&ctx->mutex, NULL);
+        atomic_store(&ctx->running, true);
+
+        AudioStreamBasicDescription fmt;
+        memset(&fmt, 0, sizeof(fmt));
+        fmt.mSampleRate = (Float64)sr;
+        fmt.mFormatID = kAudioFormatLinearPCM;
+        fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+        fmt.mFramesPerPacket = 1;
+        fmt.mChannelsPerFrame = ch;
+        fmt.mBitsPerChannel = 16;
+        fmt.mBytesPerFrame = ch * 2u;
+        fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+
+        OSStatus rc = AudioQueueNewOutput(&fmt, nd_vout_callback, ctx, NULL, NULL, 0, &ctx->queue);
+        if (rc != noErr || ctx->queue == NULL) {
+            pthread_mutex_destroy(&ctx->mutex);
+            free(ctx);
+            return NULL;
+        }
+        for (int i = 0; i < ND_VOUT_NUM_BUFFERS; i++) {
+            rc = AudioQueueAllocateBuffer(ctx->queue, ND_VOUT_BUF_BYTES, &ctx->buffers[i]);
+            if (rc != noErr || ctx->buffers[i] == NULL) {
+                AudioQueueDispose(ctx->queue, true);
+                pthread_mutex_destroy(&ctx->mutex);
+                free(ctx);
+                return NULL;
+            }
+            ctx->in_use[i] = false;
+        }
+        rc = AudioQueueStart(ctx->queue, NULL);
+        if (rc != noErr) {
+            AudioQueueDispose(ctx->queue, true);
+            pthread_mutex_destroy(&ctx->mutex);
+            free(ctx);
+            return NULL;
+        }
+        return (void *)ctx;
+    }
+}
+
 /// Non-blocking PCM16LE write to the optional macOS virtual audio output device.
 /// Returns true if queued (or safely dropped due to full queue), false if queue failed.
 bool nd_macos_virtual_out_write(void *handle, const uint8_t *data, size_t len) {
