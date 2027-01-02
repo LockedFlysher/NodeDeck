@@ -116,12 +116,16 @@ class _StreamSessionViewState extends State<StreamSessionView>
   DateTime? _trackpadDownAt;
 
   // Decouples the live Texture + InteractiveViewer from 1Hz HUD telemetry ticks.
-  late final ValueNotifier<(int?, double)> _videoSurfaceNotifier;
+  late final ValueNotifier<(int?, double, bool)> _videoSurfaceNotifier;
 
   late VirtualKeyLayout _keyLayout;
 
   void _syncVideoSurface() {
-    final next = (widget.controller.textureId, widget.controller.telemetry.aspectRatio);
+    final next = (
+      widget.controller.textureId,
+      widget.controller.telemetry.aspectRatio,
+      widget.controller.pointerLocked,
+    );
     if (_videoSurfaceNotifier.value != next) {
       _videoSurfaceNotifier.value = next;
     }
@@ -130,8 +134,12 @@ class _StreamSessionViewState extends State<StreamSessionView>
   @override
   void initState() {
     super.initState();
-    _videoSurfaceNotifier = ValueNotifier<(int?, double)>(
-      (widget.controller.textureId, widget.controller.telemetry.aspectRatio),
+    _videoSurfaceNotifier = ValueNotifier<(int?, double, bool)>(
+      (
+        widget.controller.textureId,
+        widget.controller.telemetry.aspectRatio,
+        widget.controller.pointerLocked,
+      ),
     );
     widget.controller.addListener(_syncVideoSurface);
     _displayMode = StreamPrepareResult.normalizeDisplayMode(widget.initialDisplayMode);
@@ -1001,12 +1009,13 @@ class _StreamSessionViewState extends State<StreamSessionView>
                 fit: StackFit.expand,
                 children: [
                   // 1. Video Texture Surface — isolated from 1Hz HUD telemetry ticks
-                  // so InteractiveViewer + Texture never rebuild unless textureId or aspectRatio changes.
-                  ValueListenableBuilder<(int?, double)>(
+                  // so InteractiveViewer + Texture only rebuild when textureId, aspectRatio, or pointerLocked changes.
+                  ValueListenableBuilder<(int?, double, bool)>(
                     valueListenable: _videoSurfaceNotifier,
                     builder: (context, surface, _) {
                       final textureId = surface.$1;
                       final aspectRatio = surface.$2;
+                      final pointerLocked = surface.$3;
                       return Center(
                         child: AspectRatio(
                           aspectRatio: aspectRatio,
@@ -1023,7 +1032,8 @@ class _StreamSessionViewState extends State<StreamSessionView>
                                 panEnabled: _isMobileControls && _currentScale > 1.01,
                                 scaleEnabled: _isMobileControls,
                                 child: MouseRegion(
-                                  cursor: (!_isMobileControls && _toolbarCollapsed)
+                                  key: const ValueKey<String>('stream_video_cursor_region'),
+                                  cursor: (!_isMobileControls && pointerLocked)
                                       ? SystemMouseCursors.none
                                       : SystemMouseCursors.basic,
                                   child: Listener(

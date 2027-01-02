@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.17';
+const String kNdAppVersion = '4.0.18';
 
 /// Compares dotted semantic versions (ignoring leading `v`/`V` and prerelease suffix).
 bool isVersionOlderThan(String candidate, String target) {

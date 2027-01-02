@@ -1159,6 +1159,12 @@ void main() {
       final lockToggle = find.byKey(const ValueKey<String>('stream_pointer_lock_toggle'));
       expect(lockToggle, findsOneWidget);
 
+      final cursorRegionFinder = find.byKey(const ValueKey<String>('stream_video_cursor_region'));
+      expect(
+        tester.widget<MouseRegion>(cursorRegionFinder).cursor,
+        SystemMouseCursors.basic,
+      );
+
       await tester.tap(lockToggle);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
@@ -1167,6 +1173,10 @@ void main() {
       expect(controller.pointerLocked, isTrue);
       // HUD should collapse immediately when entering FPS pointer lock
       expect(find.byKey(const ValueKey<String>('stream_toolbar_expanded')), findsNothing);
+      expect(
+        tester.widget<MouseRegion>(cursorRegionFinder).cursor,
+        SystemMouseCursors.none,
+      );
 
       // Hover move while pointer-locked must NOT emit mouse_abs
       adapter.sentInputs.clear();
@@ -1179,9 +1189,14 @@ void main() {
       expect(adapter.sentInputs.where((e) => e['op'] == 'mouse_abs'), isEmpty);
 
       // Native pointer_lock=false event (e.g. Linux JSON or macOS/Win map) resets controller state
+      // and restores the 0ms local hardware cursor even while the HUD remains collapsed.
       adapter.emitEvent(<String, dynamic>{'type': 'pointer_lock', 'json': '{"locked":false}'});
       await tester.pump();
       expect(controller.pointerLocked, isFalse);
+      expect(
+        tester.widget<MouseRegion>(cursorRegionFinder).cursor,
+        SystemMouseCursors.basic,
+      );
       // Drain the 2.6s exit hint timer cleanly
       await tester.pump(const Duration(seconds: 3));
     },
