@@ -312,6 +312,17 @@ class NdL10n {
   String get lockRemoteScreen => t('锁定远端屏幕', 'Lock Remote Screen');
   String get lockScreenTriggered => t('已锁定本机屏幕', 'Local screen locked');
   String get lockRemoteScreenTriggered => t('已发送远端锁屏指令', 'Remote screen lock command sent');
+  String get remoteUpdateHost => t('远程更新被控端', 'Update Remote Host');
+  String get remoteUpdateTitle => t('远程更新被控端', 'Remote Host Update');
+  String get remoteUpdateInstallBtn => t('一键远程更新', 'Update Remotely');
+  String get remoteUpdateRestarting =>
+      t('被控端正在静默安装并重启，等待重新上线…', 'Host is installing silently and restarting — waiting for reconnect…');
+  String remoteUpdateCompleted(String ver) =>
+      isZh ? '远程更新完成！已升级至 v$ver' : 'Remote update complete! Upgraded to v$ver';
+  String get remoteUpdateUnsupportedHint => t(
+        '该被控端版本过旧，暂不支持一键远程更新。请先在该设备升级一次至 v4.0.17 或更新版本，此后即可永久支持从任意控制端远程一键更新。',
+        'This host is running an older version without remote updates. Upgrade it once to v4.0.17 or newer, and future updates can be pushed remotely from any controller.',
+      );
   String get moreActions => t('更多操作', 'More Actions');
 
   String get diagnosticsTitle => t('诊断与性能', 'Diagnostics & Performance');

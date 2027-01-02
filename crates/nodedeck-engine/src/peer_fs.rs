@@ -148,6 +148,8 @@ pub struct PeerServerHooks {
     pub lan_discovery: Option<Arc<crate::lan_discovery::LanDiscoveryManager>>,
     pub pty: Arc<crate::pty_terminal::PtyManager>,
     pub remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
+    pub updater: Arc<nodedeck_core::updater::UpdateManager>,
+    pub quit_trigger: Option<Arc<dyn Fn() + Send + Sync>>,
     pub host_name_provider: Option<HostNameProviderFn>,
 }
 
@@ -207,6 +209,8 @@ impl PeerFileServerHandle {
         lan_discovery: Arc<crate::lan_discovery::LanDiscoveryManager>,
         pty: Arc<crate::pty_terminal::PtyManager>,
         remote_mic: Arc<crate::remote_mic::RemoteMicManager>,
+        updater: Arc<nodedeck_core::updater::UpdateManager>,
+        quit_trigger: Option<Arc<dyn Fn() + Send + Sync>>,
         host_name_provider: HostNameProviderFn,
     ) -> Self {
         nodedeck_core::warm_local_metrics_cache();
@@ -242,6 +246,8 @@ impl PeerFileServerHandle {
             lan_discovery: Some(lan_discovery),
             pty,
             remote_mic,
+            updater,
+            quit_trigger,
             host_name_provider: Some(host_name_provider),
         };
         let auth_token = Arc::new(Mutex::new(initial_token));
@@ -547,6 +553,8 @@ async fn handle_peer_conn(
                 "ok": true,
                 "protocol": 2,
                 "platform": platform,
+                "app_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                "remote_update_supported": true,
                 "hostname": host_name,
                 "home": home,
                 "clipboard": true,
@@ -1418,6 +1426,228 @@ async fn handle_peer_conn(
             .await?;
         }
 
+        ("GET", "/peer/v1/update/status") => {
+            let local_snap = hooks.updater.snapshot();
+            let daemon_snap = nodedeck_core::updater::read_remote_update_status(&hooks.state_dir);
+            let upd = match daemon_snap {
+                Some(ds)
+                    if matches!(
+                        ds.state.as_str(),
+                        "downloading" | "verifying" | "installing" | "error" | "ready_to_install"
+                    ) || !matches!(
+                        local_snap.state.as_str(),
+                        "downloading" | "verifying" | "installing"
+                    ) =>
+                {
+                    ds
+                }
+                _ => local_snap,
+            };
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "host_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                    "platform": nodedeck_core::updater::current_platform_slug(),
+                    "update": upd,
+                }),
+            )
+            .await?;
+        }
+
+        ("POST", "/peer/v1/update/check") => {
+            match hooks.updater.check_latest(true).await {
+                Ok(upd) => {
+                    write_peer_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "host_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                            "platform": nodedeck_core::updater::current_platform_slug(),
+                            "update": upd,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_peer_json(
+                        &mut stream,
+                        502,
+                        "Bad Gateway",
+                        json!({
+                            "ok": false,
+                            "error": e.to_string(),
+                            "update": hooks.updater.snapshot(),
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/update/install") => {
+            let mut snap = hooks.updater.snapshot();
+            if !matches!(snap.state.as_str(), "downloading" | "verifying" | "installing")
+                && (!snap.has_update || snap.download_url.is_empty())
+            {
+                match hooks.updater.check_latest(true).await {
+                    Ok(checked) => snap = checked,
+                    Err(e) => {
+                        write_peer_json(
+                            &mut stream,
+                            502,
+                            "Bad Gateway",
+                            json!({
+                                "ok": false,
+                                "error": e.to_string(),
+                                "update": hooks.updater.snapshot(),
+                            }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            if !snap.has_update || snap.download_url.is_empty() {
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": true,
+                        "started": false,
+                        "already_up_to_date": true,
+                        "update": snap,
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let is_priv = nodedeck_core::updater::is_privileged_updater_process();
+            let delegate_to_daemon = !is_priv && (cfg!(target_os = "windows") || cfg!(target_os = "linux"));
+            if delegate_to_daemon {
+                if let Err(e) = nodedeck_core::updater::write_remote_update_trigger(&hooks.state_dir) {
+                    write_peer_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        json!({ "ok": false, "error": e.to_string(), "update": snap }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let mut seeded = snap.clone();
+                seeded.state = "downloading".to_string();
+                seeded.bytes_received = 0;
+                seeded.message = "已交由后台更新服务静默下载并安装…".to_string();
+                let _ = nodedeck_core::updater::write_remote_update_status(&hooks.state_dir, &seeded);
+
+                #[cfg(target_os = "windows")]
+                {
+                    // Spawn a tiny detached Session-1 relaunch helper so the desktop GUI + Sunshine
+                    // come right back silently after the SYSTEM daemon finishes `msiexec /qn`.
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    const DETACHED_PROCESS: u32 = 0x0000_0008;
+                    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Start-Sleep -Seconds 6
+for ($i = 0; $i -lt 90; $i++) {
+  if (-not (Get-Process -Name msiexec -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Seconds 2
+}
+$exe = "$env:ProgramFiles\NodeDeck\NodeDeck.exe"
+if ((Test-Path $exe) -and -not (Get-Process -Name NodeDeck -ErrorAction SilentlyContinue)) {
+  Start-Process -FilePath $exe -ArgumentList '--silent'
+}
+"#;
+                    let _ = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+
+                write_peer_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": true,
+                        "started": true,
+                        "already_up_to_date": false,
+                        "delegated_to_daemon": true,
+                        "update": seeded,
+                    }),
+                )
+                .await?;
+            } else {
+                let quit_cb = hooks.quit_trigger.clone();
+                match hooks
+                    .updater
+                    .start_download_and_install_with_mode(
+                        nodedeck_core::updater::UpdateInstallMode::Unattended,
+                        move || {
+                            if let Some(ref f) = quit_cb {
+                                f();
+                            }
+                        },
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        write_peer_json(
+                            &mut stream,
+                            200,
+                            "OK",
+                            json!({
+                                "ok": true,
+                                "started": true,
+                                "already_up_to_date": false,
+                                "delegated_to_daemon": false,
+                                "update": hooks.updater.snapshot(),
+                            }),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        write_peer_json(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            json!({
+                                "ok": false,
+                                "error": e.to_string(),
+                                "update": hooks.updater.snapshot(),
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        ("POST", "/peer/v1/update/cancel") => {
+            hooks.updater.cancel_download();
+            write_peer_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "update": hooks.updater.snapshot(),
+                }),
+            )
+            .await?;
+        }
+
         _ => {
             write_peer_json(&mut stream, 404, "Not Found", json!({"ok": false, "error": "Unknown endpoint"})).await?;
         }
@@ -1479,6 +1709,8 @@ pub struct PeerPingStatus {
     pub reachable: bool,
     pub auth_required: bool,
     pub authorized: bool,
+    pub app_version: String,
+    pub remote_update_supported: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1633,6 +1865,8 @@ pub async fn peer_ping_status_on_port(
             reachable: true,
             auth_required: v["auth_required"].as_bool().unwrap_or(false),
             authorized: v["authorized"].as_bool().unwrap_or(false),
+            app_version: v["app_version"].as_str().unwrap_or("").trim().to_string(),
+            remote_update_supported: v["remote_update_supported"].as_bool().unwrap_or(false),
         },
         Err(_) => PeerPingStatus::default(),
     }
@@ -1950,6 +2184,139 @@ pub async fn peer_lock_screen_on_port(
 
 pub async fn peer_lock_screen(host: &str, auth_token: &str, client_token: &str) -> Result<String> {
     peer_lock_screen_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
+}
+
+const REMOTE_UPDATE_UNSUPPORTED_MSG: &str = "[REMOTE_UPDATE_UNSUPPORTED] 该被控端版本过旧，暂不支持一键远程更新。请先在该设备升级一次至 v4.0.17 或更新版本，此后即可永久支持远程一键更新。";
+
+async fn peer_update_request_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: u64,
+) -> Result<Value> {
+    let (status, val) = peer_json_request_raw(
+        host,
+        port,
+        auth_token,
+        client_token,
+        method,
+        path,
+        body,
+        timeout_ms,
+    )
+    .await?;
+    if status == 404 {
+        bail!("{REMOTE_UPDATE_UNSUPPORTED_MSG}");
+    }
+    if !(200..300).contains(&status) || val["ok"].as_bool() == Some(false) {
+        let code = val["code"].as_str().unwrap_or("");
+        let err = val["error"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| val["message"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Remote update request failed");
+        if !code.is_empty() {
+            bail!("[{code}] {err}");
+        }
+        bail!("{err} (HTTP {status})");
+    }
+    Ok(val)
+}
+
+pub async fn peer_update_status_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_update_request_on_port(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "GET",
+        "/peer/v1/update/status",
+        None,
+        5000,
+    )
+    .await
+}
+
+pub async fn peer_update_status(host: &str, auth_token: &str, client_token: &str) -> Result<Value> {
+    peer_update_status_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
+}
+
+pub async fn peer_update_check_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_update_request_on_port(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/update/check",
+        Some(json!({})),
+        20000,
+    )
+    .await
+}
+
+pub async fn peer_update_check(host: &str, auth_token: &str, client_token: &str) -> Result<Value> {
+    peer_update_check_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
+}
+
+pub async fn peer_update_install_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_update_request_on_port(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/update/install",
+        Some(json!({})),
+        25000,
+    )
+    .await
+}
+
+pub async fn peer_update_install(host: &str, auth_token: &str, client_token: &str) -> Result<Value> {
+    peer_update_install_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
+}
+
+pub async fn peer_update_cancel_on_port(
+    host: &str,
+    port: u16,
+    auth_token: &str,
+    client_token: &str,
+) -> Result<Value> {
+    peer_update_request_on_port(
+        host,
+        port,
+        auth_token,
+        client_token,
+        "POST",
+        "/peer/v1/update/cancel",
+        Some(json!({})),
+        5000,
+    )
+    .await
+}
+
+pub async fn peer_update_cancel(host: &str, auth_token: &str, client_token: &str) -> Result<Value> {
+    peer_update_cancel_on_port(host, PEER_FILE_AGENT_PORT, auth_token, client_token).await
 }
 
 pub async fn peer_set_privacy_screen(
@@ -3452,6 +3819,8 @@ pub async fn spawn_test_peer_server(
         lan_discovery: None,
         pty: Arc::new(crate::pty_terminal::PtyManager::new()),
         remote_mic,
+        updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
         host_name_provider: None,
     };
     let tok_srv = Arc::new(Mutex::new(auth_token));
@@ -3559,7 +3928,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -3658,7 +4029,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -3700,7 +4073,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let tok_srv2 = Arc::new(Mutex::new(tok.clone()));
         let srv2 = tokio::spawn(async move {
@@ -3745,7 +4120,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let srv = tokio::spawn(async move {
             loop {
@@ -3803,6 +4180,8 @@ mod tests {
             lan_discovery: Some(Arc::clone(&lan_discovery)),
             pty: Arc::clone(&pty),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
+            updater: nodedeck_core::updater::UpdateManager::new(),
+            quit_trigger: None,
             host_name_provider: Some(Arc::new(|| "Studio-Mac".to_string())),
         };
         let srv = tokio::spawn(async move {
@@ -3926,7 +4305,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let auth_ref = Arc::new(Mutex::new(tok.clone()));
         let srv = tokio::spawn(async move {
@@ -3973,7 +4354,9 @@ mod tests {
             lan_discovery: None,
             pty: Arc::new(crate::pty_terminal::PtyManager::new()),
             remote_mic: Arc::clone(&remote_mic),
-            host_name_provider: None,
+            updater: nodedeck_core::updater::UpdateManager::new(),
+        quit_trigger: None,
+        host_name_provider: None,
         };
         let auth_ref = Arc::new(Mutex::new(tok.clone()));
         let srv = tokio::spawn(async move {
@@ -4037,6 +4420,69 @@ mod tests {
             .await
             .expect("mic state disable");
         assert_eq!(closed["active"].as_bool(), Some(false));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_remote_update_endpoints_enforce_auth_and_report_version() {
+        let tok = derive_auth_token("upd-rust-net", "upd-rust-sec");
+        let tmp = std::env::temp_dir().join(format!("nd-rust-upd-{}", rand::random::<u64>()));
+        let host_access = Arc::new(HostAccessStore::load_or_create(tmp.join("host_access.json")));
+        host_access.set_require_same_account_password(true);
+        let pwd = host_access.current_password();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tok_srv = Arc::new(Mutex::new(tok.clone()));
+        let hooks = PeerServerHooks {
+            host_access: Arc::clone(&host_access),
+            state_dir: tmp.clone(),
+            cert_authorizer: Some(Arc::new(|_, _, _| true)),
+            cert_revoker: Some(Arc::new(|_| {})),
+            lan_discovery: None,
+            pty: Arc::new(crate::pty_terminal::PtyManager::new()),
+            remote_mic: Arc::new(crate::remote_mic::RemoteMicManager::new()),
+            updater: nodedeck_core::updater::UpdateManager::new(),
+            quit_trigger: None,
+            host_name_provider: None,
+        };
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else { break };
+                let t = Arc::clone(&tok_srv);
+                let hk = hooks.clone();
+                tokio::spawn(async move {
+                    let _ = handle_peer_conn(stream, peer_addr, t, hk).await;
+                });
+            }
+        });
+
+        let ping = peer_ping_status_on_port("127.0.0.1", port, &tok, "").await;
+        assert!(ping.reachable);
+        assert!(ping.remote_update_supported);
+        assert!(!ping.app_version.is_empty());
+
+        // Unauthorized call must fail
+        assert!(peer_update_status_on_port("127.0.0.1", port, &tok, "").await.is_err());
+
+        // Authorize with password and query status + cancel
+        let auth = peer_authorize_on_port(
+            "127.0.0.1", port, &tok, &pwd, "upd-cli", "UpdPC", "uid-u", "PEM", false,
+        )
+        .await;
+        assert!(auth.ok);
+        let st = peer_update_status_on_port("127.0.0.1", port, &tok, &auth.client_token)
+            .await
+            .expect("authorized update status");
+        assert_eq!(st["ok"].as_bool(), Some(true));
+        assert!(st["update"]["current_version"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        let cancelled = peer_update_cancel_on_port("127.0.0.1", port, &tok, &auth.client_token)
+            .await
+            .expect("authorized update cancel");
+        assert_eq!(cancelled["ok"].as_bool(), Some(true));
 
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();

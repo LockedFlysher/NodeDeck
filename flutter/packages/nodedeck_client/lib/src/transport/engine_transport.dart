@@ -80,6 +80,7 @@ class EngineApiException implements Exception {
   bool get isLocalStreamActive => code == 'LOCAL_STREAM_ACTIVE';
   bool get isPermissionDenied => code == 'MACOS_PERMISSION_DENIED';
   bool get isProtectedPath => code == 'PROTECTED_PATH';
+  bool get isRemoteUpdateUnsupported => code == 'REMOTE_UPDATE_UNSUPPORTED';
   bool get isUnauthorized => statusCode == 401;
 
   @override

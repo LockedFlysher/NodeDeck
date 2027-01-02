@@ -80,6 +80,20 @@ enum Commands {
         /// Optional remote host alias or ID (defaults to local host)
         target: Option<String>,
     },
+    /// Check, trigger, cancel, or inspect one-click remote update on a remote host
+    HostUpdate {
+        /// Host alias, ID, device ID, or IP
+        target: String,
+        /// Check latest official release on target host
+        #[arg(long)]
+        check: bool,
+        /// Trigger unattended download and silent install on target host
+        #[arg(long)]
+        install: bool,
+        /// Cancel an in-progress download on target host
+        #[arg(long)]
+        cancel: bool,
+    },
     /// Execute a command on a host via Zero-SSH Persistent PTY (no SSH daemon required)
     Exec {
         /// Host alias, ID, or "self" for the local machine
@@ -628,6 +642,36 @@ async fn cmd_lock(client: &EngineClient, target: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_host_update(
+    client: &EngineClient,
+    target: &str,
+    check: bool,
+    install: bool,
+    cancel: bool,
+) -> Result<()> {
+    let state = client.get_json("/api/state").await?;
+    let resolved = resolve_target(&state, target)?;
+    let resp = if cancel {
+        client
+            .post_json("/api/hosts/update/cancel", json!({ "host_id": resolved.host_id }))
+            .await?
+    } else if install {
+        client
+            .post_json("/api/hosts/update/install", json!({ "host_id": resolved.host_id }))
+            .await?
+    } else if check {
+        client
+            .post_json("/api/hosts/update/check", json!({ "host_id": resolved.host_id }))
+            .await?
+    } else {
+        client
+            .get_json(&format!("/api/hosts/update/status?host_id={}", resolved.host_id))
+            .await?
+    };
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
 fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -895,6 +939,15 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Commands::Lock { target } => {
             cmd_lock(&client, target.as_deref()).await?;
+            Ok(0)
+        }
+        Commands::HostUpdate {
+            target,
+            check,
+            install,
+            cancel,
+        } => {
+            cmd_host_update(&client, target, *check, *install, *cancel).await?;
             Ok(0)
         }
         Commands::Exec { target, command } => cmd_exec(&client, target, command).await,

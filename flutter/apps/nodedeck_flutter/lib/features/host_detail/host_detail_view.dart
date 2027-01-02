@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../modals/remote_host_update_dialog.dart';
 import 'overview_tab.dart';
 import 'remote_network_tab.dart';
 import 'workspace_tab.dart';
@@ -338,6 +339,42 @@ class _HeroLaunchpadHeader extends StatelessWidget {
                       label: caps.platformLabel,
                       tone: NdBadgeTone.neutral,
                     ),
+                  if (!caps.isSelf &&
+                      !caps.isMobile &&
+                      probe != null &&
+                      probe!.agentVersion.isNotEmpty) ...[
+                    NdBadge(
+                      label: 'v${probe!.agentVersion}',
+                      tone: NdBadgeTone.neutral,
+                      mono: true,
+                      compact: true,
+                    ),
+                    if (isOnline &&
+                        isVersionOlderThan(
+                          probe!.agentVersion,
+                          (store.updateInfo?.latestVersion.isNotEmpty ?? false)
+                              ? store.updateInfo!.latestVersion
+                              : kNdAppVersion,
+                        ))
+                      MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          onTap: () => showRemoteHostUpdateDialog(
+                            context,
+                            store: store,
+                            toasts: toasts,
+                            host: host,
+                          ),
+                          child: NdBadge(
+                            key: const ValueKey<String>('host_remote_update_badge'),
+                            label: l10n.t('有新版本 · 远程更新', 'Update Available'),
+                            tone: NdBadgeTone.accent,
+                            icon: NdIconData.downloadCircle,
+                            compact: true,
+                          ),
+                        ),
+                      ),
+                  ],
                   NdBadge(
                     label: host.isLan
                         ? l10n.lanBadge
@@ -641,6 +678,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
           host: host,
           canEdit: !caps.isSelf && !caps.isMobile,
           canLockRemote: isOnline && !caps.isSelf && !caps.isMobile,
+          canRemoteUpdate: isOnline && !caps.isSelf && !caps.isMobile,
           canDelete: !caps.isSelf,
           l10n: l10n,
           onTogglePin: () async {
@@ -651,6 +689,12 @@ class _HeroLaunchpadHeader extends StatelessWidget {
             }
           },
           onEdit: () => onEditHost(host),
+          onRemoteUpdate: () => showRemoteHostUpdateDialog(
+            context,
+            store: store,
+            toasts: toasts,
+            host: host,
+          ),
           onLockRemoteScreen: () async {
             try {
               final msg = await store.lockRemoteScreen(host.id);
@@ -709,10 +753,12 @@ class _HostOverflowMenuButton extends StatefulWidget {
     required this.host,
     required this.canEdit,
     required this.canLockRemote,
+    required this.canRemoteUpdate,
     required this.canDelete,
     required this.l10n,
     required this.onTogglePin,
     required this.onEdit,
+    required this.onRemoteUpdate,
     required this.onLockRemoteScreen,
     required this.onDelete,
   });
@@ -720,10 +766,12 @@ class _HostOverflowMenuButton extends StatefulWidget {
   final HostConfig host;
   final bool canEdit;
   final bool canLockRemote;
+  final bool canRemoteUpdate;
   final bool canDelete;
   final NdL10n l10n;
   final Future<void> Function() onTogglePin;
   final VoidCallback onEdit;
+  final VoidCallback onRemoteUpdate;
   final Future<void> Function() onLockRemoteScreen;
   final Future<void> Function() onDelete;
 
@@ -779,6 +827,8 @@ class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
             widget.onTogglePin();
           case 'edit':
             widget.onEdit();
+          case 'remote_update':
+            widget.onRemoteUpdate();
           case 'lock_remote':
             widget.onLockRemoteScreen();
           case 'delete':
@@ -793,6 +843,10 @@ class _HostOverflowMenuButtonState extends State<_HostOverflowMenuButton> {
         ),
         if (widget.canEdit)
           entry('edit', NdIconData.edit, l10n.edit),
+        if (widget.canRemoteUpdate) ...[
+          const PopupMenuDivider(height: 6),
+          entry('remote_update', NdIconData.downloadCircle, l10n.remoteUpdateHost),
+        ],
         if (widget.canLockRemote) ...[
           const PopupMenuDivider(height: 6),
           entry('lock_remote', NdIconData.lock, l10n.lockRemoteScreen),

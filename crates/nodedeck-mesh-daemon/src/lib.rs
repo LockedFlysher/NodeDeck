@@ -9,6 +9,7 @@ mod headless_pty_fs;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::sync::Arc;
 use nodedeck_core::platform::{current_platform_name, default_platform_paths, resolve_first_executable};
 use nodedeck_core::{
     approve_collab_pin_if_pending, build_easytier_runtime_toml_with_mode,
@@ -1096,7 +1097,96 @@ async fn run_cli(cli: Cli) -> Result<()> {
             let mut collab_guard = CollabCertGuard::new();
             #[cfg(not(target_os = "macos"))]
             let mut stale_reaper = StaleSessionReaper::new();
-            let headless_peer = headless_peer_auth::HeadlessPeerHandle::start(state_dir.clone());
+            let shared_updater = nodedeck_core::updater::UpdateManager::new();
+            let headless_peer = headless_peer_auth::HeadlessPeerHandle::start_with_updater(
+                state_dir.clone(),
+                Arc::clone(&shared_updater),
+            );
+            // Spawn privileged daemon remote-update handoff poller (Windows SYSTEM / Linux root / macOS root).
+            // Allows non-privileged GUI/engine `/peer/v1/update/install` to trigger unattended official updates
+            // with zero UAC / pkexec / sudo prompt by writing `remote-update-trigger.json`.
+            {
+                let upd_poll = Arc::clone(&shared_updater);
+                let sd_poll = state_dir.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let mut trigger_dir: Option<PathBuf> = None;
+                        if nodedeck_core::updater::take_remote_update_trigger(&sd_poll).is_some() {
+                            trigger_dir = Some(sd_poll.clone());
+                        }
+                        #[cfg(target_os = "linux")]
+                        if trigger_dir.is_none() {
+                            let hint = load_session(&sd_poll)
+                                .map(|s| s.ssh_user)
+                                .unwrap_or_default();
+                            let (user_dir, _) =
+                                headless_peer_auth::resolve_user_nodedeck_dir(&sd_poll, &hint);
+                            if user_dir != sd_poll
+                                && nodedeck_core::updater::take_remote_update_trigger(&user_dir)
+                                    .is_some()
+                            {
+                                trigger_dir = Some(user_dir);
+                            }
+                        }
+                        let Some(status_dir) = trigger_dir else {
+                            continue;
+                        };
+                        let cur = upd_poll.snapshot();
+                        if matches!(cur.state.as_str(), "downloading" | "verifying" | "installing") {
+                            continue;
+                        }
+                        let upd_run = Arc::clone(&upd_poll);
+                        tokio::spawn(async move {
+                            let write_status = |s: &nodedeck_core::updater::UpdateSnapshot| {
+                                let _ = nodedeck_core::updater::write_remote_update_status(
+                                    &status_dir,
+                                    s,
+                                );
+                                preserve_dir_owner(&status_dir.join(nodedeck_core::updater::REMOTE_UPDATE_STATUS_FILE));
+                            };
+                            match upd_run.check_latest(true).await {
+                                Ok(snap) => {
+                                    write_status(&snap);
+                                    if !snap.has_update || snap.download_url.is_empty() {
+                                        return;
+                                    }
+                                    if let Err(e) = upd_run
+                                        .start_download_and_install_with_mode(
+                                            nodedeck_core::updater::UpdateInstallMode::Unattended,
+                                            || {},
+                                        )
+                                        .await
+                                    {
+                                        let mut err_snap = upd_run.snapshot();
+                                        err_snap.state = "error".to_string();
+                                        err_snap.message = e.to_string();
+                                        write_status(&err_snap);
+                                        return;
+                                    }
+                                    for _ in 0..1200 {
+                                        let s = upd_run.snapshot();
+                                        write_status(&s);
+                                        if !matches!(
+                                            s.state.as_str(),
+                                            "downloading" | "verifying"
+                                        ) {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(300)).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut err_snap = upd_run.snapshot();
+                                    err_snap.state = "error".to_string();
+                                    err_snap.message = e.to_string();
+                                    write_status(&err_snap);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
             collab_guard.scrub_stale_on_startup(&state_dir).await;
             {
                 let boot_sd = state_dir.clone();

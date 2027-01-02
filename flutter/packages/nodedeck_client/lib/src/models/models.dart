@@ -6,7 +6,31 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.16';
+const String kNdAppVersion = '4.0.17';
+
+/// Compares dotted semantic versions (ignoring leading `v`/`V` and prerelease suffix).
+bool isVersionOlderThan(String candidate, String target) {
+  List<int> parse(String raw) {
+    final cleaned = raw.trim().replaceFirst(RegExp(r'^[vV]+'), '');
+    final core = cleaned.split('-').first;
+    return core
+        .split('.')
+        .where((p) => p.isNotEmpty)
+        .map((p) => int.tryParse(p) ?? 0)
+        .toList();
+  }
+
+  final a = parse(candidate);
+  final b = parse(target);
+  if (a.isEmpty || b.isEmpty) return false;
+  final n = math.max(a.length, b.length);
+  for (var i = 0; i < n; i++) {
+    final av = i < a.length ? a[i] : 0;
+    final bv = i < b.length ? b[i] : 0;
+    if (av != bv) return av < bv;
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // JSON Parsing Helpers
@@ -555,6 +579,8 @@ class HostProbe {
     this.meshReachable = false,
     this.pingReachable = false,
     this.fileAgentReachable = false,
+    this.agentVersion = '',
+    this.remoteUpdateSupported = false,
     this.activeAddress = '',
     this.routeBadge = '',
     this.isP2p = false,
@@ -574,6 +600,8 @@ class HostProbe {
   final bool meshReachable;
   final bool pingReachable;
   final bool fileAgentReachable;
+  final String agentVersion;
+  final bool remoteUpdateSupported;
   final String activeAddress;
   final String routeBadge;
   final bool isP2p;
@@ -595,6 +623,8 @@ class HostProbe {
       meshReachable: _asBool(json['mesh_reachable']),
       pingReachable: _asBool(json['ping_reachable']),
       fileAgentReachable: _asBool(json['file_agent_reachable']),
+      agentVersion: _asString(json['agent_version']),
+      remoteUpdateSupported: _asBool(json['remote_update_supported']),
       activeAddress: _asString(json['active_address']),
       routeBadge: _asString(json['route_badge']),
       isP2p: _asBool(json['is_p2p']),
@@ -1025,6 +1055,8 @@ class UpdateInfo {
     this.totalBytes = 0,
     this.message = '',
     this.downloadedPath = '',
+    this.platform = '',
+    this.privilegedUpdater = false,
   });
 
   final String currentVersion;
@@ -1041,6 +1073,8 @@ class UpdateInfo {
   final int totalBytes;
   final String message;
   final String downloadedPath;
+  final String platform;
+  final bool privilegedUpdater;
 
   double get downloadFraction =>
       totalBytes > 0 ? (bytesReceived / totalBytes).clamp(0.0, 1.0) : 0.0;
@@ -1068,6 +1102,8 @@ class UpdateInfo {
       totalBytes: _asInt(json['total_bytes']),
       message: _asString(json['message']),
       downloadedPath: _asString(json['downloaded_path']),
+      platform: _asString(json['platform']),
+      privilegedUpdater: _asBool(json['privileged_updater']),
     );
   }
 }

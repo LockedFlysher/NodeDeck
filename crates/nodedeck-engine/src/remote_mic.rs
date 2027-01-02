@@ -532,62 +532,70 @@ mod winmm_ffi {
     impl WinmmVirtualOut {
         pub fn try_open_default(sample_rate: u32, channels: u16) -> Option<Self> {
             unsafe {
-                let hmod = LoadLibraryW(winmm_wide().as_ptr());
+                let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
                 if hmod.is_null() {
                     return None;
                 }
-                let wave_out_open: WaveOutOpenFn = load_sym(hmod, b"waveOutOpen\0").ok()?;
-                let wave_out_prepare_header: WaveOutHdrFn =
-                    load_sym(hmod, b"waveOutPrepareHeader\0").ok()?;
-                let wave_out_unprepare_header: WaveOutHdrFn =
-                    load_sym(hmod, b"waveOutUnprepareHeader\0").ok()?;
-                let wave_out_write: WaveOutHdrFn = load_sym(hmod, b"waveOutWrite\0").ok()?;
-                let wave_out_reset: WaveOutSimpleFn = load_sym(hmod, b"waveOutReset\0").ok()?;
-                let wave_out_close: WaveOutSimpleFn = load_sym(hmod, b"waveOutClose\0").ok()?;
+                let init_res: Option<Self> = (|| {
+                    let wave_out_open: WaveOutOpenFn = load_sym(hmod, b"waveOutOpen\0").ok()?;
+                    let wave_out_prepare_header: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutPrepareHeader\0").ok()?;
+                    let wave_out_unprepare_header: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutUnprepareHeader\0").ok()?;
+                    let wave_out_write: WaveOutHeaderFn =
+                        load_sym(hmod, b"waveOutWrite\0").ok()?;
+                    let wave_out_reset: WaveOutSimpleFn =
+                        load_sym(hmod, b"waveOutReset\0").ok()?;
+                    let wave_out_close: WaveOutSimpleFn =
+                        load_sym(hmod, b"waveOutClose\0").ok()?;
 
-                let block_align = channels * 2;
-                let wfx = WaveFormatEx {
-                    w_format_tag: WAVE_FORMAT_PCM,
-                    n_channels: channels,
-                    n_samples_per_sec: sample_rate,
-                    n_avg_bytes_per_sec: sample_rate * (block_align as u32),
-                    n_block_align: block_align,
-                    w_bits_per_sample: 16,
-                    cb_size: 0,
-                };
-                let mut hwo: HWAVEOUT = null_mut();
-                const WAVE_MAPPER: u32 = u32::MAX;
-                let rc = wave_out_open(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
-                if rc != MMSYSERR_NOERROR || hwo.is_null() {
-                    return None;
+                    let block_align = channels * 2;
+                    let wfx = WaveFormatEx {
+                        w_format_tag: WAVE_FORMAT_PCM,
+                        n_channels: channels,
+                        n_samples_per_sec: sample_rate,
+                        n_avg_bytes_per_sec: sample_rate * (block_align as u32),
+                        n_block_align: block_align,
+                        w_bits_per_sample: 16,
+                        cb_size: 0,
+                    };
+                    let mut hwo: HWAVEOUT = null_mut();
+                    const WAVE_MAPPER: u32 = u32::MAX;
+                    let rc = wave_out_open(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+                    if rc != MMSYSERR_NOERROR || hwo.is_null() {
+                        return None;
+                    }
+                    let mut slots = Vec::with_capacity(8);
+                    for _ in 0..8 {
+                        let buf = vec![0u8; 16384].into_boxed_slice();
+                        let hdr = Box::new(WaveHdr {
+                            lp_data: null_mut(),
+                            dw_buffer_length: 0,
+                            dw_bytes_recorded: 0,
+                            dw_user: 0,
+                            dw_flags: 0,
+                            dw_loops: 0,
+                            lp_next: null_mut(),
+                            reserved: 0,
+                        });
+                        slots.push((buf, hdr));
+                    }
+                    Some(Self {
+                        device_name: "default".to_string(),
+                        hmod,
+                        hwo,
+                        wave_out_prepare_header,
+                        wave_out_unprepare_header,
+                        wave_out_write,
+                        wave_out_reset,
+                        wave_out_close,
+                        slots,
+                    })
+                })();
+                if init_res.is_none() {
+                    FreeLibrary(hmod);
                 }
-                let mut slots = Vec::with_capacity(8);
-                for _ in 0..8 {
-                    let buf = vec![0u8; 16384].into_boxed_slice();
-                    let hdr = Box::new(WaveHdr {
-                        lp_data: null_mut(),
-                        dw_buffer_length: 0,
-                        dw_bytes_recorded: 0,
-                        dw_user: 0,
-                        dw_flags: 0,
-                        dw_loops: 0,
-                        lp_next: null_mut(),
-                        reserved: 0,
-                    });
-                    slots.push((buf, hdr));
-                }
-                Some(Self {
-                    device_name: "default".to_string(),
-                    hmod,
-                    hwo,
-                    wave_out_prepare_header,
-                    wave_out_unprepare_header,
-                    wave_out_write,
-                    wave_out_reset,
-                    wave_out_close,
-                    slots,
-                    next_slot: 0,
-                })
+                init_res
             }
         }
 

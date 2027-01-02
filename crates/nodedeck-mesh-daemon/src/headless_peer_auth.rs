@@ -38,15 +38,26 @@ use crate::load_session;
 pub struct HeadlessPeerHandle {
     auth_token: Arc<Mutex<String>>,
     ssh_user: Arc<Mutex<String>>,
+    #[allow(dead_code)]
+    pub updater: Arc<nodedeck_core::updater::UpdateManager>,
     #[cfg(target_os = "linux")]
     access_store: Arc<Mutex<Option<(PathBuf, Arc<HostAccessStore>)>>>,
 }
 
 impl HeadlessPeerHandle {
+    #[allow(dead_code)]
     pub fn start(state_dir: PathBuf) -> Self {
+        Self::start_with_updater(state_dir, nodedeck_core::updater::UpdateManager::new())
+    }
+
+    pub fn start_with_updater(
+        state_dir: PathBuf,
+        updater: Arc<nodedeck_core::updater::UpdateManager>,
+    ) -> Self {
         let handle = Self {
             auth_token: Arc::new(Mutex::new(String::new())),
             ssh_user: Arc::new(Mutex::new(String::new())),
+            updater,
             #[cfg(target_os = "linux")]
             access_store: Arc::new(Mutex::new(None)),
         };
@@ -317,6 +328,8 @@ async fn handle_conn(
             json!({
                 "ok": true,
                 "platform": "linux",
+                "app_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                "remote_update_supported": true,
                 "hostname": host_name,
                 "auth_required": require_pwd,
                 "authorized": authorized,
@@ -645,6 +658,141 @@ async fn handle_conn(
         }
         ("GET", "/peer/v1/mic/status") => {
             write_json(&mut stream, 200, "OK", headless_linux_mic_status()).await?;
+        }
+        ("GET", "/peer/v1/update/status") => {
+            let upd = handle.updater.snapshot();
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "host_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                    "platform": nodedeck_core::updater::current_platform_slug(),
+                    "update": upd,
+                }),
+            )
+            .await?;
+        }
+        ("POST", "/peer/v1/update/check") => {
+            match handle.updater.check_latest(true).await {
+                Ok(upd) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "host_version": nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                            "platform": nodedeck_core::updater::current_platform_slug(),
+                            "update": upd,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        502,
+                        "Bad Gateway",
+                        json!({
+                            "ok": false,
+                            "error": e.to_string(),
+                            "update": handle.updater.snapshot(),
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/peer/v1/update/install") => {
+            let mut snap = handle.updater.snapshot();
+            if !matches!(snap.state.as_str(), "downloading" | "verifying" | "installing")
+                && (!snap.has_update || snap.download_url.is_empty())
+            {
+                match handle.updater.check_latest(true).await {
+                    Ok(checked) => snap = checked,
+                    Err(e) => {
+                        write_json(
+                            &mut stream,
+                            502,
+                            "Bad Gateway",
+                            json!({
+                                "ok": false,
+                                "error": e.to_string(),
+                                "update": handle.updater.snapshot(),
+                            }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            if !snap.has_update || snap.download_url.is_empty() {
+                write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": true,
+                        "started": false,
+                        "already_up_to_date": true,
+                        "update": snap,
+                    }),
+                )
+                .await?;
+            } else {
+                match handle
+                    .updater
+                    .start_download_and_install_with_mode(
+                        nodedeck_core::updater::UpdateInstallMode::Unattended,
+                        || {},
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        let upd = handle.updater.snapshot();
+                        write_json(
+                            &mut stream,
+                            200,
+                            "OK",
+                            json!({
+                                "ok": true,
+                                "started": true,
+                                "already_up_to_date": false,
+                                "update": upd,
+                            }),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        write_json(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            json!({
+                                "ok": false,
+                                "error": e.to_string(),
+                                "update": handle.updater.snapshot(),
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        ("POST", "/peer/v1/update/cancel") => {
+            handle.updater.cancel_download();
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "update": handle.updater.snapshot(),
+                }),
+            )
+            .await?;
         }
         ("GET", "/peer/v1/clipboard") => {
             let since = query

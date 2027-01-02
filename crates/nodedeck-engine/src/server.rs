@@ -12,6 +12,85 @@ use crate::ssh_ops::{self, PortForwardRule, RemoteEncoderProfile};
 
 const HEADLESS_INDEX_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>NodeDeck Engine</title></head><body><h1>NodeDeck Engine Running</h1><p>Use the NodeDeck desktop UI or authenticated /api/* endpoints.</p></body></html>";
 
+async fn handle_host_update_api(
+    state: &Arc<AppState>,
+    action: &str,
+    host_id: String,
+) -> Result<Value> {
+    if host_id.is_empty() {
+        anyhow::bail!("host_id is required");
+    }
+    if is_self_pty_target(state, &host_id) {
+        return match action {
+            "status" => {
+                let upd = state.updater.snapshot();
+                Ok(json!({
+                    "ok": true, "local": true, "host_id": host_id,
+                    "host_version": upd.current_version, "platform": upd.platform, "update": upd,
+                }))
+            }
+            "check" => {
+                let upd = state.updater.check_latest(true).await?;
+                Ok(json!({
+                    "ok": true, "local": true, "host_id": host_id,
+                    "host_version": upd.current_version, "platform": upd.platform, "update": upd,
+                }))
+            }
+            "install" => {
+                let st_quit = Arc::clone(state);
+                state
+                    .updater
+                    .start_download_and_install(move || st_quit.trigger_app_quit())
+                    .await?;
+                let upd = state.updater.snapshot();
+                Ok(json!({
+                    "ok": true, "local": true, "host_id": host_id, "started": true, "update": upd,
+                }))
+            }
+            "cancel" => {
+                state.updater.cancel_download();
+                let upd = state.updater.snapshot();
+                Ok(json!({ "ok": true, "local": true, "host_id": host_id, "update": upd }))
+            }
+            _ => anyhow::bail!("Unknown update action: {action}"),
+        };
+    }
+    let peer_ip = state
+        .resolved_peer_address(&host_id)
+        .ok_or_else(|| anyhow::anyhow!("找不到目标主机地址"))?;
+    let peer_tok = state.peer_auth_token_for_host(&host_id, &peer_ip);
+    let mut client_tok = state.client_token_for_host(&host_id, &peer_ip);
+    if !peer_tok.is_empty() && client_tok.is_empty() {
+        if let Some((tok, _)) = state
+            .ensure_same_account_auto_auth(&host_id, &peer_ip, &peer_tok)
+            .await
+        {
+            client_tok = tok;
+        }
+    }
+    let res = match action {
+        "status" => crate::peer_fs::peer_update_status(&peer_ip, &peer_tok, &client_tok).await,
+        "check" => crate::peer_fs::peer_update_check(&peer_ip, &peer_tok, &client_tok).await,
+        "install" => crate::peer_fs::peer_update_install(&peer_ip, &peer_tok, &client_tok).await,
+        "cancel" => crate::peer_fs::peer_update_cancel(&peer_ip, &peer_tok, &client_tok).await,
+        _ => anyhow::bail!("Unknown update action: {action}"),
+    };
+    match res {
+        Ok(val) => Ok(val),
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(rest) = msg.strip_prefix("[REMOTE_UPDATE_UNSUPPORTED] ") {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "REMOTE_UPDATE_UNSUPPORTED",
+                    "error": rest,
+                }));
+            }
+            Err(e)
+        }
+    }
+}
+
 pub async fn start_http_api(state: Arc<AppState>) -> Result<u16> {
     let (port, _token) = start_http_api_with_options(state, 0, None).await?;
     Ok(port)
@@ -268,6 +347,17 @@ async fn handle_conn(
         Box::pin(dispatch_pty_api(method, path, req_json, &state)).await
     } else if path.starts_with("/api/stream/") {
         Box::pin(dispatch_stream_api(method, path, req_json, &state)).await
+    } else if path.starts_with("/api/hosts/update/") {
+        let action = path.strip_prefix("/api/hosts/update/").unwrap_or("");
+        let host_id = if action == "status" {
+            extract_query_param(query, "host_id")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            req_json["host_id"].as_str().unwrap_or("").trim().to_string()
+        };
+        Box::pin(handle_host_update_api(&state, action, host_id)).await
     } else {
         Box::pin(dispatch_api(method, path, query, req_json, &state)).await
     };

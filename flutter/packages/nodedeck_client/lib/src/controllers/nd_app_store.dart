@@ -979,6 +979,49 @@ class NdAppStore extends ChangeNotifier {
     });
   }
 
+  UpdateInfo _parseHostUpdateResponse(Map<String, dynamic> res) {
+    final updRaw = res['update'];
+    final map = updRaw is Map
+        ? Map<String, dynamic>.from(updRaw)
+        : Map<String, dynamic>.from(res);
+    return UpdateInfo.fromJson(map);
+  }
+
+  Future<UpdateInfo> getHostUpdateStatus(String hostId) async {
+    final res = await transport.call(
+      'GET',
+      '/api/hosts/update/status?host_id=${Uri.encodeQueryComponent(hostId)}',
+    );
+    return _parseHostUpdateResponse(res);
+  }
+
+  Future<UpdateInfo> checkHostUpdate(String hostId) async {
+    final res = await transport.call(
+      'POST',
+      '/api/hosts/update/check',
+      <String, dynamic>{'host_id': hostId},
+    );
+    return _parseHostUpdateResponse(res);
+  }
+
+  Future<UpdateInfo> installHostUpdate(String hostId) async {
+    final res = await transport.call(
+      'POST',
+      '/api/hosts/update/install',
+      <String, dynamic>{'host_id': hostId},
+    );
+    return _parseHostUpdateResponse(res);
+  }
+
+  Future<UpdateInfo> cancelHostUpdate(String hostId) async {
+    final res = await transport.call(
+      'POST',
+      '/api/hosts/update/cancel',
+      <String, dynamic>{'host_id': hostId},
+    );
+    return _parseHostUpdateResponse(res);
+  }
+
   Future<Map<String, dynamic>> pushHostClipboard(String hostId, String text) {
     return _runBusy('pushClipboard:$hostId', () async {
       final res = await transport.call('POST', '/api/hosts/clipboard', <String, dynamic>{

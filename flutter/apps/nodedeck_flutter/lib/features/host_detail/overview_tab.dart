@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../modals/remote_host_update_dialog.dart';
+
 /// Overview tab inside [HostDetailView]:
 /// - Local device status summary card for `isSelf`
 /// - Read-only peer summary card for mobile peers
@@ -45,6 +47,7 @@ class OverviewTab extends StatelessWidget {
           ),
           const SizedBox(height: 14),
           _InfoPanelsRow(
+            store: store,
             host: host,
             probe: probe,
             caps: caps,
@@ -68,6 +71,7 @@ class OverviewTab extends StatelessWidget {
           ),
           const SizedBox(height: 14),
           _InfoPanelsRow(
+            store: store,
             host: host,
             probe: probe,
             caps: caps,
@@ -106,6 +110,7 @@ class OverviewTab extends StatelessWidget {
         ],
         const SizedBox(height: 14),
         _InfoPanelsRow(
+          store: store,
           host: host,
           probe: probe,
           caps: caps,
@@ -1250,6 +1255,7 @@ class _TableHeaderRow extends StatelessWidget {
 
 class _InfoPanelsRow extends StatelessWidget {
   const _InfoPanelsRow({
+    required this.store,
     required this.host,
     required this.probe,
     required this.caps,
@@ -1258,6 +1264,7 @@ class _InfoPanelsRow extends StatelessWidget {
     required this.toasts,
   });
 
+  final NdAppStore store;
   final HostConfig host;
   final HostProbe? probe;
   final HostCapabilities caps;
@@ -1323,6 +1330,14 @@ class _InfoPanelsRow extends StatelessWidget {
         (l10n.t('设备 ID', 'Device ID'), host.deviceId, true),
       if (host.macAddresses.isNotEmpty)
         ('MAC', host.macAddresses.first, true),
+      if (!caps.isSelf && !caps.isMobile)
+        (
+          l10n.t('NodeDeck 版本', 'NodeDeck Version'),
+          (probe?.agentVersion.isNotEmpty ?? false)
+              ? 'v${probe!.agentVersion}'
+              : '—',
+          true,
+        ),
     ];
 
     final connCard = NdCard(
@@ -1360,6 +1375,21 @@ class _InfoPanelsRow extends StatelessWidget {
           NdSectionHeader(
             leading: NdIcon(NdIconData.info, size: 15, color: p.accent),
             title: l10n.sysInfo,
+            trailing: (!caps.isSelf && !caps.isMobile && (probe?.online ?? false))
+                ? NdButton(
+                    key: const ValueKey<String>('overview_remote_update_btn'),
+                    label: l10n.t('检查/远程更新', 'Remote Update'),
+                    icon: NdIconData.downloadCircle,
+                    variant: NdButtonVariant.secondary,
+                    size: NdButtonSize.small,
+                    onPressed: () => showRemoteHostUpdateDialog(
+                      context,
+                      store: store,
+                      toasts: toasts,
+                      host: host,
+                    ),
+                  )
+                : null,
           ),
           for (var i = 0; i < sysRows.length; i++) ...[
             if (i > 0) Divider(height: 1, thickness: 1, color: p.divider),

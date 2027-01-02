@@ -272,6 +272,10 @@ pub struct HostProbeSnapshot {
     pub ping_reachable: bool,
     #[serde(default)]
     pub file_agent_reachable: bool,
+    #[serde(default)]
+    pub agent_version: String,
+    #[serde(default)]
+    pub remote_update_supported: bool,
     pub active_address: String,
     pub route_badge: String,
     pub is_p2p: bool,
@@ -920,7 +924,7 @@ impl AppState {
         }
     }
 
-    pub fn start_peer_file_server(&self) {
+    pub fn start_peer_file_server(self: &Arc<Self>) {
         let tok = self.current_peer_auth_token();
         let host_name = self.local_device_name();
         let mut g = self.peer_server.lock().unwrap();
@@ -928,6 +932,7 @@ impl AppState {
             handle.set_auth_token(tok);
         } else {
             let hn = host_name.clone();
+            let st_quit = Arc::clone(self);
             *g = Some(crate::peer_fs::PeerFileServerHandle::start(
                 tok,
                 Arc::clone(&self.host_access),
@@ -935,6 +940,10 @@ impl AppState {
                 Arc::clone(&self.lan_discovery),
                 Arc::clone(&self.pty),
                 Arc::clone(&self.remote_mic),
+                Arc::clone(&self.updater),
+                Some(Arc::new(move || {
+                    st_quit.trigger_app_quit();
+                })),
                 Arc::new(move || hn.clone()),
             ));
         }
@@ -1914,6 +1923,8 @@ impl AppState {
                                 mesh_reachable: false,
                                 ping_reachable: false,
                                 file_agent_reachable: false,
+                                agent_version: String::new(),
+                                remote_update_supported: false,
                                 active_address: h.primary_address(),
                                 route_badge: "Cloud".to_string(),
                                 is_p2p: false,
@@ -3214,6 +3225,8 @@ $out = @{{
                 mesh_reachable: true,
                 ping_reachable: true,
                 file_agent_reachable: false,
+                agent_version: nodedeck_core::updater::normalize_version(nodedeck_core::updater::CURRENT_VERSION),
+                remote_update_supported: true,
                 active_address: host.primary_address(),
                 route_badge: "Local".to_string(),
                 is_p2p: true,
@@ -3333,6 +3346,8 @@ $out = @{{
                 mesh_reachable,
                 ping_reachable: ping_ms.is_some(),
                 file_agent_reachable: false,
+                agent_version: String::new(),
+                remote_update_supported: false,
                 active_address: active_addr,
                 route_badge,
                 is_p2p,
@@ -3530,6 +3545,8 @@ $out = @{{
             mesh_reachable,
             ping_reachable,
             file_agent_reachable,
+            agent_version: peer_ping.app_version,
+            remote_update_supported: peer_ping.remote_update_supported,
             active_address: active_addr,
             route_badge,
             is_p2p,
@@ -8205,6 +8222,8 @@ Host lab-box
                 mesh_reachable: true,
                 ping_reachable: false,
                 file_agent_reachable: true,
+                agent_version: String::new(),
+                remote_update_supported: false,
                 active_address: "10.99.0.1".into(),
                 route_badge: "P2P · UDP".into(),
                 is_p2p: true,
