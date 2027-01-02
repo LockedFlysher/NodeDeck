@@ -451,10 +451,18 @@ pub fn apply_probe_hysteresis(
 
         if candidate.file_agent_reachable {
             counters.file_agent = 0;
+            if candidate.agent_version.is_empty() && !p.agent_version.is_empty() {
+                candidate.agent_version = p.agent_version.clone();
+                candidate.remote_update_supported = p.remote_update_supported;
+            }
         } else if p.file_agent_reachable {
             counters.file_agent = counters.file_agent.saturating_add(1);
             if counters.file_agent < CAPABILITY_MISS_THRESHOLD {
                 candidate.file_agent_reachable = true;
+                if candidate.agent_version.is_empty() && !p.agent_version.is_empty() {
+                    candidate.agent_version = p.agent_version.clone();
+                    candidate.remote_update_supported = p.remote_update_supported;
+                }
             }
         }
 
@@ -8242,5 +8250,20 @@ Host lab-box
         assert_eq!(p2p.route_badge, "P2P · UDP");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hysteresis_preserves_agent_version_on_transient_file_agent_miss() {
+        let mut counters = HostMissCounters::default();
+        let mut prev = mk_snap(true, true, true, true, 100);
+        prev.agent_version = "4.0.18".to_string();
+        prev.remote_update_supported = true;
+
+        let candidate = mk_snap(true, true, false, true, 110);
+        let (out, confirm) = apply_probe_hysteresis(Some(&prev), candidate, &mut counters);
+        assert!(!confirm);
+        assert!(out.file_agent_reachable);
+        assert_eq!(out.agent_version, "4.0.18");
+        assert!(out.remote_update_supported);
     }
 }

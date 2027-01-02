@@ -254,7 +254,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     String? placement,
   })? onStartStream;
 
-  Future<void> _startStream({
+  Future<void> _proceedStartStream({
     bool secondaryDisplay = false,
     String? placement,
   }) async {
@@ -284,6 +284,31 @@ class _HeroLaunchpadHeader extends StatelessWidget {
     } catch (e) {
       toasts.err(e.toString());
     }
+  }
+
+  Future<void> _startStream(
+    BuildContext context, {
+    bool secondaryDisplay = false,
+    String? placement,
+  }) async {
+    if (store.shouldPromptRemoteUpdateFor(host)) {
+      await showRemoteHostUpdateConfirmDialog(
+        context,
+        store: store,
+        toasts: toasts,
+        host: host,
+        proceedAnywayLabel: l10n.t('直接连接', 'Connect Anyway'),
+        onProceedAnyway: () => _proceedStartStream(
+          secondaryDisplay: secondaryDisplay,
+          placement: placement,
+        ),
+      );
+      return;
+    }
+    await _proceedStartStream(
+      secondaryDisplay: secondaryDisplay,
+      placement: placement,
+    );
   }
 
   @override
@@ -342,24 +367,23 @@ class _HeroLaunchpadHeader extends StatelessWidget {
                   if (!caps.isSelf &&
                       !caps.isMobile &&
                       probe != null &&
-                      probe!.agentVersion.isNotEmpty) ...[
+                      probe!.displayAgentVersion.isNotEmpty) ...[
                     NdBadge(
-                      label: 'v${probe!.agentVersion}',
-                      tone: NdBadgeTone.neutral,
+                      key: const ValueKey<String>('host_agent_version_badge'),
+                      label: probe!.displayAgentVersion,
+                      tone: (isOnline &&
+                              probe!.isBehindVersion(store.expectedHostVersion))
+                          ? NdBadgeTone.warning
+                          : NdBadgeTone.neutral,
                       mono: true,
                       compact: true,
                     ),
                     if (isOnline &&
-                        isVersionOlderThan(
-                          probe!.agentVersion,
-                          (store.updateInfo?.latestVersion.isNotEmpty ?? false)
-                              ? store.updateInfo!.latestVersion
-                              : kNdAppVersion,
-                        ))
+                        probe!.isBehindVersion(store.expectedHostVersion))
                       MouseRegion(
                         cursor: SystemMouseCursors.click,
                         child: GestureDetector(
-                          onTap: () => showRemoteHostUpdateDialog(
+                          onTap: () => showRemoteHostUpdateConfirmDialog(
                             context,
                             store: store,
                             toasts: toasts,
@@ -367,7 +391,10 @@ class _HeroLaunchpadHeader extends StatelessWidget {
                           ),
                           child: NdBadge(
                             key: const ValueKey<String>('host_remote_update_badge'),
-                            label: l10n.t('有新版本 · 远程更新', 'Update Available'),
+                            label: l10n.t(
+                              '更新至 v${store.expectedHostVersion}',
+                              'Update to v${store.expectedHostVersion}',
+                            ),
                             tone: NdBadgeTone.accent,
                             icon: NdIconData.downloadCircle,
                             compact: true,
@@ -590,7 +617,7 @@ class _HeroLaunchpadHeader extends StatelessWidget {
               icon: NdIconData.playDisplay,
               variant: NdButtonVariant.primary,
               loading: connecting,
-              onPressed: connecting ? null : () => _startStream(),
+              onPressed: connecting ? null : () => _startStream(context),
             ),
             if (connecting)
               NdAsyncButton(
@@ -620,7 +647,9 @@ class _HeroLaunchpadHeader extends StatelessWidget {
                     );
                   } catch (_) {}
                 }
+                if (!context.mounted) return;
                 await _startStream(
+                  context,
                   secondaryDisplay: true,
                   placement: placement,
                 );

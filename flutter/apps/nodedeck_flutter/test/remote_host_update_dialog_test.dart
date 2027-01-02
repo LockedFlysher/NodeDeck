@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_flutter/features/host_detail/host_detail_view.dart';
 import 'package:nodedeck_flutter/features/modals/remote_host_update_dialog.dart';
+import 'package:nodedeck_flutter/features/sidebar/sidebar_view.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
 class _RemoteUpdateMockTransport implements EngineTransport {
@@ -348,6 +349,124 @@ void main() {
       await tester.tap(find.byTooltip(store.l10n.moreActions));
       await tester.pumpAndSettle();
       expect(find.text(store.l10n.remoteUpdateHost), findsOneWidget);
+    },
+  );
+
+  test('HostProbe.isBehindVersion treats legacy <4.0.17 hosts as outdated', () {
+    const legacy = HostProbe(
+      hostId: 'h-legacy',
+      online: true,
+      agentVersion: '<4.0.17',
+    );
+    expect(legacy.isLegacyAgent, isTrue);
+    expect(legacy.displayAgentVersion, '<v4.0.17');
+    expect(legacy.isBehindVersion('4.0.19'), isTrue);
+
+    const current = HostProbe(
+      hostId: 'h-cur',
+      online: true,
+      agentVersion: '4.0.19',
+    );
+    expect(current.isLegacyAgent, isFalse);
+    expect(current.displayAgentVersion, 'v4.0.19');
+    expect(current.isBehindVersion('4.0.19'), isFalse);
+
+    const offline = HostProbe(
+      hostId: 'h-off',
+      online: false,
+      agentVersion: '4.0.17',
+    );
+    expect(offline.isBehindVersion('4.0.19'), isFalse);
+  });
+
+  testWidgets(
+    'Sidebar displays outdated version pill, prompts confirmation once per session, and OverviewTab shows banner',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = _RemoteUpdateMockTransport(agentVersion: '4.0.17');
+      final store = NdAppStore(transport);
+      await store.initialize();
+      addTearDown(() async {
+        store.dispose();
+        await transport.dispose();
+      });
+      final toasts = NdToastController();
+      addTearDown(toasts.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NdTheme.dark(),
+          home: Scaffold(
+            body: Row(
+              children: [
+                SizedBox(
+                  width: 280,
+                  child: SidebarView(
+                    store: store,
+                    toasts: toasts,
+                    onAddHost: () {},
+                    onEditHost: (_) {},
+                    onOpenFileTransfer: (_) {},
+                    onOpenPtyTerminal: (_) {},
+                    onOpenLanPairing: () {},
+                    onPairPin: (_) {},
+                    onOpenEncoderSettings: (_) {},
+                  ),
+                ),
+                Expanded(
+                  child: HostDetailView(
+                    store: store,
+                    toasts: toasts,
+                    onAddHost: () {},
+                    onEditHost: (_) {},
+                    onOpenFileTransfer: (_) {},
+                    onOpenPtyTerminal: (_) {},
+                    onPairPin: (_) {},
+                    onAddForward: () {},
+                    onOpenEncoderSettings: (_) {},
+                    onAddMount: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Sidebar shows v4.0.17 ↑ warning badge
+      expect(find.text('v4.0.17 ↑'), findsOneWidget);
+      // OverviewTab shows prominent outdated banner
+      expect(
+        find.byKey(const ValueKey<String>('overview_remote_update_banner')),
+        findsOneWidget,
+      );
+
+      // Tapping outdated host in sidebar pops confirmation dialog
+      await tester.tap(find.byKey(const ValueKey<String>('h-x830')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text(store.l10n.remoteUpdateConfirmTitle), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('remote_update_confirm_btn')),
+        findsOneWidget,
+      );
+
+      // Dismiss with "稍后再说"
+      await tester.tap(find.text(store.l10n.remoteUpdateConfirmLater));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text(store.l10n.remoteUpdateConfirmTitle), findsNothing);
+
+      // Tapping the host again in the same session must NOT nag again
+      await tester.tap(find.byKey(const ValueKey<String>('h-x830')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text(store.l10n.remoteUpdateConfirmTitle), findsNothing);
     },
   );
 }

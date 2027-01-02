@@ -11,6 +11,7 @@ import '../features/coop_rooms/coop_rooms_view.dart';
 import '../features/file_transfer/file_transfer_view.dart';
 import '../features/host_detail/host_detail_view.dart';
 import '../features/mobile_controls/virtual_key_models.dart';
+import '../features/modals/remote_host_update_dialog.dart';
 import '../features/remote_assist/remote_assist_view.dart';
 import '../features/settings/settings_view.dart';
 import '../features/terminal/pty_terminal_view.dart';
@@ -137,6 +138,18 @@ class _MobileShellState extends State<MobileShell> {
   void _openHostDetail(HostConfig host) {
     widget.store.selectHost(host.id);
     setState(() => _showingHostDetail = true);
+    if (widget.store.shouldPromptRemoteUpdateFor(host)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          showRemoteHostUpdateConfirmDialog(
+            context,
+            store: widget.store,
+            toasts: widget.toasts,
+            host: host,
+          );
+        }
+      });
+    }
   }
 
   void _popHostDetail() {
@@ -532,6 +545,7 @@ class _MobileShellState extends State<MobileShell> {
                       host: host,
                       probe: probe,
                       caps: caps,
+                      expectedHostVersion: store.expectedHostVersion,
                       l10n: l10n,
                       onTap: () => _openHostDetail(host),
                     );
@@ -675,6 +689,7 @@ class _MobileHostCard extends StatelessWidget {
     required this.host,
     required this.probe,
     required this.caps,
+    required this.expectedHostVersion,
     required this.l10n,
     required this.onTap,
   });
@@ -682,6 +697,7 @@ class _MobileHostCard extends StatelessWidget {
   final HostConfig host;
   final HostProbe? probe;
   final HostCapabilities caps;
+  final String expectedHostVersion;
   final NdL10n l10n;
   final VoidCallback onTap;
 
@@ -806,6 +822,25 @@ class _MobileHostCard extends StatelessWidget {
                                         tone: (probe?.isP2p ?? false)
                                             ? NdBadgeTone.online
                                             : NdBadgeTone.neutral,
+                                        compact: true,
+                                      ),
+                                    ),
+                                  ],
+                                  if (isOnline &&
+                                      !caps.isSelf &&
+                                      !caps.isMobile &&
+                                      probe != null &&
+                                      probe!.displayAgentVersion.isNotEmpty) ...[
+                                    const SizedBox(width: 5),
+                                    Flexible(
+                                      child: NdBadge(
+                                        label: probe!.isBehindVersion(expectedHostVersion)
+                                            ? '${probe!.displayAgentVersion} ↑'
+                                            : probe!.displayAgentVersion,
+                                        tone: probe!.isBehindVersion(expectedHostVersion)
+                                            ? NdBadgeTone.warning
+                                            : NdBadgeTone.neutral,
+                                        mono: true,
                                         compact: true,
                                       ),
                                     ),

@@ -1861,13 +1861,20 @@ pub async fn peer_ping_status_on_port(
         return PeerPingStatus::default();
     }
     match peer_json_request(host, port, auth_token, client_token, "GET", "/peer/v1/ping", None, 1000).await {
-        Ok(v) => PeerPingStatus {
-            reachable: true,
-            auth_required: v["auth_required"].as_bool().unwrap_or(false),
-            authorized: v["authorized"].as_bool().unwrap_or(false),
-            app_version: v["app_version"].as_str().unwrap_or("").trim().to_string(),
-            remote_update_supported: v["remote_update_supported"].as_bool().unwrap_or(false),
-        },
+        Ok(v) => {
+            let raw_ver = v["app_version"].as_str().unwrap_or("").trim();
+            PeerPingStatus {
+                reachable: true,
+                auth_required: v["auth_required"].as_bool().unwrap_or(false),
+                authorized: v["authorized"].as_bool().unwrap_or(false),
+                app_version: if !raw_ver.is_empty() {
+                    raw_ver.to_string()
+                } else {
+                    "<4.0.17".to_string()
+                },
+                remote_update_supported: v["remote_update_supported"].as_bool().unwrap_or(false),
+            }
+        }
         Err(_) => PeerPingStatus::default(),
     }
 }

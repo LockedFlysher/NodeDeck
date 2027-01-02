@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+import '../modals/remote_host_update_dialog.dart';
+
 /// Left navigation rail displaying brand header, mesh status, search & filter
 /// controls, sorted host list with right-click context menu, pinned quick bars,
 /// and status/appearance footer.
@@ -223,9 +225,24 @@ class SidebarView extends StatelessWidget {
                               host: host,
                               probe: probe,
                               caps: caps,
+                              expectedHostVersion: store.expectedHostVersion,
                               isSelected: isSelected,
                               l10n: l10n,
-                              onTap: () => store.selectHost(host.id),
+                              onTap: () {
+                                store.selectHost(host.id);
+                                if (store.shouldPromptRemoteUpdateFor(host)) {
+                                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                                    if (context.mounted) {
+                                      showRemoteHostUpdateConfirmDialog(
+                                        context,
+                                        store: store,
+                                        toasts: toasts,
+                                        host: host,
+                                      );
+                                    }
+                                  });
+                                }
+                              },
                               onSecondaryTapDown: (details) =>
                                   _showHostContextMenu(
                                 context,
@@ -997,6 +1014,7 @@ class _SidebarHostTile extends StatefulWidget {
     required this.host,
     required this.probe,
     required this.caps,
+    required this.expectedHostVersion,
     required this.isSelected,
     required this.l10n,
     required this.onTap,
@@ -1006,6 +1024,7 @@ class _SidebarHostTile extends StatefulWidget {
   final HostConfig host;
   final HostProbe? probe;
   final HostCapabilities caps;
+  final String expectedHostVersion;
   final bool isSelected;
   final NdL10n l10n;
   final VoidCallback onTap;
@@ -1046,6 +1065,12 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
     final endpoint = _shortEndpoint(host, probe);
     final routeBadge = probe?.routeBadge ?? '';
     final metrics = probe?.metrics;
+    final showVersion = isOnline &&
+        !caps.isSelf &&
+        !caps.isMobile &&
+        probe != null &&
+        probe.displayAgentVersion.isNotEmpty;
+    final isBehind = showVersion && probe.isBehindVersion(widget.expectedHostVersion);
 
     String? usageLabel;
     if (metrics != null) {
@@ -1209,6 +1234,24 @@ class _SidebarHostTileState extends State<_SidebarHostTile> {
                                                 ? NdBadgeTone.online
                                                 : NdBadgeTone.neutral,
                                             compact: true,
+                                          ),
+                                        ),
+                                      ],
+                                      if (showVersion) ...[
+                                        const SizedBox(width: 4),
+                                        Flexible(
+                                          child: NdBadge(
+                                            label: isBehind
+                                                ? '${probe.displayAgentVersion} ↑'
+                                                : probe.displayAgentVersion,
+                                            tone: isBehind
+                                                ? NdBadgeTone.warning
+                                                : NdBadgeTone.neutral,
+                                            mono: true,
+                                            compact: true,
+                                            tooltip: isBehind
+                                                ? '${l10n.remoteUpdateConfirmTitle} (→ v${widget.expectedHostVersion})'
+                                                : null,
                                           ),
                                         ),
                                       ],

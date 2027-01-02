@@ -979,6 +979,32 @@ class NdAppStore extends ChangeNotifier {
     });
   }
 
+  final Set<String> _dismissedRemoteUpdatePromptHostIds = <String>{};
+
+  /// Target version that online desktop hosts are expected to match.
+  String get expectedHostVersion {
+    final latest = updateInfo?.latestVersion.trim() ?? '';
+    if (latest.isNotEmpty && isVersionOlderThan(kNdAppVersion, latest)) {
+      return latest;
+    }
+    return kNdAppVersion;
+  }
+
+  bool shouldPromptRemoteUpdateFor(HostConfig host) {
+    if (_dismissedRemoteUpdatePromptHostIds.contains(host.id)) return false;
+    final caps = capabilitiesFor(host);
+    if (caps.isSelf || caps.isMobile) return false;
+    final probe = probeFor(host.id);
+    if (probe == null || !probe.online || probe.agentVersion.isEmpty) {
+      return false;
+    }
+    return probe.isBehindVersion(expectedHostVersion);
+  }
+
+  void dismissRemoteUpdatePrompt(String hostId) {
+    _dismissedRemoteUpdatePromptHostIds.add(hostId);
+  }
+
   UpdateInfo _parseHostUpdateResponse(Map<String, dynamic> res) {
     final updRaw = res['update'];
     final map = updRaw is Map

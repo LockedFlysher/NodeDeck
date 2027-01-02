@@ -5,6 +5,129 @@ import 'package:flutter/material.dart';
 import 'package:nodedeck_client/nodedeck_client.dart';
 import 'package:nodedeck_ui/nodedeck_ui.dart';
 
+/// Opens the proactive confirmation prompt shown when an online remote desktop
+/// host is running an older NodeDeck version than the controller.
+Future<void> showRemoteHostUpdateConfirmDialog(
+  BuildContext context, {
+  required NdAppStore store,
+  required NdToastController toasts,
+  required HostConfig host,
+  VoidCallback? onProceedAnyway,
+  String? proceedAnywayLabel,
+}) {
+  store.dismissRemoteUpdatePrompt(host.id);
+  final probe = store.probeFor(host.id);
+  final caps = store.capabilitiesFor(host);
+  final l10n = store.l10n;
+  final isLegacy = probe?.isLegacyAgent ?? false;
+  final remoteVer =
+      (probe?.displayAgentVersion.isNotEmpty ?? false) ? probe!.displayAgentVersion : l10n.remoteUpdateLegacyBadge;
+  final targetVer = 'v${store.expectedHostVersion}';
+
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    builder: (dialogCtx) {
+      final p = dialogCtx.nd;
+      return NdDialog(
+        icon: NdIconData.downloadCircle,
+        title: l10n.remoteUpdateConfirmTitle,
+        subtitle: '${host.alias} (${caps.platformLabel})',
+        maxWidth: 460,
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            NdCard(
+              padding: const EdgeInsets.all(12),
+              backgroundColor: p.windowBg,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          l10n.t('版本对比', 'Version Comparison'),
+                          style: NdTextStyles.ui(
+                            fontSize: 11.5,
+                            color: p.textTertiary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '$remoteVer → $targetVer',
+                          style: NdTextStyles.mono(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.warning,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  NdBadge(
+                    label: isLegacy
+                        ? l10n.remoteUpdateLegacyBadge
+                        : l10n.t('需更新', 'Outdated'),
+                    tone: NdBadgeTone.warning,
+                    compact: true,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              isLegacy
+                  ? l10n.remoteUpdateUnsupportedHint
+                  : l10n.t(
+                      '「${host.alias}」当前版本（$remoteVer）落后于本机版本（$targetVer）。为避免协议不兼容或远程控制异常，建议立即确认并静默更新被控端。',
+                      '"${host.alias}" ($remoteVer) is behind your controller ($targetVer). Updating remotely now helps prevent protocol mismatches and control issues.',
+                    ),
+              style: NdTextStyles.ui(
+                fontSize: 12.5,
+                color: p.textSecondary,
+                height: 1.45,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          NdButton(
+            label: proceedAnywayLabel ?? l10n.remoteUpdateConfirmLater,
+            variant: NdButtonVariant.secondary,
+            onPressed: () {
+              Navigator.of(dialogCtx).pop();
+              onProceedAnyway?.call();
+            },
+          ),
+          NdButton(
+            key: const ValueKey<String>('remote_update_confirm_btn'),
+            label: isLegacy
+                ? l10n.t('查看升级指引', 'View Upgrade Guide')
+                : l10n.remoteUpdateConfirmAction,
+            icon: NdIconData.downloadCircle,
+            variant: NdButtonVariant.primary,
+            onPressed: () {
+              Navigator.of(dialogCtx).pop();
+              if (context.mounted) {
+                unawaited(
+                  showRemoteHostUpdateDialog(
+                    context,
+                    store: store,
+                    toasts: toasts,
+                    host: host,
+                    autoInstall: !isLegacy,
+                  ),
+                );
+              }
+            },
+          ),
+        ],
+      );
+    },
+  );
+}
+
 /// Opens the Controller -> Remote Host one-click update modal.
 /// Works identically across macOS, Windows, Linux, iPadOS/iOS, and Android.
 Future<void> showRemoteHostUpdateDialog(
@@ -12,6 +135,7 @@ Future<void> showRemoteHostUpdateDialog(
   required NdAppStore store,
   required NdToastController toasts,
   required HostConfig host,
+  bool autoInstall = false,
   Duration pollInterval = const Duration(milliseconds: 600),
   Duration restartPollInterval = const Duration(seconds: 2),
   Duration restartTimeout = const Duration(seconds: 90),
@@ -23,6 +147,7 @@ Future<void> showRemoteHostUpdateDialog(
       store: store,
       toasts: toasts,
       host: host,
+      autoInstall: autoInstall,
       pollInterval: pollInterval,
       restartPollInterval: restartPollInterval,
       restartTimeout: restartTimeout,
@@ -35,6 +160,7 @@ class _RemoteHostUpdateDialog extends StatefulWidget {
     required this.store,
     required this.toasts,
     required this.host,
+    required this.autoInstall,
     required this.pollInterval,
     required this.restartPollInterval,
     required this.restartTimeout,
@@ -43,6 +169,7 @@ class _RemoteHostUpdateDialog extends StatefulWidget {
   final NdAppStore store;
   final NdToastController toasts;
   final HostConfig host;
+  final bool autoInstall;
   final Duration pollInterval;
   final Duration restartPollInterval;
   final Duration restartTimeout;
@@ -62,6 +189,7 @@ class _RemoteHostUpdateDialogState extends State<_RemoteHostUpdateDialog> {
   bool _startingInstall = false;
   bool _waitingRestart = false;
   bool _completed = false;
+  bool _autoInstallTriggered = false;
   Timer? _pollTimer;
   DateTime? _restartStartedAt;
   bool _pollInFlight = false;
@@ -139,6 +267,12 @@ class _RemoteHostUpdateDialogState extends State<_RemoteHostUpdateDialog> {
         _startDownloadPolling();
       } else if (info.state == 'installing') {
         _enterRestartWait();
+      } else if (widget.autoInstall &&
+          !_autoInstallTriggered &&
+          info.hasUpdate &&
+          !_unsupported) {
+        _autoInstallTriggered = true;
+        unawaited(_startInstall());
       }
     } on EngineApiException catch (e) {
       if (!mounted) return;

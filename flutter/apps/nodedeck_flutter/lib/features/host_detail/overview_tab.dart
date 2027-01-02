@@ -83,9 +83,87 @@ class OverviewTab extends StatelessWidget {
       );
     }
 
+    final isOutdatedRemote = !caps.isSelf &&
+        !caps.isMobile &&
+        probe != null &&
+        probe!.isBehindVersion(store.expectedHostVersion);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (isOutdatedRemote) ...[
+          Container(
+            key: const ValueKey<String>('overview_remote_update_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: context.nd.warning.withValues(
+                alpha: context.nd.isDark ? 0.14 : 0.10,
+              ),
+              borderRadius: NdRadii.cardBorder,
+              border: Border.all(
+                color: context.nd.warning.withValues(alpha: 0.42),
+                width: 1,
+              ),
+            ),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    NdIcon(
+                      NdIconData.warning,
+                      size: 16,
+                      color: context.nd.warning,
+                    ),
+                    const SizedBox(width: 9),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            l10n.remoteUpdateOutdatedBannerTitle,
+                            style: NdTextStyles.ui(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: context.nd.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${probe!.displayAgentVersion} → v${store.expectedHostVersion}',
+                            style: NdTextStyles.mono(
+                              fontSize: 11.5,
+                              color: context.nd.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                NdButton(
+                  key: const ValueKey<String>('overview_remote_update_confirm_btn'),
+                  label: l10n.remoteUpdateConfirmAction,
+                  icon: NdIconData.downloadCircle,
+                  variant: NdButtonVariant.primary,
+                  size: NdButtonSize.small,
+                  onPressed: () => showRemoteHostUpdateConfirmDialog(
+                    context,
+                    store: store,
+                    toasts: toasts,
+                    host: host,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
         if (metrics != null) ...[
           _ResourceGrid(metrics: metrics, l10n: l10n),
           if (metrics.gpus.isNotEmpty) ...[
@@ -1333,8 +1411,8 @@ class _InfoPanelsRow extends StatelessWidget {
       if (!caps.isSelf && !caps.isMobile)
         (
           l10n.t('NodeDeck 版本', 'NodeDeck Version'),
-          (probe?.agentVersion.isNotEmpty ?? false)
-              ? 'v${probe!.agentVersion}'
+          (probe?.displayAgentVersion.isNotEmpty ?? false)
+              ? probe!.displayAgentVersion
               : '—',
           true,
         ),

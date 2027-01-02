@@ -314,6 +314,14 @@ class NdL10n {
   String get lockRemoteScreenTriggered => t('已发送远端锁屏指令', 'Remote screen lock command sent');
   String get remoteUpdateHost => t('远程更新被控端', 'Update Remote Host');
   String get remoteUpdateTitle => t('远程更新被控端', 'Remote Host Update');
+  String get remoteUpdateConfirmTitle =>
+      t('发现远端主机版本落后', 'Remote Host Behind Current Version');
+  String get remoteUpdateConfirmAction =>
+      t('确认并立即更新', 'Confirm & Update Now');
+  String get remoteUpdateConfirmLater => t('稍后再说', 'Later');
+  String get remoteUpdateLegacyBadge => t('旧版', 'Legacy');
+  String get remoteUpdateOutdatedBannerTitle =>
+      t('远程被控端版本落后，建议立即更新', 'Remote host is behind your version');
   String get remoteUpdateInstallBtn => t('一键远程更新', 'Update Remotely');
   String get remoteUpdateRestarting =>
       t('被控端正在静默安装并重启，等待重新上线…', 'Host is installing silently and restarting — waiting for reconnect…');

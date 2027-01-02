@@ -6,10 +6,14 @@ import 'package:flutter/foundation.dart';
 import '../i18n/nd_l10n.dart';
 
 /// Fallback app version matching workspace `Cargo.toml` and `pubspec.yaml`.
-const String kNdAppVersion = '4.0.18';
+const String kNdAppVersion = '4.0.19';
 
 /// Compares dotted semantic versions (ignoring leading `v`/`V` and prerelease suffix).
 bool isVersionOlderThan(String candidate, String target) {
+  final cTrim = candidate.trim();
+  final tTrim = target.trim();
+  if (cTrim.isEmpty || tTrim.isEmpty) return false;
+  if (cTrim == '<4.0.17' || cTrim.toLowerCase() == 'legacy') return true;
   List<int> parse(String raw) {
     final cleaned = raw.trim().replaceFirst(RegExp(r'^[vV]+'), '');
     final core = cleaned.split('-').first;
@@ -20,8 +24,8 @@ bool isVersionOlderThan(String candidate, String target) {
         .toList();
   }
 
-  final a = parse(candidate);
-  final b = parse(target);
+  final a = parse(cTrim);
+  final b = parse(tTrim);
   if (a.isEmpty || b.isEmpty) return false;
   final n = math.max(a.length, b.length);
   for (var i = 0; i < n; i++) {
@@ -612,6 +616,18 @@ class HostProbe {
   final HostMetrics? metrics;
   final int lastCheckedEpoch;
   final String lastError;
+
+  bool get isLegacyAgent =>
+      agentVersion == '<4.0.17' || agentVersion.toLowerCase() == 'legacy';
+
+  String get displayAgentVersion => agentVersion.isEmpty
+      ? ''
+      : (isLegacyAgent ? '<v4.0.17' : 'v$agentVersion');
+
+  bool isBehindVersion(String referenceVersion) =>
+      online &&
+      agentVersion.isNotEmpty &&
+      isVersionOlderThan(agentVersion, referenceVersion);
 
   factory HostProbe.fromJson(Map<String, dynamic> json) {
     final metricsRaw = json['metrics'];
